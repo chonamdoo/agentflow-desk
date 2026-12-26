@@ -863,7 +863,12 @@ pub async fn handle_bot_genui_triangulate(
         Err(err) => return ctx.db_error(err),
     };
     let ws_c = build_genui_ws_content(&merged);
-    let ws_p = json!({ "blockId": block_id, "botId": bot_id, "runId": merged["runId"], "status": merged["status"].as_str().unwrap_or("open"), "content": ws_c, "updatedAt": chrono::Utc::now().to_rfc3339() });
+    let mut ws_p = json!({ "blockId": block_id, "botId": bot_id, "runId": merged["runId"], "status": merged["status"].as_str().unwrap_or("open"), "content": ws_c, "updatedAt": chrono::Utc::now().to_rfc3339() });
+    if let Some(pid) = genui_block_project_id(&merged)
+        && let Some(obj) = ws_p.as_object_mut()
+    {
+        obj.insert("projectId".to_string(), Value::String(pid));
+    }
     ctx.realtime
         .publish_ephemeral_event("bot.genui_block", Some(bot_id.to_string()), None, ws_p);
     let body =

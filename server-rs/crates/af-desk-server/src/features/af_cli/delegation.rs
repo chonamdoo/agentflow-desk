@@ -1389,7 +1389,7 @@ pub async fn approve_and_spawn_workflow_af_delegation(
     let bg_realtime = Arc::clone(realtime);
     let bg_data_dir = data_dir.to_path_buf();
     tokio::spawn(async move {
-        submit_persisted_delegation(
+        let outcome = submit_persisted_delegation(
             &bg_db,
             &bg_realtime,
             &bg_data_dir,
@@ -1404,6 +1404,14 @@ pub async fn approve_and_spawn_workflow_af_delegation(
             shutdown_rx,
         )
         .await;
+        if let AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "af_abort_mark_failed",
+            reason,
+            ..
+        } = outcome
+        {
+            eprintln!("af delegation background abort mark failed: {reason}");
+        }
     });
     Ok(snapshot)
 }
@@ -1895,6 +1903,11 @@ async fn submit_persisted_delegation(
     sync_db_events_and_notify(db, realtime).await;
 
     if late_cancelled {
+        let cancel_reason = if is_workflow {
+            "workflow_cancelled"
+        } else {
+            "delegation_cancelled"
+        };
         let abort_res = if !transitioned && record.status == AF_DELEGATION_STATUS_CANCELLED {
             ensure_cancelled_abort_and_send(
                 db,
@@ -1903,7 +1916,7 @@ async fn submit_persisted_delegation(
                 &project_path,
                 &record.delegation_id,
                 &start_meta.af_run_id,
-                "workflow_cancelled",
+                cancel_reason,
             )
             .await
         } else if wf_status_after.as_deref() == Some("CANCELLED") || !is_workflow {
@@ -1914,10 +1927,9 @@ async fn submit_persisted_delegation(
                 &project_path,
                 &record.delegation_id,
                 &start_meta.af_run_id,
-                "workflow_cancelled",
+                cancel_reason,
             )
-            .await;
-            Ok(())
+            .await
         } else {
             close_orphaned_workflow_delegation(
                 db,
@@ -1942,7 +1954,7 @@ async fn submit_persisted_delegation(
             };
         }
         return AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code: "workflow_cancelled",
+            fallback_reason_code: cancel_reason,
             reason: "af start 응답 전 취소가 확정되어 실행을 즉시 중단했습니다.".to_string(),
             tainted: taint,
             prefill,
@@ -2036,7 +2048,7 @@ pub async fn abort_af_delegation_best_effort(
     delegation_id: &str,
     af_run_id: &str,
     reason: &str,
-) {
+) -> Result<(), DbError> {
     let did_lookup = delegation_id.to_string();
     let mut receipt_obj = run_db(db, move |d| d.get_af_delegation(&did_lookup))
         .await
@@ -2066,7 +2078,7 @@ pub async fn abort_af_delegation_best_effort(
     sync_db_events_and_notify(db, realtime).await;
     if let Ok((rec, false)) = transition {
         if rec.status == AF_DELEGATION_STATUS_CANCELLED {
-            let _ = ensure_cancelled_abort_and_send(
+            return ensure_cancelled_abort_and_send(
                 db,
                 realtime,
                 data_dir,
@@ -2077,7 +2089,7 @@ pub async fn abort_af_delegation_best_effort(
             )
             .await;
         }
-        return;
+        return Ok(());
     }
     send_af_abort_and_record(
         db,
@@ -2088,6 +2100,7 @@ pub async fn abort_af_delegation_best_effort(
         af_run_id,
     )
     .await;
+    Ok(())
 }
 
 async fn invoke_user_abort(
@@ -3232,7 +3245,7 @@ pub async fn poll_af_delegation_until_terminal(
                 Some("CANCELLED" | "FAILED" | "SUCCEEDED")
             ) {
                 if wf_status.as_deref() == Some("CANCELLED") {
-                    abort_af_delegation_best_effort(
+                    if let Err(err) = abort_af_delegation_best_effort(
                         &ctx.db,
                         &ctx.realtime,
                         &ctx.data_dir,
@@ -3241,7 +3254,13 @@ pub async fn poll_af_delegation_until_terminal(
                         &ctx.af_run_id,
                         "workflow_cancelled",
                     )
-                    .await;
+                    .await
+                    {
+                        eprintln!(
+                            "failed to mark af abort pending during poll for delegation={}: {err}",
+                            ctx.delegation_id
+                        );
+                    }
                 } else {
                     close_orphaned_workflow_delegation(
                         &ctx.db,
@@ -4824,7 +4843,8 @@ mod tests {
             "af-run-late-race",
             "workflow_cancelled",
         )
-        .await;
+        .await
+        .expect("abort_af_delegation_best_effort succeeds on normal cancel race");
         let after_race = fx
             .db
             .get_af_delegation(&rec.delegation_id)
@@ -4878,7 +4898,7 @@ mod tests {
             })
             .expect("install abort trigger");
 
-        let err = ensure_cancelled_abort_and_send(
+        let err = abort_af_delegation_best_effort(
             &fx.db,
             &realtime,
             &fx.root,
@@ -4888,7 +4908,7 @@ mod tests {
             "workflow_cancelled",
         )
         .await
-        .expect_err("DB error in mark_cancelled_af_delegation_abort_pending must not be swallowed");
+        .expect_err("DB error in mark_cancelled_af_delegation_abort_pending must propagate through abort_af_delegation_best_effort");
         assert!(
             err.to_string().contains("abort pending write failed"),
             "{err}"

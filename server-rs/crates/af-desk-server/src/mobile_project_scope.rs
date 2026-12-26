@@ -40,6 +40,7 @@ pub enum RealtimeEventScopePolicy {
     AutomationBound,
     QaBound,
     BotOrRoomBound,
+    BotGenUiBound,
     ScheduleBound,
     FilterAutomationIdList,
     FilterSettings(&'static str),
@@ -1316,7 +1317,7 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         "bot.dashboard.revoked",
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
-    event_policy("bot.genui_block", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.genui_block", RealtimeEventScopePolicy::BotGenUiBound),
     event_policy(
         "bot.mcp_connector.registered",
         RealtimeEventScopePolicy::BotOrRoomBound,
@@ -2296,6 +2297,20 @@ fn check_bot_or_room_bound(
             || !ForeignOwners::new(db, aliases, scope).named_in(payload)?))
 }
 
+fn check_bot_genui_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    bot_id: Option<&str>,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> Result<bool, DbError> {
+    Ok(
+        check_bot_or_room_bound(db, aliases, scope, bot_id, session_id, payload)?
+            && !ForeignOwners::new(db, aliases, scope).named_in(payload)?,
+    )
+}
+
 fn check_schedule_updated(
     db: &DeskDb,
     aliases: &Registry,
@@ -2322,10 +2337,11 @@ fn check_schedule_updated(
                 Ok(Binding::Foreign) | Err(_)
             )
         }) || session_id.is_some_and(|id| {
-            matches!(
-                session_binding(db, aliases, scope, id),
-                Ok(Binding::Foreign) | Err(_)
-            )
+            let resolved = match session_binding(db, aliases, scope, id) {
+                Ok(Binding::Missing) => project_binding(db, aliases, scope, id),
+                other => other,
+            };
+            matches!(resolved, Ok(Binding::Foreign) | Err(_))
         }) {
             return Ok(false);
         }
@@ -2520,6 +2536,12 @@ impl<'a> ForeignOwners<'a> {
                     if self.field_names_foreign(key, child)? || self.named_in(child)? {
                         return Ok(true);
                     }
+                    if key.eq_ignore_ascii_case("bot")
+                        && let Some(id) = child.get("id").and_then(Value::as_str)
+                        && self.is_foreign(OwnerKind::Bot, id)?
+                    {
+                        return Ok(true);
+                    }
                 }
                 Ok(false)
             }
@@ -2708,6 +2730,15 @@ pub fn filter_persisted_ws_event(
             &event.payload,
         )
         .unwrap_or(false),
+        RealtimeEventScopePolicy::BotGenUiBound => check_bot_genui_bound(
+            db,
+            aliases,
+            scope,
+            None,
+            event.session_id.as_deref(),
+            &event.payload,
+        )
+        .unwrap_or(false),
         RealtimeEventScopePolicy::ScheduleBound => check_schedule_updated(
             db,
             aliases,
@@ -2818,6 +2849,15 @@ fn filter_ephemeral_ws_event(
         .unwrap_or(false),
         RealtimeEventScopePolicy::QaBound => check_qa_bound(db, aliases, scope, &event.payload),
         RealtimeEventScopePolicy::BotOrRoomBound => check_bot_or_room_bound(
+            db,
+            aliases,
+            scope,
+            event.bot_id.as_deref(),
+            event.session_id.as_deref(),
+            &event.payload,
+        )
+        .unwrap_or(false),
+        RealtimeEventScopePolicy::BotGenUiBound => check_bot_genui_bound(
             db,
             aliases,
             scope,
@@ -3327,6 +3367,122 @@ mod tests {
             &aliases,
             &scope,
             &mut projectless_foreign_session_envelope
+        ));
+
+        let mut visible_global_nested_foreign_bot_id = make_ev(json!({
+            "action": "automation_schedule_updated",
+            "automationId": auto_alpha.id,
+            "projectId": "_global",
+            "paused": false,
+            "bot": { "id": "bot-foreign" }
+        }));
+        assert!(!filter_persisted_ws_event(
+            &db,
+            &aliases,
+            &scope,
+            &mut visible_global_nested_foreign_bot_id
+        ));
+
+        let mut visible_global_deep_foreign_bot_id = make_ev(json!({
+            "action": "automation_schedule_updated",
+            "automationId": auto_alpha.id,
+            "projectId": "_global",
+            "paused": false,
+            "target": { "bot": { "id": "bot-foreign" } }
+        }));
+        assert!(!filter_persisted_ws_event(
+            &db,
+            &aliases,
+            &scope,
+            &mut visible_global_deep_foreign_bot_id
+        ));
+
+        let mut visible_global_foreign_project_as_session_envelope = EphemeralEvent {
+            event_type: "schedule.updated".to_string(),
+            bot_id: None,
+            session_id: Some(bravo.id.clone()),
+            payload: json!({
+                "action": "automation_schedule_updated",
+                "automationId": auto_alpha.id,
+                "projectId": "_global",
+                "paused": false
+            }),
+            ts: "2026-12-25T00:00:00Z".to_string(),
+        };
+        assert!(!filter_ephemeral_ws_event(
+            &db,
+            &aliases,
+            &scope,
+            &mut visible_global_foreign_project_as_session_envelope
+        ));
+
+        db.create_bot(&json!({
+            "botId": "bot-allowed",
+            "slug": "bot-allowed",
+            "displayName": "Allowed Bot",
+            "role": "ops",
+            "autonomyLevel": 1,
+            "projectId": alpha.id
+        }))
+        .expect("create allowed bot");
+
+        let mut allowed_bot_foreign_genui_top = EphemeralEvent {
+            event_type: "bot.genui_block".to_string(),
+            bot_id: Some("bot-allowed".to_string()),
+            session_id: None,
+            payload: json!({
+                "blockId": "blk-foreign-top",
+                "botId": "bot-allowed",
+                "projectId": bravo.id,
+                "status": "open",
+                "content": {}
+            }),
+            ts: "2026-12-25T00:00:00Z".to_string(),
+        };
+        assert!(!filter_ephemeral_ws_event(
+            &db,
+            &aliases,
+            &scope,
+            &mut allowed_bot_foreign_genui_top
+        ));
+
+        let mut allowed_bot_foreign_genui_nested = EphemeralEvent {
+            event_type: "bot.genui_block".to_string(),
+            bot_id: Some("bot-allowed".to_string()),
+            session_id: None,
+            payload: json!({
+                "blockId": "blk-foreign-nested",
+                "botId": "bot-allowed",
+                "status": "open",
+                "content": { "payload": { "projectId": bravo.id } }
+            }),
+            ts: "2026-12-25T00:00:00Z".to_string(),
+        };
+        assert!(!filter_ephemeral_ws_event(
+            &db,
+            &aliases,
+            &scope,
+            &mut allowed_bot_foreign_genui_nested
+        ));
+
+        let mut allowed_bot_allowed_genui = EphemeralEvent {
+            event_type: "bot.genui_block".to_string(),
+            bot_id: Some("bot-allowed".to_string()),
+            session_id: None,
+            payload: json!({
+                "blockId": "blk-allowed",
+                "botId": "bot-allowed",
+                "projectId": alpha.id,
+                "status": "open",
+                "content": {}
+            }),
+            ts: "2026-12-25T00:00:00Z".to_string(),
+        };
+        assert!(filter_ephemeral_ws_event(
+            &db,
+            &aliases,
+            &scope,
+            &mut allowed_bot_allowed_genui
         ));
 
         drop(db);

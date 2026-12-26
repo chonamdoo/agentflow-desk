@@ -5966,3 +5966,106 @@ exit 0
     }
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_cancel_still_signals_active_step_when_delegation_lookup_fails() {
+    struct DropNotify(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct HoldRunner {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        dropped: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl af_desk_server::workflow_runtime::WorkflowStepRunner for HoldRunner {
+        fn execute_step<'a>(
+            &'a self,
+            _request: &'a af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
+        ) -> af_desk_server::workflow_runtime::types::WorkflowStepFuture<'a> {
+            let started = self
+                .started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let dropped = self
+                .dropped
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            Box::pin(async move {
+                let _drop_guard = DropNotify(dropped);
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                std::future::pending().await
+            })
+        }
+    }
+
+    let h = TestHarness::start("wf-cancel-lookup-err", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-cancel-lookup").await;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(HoldRunner {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            dropped: std::sync::Mutex::new(Some(dropped_tx)),
+        })));
+
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "ai", "stepName": "analyze", "goalPrompt": "Hold", "outputKey": "out" }
+        ]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    h.server.notify_workflow_runtime();
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("ai step must start")
+        .expect("started sender");
+
+    let db = h.open_db();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "ALTER TABLE af_delegations RENAME COLUMN repeat_failed_task_key TO repeat_failed_task_key_broken;",
+        )?;
+        Ok(())
+    })
+    .expect("break af_delegations schema to force delegation lookup error");
+    drop(db);
+
+    let (st, cancelled) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["workflowRun"]["status"], "CANCELLED");
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("cancel must still interrupt running step even if delegation lookup fails")
+        .expect("dropped sender");
+    h.shutdown().await;
+}

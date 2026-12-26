@@ -357,6 +357,7 @@ pub async fn handle_bot_genui_route(
             let lookup = bot_id.clone();
             let data_dir_owned = ctx.data_dir.to_path_buf();
             let block_project_id = crate::triangulation::runtime::genui_block_project_id(&body);
+            let block_project_id_for_ws = block_project_id.clone();
             let (bot_id, root) = match run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&lookup)?;
                 let canonical = bot["botId"].as_str().unwrap_or(&lookup).to_string();
@@ -444,7 +445,7 @@ pub async fn handle_bot_genui_route(
                 {
                     Ok(stored) => {
                         let ws_c = crate::triangulation::runtime::build_genui_ws_content(&stored);
-                        let ws_p = json!({
+                        let mut ws_p = json!({
                             "blockId": stored.get("blockId").and_then(Value::as_str).unwrap_or(&block_id),
                             "botId": bot_id,
                             "runId": stored["runId"],
@@ -452,6 +453,13 @@ pub async fn handle_bot_genui_route(
                             "content": ws_c,
                             "updatedAt": chrono::Utc::now().to_rfc3339(),
                         });
+                        if let Some(pid) =
+                            crate::triangulation::runtime::genui_block_project_id(&stored)
+                                .or(block_project_id_for_ws)
+                            && let Some(obj) = ws_p.as_object_mut()
+                        {
+                            obj.insert("projectId".to_string(), Value::String(pid));
+                        }
                         ctx.realtime.publish_ephemeral_event(
                             "bot.genui_block",
                             Some(bot_id.clone()),
