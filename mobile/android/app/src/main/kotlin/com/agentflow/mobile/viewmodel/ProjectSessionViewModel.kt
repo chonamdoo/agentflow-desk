@@ -1591,12 +1591,17 @@ class ProjectSessionViewModel internal constructor(
                         latest.inputText.isBlank() -> target.text
                         else -> "${latest.inputText}\n${target.text}"
                     }
+                    val cancelNotice = if (target.text.isBlank()) {
+                        "기다리던 말을 취소했어요."
+                    } else {
+                        "줄에서 빼고 입력창에 돌려놨어요."
+                    }
                     mutableState.value = latest.copy(
                         queuedMessages = latest.queuedMessages.filterNot { it.messageId == messageId }.toImmutableList(),
                         heldQueuedMessageIds = (latest.heldQueuedMessageIds - messageId).toImmutableSet(),
                         busyQueuedMessageIds = (latest.busyQueuedMessageIds - messageId).toImmutableSet(),
                         inputText = restoredInput,
-                        queueNoticeMessage = "줄에서 빼고 입력창에 돌려놨어요.",
+                        queueNoticeMessage = cancelNotice,
                     )
                     saveCurrentSessionDraft()
                 }

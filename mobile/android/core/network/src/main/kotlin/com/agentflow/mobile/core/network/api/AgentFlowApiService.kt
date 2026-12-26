@@ -44,6 +44,8 @@ import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.DismissInboxRequestDto
+import com.agentflow.mobile.core.network.dto.DismissInboxResponseDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
@@ -213,6 +215,11 @@ interface AgentFlowApiService {
         @Path("id") id: String,
         @Body request: ResolveInboxRequestDto,
     ): Response<Unit>
+
+    @POST("/api/inbox/dismiss")
+    suspend fun dismissInboxItems(
+        @Body request: DismissInboxRequestDto,
+    ): Response<DismissInboxResponseDto>
 
     @POST("/api/af/{op}")
     suspend fun invokeAfOp(

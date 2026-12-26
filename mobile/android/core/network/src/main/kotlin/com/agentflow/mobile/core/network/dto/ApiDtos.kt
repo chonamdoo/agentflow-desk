@@ -367,6 +367,18 @@ data class OrchestratorSessionResponseDto(
 )
 
 @Serializable
+data class DismissInboxRequestDto(
+    val ids: List<String>,
+)
+
+@Serializable
+data class DismissInboxResponseDto(
+    val ok: Boolean = false,
+    val updated: Int = 0,
+    val skippedAfIds: List<String> = emptyList(),
+)
+
+@Serializable
 data class InboxItemDto(
     val id: String,
     val kind: String = "approval",

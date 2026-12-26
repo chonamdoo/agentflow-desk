@@ -48,31 +48,42 @@ fun NotificationsScreen(
     onOpenRoute: (NotificationEntryRoute) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    dismissedIds: Set<String> = emptySet(),
+    dismissNotice: String? = null,
+    canDismiss: Boolean = false,
+    onDismissEntry: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val view = NotificationProjection.project(entries, filter, lastReadEpochMs)
+    val visibleEntries = entries.filterNot { it.id in dismissedIds }
+    val view = NotificationProjection.project(visibleEntries, filter, lastReadEpochMs)
     val siftPartition = NaraInboxSiftPolicy.partition(view.entries)
+    val siftEnabled = canDismiss && onDismissEntry != null && siftPartition.siftable.isNotEmpty()
     var sifting by remember { mutableStateOf(false) }
-    var siftSkippedIds by remember { mutableStateOf(emptySet<String>()) }
-    val pendingSift = siftPartition.siftable.filter { it.id !in siftSkippedIds }
+    var siftKeptIds by remember { mutableStateOf(emptySet<String>()) }
+    val pendingSift = siftPartition.siftable.filter { it.id !in siftKeptIds }
     ScreenList(modifier = modifier) {
         item {
             NaraHead(
                 title = "알림함",
                 onBack = onBack,
             )
-            if (view.unreadCount > 0 || siftPartition.siftable.isNotEmpty()) {
+            if (view.unreadCount > 0 || siftEnabled) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
                 ) {
-                    if (siftPartition.siftable.isNotEmpty()) {
+                    if (siftEnabled) {
                         TextAction(if (sifting) "정리 닫기" else "한 장씩 정리", onClick = { sifting = !sifting })
                     }
                     if (view.unreadCount > 0) {
                         TextAction("모두 읽음", onMarkAllRead)
                     }
                 }
+            }
+        }
+        if (!dismissNotice.isNullOrBlank()) {
+            item(key = "nara-sift-notice") {
+                NaraNote(title = dismissNotice, isError = false)
             }
         }
         if (!connected) {
@@ -95,15 +106,15 @@ fun NotificationsScreen(
                 }
             }
         }
-        if (sifting && pendingSift.isNotEmpty()) {
+        if (sifting && siftEnabled && pendingSift.isNotEmpty()) {
             val head = pendingSift.first()
             item(key = "nara-sift-card") {
                 NaraSift(
                     title = head.title,
                     reason = "${head.kindTag} · ${head.cardState.labelKo}",
                     remainingCount = pendingSift.size,
-                    onKeep = { siftSkippedIds = siftSkippedIds + head.id },
-                    onSkip = { siftSkippedIds = siftSkippedIds + head.id },
+                    onKeep = { siftKeptIds = siftKeptIds + head.id },
+                    onSkip = { onDismissEntry?.invoke(head.id) },
                 )
             }
         }

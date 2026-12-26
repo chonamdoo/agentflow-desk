@@ -76,6 +76,29 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         dispatchLedger = ApprovalDispatchLedger(),
     )
 
+    override suspend fun dismissInboxItems(ids: List<String>): Result<Int> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 알림을 정리할 수 없어요.")
+        }
+        val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return@runSuspendCatching 0
+        val response = apiService.dismissInboxItems(
+            com.agentflow.mobile.core.network.dto.DismissInboxRequestDto(ids = cleanIds),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            val fallback = when (response.code()) {
+                403 -> "이 알림을 정리할 권한이 없어요."
+                else -> "알림을 정리하지 못했어요 (HTTP ${response.code()})"
+            }
+            throw IllegalStateException(err?.message?.takeIf { it.isNotBlank() } ?: fallback)
+        }
+        body.updated
+    }
+
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         val requestHost = hostRepository.activeProfile.value
             ?: return Result.failure(HostNotConnectedException())

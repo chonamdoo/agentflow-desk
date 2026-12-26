@@ -66,11 +66,7 @@ class NaraChatInboxServerTest : WiringServerCase() {
         assertEquals(listOf(queuedTwo), loadedAfterCancel.queuedMessages.map { it.messageId })
 
         val sendNowResult = runBlocking { device.sessions.sendQueuedMessageNow(sessionId, queuedTwo) }
-        val sendNowError = sendNowResult.exceptionOrNull()
-        assertTrue(
-            "expected send-now HTTP response from real server, got: $sendNowError",
-            sendNowResult.isSuccess || sendNowError is SessionDetailFetchException,
-        )
+        assertTrue("expected send-now 2xx from real server, got: ${sendNowResult.exceptionOrNull()}", sendNowResult.isSuccess)
 
         val missingResult = runBlocking { device.sessions.loadSession("nonexistent-nara-session") }
         val missingError = missingResult.exceptionOrNull() as? SessionDetailFetchException
@@ -79,8 +75,13 @@ class NaraChatInboxServerTest : WiringServerCase() {
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         val owningProject = snapshot.projects.first { it.projectId == projectId }
         val liveSession = owningProject.sessions.first { it.sessionId == sessionId }
-        val partition = NaraInboxSiftPolicy.partition(snapshot.notifications)
-        assertTrue(partition.protected.all { NaraInboxSiftPolicy.isProtectedKind(it.rawKind) })
+        snapshot.notifications.forEach { entry ->
+            assertTrue("expected non-blank server rawKind for ${entry.id}", entry.rawKind.isNotBlank())
+            assertTrue("rawKind must be server wire token, not Korean label: ${entry.rawKind}", entry.rawKind.all { it.code < 128 })
+        }
+        val dismissResult = runBlocking { device.snapshots.dismissInboxItems(listOf("nonexistent-inbox-id")) }
+        assertTrue("expected POST /api/inbox/dismiss 2xx for mobile:standard, got: ${dismissResult.exceptionOrNull()}", dismissResult.isSuccess)
+        assertEquals(0, dismissResult.getOrNull())
 
         var wentBack = 0
         var retries = 0

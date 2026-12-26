@@ -1286,6 +1286,14 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         onSelectFilter = notificationsViewModel::selectFilter,
                         onMarkAllRead = notificationsViewModel::markAllRead,
+                        dismissedIds = notificationsState.dismissedIds,
+                        dismissNotice = notificationsState.dismissNotice,
+                        canDismiss = allowEdit && connected,
+                        onDismissEntry = { id ->
+                            notificationsViewModel.dismissNotification(id) {
+                                homeViewModel.refresh()
+                            }
+                        },
                         routeFor = { entry ->
                             com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)
                         },

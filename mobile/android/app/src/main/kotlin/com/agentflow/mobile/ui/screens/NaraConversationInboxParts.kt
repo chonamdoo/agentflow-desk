@@ -135,6 +135,7 @@ internal fun NaraPendingQueueBubble(
     onCancel: (String) -> Unit,
     modifier: Modifier = Modifier,
     noticeMessage: String? = null,
+    controlsEnabled: Boolean = true,
 ) {
     if (items.isEmpty() && noticeMessage.isNullOrBlank()) return
     val tokens = AgentFlowTokens.colors
@@ -157,7 +158,7 @@ internal fun NaraPendingQueueBubble(
         if (items.isEmpty()) return@Column
         val latest = items.last()
         val earlierCount = (items.size - 1).coerceAtLeast(0)
-        val buttonsEnabled = !offline && !latest.busy
+        val buttonsEnabled = !offline && controlsEnabled && !latest.busy
         if (earlierCount > 0) {
             Text(
                 text = "기다리는 말 $earlierCount",
@@ -219,7 +220,11 @@ internal fun NaraPendingQueueBubble(
                 )
             }
             Text(
-                text = if (offline) "연결이 끊겨 대기 말 작업을 잠시 잠갔어요." else NaraStoppedWorkCopy.SEND_NOW_WARNING,
+                text = when {
+                    offline -> "연결이 끊겨 대기 말 작업을 잠시 잠갔어요."
+                    !controlsEnabled -> "지금은 대기 말을 바꾸거나 바로 보낼 수 없어요."
+                    else -> NaraStoppedWorkCopy.SEND_NOW_WARNING
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.fg3,
             )

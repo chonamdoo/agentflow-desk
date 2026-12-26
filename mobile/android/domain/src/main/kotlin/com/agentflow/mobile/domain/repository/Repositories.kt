@@ -121,6 +121,8 @@ class UnauthorizedSessionException(
 
 interface DeskSnapshotRepository {
     suspend fun fetchSnapshot(): Result<DeskSnapshot>
+    suspend fun dismissInboxItems(ids: List<String>): Result<Int> =
+        Result.failure(UnsupportedOperationException("알림 정리가 지원되지 않습니다"))
 }
 
 interface ApprovalRepository {

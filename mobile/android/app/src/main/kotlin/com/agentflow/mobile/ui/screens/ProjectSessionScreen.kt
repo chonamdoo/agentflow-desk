@@ -563,6 +563,7 @@ fun ProjectSessionScreen(
                 )
             },
             offline = effectiveOffline,
+            controlsEnabled = lockReason == null,
             noticeMessage = state.queueNoticeMessage,
             onSendNow = queueActions.onSendNow,
             onKeepAfterTurn = queueActions.onKeepAfterTurn,

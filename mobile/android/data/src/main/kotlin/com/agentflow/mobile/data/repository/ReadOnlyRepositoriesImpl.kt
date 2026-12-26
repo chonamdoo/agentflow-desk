@@ -626,8 +626,10 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         if (!response.isSuccessful) {
             val err = parseApiError(response.errorBody()?.string())
-            val fallback = when {
+            val serverMessage = err?.message?.trim()?.takeIf { it.isNotEmpty() }
+            val message = when {
                 response.code() == 409 && err?.code == "already_sent" -> "이미 보냈거나 지운 말이에요."
+                serverMessage != null -> serverMessage
                 response.code() == 403 -> "이 대기 말을 바로 보낼 권한이 없어요."
                 response.code() == 404 -> "대기 말이나 대화를 찾을 수 없어요."
                 else -> "대기 말을 바로 보내지 못했어요 (HTTP ${response.code()})"
@@ -635,7 +637,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             throw SessionDetailFetchException(
                 httpStatus = response.code(),
                 errorCode = err?.code,
-                message = err?.message?.takeIf { it.isNotBlank() } ?: fallback,
+                message = message,
             )
         }
     }
@@ -649,8 +651,10 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         if (!response.isSuccessful) {
             val err = parseApiError(response.errorBody()?.string())
-            val fallback = when {
+            val serverMessage = err?.message?.trim()?.takeIf { it.isNotEmpty() }
+            val message = when {
                 response.code() == 409 && err?.code == "already_sent" -> "이미 보냈거나 지운 말이에요."
+                serverMessage != null -> serverMessage
                 response.code() == 403 -> "이 대기 말을 취소할 권한이 없어요."
                 response.code() == 404 -> "대기 말이나 대화를 찾을 수 없어요."
                 else -> "대기 말을 취소하지 못했어요 (HTTP ${response.code()})"
@@ -658,7 +662,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             throw SessionDetailFetchException(
                 httpStatus = response.code(),
                 errorCode = err?.code,
-                message = err?.message?.takeIf { it.isNotBlank() } ?: fallback,
+                message = message,
             )
         }
     }

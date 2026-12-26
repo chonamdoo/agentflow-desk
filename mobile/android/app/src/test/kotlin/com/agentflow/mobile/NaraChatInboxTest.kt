@@ -100,6 +100,7 @@ class NaraChatInboxTest {
         assertEquals(protectedKinds.size, partition.protected.size)
         assertEquals(listOf("o-1"), partition.siftable.map { it.id })
 
+        var dismissedId = ""
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 NotificationsScreen(
@@ -113,6 +114,8 @@ class NaraChatInboxTest {
                     routeFor = { null },
                     onOpenRoute = {},
                     onBack = {},
+                    canDismiss = true,
+                    onDismissEntry = { dismissedId = it },
                 )
             }
         }
@@ -121,6 +124,8 @@ class NaraChatInboxTest {
         compose.onNodeWithText("한 장씩 정리").performClick()
         compose.onNodeWithTag("nara-part-sift").assertIsDisplayed()
         compose.onNodeWithText("남은 수 1").assertIsDisplayed()
+        compose.onNodeWithText("빼기").performClick()
+        assertEquals("o-1", dismissedId)
     }
 
     @Test
@@ -154,6 +159,103 @@ class NaraChatInboxTest {
 
         compose.runOnIdle { offline = true }
         compose.onAllNodesWithTag("nara-card-deck").assertCountEquals(0)
+    }
+
+    @Test
+    fun queueControlsDisableForReadOnlyEstopAndInaccessible() {
+        var scope by mutableStateOf(MobileScope.MOBILE_READONLY.wire)
+        var estopActive by mutableStateOf(false)
+        var errorStatus by mutableStateOf<Int?>(null)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(
+                        sessionId = "s-1",
+                        projectName = "Nara",
+                        session = ProjectSessionSummary(sessionId = "s-1", projectId = "p-1", title = "대화", status = "running"),
+                        queuedMessages = persistentListOf(
+                            com.agentflow.mobile.core.model.QueuedSessionMessage("q-1", "대기 중"),
+                        ),
+                        errorMessage = errorStatus?.let { "HTTP $it" },
+                        errorHttpStatus = errorStatus,
+                    ),
+                    scope = scope,
+                    estopActive = estopActive,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.onNodeWithTag("nara-queue-send-now").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-queue-after-turn").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-queue-cancel").assertIsNotEnabled()
+
+        compose.runOnIdle {
+            scope = MobileScope.MOBILE_STANDARD.wire
+            estopActive = true
+        }
+        compose.onNodeWithTag("nara-queue-send-now").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-queue-cancel").assertIsNotEnabled()
+
+        compose.runOnIdle {
+            estopActive = false
+            errorStatus = 403
+        }
+        compose.onNodeWithTag("nara-queue-send-now").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-queue-cancel").assertIsNotEnabled()
+    }
+
+    @Test
+    fun queuedAlreadySentErrorUsesKoreanCopy() {
+        val fakeApi = java.lang.reflect.Proxy.newProxyInstance(
+            com.agentflow.mobile.core.network.api.AgentFlowApiService::class.java.classLoader,
+            arrayOf(com.agentflow.mobile.core.network.api.AgentFlowApiService::class.java),
+        ) { _, method, _ ->
+            if (method.name == "sendQueuedMessageNow" || method.name == "deleteQueuedMessage") {
+                retrofit2.Response.error<kotlinx.serialization.json.JsonObject>(
+                    409,
+                    okhttp3.ResponseBody.create(
+                        null,
+                        """{"error":{"code":"already_sent","message":"Message was already sent"}}""",
+                    ),
+                )
+            } else {
+                error("unexpected: ${method.name}")
+            }
+        } as com.agentflow.mobile.core.network.api.AgentFlowApiService
+        val host = com.agentflow.mobile.core.model.HostProfile(
+            id = "h1",
+            displayName = "Desk",
+            baseUrl = "https://desk.example.ts.net",
+            transportKind = com.agentflow.mobile.core.model.TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            scope = MobileScope.MOBILE_STANDARD.wire,
+            isActive = true,
+        )
+        val repo = com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl(
+            hostRepository = object : com.agentflow.mobile.domain.repository.HostConnectionRepository {
+                override val profiles = kotlinx.coroutines.flow.MutableStateFlow(listOf(host))
+                override val activeProfile = kotlinx.coroutines.flow.MutableStateFlow<com.agentflow.mobile.core.model.HostProfile?>(host)
+                override val vpnState = kotlinx.coroutines.flow.MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+                override suspend fun saveAndActivateProfile(profile: com.agentflow.mobile.core.model.HostProfile, bearerToken: String?) = Unit
+                override suspend fun switchActiveHost(profileId: String) = host
+                override suspend fun removeProfile(profileId: String) = Unit
+                override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) = Result.success(host)
+                override suspend fun probeHost(baseUrl: String, bearerToken: String?) = com.agentflow.mobile.core.model.HostProbeResult(reachable = true)
+                override suspend fun activeBearerToken() = "tok"
+                override suspend fun signOutActiveDevice() = Result.success(Unit)
+                override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+            },
+            api = fakeApi,
+        )
+        val sendNowErr = kotlinx.coroutines.runBlocking { repo.sendQueuedMessageNow("s1", "m1") }.exceptionOrNull()
+        val cancelErr = kotlinx.coroutines.runBlocking { repo.cancelQueuedMessage("s1", "m1") }.exceptionOrNull()
+        assertEquals("이미 보냈거나 지운 말이에요.", sendNowErr?.message)
+        assertEquals("이미 보냈거나 지운 말이에요.", cancelErr?.message)
     }
 
     @Test
