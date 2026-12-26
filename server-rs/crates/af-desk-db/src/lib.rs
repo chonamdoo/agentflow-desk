@@ -147,6 +147,9 @@ mod storage_maintenance_tests;
 mod subagent_stop_tests;
 #[cfg(test)]
 mod tool_call_items_tests;
+pub mod work_board;
+#[cfg(test)]
+mod work_board_tests;
 pub mod work_items;
 #[cfg(test)]
 mod work_items_tests;

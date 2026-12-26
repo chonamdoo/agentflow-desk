@@ -109,5 +109,6 @@ pub mod routine_failure_notice;
 pub mod skill_release;
 pub mod skill_script_approvals;
 pub mod tool_schema;
+pub mod work_board;
 pub mod workflow_routine_webhook;
 pub mod write_bots;
