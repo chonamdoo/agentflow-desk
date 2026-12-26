@@ -233,6 +233,65 @@ fn read_automation_run_on_conn(
     })
 }
 
+fn apply_automation_run_state_update_tx(
+    tx: &Connection,
+    run_id: &str,
+    update: &AutomationRunStateUpdate<'_>,
+) -> Result<bool, DbError> {
+    let finished_at = update.finished.then(now_iso);
+    let err_json = update
+        .error
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+    let next_admission = update
+        .release_admission
+        .then_some(crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_RELEASED);
+    let event_session_id = (!update.clear_session_id)
+        .then_some(update.session_id)
+        .flatten();
+    let rows = tx.execute(
+        "UPDATE automation_runs
+         SET status = ?1,
+             session_id = CASE WHEN ?9 = 1 THEN NULL ELSE COALESCE(?2, session_id) END,
+             error = COALESCE(?3, error),
+             finished_at = COALESCE(?4, finished_at),
+             admission_state = COALESCE(?5, admission_state)
+         WHERE id = ?6
+           AND (?7 IS NULL OR status = ?7)
+           AND ((?8 = 0 AND ?1 <> 'cancelled') OR status IN ('queued', 'running'))",
+        params![
+            update.status,
+            update.session_id,
+            err_json,
+            finished_at,
+            next_admission,
+            run_id,
+            update.expected_status,
+            i64::from(update.active_only),
+            i64::from(update.clear_session_id),
+        ],
+    )?;
+    let changed = rows > 0;
+    if changed {
+        let ev = match update.status {
+            "completed" => "automation.run.completed",
+            "failed" => "automation.run.failed",
+            "cancelled" => "automation.run.cancelled",
+            _ => "automation.run.updated",
+        };
+        let _ = append_event_on_conn(
+            tx,
+            event_session_id,
+            ev,
+            &json!({
+                "runId": run_id,
+                "status": update.status,
+                "sessionId": event_session_id,
+            }),
+        )?;
+    }
+    Ok(changed)
+}
+
 impl DeskDb {
     /// Runs `f` inside an immediate SQLite write transaction on the connection mutex.
     pub fn with_write_tx<T>(
@@ -2315,64 +2374,26 @@ impl DeskDb {
             .0)
     }
 
+    pub fn update_automation_run_state_if_status(
+        &self,
+        run_id: &str,
+        update: AutomationRunStateUpdate<'_>,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                apply_automation_run_state_update_tx(tx, run_id, &update)
+            })
+        })
+    }
+
     pub fn update_automation_run_state_checked(
         &self,
         run_id: &str,
         update: AutomationRunStateUpdate<'_>,
     ) -> Result<(AutomationRunRecord, bool), DbError> {
-        let finished_at = update.finished.then(now_iso);
-        let err_json = update
-            .error
-            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
-        let next_admission = update
-            .release_admission
-            .then_some(crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_RELEASED);
-        let event_session_id = (!update.clear_session_id)
-            .then_some(update.session_id)
-            .flatten();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let rows = tx.execute(
-                    "UPDATE automation_runs
-                     SET status = ?1,
-                         session_id = CASE WHEN ?9 = 1 THEN NULL ELSE COALESCE(?2, session_id) END,
-                         error = COALESCE(?3, error),
-                         finished_at = COALESCE(?4, finished_at),
-                         admission_state = COALESCE(?5, admission_state)
-                     WHERE id = ?6
-                       AND (?7 IS NULL OR status = ?7)
-                       AND ((?8 = 0 AND ?1 <> 'cancelled') OR status IN ('queued', 'running'))",
-                    params![
-                        update.status,
-                        update.session_id,
-                        err_json,
-                        finished_at,
-                        next_admission,
-                        run_id,
-                        update.expected_status,
-                        i64::from(update.active_only),
-                        i64::from(update.clear_session_id),
-                    ],
-                )?;
-                let changed = rows > 0;
-                if changed {
-                    let ev = match update.status {
-                        "completed" => "automation.run.completed",
-                        "failed" => "automation.run.failed",
-                        "cancelled" => "automation.run.cancelled",
-                        _ => "automation.run.updated",
-                    };
-                    let _ = append_event_on_conn(
-                        tx,
-                        event_session_id,
-                        ev,
-                        &json!({
-                            "runId": run_id,
-                            "status": update.status,
-                            "sessionId": event_session_id,
-                        }),
-                    )?;
-                }
+                let changed = apply_automation_run_state_update_tx(tx, run_id, &update)?;
                 let record = read_automation_run_on_conn(tx, run_id)?;
                 Ok((record, changed))
             })

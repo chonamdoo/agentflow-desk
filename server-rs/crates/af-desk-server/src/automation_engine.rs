@@ -359,6 +359,32 @@ fn bind_admitted_run_session(
         .0)
 }
 
+fn release_failed_run_no_read(
+    db: &DeskDb,
+    run_id: &str,
+    session_id: Option<&str>,
+    clear_session_id: bool,
+    expected_status: Option<&str>,
+    err_message: &str,
+) {
+    let err_json = json!({ "message": err_message });
+    if let Err(release_err) = db.update_automation_run_state_if_status(
+        run_id,
+        AutomationRunStateUpdate {
+            status: "failed",
+            session_id,
+            clear_session_id,
+            error: Some(&err_json),
+            finished: true,
+            release_admission: true,
+            expected_status,
+            active_only: true,
+        },
+    ) {
+        eprintln!("failed to release automation run {run_id}: {release_err}");
+    }
+}
+
 fn resolve_project_tz(db: &DeskDb, project_id: Option<&str>) -> Option<String> {
     if let Some(pid) = project_id
         && let Ok(proj) = db.get_project(pid)
@@ -2480,13 +2506,13 @@ async fn execute_automation_run_inner(
                     .session_id
                     .and_then(|sid| db.get_session(&sid).ok()),
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
+                    release_failed_run_no_read(
                         &db,
                         &admitted_run_id,
                         None,
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
+                        false,
+                        None,
+                        &err.to_string(),
                     );
                     return Err(err.into());
                 }
@@ -2509,13 +2535,13 @@ async fn execute_automation_run_inner(
             ) {
                 Ok(run) => run,
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
+                    release_failed_run_no_read(
                         &db,
                         &admitted_run_id,
                         None,
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
+                        false,
+                        None,
+                        &err.to_string(),
                     );
                     return Err(err.into());
                 }
@@ -2526,13 +2552,13 @@ async fn execute_automation_run_inner(
         let run = match db.get_automation_run(&admitted_run_id) {
             Ok(run_rec) => run_rec,
             Err(err) => {
-                let _ = bind_admitted_run_session(
+                release_failed_run_no_read(
                     &db,
                     &admitted_run_id,
                     None,
-                    "failed",
-                    true,
-                    Some(&json!({ "message": err.to_string() })),
+                    false,
+                    None,
+                    &err.to_string(),
                 );
                 return Err(err.into());
             }
@@ -2554,13 +2580,13 @@ async fn execute_automation_run_inner(
             }) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
+                    release_failed_run_no_read(
                         &db,
                         &admitted_run_id,
                         None,
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
+                        false,
+                        None,
+                        &err.to_string(),
                     );
                     return Err(err.into());
                 }
@@ -2617,18 +2643,13 @@ async fn execute_automation_run_inner(
             let current_run = match db_for_turn.get_automation_run(&prepared_run.run.id) {
                 Ok(run) => run,
                 Err(err) => {
-                    let _ = db_for_turn.update_automation_run_state_checked(
+                    release_failed_run_no_read(
+                        &db_for_turn,
                         &prepared_run.run.id,
-                        AutomationRunStateUpdate {
-                            status: "failed",
-                            session_id: None,
-                            clear_session_id: false,
-                            error: Some(&json!({ "message": err.to_string() })),
-                            finished: true,
-                            release_admission: true,
-                            expected_status: Some("queued"),
-                            active_only: true,
-                        },
+                        None,
+                        false,
+                        Some("queued"),
+                        &err.to_string(),
                     );
                     cleanup_unused_new_session(
                         &db_for_turn,
@@ -2685,13 +2706,13 @@ async fn execute_automation_run_inner(
                 Err(err) => {
                     let bound_sid = (!prepared_run.created_new_session)
                         .then_some(prepared_run.session.id.as_str());
-                    let _ = bind_admitted_run_session(
+                    release_failed_run_no_read(
                         &db_for_turn,
                         &current_run.id,
                         bound_sid,
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
+                        prepared_run.created_new_session,
+                        None,
+                        &err.to_string(),
                     );
                     cleanup_unused_new_session(
                         &db_for_turn,
@@ -2723,20 +2744,14 @@ async fn execute_automation_run_inner(
             ) {
                 Ok(val) => val,
                 Err(err) => {
-                    let err_json = json!({ "message": err.to_string() });
-                    let _ = db_for_turn.update_automation_run_state_checked(
+                    release_failed_run_no_read(
+                        &db_for_turn,
                         &bound_run.id,
-                        AutomationRunStateUpdate {
-                            status: "failed",
-                            session_id: (!prepared_run.created_new_session)
-                                .then_some(prepared_run.session.id.as_str()),
-                            clear_session_id: prepared_run.created_new_session,
-                            error: Some(&err_json),
-                            finished: true,
-                            release_admission: true,
-                            expected_status: None,
-                            active_only: true,
-                        },
+                        (!prepared_run.created_new_session)
+                            .then_some(prepared_run.session.id.as_str()),
+                        prepared_run.created_new_session,
+                        None,
+                        &err.to_string(),
                     );
                     cleanup_unused_new_session(
                         &db_for_turn,
@@ -2751,26 +2766,26 @@ async fn execute_automation_run_inner(
                 &prepared_run.session.id,
                 crate::policy_shadow::TurnProvenance::unattended(prepared_run.elevation_grant),
             ) {
-                let _ = bind_admitted_run_session(
+                release_failed_run_no_read(
                     &db_for_turn,
                     &bound_run.id,
                     Some(&prepared_run.session.id),
-                    "failed",
-                    true,
-                    Some(&json!({ "message": err.to_string() })),
+                    false,
+                    None,
+                    &err.to_string(),
                 );
                 return Err(err.into());
             }
             let fresh_session = match db_for_turn.get_session(&prepared_run.session.id) {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
+                    release_failed_run_no_read(
                         &db_for_turn,
                         &bound_run.id,
                         Some(&prepared_run.session.id),
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
+                        false,
+                        None,
+                        &err.to_string(),
                     );
                     return Err(err.into());
                 }
@@ -7252,6 +7267,83 @@ mod tests {
             .expect("count live sessions after read err");
         assert_eq!(live_after_read_err, 0);
 
+        let repeat_sess_inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let repeat_scope_denies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let repeat_sess_flag = Arc::clone(&repeat_sess_inserted);
+        let repeat_deny_count = Arc::clone(&repeat_scope_denies);
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match ctx.action {
+                        AuthAction::Insert { table_name } if table_name == "sessions" => {
+                            repeat_sess_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        AuthAction::Read {
+                            table_name,
+                            column_name: "scope",
+                        } if table_name == "automation_runs"
+                            && repeat_sess_flag.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            repeat_deny_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return Authorization::Deny;
+                        }
+                        _ => {}
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .expect("install persistent scope deny authorizer");
+        let repeat_read_err =
+            execute_automation_run(&runtime, &auto.id, Some(&pid), "manual", None, None).await;
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthContext, Authorization};
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                Ok(())
+            })
+            .expect("clear persistent scope deny authorizer");
+        assert!(repeat_read_err.is_err());
+        assert!(repeat_scope_denies.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let runs_after_repeat = runtime
+            .db
+            .list_scheduled_runs_filtered(None, Some(&auto.id), None, None, 10)
+            .expect("list runs after repeat read err");
+        assert_eq!(runs_after_repeat.len(), 2);
+        let repeat_failed = runs_after_repeat
+            .iter()
+            .find(|r| r.id != runs_after_read_err[0].id)
+            .expect("repeat failed run");
+        assert_eq!(repeat_failed.status, "failed");
+        assert!(repeat_failed.session_id.is_none());
+        let adm_after_repeat: String = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                    [repeat_failed.id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read admission state after repeat read err");
+        assert_eq!(adm_after_repeat, af_desk_db::AUTOMATION_ADMISSION_RELEASED);
+        let live_after_repeat: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count live sessions after repeat read err");
+        assert_eq!(live_after_repeat, 0);
+
         runtime
             .db
             .with_conn(|conn| {
@@ -7271,13 +7363,14 @@ mod tests {
             .db
             .list_scheduled_runs_filtered(None, Some(&auto.id), None, None, 10)
             .expect("list runs after turn err");
-        assert_eq!(runs_after_turn_err.len(), 2);
+        assert_eq!(runs_after_turn_err.len(), 3);
         let latest_failed = runs_after_turn_err
             .iter()
-            .find(|r| r.id != runs_after_read_err[0].id)
-            .expect("second run");
+            .find(|r| r.id != runs_after_read_err[0].id && r.id != repeat_failed.id)
+            .expect("third run");
         assert_eq!(latest_failed.status, "failed");
         assert!(latest_failed.session_id.is_none());
+        assert!(latest_failed.skip_reason.is_none());
         let adm_after_turn_err: String = runtime
             .db
             .with_conn(|conn| {
