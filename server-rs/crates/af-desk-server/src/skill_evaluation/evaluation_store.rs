@@ -99,53 +99,56 @@ pub(super) fn repeated(db: &DeskDb, pid: &str, provider: Provider) -> Outcome<Op
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let turn_failure_key =
-            (rows.len() == 2 && rows.iter().all(|(_, s)| s == "failed")).then(|| digest(&rows));
+        Ok((rows.len() == 2 && rows.iter().all(|(_, s)| s == "failed")).then(|| digest(&rows)))
+    })
+    .map_err(|_| "storage_error")
+}
 
-        let mut confirmed_stmt = conn.prepare(
+pub(super) fn confirmed_failures(
+    db: &DeskDb,
+    pid: &str,
+    provider: Provider,
+) -> Outcome<BTreeMap<String, i64>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
             "SELECT p.id, \
                     COALESCE(NULLIF(TRIM(json_extract(p.payload_json, '$.failedProvider')), ''), s.provider), \
-                    json_extract(p.payload_json, '$.reasonCategory'), \
-                    COALESCE(json_extract(p.payload_json, '$.reportCount'), 1), \
-                    p.updated_at \
+                    CASE \
+                        WHEN typeof(json_extract(p.payload_json, '$.reportCount')) = 'integer' \
+                        THEN CAST(json_extract(p.payload_json, '$.reportCount') AS INTEGER) \
+                        ELSE 1 \
+                    END \
              FROM self_improvement_proposals p \
              LEFT JOIN sessions s \
                ON s.id = json_extract(p.payload_json, '$.sourceSessionId') \
               AND s.project_id = p.project_id \
-              AND s.archived_at IS NULL \
              WHERE p.project_id = ?1 \
                AND p.kind = 'impossible_task' \
                AND p.status = 'proposed' \
                AND json_extract(p.payload_json, '$.reasonCategory') IN ('verification_gap', 'real_model_limit') \
+               AND COALESCE(json_extract(p.payload_json, '$.authorId'), '') <> 'system:review_cap' \
              ORDER BY p.id ASC",
         )?;
-        let confirmed: Vec<(String, String, i64, String)> = confirmed_stmt
+        let mut out = BTreeMap::new();
+        let rows = stmt
             .query_map((pid,), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(2)?,
                 ))
             })?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter_map(|(id, raw_provider, category, report_count, updated_at)| {
-                let matched = raw_provider
-                    .as_deref()
-                    .and_then(ProviderId::resolve)
-                    .is_some_and(|resolved| resolved == provider.0);
-                matched.then_some((id, category, report_count, updated_at))
-            })
-            .collect();
-
-        Ok(match (turn_failure_key, !confirmed.is_empty()) {
-            (Some(turn_key), false) => Some(turn_key),
-            (None, true) => Some(digest(&("confirmed", &confirmed))),
-            (Some(turn_key), true) => Some(digest(&("combined", turn_key, &confirmed))),
-            (None, false) => None,
-        })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw_provider, report_count) in rows {
+            let matched = raw_provider
+                .as_deref()
+                .and_then(ProviderId::resolve)
+                .is_some_and(|resolved| resolved == provider.0);
+            if matched {
+                out.insert(id, report_count.max(1));
+            }
+        }
+        Ok(out)
     })
     .map_err(|_| "storage_error")
 }
@@ -358,10 +361,25 @@ fn signals_with(
         {
             signals.models.insert(p, names.clone());
         }
-        if state.config.on_failure
-            && let Some(key) = repeated(db, pid, p)?
-        {
-            signals.failures.insert(p, key);
+        if state.config.on_failure {
+            if let Some(key) = repeated(db, pid, p)? {
+                signals.failures.insert(p, key);
+            }
+            let mut confirmed_map = state
+                .signals
+                .confirmed_failures
+                .get(&p)
+                .cloned()
+                .unwrap_or_default();
+            for (id, count) in confirmed_failures(db, pid, p)? {
+                confirmed_map
+                    .entry(id)
+                    .and_modify(|prev| *prev = (*prev).max(count))
+                    .or_insert(count);
+            }
+            if !confirmed_map.is_empty() {
+                signals.confirmed_failures.insert(p, confirmed_map);
+            }
         }
     }
     Ok(signals)
@@ -556,6 +574,7 @@ fn access_with_mode(
                 && state.has_cli_state()
             {
                 next.failures = state.signals.failures.clone();
+                next.confirmed_failures = state.signals.confirmed_failures.clone();
                 if state.config.enabled {
                     state.observe(next);
                 } else {

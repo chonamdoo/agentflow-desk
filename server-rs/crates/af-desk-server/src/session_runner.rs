@@ -5168,8 +5168,12 @@ impl TurnStageTracker {
         }
     }
 
-    fn mark_queue_wait_done(&mut self) {
-        self.queue_wait_ms = Some(elapsed_ms_since(self.turn_started));
+    fn mark_queue_wait_done_with_enqueued_at(&mut self, enqueued_at_ms: Option<i64>, now_ms: i64) {
+        let waited_ms = match enqueued_at_ms {
+            Some(enqueued_ms) => now_ms.saturating_sub(enqueued_ms).max(0) as u64,
+            None => elapsed_ms_since(self.turn_started),
+        };
+        self.queue_wait_ms = Some(waited_ms);
         self.prompt_assembly_started = std::time::Instant::now();
     }
 
@@ -5203,6 +5207,10 @@ impl TurnStageTracker {
         &self,
         first_output_ms: Option<u64>,
     ) -> crate::account_failover::TurnLatencyBreakdown {
+        let total_ms = match self.queue_wait_ms {
+            Some(q) => q.saturating_add(elapsed_ms_since(self.prompt_assembly_started)),
+            None => elapsed_ms_since(self.turn_started),
+        };
         crate::account_failover::TurnLatencyBreakdown {
             queue_wait_ms: self.queue_wait_ms,
             workspace_wait_ms: self.workspace_wait_ms,
@@ -5210,7 +5218,7 @@ impl TurnStageTracker {
             spawn_ms: self.spawn_ms,
             first_output_ms,
             execution_ms: self.execution_ms,
-            total_ms: elapsed_ms_since(self.turn_started),
+            total_ms,
         }
     }
 }
@@ -8460,7 +8468,28 @@ pub fn spawn_session_turn_with_provenance(
                 session = fresh;
             }
             sync_db_events_and_notify(&db, &realtime).await;
-            stage_timing.mark_queue_wait_done();
+            let (sid_q, tid_q) = (session.id.clone(), turn_id.clone());
+            let enqueued_at_ms = run_db(&db, move |d| {
+                d.with_conn(|conn| {
+                    let raw: Option<String> = conn
+                        .query_row(
+                            "SELECT started_at FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            (&sid_q, &tid_q),
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    Ok(raw
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|dt| dt.timestamp_millis()))
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            stage_timing.mark_queue_wait_done_with_enqueued_at(
+                enqueued_at_ms,
+                chrono::Utc::now().timestamp_millis(),
+            );
         }
 
         let turn = SessionTurn {
@@ -10007,7 +10036,6 @@ pub fn spawn_session_turn_with_provenance(
                 };
             }
         }
-        stage_timing.mark_execution_finished();
         drop(_write_lease);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
@@ -10148,6 +10176,7 @@ pub fn spawn_session_turn_with_provenance(
                 first_zero_side_effects,
                 public_project_id: &public_project_id_slot,
                 initial_auth_generation: turn_auth_generation,
+                first_output: Some(&first_output_recorder),
             };
             let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
                 let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
@@ -10323,6 +10352,8 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         }
+        stage_timing.mark_execution_finished();
+        let turn_latency = stage_timing.snapshot(first_output_recorder.get());
         let turn = SessionTurn {
             session: &session,
             thread_id: &thread_id,
@@ -10554,7 +10585,6 @@ pub fn spawn_session_turn_with_provenance(
                         .usage
                         .as_ref()
                         .and_then(|u| normalize_optional_model(u.model.as_deref()));
-                    let latency = stage_timing.snapshot(first_output_recorder.get());
                     let empty_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                         provider: provider.id(),
                         account_id: resolved_account_id.as_deref(),
@@ -10568,7 +10598,7 @@ pub fn spawn_session_turn_with_provenance(
                         attempted_models: &attempted_models,
                         invocation_id: Some(&trace.invocation_id),
                         parent_invocation_id: trace.parent_invocation_id.as_deref(),
-                        latency: Some(&latency),
+                        latency: Some(&turn_latency),
                     });
                     let sid_empty = session.id.clone();
                     let _ = run_db(&db, move |d| {
@@ -10695,7 +10725,6 @@ pub fn spawn_session_turn_with_provenance(
                             let (origin_done, downgrade_done) =
                                 (failover_origin.take(), model_downgrade_origin.take());
                             let downgraded = downgrade_done.is_some();
-                            let latency = stage_timing.snapshot(first_output_recorder.get());
                             let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                                 provider: provider.id(),
                                 account_id: resolved_account_id.as_deref(),
@@ -10709,7 +10738,7 @@ pub fn spawn_session_turn_with_provenance(
                                 attempted_models: &attempted_models,
                                 invocation_id: Some(&trace.invocation_id),
                                 parent_invocation_id: trace.parent_invocation_id.as_deref(),
-                                latency: Some(&latency),
+                                latency: Some(&turn_latency),
                             });
                             let _ = run_db(&db, move |d| {
                                 use crate::account_failover::*;
@@ -10955,7 +10984,6 @@ pub fn spawn_session_turn_with_provenance(
                     state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
-                let latency = stage_timing.snapshot(first_output_recorder.get());
                 let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                     provider: provider.id(),
                     account_id: resolved_account_id.as_deref(),
@@ -10969,7 +10997,7 @@ pub fn spawn_session_turn_with_provenance(
                     attempted_models: &attempted_models,
                     invocation_id: Some(&trace.invocation_id),
                     parent_invocation_id: trace.parent_invocation_id.as_deref(),
-                    latency: Some(&latency),
+                    latency: Some(&turn_latency),
                 });
                 let _ = run_db(&db, move |d| {
                     d.append_event(Some(&sid_err), "provider.model_telemetry", &telemetry)?;
@@ -11172,6 +11200,7 @@ struct SessionFailoverContext<'a> {
     first_zero_side_effects: bool,
     public_project_id: &'a TurnPublicProjectIdSlot,
     initial_auth_generation: Option<i64>,
+    first_output: Option<&'a TurnFirstOutputRecorder>,
 }
 
 struct SwitchedSessionFailover {
@@ -11739,7 +11768,11 @@ async fn execute_session_failover_attempt(
                     subagent_control: fo_subagent_control_rx,
                     chat_id: Some(attempt_session.id.clone()),
                 },
-                |_| {}
+                |signal| {
+                    if let Some(recorder) = ctx.first_output {
+                        recorder.record_if_has_output(signal);
+                    }
+                },
             ));
             tokio::select! {
                 biased;
@@ -13915,7 +13948,7 @@ done
     #[test]
     fn turn_stage_tracker_records_first_output_once_and_ignores_heartbeats() {
         let mut tracker = super::TurnStageTracker::new(std::time::Instant::now());
-        tracker.mark_queue_wait_done();
+        tracker.mark_queue_wait_done_with_enqueued_at(Some(1_000), 6_250);
         tracker.mark_prompt_assembled();
         tracker.record_workspace_wait(std::time::Instant::now());
         tracker.mark_spawn_started();
@@ -13940,13 +13973,17 @@ done
         assert_eq!(recorder.get(), Some(first));
         tracker.mark_execution_finished();
         let snap = tracker.snapshot(recorder.get());
-        assert!(snap.queue_wait_ms.is_some());
+        assert_eq!(snap.queue_wait_ms, Some(5_250));
         assert!(snap.workspace_wait_ms.is_some());
         assert!(snap.prompt_assembly_ms.is_some());
         assert!(snap.spawn_ms.is_some());
         assert!(snap.execution_ms.is_some());
         assert_eq!(snap.first_output_ms, Some(first));
-        assert!(snap.total_ms >= first);
+        assert!(snap.total_ms >= 5_250 + first);
+
+        let mut skewed = super::TurnStageTracker::new(std::time::Instant::now());
+        skewed.mark_queue_wait_done_with_enqueued_at(Some(10_000), 5_000);
+        assert_eq!(skewed.snapshot(None).queue_wait_ms, Some(0));
     }
 
     #[test]
@@ -19108,6 +19145,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 first_zero_side_effects: true,
                 public_project_id: &public_project_id,
                 initial_auth_generation: Some(1),
+                first_output: None,
             },
             &mut session,
             &mut resolved_account_id,
@@ -20435,6 +20473,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 first_zero_side_effects: true,
                 public_project_id: &public_project_id,
                 initial_auth_generation: Some(1),
+                first_output: None,
             },
             &mut session,
             &mut resolved_account_id,
@@ -21598,6 +21637,7 @@ sys.stdout.flush()
             first_zero_side_effects: true,
             public_project_id: &public_project_id_slot,
             initial_auth_generation: Some(1),
+            first_output: None,
         };
 
         let result = super::run_session_account_failover(
