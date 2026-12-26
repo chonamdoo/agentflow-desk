@@ -1009,7 +1009,7 @@ for shell_bin in "${shells[@]}"; do
     cat "$POS_LOG" >&2
     exit 1
   fi
-  EXPECTED_NODE_CALLS="node:$POS_BOX/docs/design/agentflow-1215/generate-tokens.mjs --check
+  EXPECTED_NODE_CALLS="node:$POS_BOX/tools/generate-mobile-tokens.mjs --check
 node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
   if [ "$(grep '^node:' "$POS_LOG" || true)" != "$EXPECTED_NODE_CALLS" ]; then
     echo "FAIL ($shell_bin): expected exactly the Stage 10 design token check then the fixture-sensitive list check" >&2

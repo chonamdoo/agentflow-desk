@@ -90,7 +90,7 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
-const designFiles = ['design/ui/agentflow/index.html']
+const designFiles = ['docs/design/nara/index.html']
 const pmComposerReviewTests = [
   'app/apps/web/test/home-project-request.test.tsx',
   'app/apps/web/test/role-chat.test.tsx',

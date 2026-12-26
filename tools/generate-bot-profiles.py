@@ -5,25 +5,41 @@ from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DESIGN = ROOT / "design/ui/agentflow"
-OUTPUT = DESIGN / "assets/profiles"
+TOKENS = ROOT / "design/tokens"
+OUTPUT = ROOT / "design/ui/agentflow/assets/profiles"
 
 
-def profiles(source):
-    decoder = json.JSONDecoder()
-    data = decoder.raw_decode(source.split("const afBotProfiles=", 1)[1].lstrip())[0]
-    palettes = decoder.raw_decode(source.split("window.afDesignTokens =", 1)[1].lstrip())[0]
-    paint = source.split("afBotProfiles.paint=`", 1)[1].split("`", 1)[0]
-    definitions = paint[paint.index("<defs>") : paint.index("</defs>") + len("</defs>")]
+def load_json(name):
+    return json.loads((TOKENS / name).read_text(encoding="utf-8"))
+
+
+def agent_palette(colors, preview, theme):
+    palette = {
+        token["id"]: token[theme]["web"]
+        for token in colors["tokens"]
+        if token["id"].startswith("agent_")
+    }
+    for key, value in preview[theme].items():
+        if key.startswith("agent_"):
+            palette[key] = value
+    return palette
+
+
+def profiles(data, colors, preview):
+    definitions = data["defs"]
     if len(data["shapes"]) != 16 or len(set(data["names"])) != 16:
         raise ValueError("Expected sixteen distinct profiles")
+    palettes = {
+        "light": agent_palette(colors, preview, "light"),
+        "dark": agent_palette(colors, preview, "dark"),
+    }
     for index, shape in enumerate(data["shapes"]):
         for theme, suffix in (("light", ""), ("dark", "-dark")):
-            colors = {platform[theme][f"agent_{index + 1}"] for platform in palettes.values()}
-            if len(colors) != 1:
-                raise ValueError(f"Different platform colors for preset {index} in {theme}")
+            color = palettes[theme].get(f"agent_{index + 1}")
+            if not color:
+                raise ValueError(f"Missing color for preset {index} in {theme}")
             head, body = shape.split(">", 1)
-            svg = f"{head}>\n {definitions}{body}\n".replace("currentColor", colors.pop())
+            svg = f"{head}>\n {definitions}{body}\n".replace("currentColor", color)
             svg = svg.replace(") transparent", ")")
             ElementTree.fromstring(svg)
             yield OUTPUT / f"preset-{index}{suffix}.svg", svg
@@ -34,7 +50,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    expected = dict(profiles((DESIGN / "index.html").read_text(encoding="utf-8")))
+    expected = dict(profiles(
+        load_json("bot-profiles.json"),
+        load_json("colors.json"),
+        load_json("preview.json"),
+    ))
     if args.check:
         stale = [str(file) for file, text in expected.items()
                  if not file.is_file() or file.read_text(encoding="utf-8") != text]
