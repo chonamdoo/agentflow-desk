@@ -1390,6 +1390,7 @@ impl ServerState {
     }
 
     pub fn release_lock(&self) {
+        self.batch2_state.provider_login_sessions.shutdown();
         if self.config.legacy_upstream.is_none()
             && let Some(dir) = &self.data_dir
         {
