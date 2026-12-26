@@ -16,7 +16,7 @@
 
 | 파일 | 검증 대상 |
 |---|---|
-| `01-todo-tracking-modes.json` | `TodoTrackingCapability` + `TodoTrackingContext` → `TodoTrackingDecision` 16개 케이스, 빈 객체·미지 enum `unknown` fail-closed |
+| `01-todo-tracking-modes.json` | `TodoTrackingCapability` + `TodoTrackingContext` → `TodoTrackingDecision` 17개 케이스, 빈 객체·미지 enum `unknown` fail-closed |
 | `02-plan-change-and-lifecycle.json` | `activeTodoPlan`(`null` vs `entries: []` vs 활성 계획), 유효·거절 `TodoPlanChangeEnvelope`, 턴 종료 바깥 카드 닫힘 규칙 |
 | `03-work-item-protection-conflicts.json` | `session_work_items` 보호 정책(`pinned`, `humanProtected`, `lastEditor`, `expectedRevision`), 충돌 코드 6종 |
 | `04-fallback-mcp-and-compaction-budget.json` | `afdesk_todo` 6개 동사 요청·응답, 미지 필드(`sessionId` 등) 거절, 압축 요약(512 B)·정체 리마인더(256 B, 턴당 1회) 예산 |

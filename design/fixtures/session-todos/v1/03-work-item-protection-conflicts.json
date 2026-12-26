@@ -44,6 +44,22 @@
       "expectedError": "work_item_revision_conflict"
     },
     {
+      "name": "caller_chosen_create_existing_row_rejected",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 3,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 0,
+      "isCallerChosenCreate": true,
+      "targetStatus": "open",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_revision_conflict"
+    },
+    {
       "name": "stale_revision_rejected",
       "policy": {
         "pinned": false,

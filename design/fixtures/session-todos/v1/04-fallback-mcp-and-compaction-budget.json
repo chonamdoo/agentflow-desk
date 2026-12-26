@@ -257,6 +257,23 @@
         "remove": ["e1"],
         "completeInput": true
       }
+    },
+    {
+      "name": "remove_with_entries_rejected",
+      "expectedError": "entries_not_allowed_for_op",
+      "request": {
+        "op": "remove",
+        "operationId": "op-8",
+        "baseRevision": 1,
+        "entries": [
+          {
+            "text": "Unexpected entry in remove",
+            "status": "pending"
+          }
+        ],
+        "remove": ["e1"],
+        "completeInput": false
+      }
     }
   ]
 }

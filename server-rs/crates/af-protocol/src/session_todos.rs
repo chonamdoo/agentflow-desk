@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -315,6 +315,32 @@ impl TodoStepStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TodoStepWriteStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl TodoStepWriteStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub const fn to_step_status(self) -> TodoStepStatus {
+        match self {
+            Self::Pending => TodoStepStatus::Pending,
+            Self::InProgress => TodoStepStatus::InProgress,
+            Self::Completed => TodoStepStatus::Completed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TodoPlanSource {
     NativeTool,
     FallbackMcp,
@@ -438,7 +464,7 @@ pub struct FallbackTodoEntryInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
     pub text: String,
-    pub status: TodoStepStatus,
+    pub status: TodoStepWriteStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes_id: Option<String>,
 }
@@ -536,6 +562,9 @@ impl WorkItemProtectionPolicy {
         target_status: Option<&str>,
         forge_user_confirmed: bool,
     ) -> Result<(), WorkItemConflictCode> {
+        if is_caller_chosen_create && self.revision != 0 {
+            return Err(WorkItemConflictCode::WorkItemRevisionConflict);
+        }
         let required_revision = if is_caller_chosen_create {
             0
         } else {
@@ -569,6 +598,7 @@ pub enum TodoValidationError {
     EmptyEntryText,
     EntryTextTooLong,
     EntryTextContainsNul,
+    EntryTextContainsControlOrBidi,
     TooManyEntries,
     TooManyRemovals,
     DuplicateRemovalId,
@@ -577,15 +607,19 @@ pub enum TodoValidationError {
     IncompleteReplaceForbidden,
     EmptyPatch,
     EmptyRemove,
+    EntriesNotAllowedForOp,
     ClearMustBeEmpty,
     ReadMustBeEmpty,
     SplitRequiresMultipleChildren,
     SplitMissingSupersedesId,
+    SelfSupersedesForbidden,
     RemoveNotAllowedForOp,
     CompactionSummaryTooLarge,
     CompactionSummaryContainsNul,
+    CompactionSummaryContainsControlOrBidi,
     StallReminderTooLarge,
     StallReminderContainsNul,
+    StallReminderContainsControlOrBidi,
     StallReminderLimitExceeded,
 }
 
@@ -600,6 +634,7 @@ impl TodoValidationError {
             Self::EmptyEntryText => "empty_entry_text",
             Self::EntryTextTooLong => "entry_text_too_long",
             Self::EntryTextContainsNul => "entry_text_contains_nul",
+            Self::EntryTextContainsControlOrBidi => "entry_text_contains_control_or_bidi",
             Self::TooManyEntries => "too_many_entries",
             Self::TooManyRemovals => "too_many_removals",
             Self::DuplicateRemovalId => "duplicate_removal_id",
@@ -608,15 +643,21 @@ impl TodoValidationError {
             Self::IncompleteReplaceForbidden => "incomplete_replace_forbidden",
             Self::EmptyPatch => "empty_patch",
             Self::EmptyRemove => "empty_remove",
+            Self::EntriesNotAllowedForOp => "entries_not_allowed_for_op",
             Self::ClearMustBeEmpty => "clear_must_be_empty",
             Self::ReadMustBeEmpty => "read_must_be_empty",
             Self::SplitRequiresMultipleChildren => "split_requires_multiple_children",
             Self::SplitMissingSupersedesId => "split_missing_supersedes_id",
+            Self::SelfSupersedesForbidden => "self_supersedes_forbidden",
             Self::RemoveNotAllowedForOp => "remove_not_allowed_for_op",
             Self::CompactionSummaryTooLarge => "compaction_summary_too_large",
             Self::CompactionSummaryContainsNul => "compaction_summary_contains_nul",
+            Self::CompactionSummaryContainsControlOrBidi => {
+                "compaction_summary_contains_control_or_bidi"
+            }
             Self::StallReminderTooLarge => "stall_reminder_too_large",
             Self::StallReminderContainsNul => "stall_reminder_contains_nul",
+            Self::StallReminderContainsControlOrBidi => "stall_reminder_contains_control_or_bidi",
             Self::StallReminderLimitExceeded => "stall_reminder_limit_exceeded",
         }
     }
@@ -630,9 +671,34 @@ impl fmt::Display for TodoValidationError {
 
 impl std::error::Error for TodoValidationError {}
 
+fn is_bidi_or_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn has_any_control_or_bidi(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| c.is_control() || is_bidi_or_format_control(c))
+}
+
+fn has_unsafe_control_or_bidi(text: &str) -> bool {
+    text.chars()
+        .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || is_bidi_or_format_control(c))
+}
+
 fn is_valid_id(raw: &str, max_chars: usize) -> bool {
     let trimmed = raw.trim();
-    !trimmed.is_empty() && trimmed == raw && !raw.contains('\0') && raw.chars().count() <= max_chars
+    !trimmed.is_empty()
+        && trimmed == raw
+        && !has_any_control_or_bidi(raw)
+        && raw.chars().count() <= max_chars
 }
 
 fn validate_entry_text(raw: &str) -> Result<(), TodoValidationError> {
@@ -641,6 +707,9 @@ fn validate_entry_text(raw: &str) -> Result<(), TodoValidationError> {
     }
     if raw.contains('\0') {
         return Err(TodoValidationError::EntryTextContainsNul);
+    }
+    if has_unsafe_control_or_bidi(raw) {
+        return Err(TodoValidationError::EntryTextContainsControlOrBidi);
     }
     if raw.chars().count() > SESSION_TODO_MAX_TEXT_CHARS {
         return Err(TodoValidationError::EntryTextTooLong);
@@ -675,10 +744,13 @@ impl ActiveTodoPlanSnapshot {
             {
                 return Err(TodoValidationError::InvalidIdentifier);
             }
-            if let Some(supersedes_id) = entry.supersedes_id.as_deref()
-                && !is_valid_id(supersedes_id, SESSION_TODO_MAX_ENTRY_ID_CHARS)
-            {
-                return Err(TodoValidationError::InvalidEntryId);
+            if let Some(supersedes_id) = entry.supersedes_id.as_deref() {
+                if !is_valid_id(supersedes_id, SESSION_TODO_MAX_ENTRY_ID_CHARS) {
+                    return Err(TodoValidationError::InvalidEntryId);
+                }
+                if supersedes_id == entry.entry_id {
+                    return Err(TodoValidationError::SelfSupersedesForbidden);
+                }
             }
             validate_entry_text(&entry.text)?;
         }
@@ -731,6 +803,9 @@ impl TodoPlanChangeEnvelope {
                 if !self.complete_input {
                     return Err(TodoValidationError::IncompleteReplaceForbidden);
                 }
+                if !self.remove.is_empty() {
+                    return Err(TodoValidationError::RemoveNotAllowedForOp);
+                }
             }
             TodoPlanChangeSemantics::Clear => {
                 if !self.entries.is_empty() || !self.remove.is_empty() {
@@ -746,10 +821,14 @@ impl TodoPlanChangeEnvelope {
                 if self.entries.len() < 2 {
                     return Err(TodoValidationError::SplitRequiresMultipleChildren);
                 }
+                if !self.remove.is_empty() {
+                    return Err(TodoValidationError::RemoveNotAllowedForOp);
+                }
             }
         }
 
         let mut seen_entries = BTreeSet::new();
+        let mut split_children_by_parent: BTreeMap<&str, usize> = BTreeMap::new();
         for entry in &self.entries {
             if entry.entry_id.trim().is_empty() {
                 return Err(TodoValidationError::MissingEntryId);
@@ -771,19 +850,33 @@ impl TodoPlanChangeEnvelope {
             match self.semantics {
                 TodoPlanChangeSemantics::Split => match entry.supersedes_id.as_deref() {
                     Some(supersedes_id)
-                        if is_valid_id(supersedes_id, SESSION_TODO_MAX_ENTRY_ID_CHARS) => {}
+                        if is_valid_id(supersedes_id, SESSION_TODO_MAX_ENTRY_ID_CHARS) =>
+                    {
+                        if supersedes_id == entry.entry_id {
+                            return Err(TodoValidationError::SelfSupersedesForbidden);
+                        }
+                        *split_children_by_parent.entry(supersedes_id).or_insert(0) += 1;
+                    }
                     Some(_) => return Err(TodoValidationError::InvalidEntryId),
                     None => return Err(TodoValidationError::SplitMissingSupersedesId),
                 },
                 _ => {
-                    if let Some(supersedes_id) = entry.supersedes_id.as_deref()
-                        && !is_valid_id(supersedes_id, SESSION_TODO_MAX_ENTRY_ID_CHARS)
-                    {
-                        return Err(TodoValidationError::InvalidEntryId);
+                    if let Some(supersedes_id) = entry.supersedes_id.as_deref() {
+                        if !is_valid_id(supersedes_id, SESSION_TODO_MAX_ENTRY_ID_CHARS) {
+                            return Err(TodoValidationError::InvalidEntryId);
+                        }
+                        if supersedes_id == entry.entry_id {
+                            return Err(TodoValidationError::SelfSupersedesForbidden);
+                        }
                     }
                 }
             }
             validate_entry_text(&entry.text)?;
+        }
+        if matches!(self.semantics, TodoPlanChangeSemantics::Split)
+            && split_children_by_parent.values().any(|&count| count < 2)
+        {
+            return Err(TodoValidationError::SplitRequiresMultipleChildren);
         }
         Ok(())
     }
@@ -836,7 +929,7 @@ impl FallbackTodoToolRequest {
                     return Err(TodoValidationError::EmptyRemove);
                 }
                 if !self.entries.is_empty() {
-                    return Err(TodoValidationError::ClearMustBeEmpty);
+                    return Err(TodoValidationError::EntriesNotAllowedForOp);
                 }
             }
             FallbackTodoOp::Clear => {
@@ -857,6 +950,7 @@ impl FallbackTodoToolRequest {
         }
 
         let mut seen_entries = BTreeSet::new();
+        let mut split_children_by_parent: BTreeMap<&str, usize> = BTreeMap::new();
         for entry in &self.entries {
             match self.op {
                 FallbackTodoOp::Patch | FallbackTodoOp::Split => match entry.entry_id.as_deref() {
@@ -884,16 +978,29 @@ impl FallbackTodoToolRequest {
             }
             if matches!(self.op, FallbackTodoOp::Split) {
                 match entry.supersedes_id.as_deref() {
-                    Some(id) if is_valid_id(id, SESSION_TODO_MAX_ENTRY_ID_CHARS) => {}
+                    Some(id) if is_valid_id(id, SESSION_TODO_MAX_ENTRY_ID_CHARS) => {
+                        if entry.entry_id.as_deref() == Some(id) {
+                            return Err(TodoValidationError::SelfSupersedesForbidden);
+                        }
+                        *split_children_by_parent.entry(id).or_insert(0) += 1;
+                    }
                     Some(_) => return Err(TodoValidationError::InvalidEntryId),
                     None => return Err(TodoValidationError::SplitMissingSupersedesId),
                 }
-            } else if let Some(id) = entry.supersedes_id.as_deref()
-                && !is_valid_id(id, SESSION_TODO_MAX_ENTRY_ID_CHARS)
-            {
-                return Err(TodoValidationError::InvalidEntryId);
+            } else if let Some(id) = entry.supersedes_id.as_deref() {
+                if !is_valid_id(id, SESSION_TODO_MAX_ENTRY_ID_CHARS) {
+                    return Err(TodoValidationError::InvalidEntryId);
+                }
+                if entry.entry_id.as_deref() == Some(id) {
+                    return Err(TodoValidationError::SelfSupersedesForbidden);
+                }
             }
             validate_entry_text(&entry.text)?;
+        }
+        if matches!(self.op, FallbackTodoOp::Split)
+            && split_children_by_parent.values().any(|&count| count < 2)
+        {
+            return Err(TodoValidationError::SplitRequiresMultipleChildren);
         }
         Ok(())
     }
@@ -927,6 +1034,9 @@ pub fn validate_compaction_summary(summary: &str) -> Result<(), TodoValidationEr
     if summary.contains('\0') {
         return Err(TodoValidationError::CompactionSummaryContainsNul);
     }
+    if has_unsafe_control_or_bidi(summary) {
+        return Err(TodoValidationError::CompactionSummaryContainsControlOrBidi);
+    }
     if summary.len() > SESSION_TODO_COMPACTION_SUMMARY_MAX_BYTES {
         return Err(TodoValidationError::CompactionSummaryTooLarge);
     }
@@ -942,6 +1052,9 @@ pub fn validate_stall_reminder(
     }
     if reminder.contains('\0') {
         return Err(TodoValidationError::StallReminderContainsNul);
+    }
+    if has_unsafe_control_or_bidi(reminder) {
+        return Err(TodoValidationError::StallReminderContainsControlOrBidi);
     }
     if reminder.len() > SESSION_TODO_STALL_REMINDER_MAX_BYTES {
         return Err(TodoValidationError::StallReminderTooLarge);
@@ -1193,6 +1306,18 @@ mod tests {
             Some(SESSION_TODO_FALLBACK_TOOL_NAME)
         );
         assert_eq!(
+            doc["budgets"]["maxEntries"].as_u64(),
+            Some(SESSION_TODO_MAX_ENTRIES as u64)
+        );
+        assert_eq!(
+            doc["budgets"]["maxTextChars"].as_u64(),
+            Some(SESSION_TODO_MAX_TEXT_CHARS as u64)
+        );
+        assert_eq!(
+            doc["budgets"]["maxEntryIdChars"].as_u64(),
+            Some(SESSION_TODO_MAX_ENTRY_ID_CHARS as u64)
+        );
+        assert_eq!(
             doc["budgets"]["compactionSummaryMaxBytes"].as_u64(),
             Some(SESSION_TODO_COMPACTION_SUMMARY_MAX_BYTES as u64)
         );
@@ -1204,6 +1329,55 @@ mod tests {
             doc["budgets"]["maxStallRemindersPerTurn"].as_u64(),
             Some(u64::from(SESSION_TODO_MAX_STALL_REMINDERS_PER_TURN))
         );
+
+        let forbidden_args = doc["forbiddenArguments"]
+            .as_array()
+            .expect("forbiddenArguments");
+        assert_eq!(forbidden_args.len(), 7);
+        for key in forbidden_args {
+            let key_name = key.as_str().expect("forbidden arg name");
+            let mut req_obj = json!({
+                "op": "read",
+                "operationId": "op-forbidden",
+                "baseRevision": 0,
+                "entries": [],
+                "remove": [],
+                "completeInput": false
+            });
+            req_obj
+                .as_object_mut()
+                .expect("object")
+                .insert(key_name.to_owned(), json!(true));
+            assert!(
+                serde_json::from_value::<FallbackTodoToolRequest>(req_obj).is_err(),
+                "expected forbidden arg {key_name} to be rejected"
+            );
+        }
+
+        for invalid_status in ["verified_done", "complete", "done", "future_status"] {
+            let bad = json!({
+                "op": "replace",
+                "operationId": "op-bad-status",
+                "baseRevision": 0,
+                "entries": [
+                    {
+                        "text": "Step with invalid status",
+                        "status": invalid_status
+                    }
+                ],
+                "remove": [],
+                "completeInput": true
+            });
+            assert!(
+                serde_json::from_value::<FallbackTodoToolRequest>(bad).is_err(),
+                "expected invalid write status {invalid_status} to be rejected"
+            );
+        }
+        assert_eq!(
+            TodoStepWriteStatus::Completed.to_step_status(),
+            TodoStepStatus::Completed
+        );
+        assert_eq!(TodoStepWriteStatus::InProgress.as_str(), "in_progress");
 
         for case in doc["validRequests"].as_array().expect("validRequests") {
             let name = case["name"].as_str().expect("case name");
@@ -1238,6 +1412,7 @@ mod tests {
         let valid_summary = "가".repeat(170);
         assert_eq!(valid_summary.len(), 510);
         assert!(validate_compaction_summary(&valid_summary).is_ok());
+        assert!(validate_compaction_summary("line 1\nline 2\tindented").is_ok());
 
         let too_large_summary = "가".repeat(171);
         assert_eq!(too_large_summary.len(), 513);
@@ -1249,10 +1424,27 @@ mod tests {
             validate_compaction_summary("bad\0summary"),
             Err(TodoValidationError::CompactionSummaryContainsNul)
         );
+        for bad_summary in [
+            "bad\rsummary",
+            "bad\x1b[31msummary",
+            "bad\u{202E}summary",
+            "bad\u{2066}summary",
+            "bad\u{200B}summary",
+            "bad\u{061C}summary",
+            "bad\u{FEFF}summary",
+            "bad\u{E0001}summary",
+        ] {
+            assert_eq!(
+                validate_compaction_summary(bad_summary),
+                Err(TodoValidationError::CompactionSummaryContainsControlOrBidi),
+                "summary should reject control/bidi: {bad_summary:?}"
+            );
+        }
 
         let valid_reminder = "가".repeat(85);
         assert_eq!(valid_reminder.len(), 255);
         assert!(validate_stall_reminder(&valid_reminder, 0).is_ok());
+        assert!(validate_stall_reminder("keep going\nstep 2", 0).is_ok());
         assert_eq!(
             validate_stall_reminder(&valid_reminder, 1),
             Err(TodoValidationError::StallReminderLimitExceeded)
@@ -1267,6 +1459,13 @@ mod tests {
             validate_stall_reminder("bad\0reminder", 0),
             Err(TodoValidationError::StallReminderContainsNul)
         );
+        for bad_reminder in ["bad\rreminder", "bad\x1breminder", "bad\u{2069}reminder"] {
+            assert_eq!(
+                validate_stall_reminder(bad_reminder, 0),
+                Err(TodoValidationError::StallReminderContainsControlOrBidi),
+                "reminder should reject control/bidi: {bad_reminder:?}"
+            );
+        }
 
         let max_chars_text = "가".repeat(SESSION_TODO_MAX_TEXT_CHARS);
         assert!(validate_entry_text(&max_chars_text).is_ok());
@@ -1305,24 +1504,96 @@ mod tests {
             Some("host_harness_disabled")
         );
 
+        let native_cap = TodoTrackingCapability {
+            native_availability: TodoNativeAvailability::Available,
+            capture_kind: TodoCaptureKind::Snapshot,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
+        let fallback_cap = TodoTrackingCapability {
+            native_availability: TodoNativeAvailability::Unavailable,
+            capture_kind: TodoCaptureKind::None,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
+        let harness_off_decision = resolve_todo_tracking_mode(
+            &fallback_cap,
+            &TodoTrackingContext {
+                permission_allows_mutation: true,
+                host_harness_disabled: true,
+                native_confirmed_disabled: false,
+                work_task_todo_explicitly_opened: false,
+                session_scope: TodoSessionScopeKind::Standard,
+            },
+        );
+        assert_eq!(harness_off_decision.mode, TodoTrackingMode::ObserveOnly);
+        assert_eq!(
+            Some(harness_off_decision.reason.as_str()),
+            doc["hostHarnessIsolation"]["wireReasonWhenDisabled"].as_str()
+        );
+        assert_eq!(
+            Some(harness_off_decision.expose_fallback_mcp),
+            doc["hostHarnessIsolation"]["fallbackToolExposed"].as_bool()
+        );
+        let native_harness_off = resolve_todo_tracking_mode(
+            &native_cap,
+            &TodoTrackingContext {
+                permission_allows_mutation: true,
+                host_harness_disabled: true,
+                native_confirmed_disabled: false,
+                work_task_todo_explicitly_opened: false,
+                session_scope: TodoSessionScopeKind::Standard,
+            },
+        );
+        assert_eq!(
+            native_harness_off.mode == TodoTrackingMode::NativeStructuredPlanTool,
+            doc["hostHarnessIsolation"]["nativeModeUnaffected"]
+                .as_bool()
+                .expect("nativeModeUnaffected")
+        );
+
         let matrix = doc["callerMatrix"].as_array().expect("callerMatrix");
         assert_eq!(matrix.len(), 9);
         for row in matrix {
             let caller = row["caller"].as_str().expect("caller");
-            if matches!(
-                caller,
-                "mobile_readonly"
-                    | "work_task_closed"
-                    | "read_only_explorer"
-                    | "bot_or_role_session"
-                    | "unattended_reject"
-                    | "archived_or_deleted"
-            ) {
-                assert_eq!(row["canMutateTodo"].as_bool(), Some(false), "{caller}");
-            }
-            if caller == "mobile_readonly" {
-                assert_eq!(row["canReceiveReadUpdates"].as_bool(), Some(true));
-            }
+            let can_mutate = row["canMutateTodo"].as_bool().expect("canMutateTodo");
+            let can_read = row["canReceiveReadUpdates"]
+                .as_bool()
+                .expect("canReceiveReadUpdates");
+            let (scope, permission_allows_mutation) = match caller {
+                "local_owner" | "ssh_attach" | "mobile_standard" => {
+                    (TodoSessionScopeKind::Standard, true)
+                }
+                "mobile_readonly" => (TodoSessionScopeKind::MobileReadonly, false),
+                "work_task_closed" => (TodoSessionScopeKind::WorkTaskClosed, true),
+                "read_only_explorer" => (TodoSessionScopeKind::ReadOnlyExplorer, true),
+                "bot_or_role_session" => (TodoSessionScopeKind::Standard, false),
+                "unattended_reject" => (TodoSessionScopeKind::UnattendedReject, false),
+                "archived_or_deleted" => (TodoSessionScopeKind::ArchivedOrDeleted, false),
+                other => panic!("unexpected callerMatrix entry: {other}"),
+            };
+            let decision = resolve_todo_tracking_mode(
+                &native_cap,
+                &TodoTrackingContext {
+                    permission_allows_mutation,
+                    host_harness_disabled: false,
+                    native_confirmed_disabled: false,
+                    work_task_todo_explicitly_opened: false,
+                    session_scope: scope,
+                },
+            );
+            let actual_can_mutate = matches!(
+                decision.mode,
+                TodoTrackingMode::NativeStructuredPlanTool | TodoTrackingMode::FallbackMcpTodoTool
+            );
+            assert_eq!(
+                actual_can_mutate, can_mutate,
+                "mutate mismatch for {caller}"
+            );
+            assert_eq!(
+                decision.allows_read_updates, can_read,
+                "read mismatch for {caller}"
+            );
         }
     }
 
@@ -1396,18 +1667,203 @@ mod tests {
                 ..base_env.clone()
             }
             .validate(),
+            Err(TodoValidationError::RemoveNotAllowedForOp)
+        );
+        assert_eq!(
+            TodoPlanChangeEnvelope {
+                semantics: TodoPlanChangeSemantics::Split,
+                entries: vec![
+                    TodoPlanEntry {
+                        entry_id: "c1".to_owned(),
+                        supersedes_id: Some("p1".to_owned()),
+                        ..base_entry.clone()
+                    },
+                    TodoPlanEntry {
+                        entry_id: "c2".to_owned(),
+                        position: 1,
+                        supersedes_id: Some("p1".to_owned()),
+                        ..base_entry.clone()
+                    },
+                ],
+                remove: vec!["p1".to_owned()],
+                ..base_env.clone()
+            }
+            .validate(),
+            Err(TodoValidationError::RemoveNotAllowedForOp)
+        );
+        assert_eq!(
+            TodoPlanChangeEnvelope {
+                semantics: TodoPlanChangeSemantics::Patch,
+                remove: vec!["e1".to_owned()],
+                ..base_env.clone()
+            }
+            .validate(),
             Err(TodoValidationError::ConflictingEntryAndRemove)
         );
         assert_eq!(
             TodoPlanChangeEnvelope {
                 entries: vec![TodoPlanEntry {
                     text: "bad\0text".to_owned(),
-                    ..base_entry
+                    ..base_entry.clone()
                 }],
-                ..base_env
+                ..base_env.clone()
             }
             .validate(),
             Err(TodoValidationError::EntryTextContainsNul)
+        );
+        for bad_id in [
+            "id\nnewline",
+            "id\rreturn",
+            "id\ttab",
+            "id\x1besc",
+            "id\u{202E}bidi",
+            "id\u{200B}zwsp",
+            "id\u{061C}alm",
+            "id\u{FEFF}bom",
+            "id\u{2066}lri",
+            "id\u{E0001}tag",
+        ] {
+            assert_eq!(
+                TodoPlanChangeEnvelope {
+                    source_cursor: Some(bad_id.to_owned()),
+                    ..base_env.clone()
+                }
+                .validate(),
+                Err(TodoValidationError::InvalidCursor),
+                "cursor should reject control/bidi: {bad_id:?}"
+            );
+            assert_eq!(
+                TodoPlanChangeEnvelope {
+                    plan_id: bad_id.to_owned(),
+                    ..base_env.clone()
+                }
+                .validate(),
+                Err(TodoValidationError::InvalidIdentifier),
+                "plan_id should reject control/bidi: {bad_id:?}"
+            );
+        }
+        for bad_text in [
+            "bad\rtext",
+            "bad\x1btext",
+            "bad\u{202E}text",
+            "bad\u{2066}text",
+        ] {
+            assert_eq!(
+                validate_entry_text(bad_text),
+                Err(TodoValidationError::EntryTextContainsControlOrBidi),
+                "entry text should reject control/bidi: {bad_text:?}"
+            );
+        }
+        assert_eq!(
+            TodoPlanChangeEnvelope {
+                semantics: TodoPlanChangeSemantics::Split,
+                entries: vec![
+                    TodoPlanEntry {
+                        entry_id: "c1".to_owned(),
+                        supersedes_id: Some("p1".to_owned()),
+                        ..base_entry.clone()
+                    },
+                    TodoPlanEntry {
+                        entry_id: "c2".to_owned(),
+                        position: 1,
+                        supersedes_id: Some("p2".to_owned()),
+                        ..base_entry.clone()
+                    },
+                ],
+                ..base_env.clone()
+            }
+            .validate(),
+            Err(TodoValidationError::SplitRequiresMultipleChildren)
+        );
+        assert_eq!(
+            TodoPlanChangeEnvelope {
+                semantics: TodoPlanChangeSemantics::Split,
+                entries: vec![
+                    TodoPlanEntry {
+                        entry_id: "p1".to_owned(),
+                        supersedes_id: Some("p1".to_owned()),
+                        ..base_entry.clone()
+                    },
+                    TodoPlanEntry {
+                        entry_id: "p2".to_owned(),
+                        position: 1,
+                        supersedes_id: Some("p1".to_owned()),
+                        ..base_entry.clone()
+                    },
+                ],
+                ..base_env.clone()
+            }
+            .validate(),
+            Err(TodoValidationError::SelfSupersedesForbidden)
+        );
+        assert_eq!(
+            ActiveTodoPlanSnapshot {
+                plan_id: "plan-1".to_owned(),
+                root_thread_id: "thr-1".to_owned(),
+                generation: 1,
+                plan_revision: 1,
+                active: true,
+                source: TodoPlanSource::FallbackMcp,
+                turn_id: "turn-1".to_owned(),
+                last_seq: 1,
+                entries: vec![TodoPlanEntry {
+                    entry_id: "e1".to_owned(),
+                    supersedes_id: Some("e1".to_owned()),
+                    ..base_entry
+                }],
+            }
+            .validate(),
+            Err(TodoValidationError::SelfSupersedesForbidden)
+        );
+        assert_eq!(
+            FallbackTodoToolRequest {
+                op: FallbackTodoOp::Split,
+                operation_id: "op-split-bad-1".to_owned(),
+                base_revision: 1,
+                entries: vec![
+                    FallbackTodoEntryInput {
+                        entry_id: Some("c1".to_owned()),
+                        text: "Child 1".to_owned(),
+                        status: TodoStepWriteStatus::Pending,
+                        supersedes_id: Some("p1".to_owned()),
+                    },
+                    FallbackTodoEntryInput {
+                        entry_id: Some("c2".to_owned()),
+                        text: "Child 2".to_owned(),
+                        status: TodoStepWriteStatus::Pending,
+                        supersedes_id: Some("p2".to_owned()),
+                    },
+                ],
+                remove: Vec::new(),
+                complete_input: false,
+            }
+            .validate(),
+            Err(TodoValidationError::SplitRequiresMultipleChildren)
+        );
+        assert_eq!(
+            FallbackTodoToolRequest {
+                op: FallbackTodoOp::Split,
+                operation_id: "op-split-bad-2".to_owned(),
+                base_revision: 1,
+                entries: vec![
+                    FallbackTodoEntryInput {
+                        entry_id: Some("p1".to_owned()),
+                        text: "Self".to_owned(),
+                        status: TodoStepWriteStatus::Pending,
+                        supersedes_id: Some("p1".to_owned()),
+                    },
+                    FallbackTodoEntryInput {
+                        entry_id: Some("c2".to_owned()),
+                        text: "Child 2".to_owned(),
+                        status: TodoStepWriteStatus::Pending,
+                        supersedes_id: Some("p1".to_owned()),
+                    },
+                ],
+                remove: Vec::new(),
+                complete_input: false,
+            }
+            .validate(),
+            Err(TodoValidationError::SelfSupersedesForbidden)
         );
     }
 }
