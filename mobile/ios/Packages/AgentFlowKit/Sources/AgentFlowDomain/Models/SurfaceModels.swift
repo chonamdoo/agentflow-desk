@@ -65,7 +65,7 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
 
     public var isProtectedForSift: Bool {
         if isApproval || kind == .needsYou { return true }
-        if id.hasPrefix("af:") { return true }
+        if id.hasPrefix("af:") || id.hasPrefix("wreq-") { return true }
         guard let raw = rawKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty else {
             return false
@@ -249,8 +249,10 @@ public struct NotificationsReducer: MviReducer {
                 case (.none, .none): return $0.id < $1.id
                 }
             }
-            next.readIds = next.readIds.intersection(Set(items.map(\.id)))
-            next.dismissingIds = next.dismissingIds.intersection(Set(items.map(\.id)))
+            let loadedIds = Set(items.map(\.id))
+            next.readIds = next.readIds.intersection(loadedIds)
+            next.dismissingIds = next.dismissingIds.intersection(loadedIds)
+            next.mutatingIds = next.mutatingIds.intersection(loadedIds)
             next.snapshotRevision += 1
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
@@ -289,21 +291,26 @@ public struct NotificationsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds), .persistLastRead(next.lastReadAt)])
         case .dismiss(let id):
             guard next.items.contains(where: { $0.id == id }),
-                  !next.dismissingIds.contains(id) else {
+                  !next.dismissingIds.contains(id),
+                  !next.mutatingIds.contains(id) else {
                 return ReduceResult(state: next)
             }
             next.dismissingIds.insert(id)
             next.dismissNotice = nil
             return ReduceResult(state: next, effects: [.dismissNotification(id: id)])
         case .resolve(let id):
-            guard !next.mutatingIds.contains(id), next.items.contains(where: { $0.id == id }) else {
+            guard next.items.contains(where: { $0.id == id }),
+                  !next.mutatingIds.contains(id),
+                  !next.dismissingIds.contains(id) else {
                 return ReduceResult(state: next)
             }
             next.mutatingIds.insert(id)
             next.actionError = nil
             return ReduceResult(state: next, effects: [.resolveNotification(id: id)])
         case .retry(let id):
-            guard !next.mutatingIds.contains(id), next.items.contains(where: { $0.id == id }) else {
+            guard next.items.contains(where: { $0.id == id }),
+                  !next.mutatingIds.contains(id),
+                  !next.dismissingIds.contains(id) else {
                 return ReduceResult(state: next)
             }
             next.mutatingIds.insert(id)

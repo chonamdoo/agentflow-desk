@@ -235,7 +235,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case consumeBotHandoff
     case dismissCommitHandoff
     case dismissCommitStatusBanner
-    case updateMembers(name: String?, botIds: [String], mode: String?)
+    case updateMembers(name: String?, botIds: [String], mode: String?, expectedTurnSeq: Int? = nil)
     case roomUpdated(RoomSummary, roomId: String? = nil)
     case updateFailed(String, roomId: String? = nil)
     case realtimeEvent(DeskRoomEvent, receivedAt: Date)
@@ -1176,7 +1176,7 @@ public struct RoomDetailReducer: MviReducer {
             next.commitStatusBanner = nil
             return ReduceResult(state: next)
 
-        case .updateMembers(let name, let botIds, let mode):
+        case .updateMembers(let name, let botIds, let mode, let expectedTurnSeq):
             guard let roomId = next.roomId, !next.isUpdatingMembers else {
                 return ReduceResult(state: next)
             }
@@ -1204,7 +1204,7 @@ public struct RoomDetailReducer: MviReducer {
                         name: name,
                         botIds: uniqueBots,
                         mode: mode,
-                        turnSeq: next.room?.turnSeq,
+                        turnSeq: expectedTurnSeq ?? next.room?.turnSeq,
                         coordinatorBotId: nextCoordinator
                     )
                 ]

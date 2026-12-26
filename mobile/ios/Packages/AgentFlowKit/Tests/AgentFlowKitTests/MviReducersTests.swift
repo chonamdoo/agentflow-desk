@@ -699,15 +699,74 @@ final class MviReducersTests: XCTestCase {
     func testNotificationsReducerDismissLockAndFailurePreservation() {
         let reducer = NotificationsReducer()
         let item = NotificationItem(id: "inb-1", title: "실패 알림", kind: .blocked, isError: true, createdAt: nil)
-        let first = reducer.reduce(state: NotificationsState(items: [item]), intent: .dismiss("inb-1"))
-        XCTAssertEqual(first.effects, [.dismissNotification(id: "inb-1")])
-        let duplicate = reducer.reduce(state: first.state, intent: .dismiss("inb-1"))
-        XCTAssertTrue(duplicate.effects.isEmpty)
+        let firstDismiss = reducer.reduce(state: NotificationsState(items: [item]), intent: .dismiss("inb-1"))
+        XCTAssertEqual(firstDismiss.effects, [.dismissNotification(id: "inb-1")])
+        XCTAssertEqual(firstDismiss.state.dismissingIds, ["inb-1"])
+        XCTAssertTrue(reducer.reduce(state: firstDismiss.state, intent: .dismiss("inb-1")).effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstDismiss.state, intent: .resolve("inb-1")).effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstDismiss.state, intent: .retry("inb-1")).effects.isEmpty)
 
-        let failed = reducer.reduce(state: first.state, intent: .actionFailed(id: "inb-1", message: "권한 없음")).state
-        XCTAssertEqual(failed.items, [item])
-        XCTAssertTrue(failed.mutatingIds.isEmpty)
-        XCTAssertEqual(failed.actionError, "권한 없음")
+        let dismissFailed = reducer.reduce(
+            state: firstDismiss.state,
+            intent: .dismissFailed(id: "inb-1", message: "권한 없음")
+        ).state
+        XCTAssertEqual(dismissFailed.items, [item])
+        XCTAssertTrue(dismissFailed.dismissingIds.isEmpty)
+        XCTAssertEqual(dismissFailed.dismissNotice, "권한 없음")
+
+        let firstResolve = reducer.reduce(state: dismissFailed, intent: .resolve("inb-1"))
+        XCTAssertEqual(firstResolve.effects, [.resolveNotification(id: "inb-1")])
+        XCTAssertEqual(firstResolve.state.mutatingIds, ["inb-1"])
+        XCTAssertTrue(reducer.reduce(state: firstResolve.state, intent: .resolve("inb-1")).effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstResolve.state, intent: .retry("inb-1")).effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstResolve.state, intent: .dismiss("inb-1")).effects.isEmpty)
+
+        let resolveFailed = reducer.reduce(
+            state: firstResolve.state,
+            intent: .actionFailed(id: "inb-1", message: "해결 실패")
+        ).state
+        XCTAssertEqual(resolveFailed.items, [item])
+        XCTAssertTrue(resolveFailed.mutatingIds.isEmpty)
+        XCTAssertEqual(resolveFailed.actionError, "해결 실패")
+
+        let firstRetry = reducer.reduce(state: resolveFailed, intent: .retry("inb-1"))
+        XCTAssertEqual(firstRetry.effects, [.retryNotification(id: "inb-1")])
+        XCTAssertEqual(firstRetry.state.mutatingIds, ["inb-1"])
+        XCTAssertTrue(reducer.reduce(state: firstRetry.state, intent: .retry("inb-1")).effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstRetry.state, intent: .resolve("inb-1")).effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstRetry.state, intent: .dismiss("inb-1")).effects.isEmpty)
+
+        let reloadedEmpty = reducer.reduce(state: firstRetry.state, intent: .loaded([])).state
+        XCTAssertTrue(reloadedEmpty.mutatingIds.isEmpty)
+        XCTAssertTrue(reloadedEmpty.dismissingIds.isEmpty)
+    }
+
+    func testNotificationsProtectionAndOfflineMutationGate() {
+        let wreqItem = NotificationItem(id: "wreq-123", title: "작업 요청", kind: .info, isError: false, createdAt: nil)
+        let afItem = NotificationItem(id: "af:run-1", title: "AF 항목", kind: .info, isError: false, createdAt: nil)
+        let standardItem = NotificationItem(id: "inb-42", title: "일반 알림", kind: .info, isError: false, createdAt: nil)
+        XCTAssertTrue(wreqItem.isProtectedForSift)
+        XCTAssertTrue(afItem.isProtectedForSift)
+        XCTAssertFalse(standardItem.isProtectedForSift)
+
+        XCTAssertFalse(NotificationsView.canRunMutationAction(canMutate: true, isOffline: true, isMutating: false))
+        XCTAssertFalse(NotificationsView.canRunDismissAction(canDismiss: true, isOffline: true, isMutating: false))
+        XCTAssertTrue(NotificationsView.canRunMutationAction(canMutate: true, isOffline: false, isMutating: false))
+        XCTAssertTrue(NotificationsView.canRunDismissAction(canDismiss: true, isOffline: false, isMutating: false))
+        XCTAssertNotNil(
+            NotificationsView.effectiveBlockedReason(
+                canMutate: true,
+                isOffline: true,
+                mutationBlockedReason: nil
+            )
+        )
+        XCTAssertNil(
+            NotificationsView.effectiveBlockedReason(
+                canMutate: true,
+                isOffline: false,
+                mutationBlockedReason: nil
+            )
+        )
     }
 
     func testRoomReducerUpdateMembersSendsTurnSeqAndPreservesCoordinator() {
@@ -740,6 +799,226 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(
             replaced.effects,
             [.patchRoom(roomId: "room-1", name: "새 이름", botIds: ["bot-1", "bot-3"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-1")]
+        )
+
+        let realtimeBumpedRoom = RoomSummary(
+            id: "room-1",
+            name: "회의실",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            coordinatorBotId: "bot-2",
+            turnSeq: 12,
+            members: ["bot-1", "bot-2"]
+        )
+        let bumpedState = RoomDetailState(roomId: "room-1", room: realtimeBumpedRoom)
+        let snapshotSave = reducer.reduce(
+            state: bumpedState,
+            intent: .updateMembers(name: "옛 초안", botIds: ["bot-1", "bot-2"], mode: "coordinator", expectedTurnSeq: 7)
+        )
+        XCTAssertEqual(
+            snapshotSave.effects,
+            [.patchRoom(roomId: "room-1", name: "옛 초안", botIds: ["bot-1", "bot-2"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-2")]
+        )
+    }
+
+    func testEditRoomMembersPreservesExistingMembersWhileFilteringNewCandidates() {
+        let existingScheduleBot = BotSummary(
+            id: "bot-sched-existing",
+            slug: "schedule-existing",
+            displayName: "기존 예약 봇",
+            role: "schedule_only",
+            state: .idle,
+            cardState: .idle,
+            autonomyLevel: 0,
+            policyEpoch: 1,
+            pendingApprovals: 0
+        )
+        let newScheduleBot = BotSummary(
+            id: "bot-sched-new",
+            slug: "cron-new",
+            displayName: "새 예약 봇",
+            role: "cron",
+            state: .idle,
+            cardState: .idle,
+            autonomyLevel: 0,
+            policyEpoch: 1,
+            pendingApprovals: 0
+        )
+        let regularBotA = BotSummary(
+            id: "bot-a",
+            slug: "alpha",
+            displayName: "알파",
+            role: "ops",
+            state: .idle,
+            cardState: .idle,
+            autonomyLevel: 0,
+            policyEpoch: 1,
+            pendingApprovals: 0
+        )
+        let regularBotB = BotSummary(
+            id: "bot-b",
+            slug: "beta",
+            displayName: "베타",
+            role: "ops",
+            state: .idle,
+            cardState: .idle,
+            autonomyLevel: 0,
+            policyEpoch: 1,
+            pendingApprovals: 0
+        )
+        let room = RoomSummary(
+            id: "room-edit",
+            name: "기존 그룹",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            coordinatorBotId: "bot-a",
+            turnSeq: 5,
+            members: ["bot-a", "bot-sched-existing"]
+        )
+        let initialIds = EditRoomMembersSheetView.initialMemberIds(for: room)
+        XCTAssertEqual(initialIds, ["bot-a", "bot-sched-existing"])
+
+        let selectable = EditRoomMembersSheetView.selectableBots(
+            from: [existingScheduleBot, newScheduleBot, regularBotA, regularBotB],
+            preservingMemberIds: Set(initialIds)
+        )
+        XCTAssertEqual(selectable.map(\.id), ["bot-sched-existing", "bot-a", "bot-b"])
+    }
+
+    func testSideChatCapabilityNestingAndStaleCompletionGuards() {
+        let normalSession = ProjectSessionSummary(
+            id: "sess-1",
+            projectId: "proj-1",
+            title: "일반 대화",
+            status: "idle",
+            isSideChat: false
+        )
+        let nestedSideChat = ProjectSessionSummary(
+            id: "sess-side",
+            projectId: "proj-1",
+            title: "곁가지 대화",
+            status: "idle",
+            isSideChat: true
+        )
+        let supportedCaps = PhaseBServerCapabilities.resolve(
+            schema: 1,
+            items: [PhaseBCapabilityContract.sessionsSideChat: .available]
+        )
+        let disabledCaps = PhaseBServerCapabilities.resolve(
+            schema: 1,
+            items: [PhaseBCapabilityContract.sessionsSideChat: .unavailable(reason: "disabled")]
+        )
+        let missingKeyCaps = PhaseBServerCapabilities.resolve(schema: 1, items: [:])
+        let unknownSchemaCaps = PhaseBServerCapabilities.resolve(
+            schema: 2,
+            items: [PhaseBCapabilityContract.sessionsSideChat: .available]
+        )
+
+        XCTAssertTrue(
+            ProjectSessionView.canOpenSideChat(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: supportedCaps
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canOpenSideChat(
+                writable: true,
+                hasProjectRepository: true,
+                session: nestedSideChat,
+                capabilities: supportedCaps
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canOpenSideChat(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: disabledCaps
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canOpenSideChat(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: missingKeyCaps
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canOpenSideChat(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: unknownSchemaCaps
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canOpenSideChat(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: nil
+            )
+        )
+
+        let targetId = UUID()
+        let context = ProjectSessionView.SideActionRequestContext(
+            generation: 3,
+            sessionId: "sess-1",
+            hostId: "host-a",
+            authContextKey: "auth-1",
+            targetId: targetId
+        )
+        XCTAssertTrue(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-1",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: targetId
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-1",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: nil
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-2",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: targetId
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-1",
+                currentHostId: "host-b",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: targetId
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 4,
+                currentSessionId: "sess-1",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: targetId
+            )
         )
     }
 

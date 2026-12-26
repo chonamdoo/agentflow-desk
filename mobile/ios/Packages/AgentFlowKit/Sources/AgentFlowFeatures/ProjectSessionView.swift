@@ -43,6 +43,7 @@ public struct ProjectSessionView: View {
     private let hasPendingApproval: Bool
     private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
+    @FocusState private var sideChatFieldFocused: Bool
 
     public init(
         sessionId: String,
@@ -100,6 +101,55 @@ public struct ProjectSessionView: View {
         self.liveSurfaceClient = liveSurfaceClient
     }
 
+    public struct SideActionRequestContext: Equatable, Sendable {
+        public let generation: UInt64
+        public let sessionId: String
+        public let hostId: String?
+        public let authContextKey: String?
+        public let targetId: UUID?
+
+        public init(
+            generation: UInt64,
+            sessionId: String,
+            hostId: String?,
+            authContextKey: String?,
+            targetId: UUID? = nil
+        ) {
+            self.generation = generation
+            self.sessionId = sessionId
+            self.hostId = hostId
+            self.authContextKey = authContextKey
+            self.targetId = targetId
+        }
+
+        public func matches(
+            currentGeneration: UInt64,
+            currentSessionId: String,
+            currentHostId: String?,
+            currentAuthContextKey: String?,
+            currentTargetId: UUID? = nil
+        ) -> Bool {
+            generation == currentGeneration
+                && sessionId == currentSessionId
+                && hostId == currentHostId
+                && authContextKey == currentAuthContextKey
+                && (targetId == nil || targetId == currentTargetId)
+        }
+    }
+
+    nonisolated public static func canOpenSideChat(
+        writable: Bool,
+        hasProjectRepository: Bool,
+        session: ProjectSessionSummary?,
+        capabilities: PhaseBServerCapabilities?
+    ) -> Bool {
+        writable
+            && hasProjectRepository
+            && session != nil
+            && session?.isSideChat != true
+            && capabilities?.supportsSideChat == true
+    }
+
     private struct SideChatTarget: Identifiable {
         let id = UUID()
         let turnId: String?
@@ -125,7 +175,9 @@ public struct ProjectSessionView: View {
     @State private var sideChatQuestionDraft = ""
     @State private var isCreatingSideChat = false
     @State private var sideChatError: String?
+    @State private var sideChatRequestGeneration: UInt64 = 0
     @State private var isForwardingToPm = false
+    @State private var pmForwardGeneration: UInt64 = 0
     @State private var answerActionNotice: String?
     @State private var answerActionError: String?
     @State private var loadedFollowupsSettings: FollowupsSettings?
@@ -159,6 +211,30 @@ public struct ProjectSessionView: View {
         let sheetId = activeMaterialSheetId ?? Self.materialPickerSheetId
         activeMaterialSheetId = nil
         sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private var currentEffectiveHostId: String? {
+        hostId ?? connectionStore?.state.activeProfile?.id
+    }
+
+    private func invalidateSideChatRequest() {
+        sideChatRequestGeneration &+= 1
+        isCreatingSideChat = false
+        sideChatFieldFocused = false
+    }
+
+    private func closeSideChatSheet() {
+        invalidateSideChatRequest()
+        sideChatTarget = nil
+        sideChatError = nil
+    }
+
+    private func invalidateAnswerSideActions() {
+        closeSideChatSheet()
+        pmForwardGeneration &+= 1
+        isForwardingToPm = false
+        answerActionNotice = nil
+        answerActionError = nil
     }
 
     private func copyLiveSurfaceScreenshot(_ data: Data) {
@@ -594,9 +670,13 @@ public struct ProjectSessionView: View {
             closeRecallSearch()
             closeMaterialPicker()
             dismissStopConfirmation()
+            invalidateAnswerSideActions()
             isVerifyingQuotes = false
             loadedFollowupsSettings = nil
             store.send(.clearSubagentControls)
+        }
+        .onChange(of: sessionId) { _, _ in
+            invalidateAnswerSideActions()
         }
         .onChange(of: choosingMaterial) { _, presented in
             if !presented {
@@ -623,7 +703,7 @@ public struct ProjectSessionView: View {
                 .environment(\.searchHitHost, nil)
             }
         }
-        .sheet(item: $sideChatTarget) { target in
+        .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
             sideChatSheet(target: target, palette: palette)
         }
         .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
@@ -1168,7 +1248,12 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let session = store.state.session ?? cachedSession
         let writable = canCompose && !isDisconnected && session?.isArchived != true
-        let canOpenSideChat = writable && projectRepository != nil
+        let canOpenSideChat = Self.canOpenSideChat(
+            writable: writable,
+            hasProjectRepository: projectRepository != nil,
+            session: session,
+            capabilities: projectsStore?.state.serverCapabilities
+        )
         let canTellPm = writable
             && projectRepository != nil
             && sessionProjectId?.isEmpty == false
@@ -1253,10 +1338,15 @@ public struct ProjectSessionView: View {
                 Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
-                TextField("궁금한 내용을 입력해 주세요", text: $sideChatQuestionDraft, axis: .vertical)
+                TextField(
+                    "궁금한 내용을 입력해 주세요",
+                    text: SafeTextInput.binding($sideChatQuestionDraft, isLocked: isCreatingSideChat),
+                    axis: .vertical
+                )
                     .lineLimit(3...8)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
+                    .focused($sideChatFieldFocused)
                     .padding(AgentFlowSpace.u3)
                     .background(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
@@ -1266,25 +1356,52 @@ public struct ProjectSessionView: View {
                         RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                             .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
-                    .disabled(isCreatingSideChat)
+                    .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
+                        sideChatFieldFocused = false
+                    }
                     .accessibilityIdentifier("session-side-chat-field")
                 Button {
                     guard !trimmed.isEmpty, !isCreatingSideChat, let projectRepository else { return }
+                    sideChatRequestGeneration &+= 1
+                    let requestContext = SideActionRequestContext(
+                        generation: sideChatRequestGeneration,
+                        sessionId: sessionId,
+                        hostId: currentEffectiveHostId,
+                        authContextKey: workItemsAuthContextKey,
+                        targetId: target.id
+                    )
                     isCreatingSideChat = true
                     sideChatError = nil
-                    let currentSessionId = sessionId
                     Task {
-                        defer { isCreatingSideChat = false }
+                        defer {
+                            if sideChatRequestGeneration == requestContext.generation {
+                                isCreatingSideChat = false
+                            }
+                        }
                         do {
                             let created = try await projectRepository.createSideChat(
-                                sessionId: currentSessionId,
+                                sessionId: requestContext.sessionId,
                                 turnId: target.turnId,
                                 question: trimmed
                             )
+                            guard requestContext.matches(
+                                currentGeneration: sideChatRequestGeneration,
+                                currentSessionId: sessionId,
+                                currentHostId: currentEffectiveHostId,
+                                currentAuthContextKey: workItemsAuthContextKey,
+                                currentTargetId: sideChatTarget?.id
+                            ) else { return }
                             sideChatTarget = nil
                             sideChatQuestionDraft = ""
                             onOpenSideChat?(created)
                         } catch {
+                            guard requestContext.matches(
+                                currentGeneration: sideChatRequestGeneration,
+                                currentSessionId: sessionId,
+                                currentHostId: currentEffectiveHostId,
+                                currentAuthContextKey: workItemsAuthContextKey,
+                                currentTargetId: sideChatTarget?.id
+                            ) else { return }
                             sideChatError = UserFacingCopy.errorMessageKo(error)
                         }
                     }
@@ -1305,7 +1422,7 @@ public struct ProjectSessionView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { sideChatTarget = nil }
+                    Button("닫기") { closeSideChatSheet() }
                 }
             }
         }
@@ -1316,15 +1433,38 @@ public struct ProjectSessionView: View {
         guard !answer.isEmpty, !isForwardingToPm, let projectRepository else { return }
         let title = (store.state.session ?? cachedSession)?.title ?? initialTitle
         let body = "대화에서 전달한 답변이에요.\n\n출처: \(title) (\(sessionId))\n\n\(quoteAnswer(answer, into: ""))"
+        pmForwardGeneration &+= 1
+        let requestContext = SideActionRequestContext(
+            generation: pmForwardGeneration,
+            sessionId: sessionId,
+            hostId: currentEffectiveHostId,
+            authContextKey: workItemsAuthContextKey
+        )
         isForwardingToPm = true
         answerActionError = nil
         answerActionNotice = nil
         Task {
-            defer { isForwardingToPm = false }
+            defer {
+                if pmForwardGeneration == requestContext.generation {
+                    isForwardingToPm = false
+                }
+            }
             do {
                 _ = try await projectRepository.sendProjectPmMessage(projectId: projectId, text: body)
+                guard requestContext.matches(
+                    currentGeneration: pmForwardGeneration,
+                    currentSessionId: sessionId,
+                    currentHostId: currentEffectiveHostId,
+                    currentAuthContextKey: workItemsAuthContextKey
+                ) else { return }
                 answerActionNotice = "PM 대화에 전달했어요."
             } catch {
+                guard requestContext.matches(
+                    currentGeneration: pmForwardGeneration,
+                    currentSessionId: sessionId,
+                    currentHostId: currentEffectiveHostId,
+                    currentAuthContextKey: workItemsAuthContextKey
+                ) else { return }
                 answerActionError = UserFacingCopy.errorMessageKo(error)
             }
         }

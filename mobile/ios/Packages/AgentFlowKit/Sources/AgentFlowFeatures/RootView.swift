@@ -1086,7 +1086,12 @@ public struct RootView: View {
             )
         case .notifications:
             let profile = stores.connection.state.activeProfile
-            let isConnected = profile != nil && !stores.connection.state.requiresRepair
+            let isOffline = profile == nil
+                || stores.connection.state.requiresRepair
+                || (stores.connection.state.health == nil
+                    && !stores.connection.state.isCheckingHealth
+                    && stores.connection.state.errorMessage != nil)
+            let isConnected = !isOffline
             let canMutate = BotDashboardMemoryPolicy.canMutate(
                 scope: profile?.scope,
                 estopActive: stores.halt.state.estop.active,
@@ -1101,12 +1106,8 @@ public struct RootView: View {
             )
             NotificationsView(
                 store: stores.notifications,
-                canDismiss: profile?.scope == .standard && !stores.connection.state.requiresRepair,
-                isOffline: profile == nil
-                    || stores.connection.state.requiresRepair
-                    || (stores.connection.state.health == nil
-                        && !stores.connection.state.isCheckingHealth
-                        && stores.connection.state.errorMessage != nil),
+                canDismiss: profile?.scope == .standard && !isOffline,
+                isOffline: isOffline,
                 canMutate: canMutate,
                 mutationBlockedReason: blockedReason
             ) { item in
