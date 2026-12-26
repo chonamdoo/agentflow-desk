@@ -132,7 +132,7 @@ const ReportV1ComparisonSchema = z
         return;
       }
       const expectedBarBps = computeComparisonBarBps(item.value, maxValue);
-      if (item.barBps !== expectedBarBps) {
+      if (Math.abs(item.barBps - expectedBarBps) > 1) {
         ctx.addIssue({ code: "custom", message: "comparison barBps formula mismatch" });
         return;
       }

@@ -448,6 +448,59 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
     expect(group.compareDocumentPosition(prose) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("accepts 1-bps decimal rounding difference in comparison barBps (35.2 vs 27.5 -> 7813)", () => {
+    const comparisonBlock = (report: Record<string, unknown>) =>
+      AssistantGenuiBlock.parse({
+        blockId: "cmp-rounding:0",
+        fenceIndex: 0,
+        presentation: "report.v1",
+        block: {
+          kind: "table",
+          title: "응답 시간 비교",
+          columns: ["항목", "ms"],
+          rows: [
+            ["기준", "35.2"],
+            ["개선", "27.5"],
+          ],
+        },
+        a2ui: {
+          version: "1.0",
+          surfaceId: "cmp-rounding:0",
+          catalogId: "agentflow.a2ui.v1",
+          root: "root",
+          components: [],
+          dataModel: { title: "응답 시간 비교", report },
+        },
+      });
+    const block = comparisonBlock({
+      role: "comparison",
+      source: "검증",
+      unit: "ms",
+      barBps: [10000, 7813],
+      items: [
+        { label: "기준", value: 35.2, barBps: 10000 },
+        { label: "개선", value: 27.5, barBps: 7813 },
+      ],
+    });
+    const parsed = parseReportEntry(block);
+    expect(parsed?.kind).toBe("report");
+    if (parsed?.kind === "report") {
+      expect(parsed.report.role).toBe("comparison");
+    }
+
+    const offByTwo = comparisonBlock({
+      role: "comparison",
+      source: "검증",
+      unit: "ms",
+      barBps: [10000, 7814],
+      items: [
+        { label: "기준", value: 35.2, barBps: 10000 },
+        { label: "개선", value: 27.5, barBps: 7814 },
+      ],
+    });
+    expect(parseReportEntry(offByTwo)?.kind).toBe("fallback_table");
+  });
+
   it("09-unknown-version: renders safe fallback table above prose for report.v2 and unknown role without dropping message", () => {
     const fixture = loadFixture<{
       cases: Array<{ caseId: string; wire: unknown }>;
