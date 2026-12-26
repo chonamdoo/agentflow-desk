@@ -1,8 +1,12 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -57,6 +61,8 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
 import com.agentflow.mobile.ui.screens.ProjectDrawer
+import com.agentflow.mobile.ui.screens.ProjectEditor
+import com.agentflow.mobile.ui.screens.ProjectForm
 import com.agentflow.mobile.ui.screens.ProjectListFilter
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
@@ -65,6 +71,8 @@ import com.agentflow.mobile.ui.screens.naraBotSilhouette
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
@@ -76,6 +84,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
@@ -507,6 +516,67 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithText("이미 있는 프로젝트예요").assertDoesNotExist()
         compose.onNodeWithText("같은 이름의 폴더가 이미 있어요").assertDoesNotExist()
         compose.onNodeWithText("프로젝트를 추가하지 못했어요").assertDoesNotExist()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    fun captureEmptyProjectSheetScreenshotsWhenRequested() {
+        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val outDir = File(dirPath).apply { mkdirs() }
+        var darkTheme by mutableStateOf(false)
+        var conflict by mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null)
+        var hostView: View? = null
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                hostView = LocalView.current.rootView
+                ProjectEditor(
+                    form = ProjectForm.ADD,
+                    project = null,
+                    session = null,
+                    writable = true,
+                    busy = false,
+                    error = null,
+                    onModels = { Result.success(emptyList()) },
+                    loadVision = { Result.success("") },
+                    onClose = {},
+                    submit = {},
+                    onCreateEmptyProject = {},
+                    emptyProjectConflict = conflict,
+                    onOpenExistingProject = {},
+                    onEmptyNameChange = {},
+                )
+            }
+        }
+        fun savePng(fileName: String) {
+            compose.waitForIdle()
+            val view = checkNotNull(hostView)
+            val width = view.width.takeIf { it > 0 } ?: view.measuredWidth
+            val height = view.height.takeIf { it > 0 } ?: view.measuredHeight
+            if (width <= 0 || height <= 0) return
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            compose.runOnUiThread { view.draw(Canvas(bitmap)) }
+            FileOutputStream(File(outDir, fileName)).use { stream ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            }
+        }
+        val sampleConflict = EmptyProjectOutcome.AlreadyExists(
+            message = "같은 이름의 폴더가 이미 있어 새로 만들지 않았어요. 목록에 \"demo\" (/sample/AgentFlow/demo) 프로젝트가 있어요.",
+            existingProjectId = "p-demo",
+            existingProjectName = "demo",
+            existingProjectPath = "/sample/AgentFlow/demo",
+            snapshotChecked = true,
+        )
+        savePng("empty-project-sheet-light-320.png")
+        compose.runOnIdle { darkTheme = true }
+        savePng("empty-project-sheet-dark-320.png")
+        compose.runOnIdle {
+            darkTheme = false
+            conflict = sampleConflict
+        }
+        savePng("empty-project-sheet-conflict-light-320.png")
+        compose.runOnIdle { darkTheme = true }
+        savePng("empty-project-sheet-conflict-dark-320.png")
     }
 
     private class StubWorkspace(private val visionText: String = "") : Workspace {
