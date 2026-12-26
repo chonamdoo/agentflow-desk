@@ -4453,6 +4453,16 @@ impl ThreadPane {
         Some(card)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_working_card_dismissed(&self) -> bool {
+        let Some(card) = self.build_working_card_data(Instant::now()) else {
+            return false;
+        };
+        working_card_dismiss_key(&card, &self.items)
+            .as_deref()
+            .is_some_and(|key| self.working_dismissed_note_key.as_deref() == Some(key))
+    }
+
     pub(crate) fn build_working_card_callbacks_for_provider(
         pane: Entity<Self>,
         captured_provider: Option<String>,
@@ -11154,9 +11164,9 @@ pub(crate) fn build_thread_working_card_data(
 
     let note = match visual_state {
         WorkingVisualState::Late => Some(default_late_note(silent_ms / 1000)),
-        WorkingVisualState::Stopped => Some(default_stopped_note_with_reason(
-            turn_error.as_deref().or(error_message),
-        )),
+        WorkingVisualState::Stopped => {
+            Some(default_stopped_note_with_reason(turn_error.as_deref()))
+        }
         WorkingVisualState::Failed => Some(default_failed_note_with_code(
             turn_error_code.as_deref(),
             turn_error.as_deref().or(error_message),
@@ -15619,5 +15629,30 @@ mod tests {
         let key_turn_2 =
             working_card_dismiss_key(&stopped, &next_turn_items).expect("turn 2 dismiss key");
         assert_ne!(key_turn_1, key_turn_2);
+
+        let stopped_with_unrelated_error = build_thread_working_card_data(
+            "sess-stop-attach",
+            "stopped",
+            false,
+            &[],
+            Some("첨부 파일 크기가 너무 큽니다."),
+            None,
+            None,
+            None,
+            true,
+            false,
+            Instant::now(),
+        )
+        .expect("stopped card without turn error must still render");
+        let unrelated_note = stopped_with_unrelated_error
+            .note
+            .as_ref()
+            .expect("stopped note");
+        assert!(
+            !unrelated_note
+                .body
+                .contains("첨부 파일 크기가 너무 큽니다.")
+        );
+        assert!(!unrelated_note.body.contains("멈춘 이유:"));
     }
 }

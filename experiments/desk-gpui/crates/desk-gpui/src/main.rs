@@ -2144,9 +2144,11 @@ pub(crate) fn refresh_active_loaded_thread_project(
     active_session_id: Option<&str>,
     sessions_meta: &HashMap<String, SessionModelMeta>,
 ) {
-    if let Some(sid) = active_session_id
-        && let Some(meta) = sessions_meta.get(sid)
-    {
+    let Some(sid) = active_session_id else {
+        *active_loaded_thread_project = None;
+        return;
+    };
+    if let Some(meta) = sessions_meta.get(sid) {
         *active_loaded_thread_project = Some((
             sid.to_string(),
             normalize_optional_project_id(meta.project_id.as_deref()),
@@ -6093,6 +6095,7 @@ impl DeskApp {
         self.sync_swarm_active_project(target_pid.clone());
         self.sync_self_improvement_project_scope();
         self.active_session_id = None;
+        self.active_loaded_thread_project = None;
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -7158,6 +7161,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.active_session_id = None;
+        self.active_loaded_thread_project = None;
         *session_slot.lock().expect("sid") = None;
         self.clear_thread_questions();
         self.diff_file_count = 0;
@@ -8223,6 +8227,13 @@ impl DeskApp {
             pane.begin_session_load(sid);
             cx.notify();
         });
+        if self
+            .active_loaded_thread_project
+            .as_ref()
+            .is_some_and(|(loaded_sid, _)| loaded_sid != sid)
+        {
+            self.active_loaded_thread_project = None;
+        }
         self.clear_thread_questions();
         self.sync_thread_pending_approvals(cx);
         self.sync_thread_model_picker(cx);
@@ -10538,6 +10549,7 @@ impl DeskApp {
                     self.startup_restore_applied = true;
                     self.preserved_session_id = None;
                     self.active_session_id = None;
+                    self.active_loaded_thread_project = None;
                     *session_slot.lock().expect("sid") = None;
                     *self.draft_project_slot.lock().expect("draft_project") =
                         Some(project_id.clone());
@@ -10589,6 +10601,7 @@ impl DeskApp {
                             self.startup_restore_applied = true;
                             self.preserved_session_id = None;
                             self.active_session_id = None;
+                            self.active_loaded_thread_project = None;
                             *session_slot.lock().expect("sid") = None;
                             *self.draft_project_slot.lock().expect("draft_project") =
                                 Some(project_id.clone());
@@ -17570,7 +17583,17 @@ impl DeskApp {
         self.sync_thread_context_tokens(cx);
     }
 
-    fn sync_active_thread_autonomy(&self, cx: &mut Context<Self>) {
+    fn sync_active_thread_autonomy(&mut self, cx: &mut Context<Self>) {
+        if self.active_session_id.is_none() {
+            self.active_loaded_thread_project = None;
+            self.thread_pane.update(cx, |pane, cx| {
+                if pane.session_autonomy.is_some() {
+                    pane.set_session_autonomy(None);
+                    cx.notify();
+                }
+            });
+            return;
+        }
         let resolved = resolve_active_thread_autonomy(
             self.active_session_id.as_deref(),
             self.active_loaded_thread_project.as_ref(),
@@ -32268,6 +32291,31 @@ mod tests {
             resolve_active_thread_autonomy(
                 Some("sess-stale-snap"),
                 loaded_proj.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            Some(NaraAutonomyLevel::Full)
+        );
+
+        let mut cleared_proj = Some(("sess-reopen".to_string(), Some("proj-a".to_string())));
+        sessions_meta.remove("sess-reopen");
+        refresh_active_loaded_thread_project(&mut cleared_proj, None, &sessions_meta);
+        assert_eq!(cleared_proj, None);
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                None,
+                cleared_proj.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-reopen"),
+                cleared_proj.as_ref(),
                 &sessions_meta,
                 &project_autonomies,
                 Some(NaraAutonomyLevel::Full),

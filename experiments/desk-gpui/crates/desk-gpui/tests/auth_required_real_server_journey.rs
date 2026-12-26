@@ -1829,28 +1829,186 @@ async fn run_connected_journey(
         );
     }
 
-    let mut test_proj_autonomies = std::collections::HashMap::new();
-    test_proj_autonomies.insert(
-        "proj-override".to_string(),
-        crate::ui_components::nara::NaraAutonomyLevel::ReadOnly,
-    );
-    if crate::resolve_session_autonomy(
-        Some("proj-override"),
-        &test_proj_autonomies,
-        Some(crate::ui_components::nara::NaraAutonomyLevel::Full),
-    ) != Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly)
-    {
-        return Err(
-            "resolve_session_autonomy must prefer project override over global".to_string(),
-        );
+    let patched_default_auto = rt
+        .block_on(client.patch_settings_document(&json!({ "autonomy": { "default": "auto" } })))
+        .map_err(|e| format!("PATCH /api/settings default=auto: {e}"))?;
+    if patched_default_auto.autonomy.default != "auto" {
+        return Err(format!(
+            "expected patched settings default 'auto', got {:?}",
+            patched_default_auto.autonomy.default
+        ));
     }
-    if crate::resolve_session_autonomy(
-        Some("proj-default"),
-        &test_proj_autonomies,
-        Some(crate::ui_components::nara::NaraAutonomyLevel::Auto),
-    ) != Some(crate::ui_components::nara::NaraAutonomyLevel::Auto)
-    {
-        return Err("resolve_session_autonomy must fall back to global default".to_string());
+    let patched_project = rt
+        .block_on(client.patch_project_settings(
+            &project_id,
+            &desk_protocol::ProjectSettingsPatch {
+                autonomy: Some("read_only".to_string()),
+                ..Default::default()
+            },
+        ))
+        .map_err(|e| format!("PATCH /api/projects/{project_id} autonomy=read_only: {e}"))?;
+    let real_snapshot = rt
+        .block_on(client.get_snapshot())
+        .map_err(|e| format!("GET /api/snapshot after autonomy patch: {e}"))?;
+    let real_settings_auto = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("GET /api/settings after autonomy patch: {e}"))?;
+    if real_settings_auto.autonomy.default != "auto" {
+        return Err(format!(
+            "expected persisted GET /api/settings default 'auto', got {:?}",
+            real_settings_auto.autonomy.default
+        ));
+    }
+    let snap_proj_autonomy = real_snapshot
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .and_then(|p| p.autonomy.as_deref());
+    if snap_proj_autonomy != Some("read_only") {
+        return Err(format!(
+            "expected GET /api/snapshot project autonomy 'read_only' (patch={patched_project:?}), got {snap_proj_autonomy:?}"
+        ));
+    }
+    let real_state = realtime.replace_snapshot(real_snapshot);
+    let project_session_sid = "sess-real-project-autonomy".to_string();
+    let projectless_session_sid = "sess-real-projectless-autonomy".to_string();
+    let real_autonomy_project_id = project_id.clone();
+    app.update(cx, |a, cx| {
+        a.apply_desk_state(real_state, None, &session_slot, cx);
+        let t_gen = a.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        a.active_session_id = Some(project_session_sid.clone());
+        a.handle_backend_msg(
+            BackendMsg::ThreadLoaded {
+                session_id: project_session_sid.clone(),
+                generation: t_gen,
+                result: Ok(ThreadLoadedPayload {
+                    title: "Project Autonomy Thread".to_string(),
+                    status: "idle".to_string(),
+                    provider: "claude".to_string(),
+                    project_id: Some(real_autonomy_project_id.clone()),
+                    archived: false,
+                    project_archived: false,
+                    items: Vec::new(),
+                    item_thread_ids: HashMap::new(),
+                    last_user_prompt: None,
+                    seq: 1,
+                    work_items: Vec::new(),
+                    raw_item_count: 0,
+                    subagents: None,
+                    user_questions: Vec::new(),
+                }),
+            },
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("apply real snapshot and project thread: {e}"))?;
+    let project_badge = app
+        .read_with(cx, |a, cx| a.thread_pane.read(cx).session_autonomy)
+        .map_err(|e| format!("read project autonomy badge: {e}"))?;
+    if project_badge != Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly) {
+        return Err(format!(
+            "expected real server project autonomy badge ReadOnly, got {project_badge:?}"
+        ));
+    }
+
+    let real_settings_full = rt
+        .block_on(client.patch_settings_document(&json!({ "autonomy": { "default": "full" } })))
+        .map_err(|e| format!("PATCH /api/settings default=full: {e}"))?;
+    if real_settings_full.autonomy.default != "full" {
+        return Err(format!(
+            "expected patched settings default 'full', got {:?}",
+            real_settings_full.autonomy.default
+        ));
+    }
+    let persisted_settings_full = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("GET /api/settings default=full: {e}"))?;
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::SettingsDocumentLoaded {
+                connection: gen_id,
+                from_patch: false,
+                factory_request: 0,
+                self_improvement_request: 0,
+                result: Ok(Box::new(persisted_settings_full.clone())),
+            },
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("deliver real SettingsDocumentLoaded full (project): {e}"))?;
+    let project_badge_after_global = app
+        .read_with(cx, |a, cx| a.thread_pane.read(cx).session_autonomy)
+        .map_err(|e| format!("read project autonomy badge after global change: {e}"))?;
+    if project_badge_after_global != Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly) {
+        return Err(format!(
+            "project override badge must remain ReadOnly after global default=full, got {project_badge_after_global:?}"
+        ));
+    }
+
+    app.update(cx, |a, cx| {
+        let t_gen = a.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        a.active_session_id = Some(projectless_session_sid.clone());
+        a.handle_backend_msg(
+            BackendMsg::ThreadLoaded {
+                session_id: projectless_session_sid.clone(),
+                generation: t_gen,
+                result: Ok(ThreadLoadedPayload {
+                    title: "Projectless Autonomy Thread".to_string(),
+                    status: "idle".to_string(),
+                    provider: "claude".to_string(),
+                    project_id: None,
+                    archived: false,
+                    project_archived: false,
+                    items: Vec::new(),
+                    item_thread_ids: HashMap::new(),
+                    last_user_prompt: None,
+                    seq: 2,
+                    work_items: Vec::new(),
+                    raw_item_count: 0,
+                    subagents: None,
+                    user_questions: Vec::new(),
+                }),
+            },
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("load projectless thread: {e}"))?;
+    let projectless_badge_full = app
+        .read_with(cx, |a, cx| a.thread_pane.read(cx).session_autonomy)
+        .map_err(|e| format!("read projectless autonomy badge (full): {e}"))?;
+    if projectless_badge_full != Some(crate::ui_components::nara::NaraAutonomyLevel::Full) {
+        return Err(format!(
+            "projectless session must show real server default Full, got {projectless_badge_full:?}"
+        ));
+    }
+
+    let real_settings_auto_2 = rt
+        .block_on(client.patch_settings_document(&json!({ "autonomy": { "default": "auto" } })))
+        .map_err(|e| format!("PATCH /api/settings default=auto (2): {e}"))?;
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::SettingsDocumentLoaded {
+                connection: gen_id,
+                from_patch: true,
+                factory_request: 0,
+                self_improvement_request: 0,
+                result: Ok(Box::new(real_settings_auto_2)),
+            },
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("deliver real SettingsDocumentLoaded auto (projectless): {e}"))?;
+    let projectless_badge_auto = app
+        .read_with(cx, |a, cx| a.thread_pane.read(cx).session_autonomy)
+        .map_err(|e| format!("read projectless autonomy badge (auto): {e}"))?;
+    if projectless_badge_auto != Some(crate::ui_components::nara::NaraAutonomyLevel::Auto) {
+        return Err(format!(
+            "projectless session badge must live-update to Auto after real settings patch, got {projectless_badge_auto:?}"
+        ));
     }
 
     let captured_relogin = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1863,9 +2021,6 @@ async fn run_connected_journey(
                     captured_relogin_cb.lock().expect("relogin log").push(pid);
                 }));
                 pane.set_session_provider(Some("claude".to_string()));
-                pane.set_session_autonomy(Some(
-                    crate::ui_components::nara::NaraAutonomyLevel::Supervised,
-                ));
                 pane.session_status = "stopped".to_string();
                 pane.set_items(
                     setup_claude_sid.clone(),
@@ -1899,6 +2054,9 @@ async fn run_connected_journey(
                 {
                     return Err(format!("unexpected stopped card note body: {body}"));
                 }
+                if pane.is_working_card_dismissed() {
+                    return Err("stopped card must not be dismissed before on_dismiss".to_string());
+                }
                 Ok::<Option<String>, String>(pane.relogin_provider_id())
             })?;
             Ok::<_, String>(
@@ -1921,6 +2079,30 @@ async fn run_connected_journey(
         }
     })
     .map_err(|e| format!("invoke working card callbacks: {e}"))?;
+    let dismissed_after_click = app
+        .read_with(cx, |a, cx| {
+            a.thread_pane.read(cx).is_working_card_dismissed()
+        })
+        .map_err(|e| format!("read dismissed state after on_dismiss: {e}"))?;
+    if !dismissed_after_click {
+        return Err("on_dismiss must hide the current working card".to_string());
+    }
+    app.update(cx, |a, cx| {
+        a.thread_pane.update(cx, |pane, cx| {
+            pane.session_status = "running".to_string();
+            pane.sync_working_timer(cx);
+            pane.session_status = "stopped".to_string();
+        });
+    })
+    .map_err(|e| format!("start next turn after dismiss: {e}"))?;
+    let dismissed_after_new_turn = app
+        .read_with(cx, |a, cx| {
+            a.thread_pane.read(cx).is_working_card_dismissed()
+        })
+        .map_err(|e| format!("read dismissed state after new turn: {e}"))?;
+    if dismissed_after_new_turn {
+        return Err("new turn must reset working card dismissal state".to_string());
+    }
     if captured_relogin.lock().expect("relogin log").as_slice() != ["claude"] {
         return Err(format!(
             "expected captured relogin provider [claude], got {:?}",
