@@ -2,10 +2,9 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-/// Read-only Bot Catalog gallery (`BP-5`).
-/// Templates can be browsed and inspected on mobile; installing/importing stays desktop-only.
 public struct BotCatalogView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let bots: BotsStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
@@ -45,140 +44,188 @@ public struct BotCatalogView: View {
             ? allTemplates
             : allTemplates.filter { $0.galleryCategory == selectedCategory }
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                InlineNotice(
-                    tone: .idle,
-                    icon: "desktopcomputer",
-                    title: UserFacingCopy.botCatalogDesktopOnlyNotice,
-                    detail: "모바일에서는 봇 구성과 필요한 연결을 미리 볼 수 있습니다."
-                )
-                .accessibilityIdentifier("bot-catalog-desktop-only-banner")
-
-                if let error = bots.state.templatesError {
-                    RefusalNoticeBanner(title: "카탈로그를 불러오지 못했습니다", detail: error)
-                }
-
-                if let deleteError = bots.state.botDeleteError {
-                    RefusalNoticeBanner(title: "봇을 삭제하지 못했습니다", detail: deleteError)
-                }
-
-                if !bots.state.bots.isEmpty {
-                    let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive) && onDeleteBot != nil
-                    SectionHeading(text: "설치된 봇")
-                    VStack(spacing: AgentFlowSpace.u2) {
-                        ForEach(bots.state.bots) { bot in
-                            let isDeleting = bots.state.deletingBotIds.contains(bot.id)
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                RemoteAvatarView(
-                                    url: bot.avatarURL,
-                                    seed: bot.slug,
-                                    preset: bot.avatarPreset,
-                                    state: bot.state,
-                                    size: 32,
-                                    groundColor: palette.s1
-                                )
-                                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
-                                    Text(bot.displayName)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                                        KindTag(UserFacingCopy.botRoleLabelKo(bot.role))
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                                if canDelete {
-                                    Button {
-                                        pendingDeleteBot = bot
-                                    } label: {
-                                        Text(isDeleting ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
-                                            .font(AgentFlowFont.xxs.weight(.semibold))
-                                            .foregroundStyle(palette.failed)
-                                            .padding(.horizontal, AgentFlowSpace.u2_5)
-                                            .frame(minHeight: 36)
-                                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.14)))
-                                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(isDeleting)
-                                    .accessibilityIdentifier("catalog-delete-bot-\(bot.id)")
-                                }
-                            }
-                            .padding(AgentFlowSpace.u3)
-                            .agentFlowCard()
-                        }
-                    }
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        ForEach(categories) { category in
-                            let count = category.id == "all"
-                                ? allTemplates.count
-                                : allTemplates.filter { $0.galleryCategory == category.id }.count
-                            FilterChip(
-                                title: category.labelKo,
-                                count: count > 0 ? count : nil,
-                                isSelected: selectedCategory == category.id
-                            ) {
-                                selectedCategory = category.id
-                            }
-                        }
-                    }
-                }
-
-                if bots.state.templatesLoading && allTemplates.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, AgentFlowSpace.u6)
-                } else if filteredTemplates.isEmpty {
-                    EmptyStateCard(
-                        title: "표시할 템플릿이 없습니다",
-                        detail: "다른 분류를 선택하거나 잠시 후 다시 새로고침해 주세요."
+        ZStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    NaraNote(
+                        message: UserFacingCopy.botCatalogDesktopOnlyNotice,
+                        reason: "모바일에서는 봇 구성과 필요한 연결을 미리 볼 수 있어요.",
+                        tone: .neutral
                     )
-                } else {
-                    ForEach(filteredTemplates) { template in
-                        Button {
-                            selectedTemplate = template
-                        } label: {
-                            templateCard(template, palette: palette)
+                    .accessibilityIdentifier("bot-catalog-desktop-only-banner")
+
+                    if estopActive {
+                        NaraNote(
+                            message: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                            reason: "전체 정지 중에는 봇을 삭제할 수 없어요.",
+                            tone: .failed
+                        )
+                        .accessibilityIdentifier("bot-catalog-estop-note")
+                    }
+
+                    if let error = bots.state.templatesError {
+                        NaraNote(message: "카탈로그를 불러오지 못했어요", reason: error, tone: .failed)
+                    }
+
+                    if let deleteError = bots.state.botDeleteError {
+                        NaraNote(message: "봇을 삭제하지 못했어요", reason: deleteError, tone: .failed)
+                    }
+
+                    if !bots.state.bots.isEmpty {
+                        let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive) && onDeleteBot != nil
+                        Text("설치된 봇")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                            .accessibilityAddTraits(.isHeader)
+                        VStack(spacing: AgentFlowSpace.u1) {
+                            ForEach(bots.state.bots) { bot in
+                                let isDeleting = bots.state.deletingBotIds.contains(bot.id)
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    NaraRow(
+                                        title: bot.displayName,
+                                        subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                        state: bot.state == .estopped ? .failed : .normal
+                                    ) {
+                                        NaraRemoteBotFace(
+                                            url: bot.avatarURL,
+                                            seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
+                                            preset: bot.avatarPreset,
+                                            state: bot.state,
+                                            size: AgentFlowComponentSize.avatarMd,
+                                            groundColor: palette.s1
+                                        )
+                                    }
+                                    if canDelete {
+                                        Button {
+                                            pendingDeleteBot = bot
+                                        } label: {
+                                            Text(isDeleting ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
+                                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                                .foregroundStyle(palette.failed)
+                                                .padding(.horizontal, AgentFlowSpace.u2_5)
+                                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                                        .fill(palette.s2)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isDeleting || estopActive)
+                                        .accessibilityIdentifier("catalog-delete-bot-\(bot.id)")
+                                    }
+                                }
+                            }
                         }
-                        .buttonStyle(TactileCardButtonStyle())
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            ForEach(categories) { category in
+                                let count = category.id == "all"
+                                    ? allTemplates.count
+                                    : allTemplates.filter { $0.galleryCategory == category.id }.count
+                                let isSelected = selectedCategory == category.id
+                                Button {
+                                    selectedCategory = category.id
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u1) {
+                                        Text(category.labelKo)
+                                            .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+                                        if count > 0 {
+                                            Text("\(count)")
+                                                .font(AgentFlowFont.xxxs)
+                                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg3)
+                                        }
+                                    }
+                                    .padding(.horizontal, AgentFlowSpace.u3)
+                                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(isSelected ? palette.sel : palette.s1)
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(palette.line, lineWidth: isSelected ? 0 : AgentFlowBorder.hairline)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            }
+                        }
+                    }
+
+                    if bots.state.templatesLoading && allTemplates.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, AgentFlowSpace.u6)
+                    } else if filteredTemplates.isEmpty {
+                        NaraNote(
+                            message: "표시할 템플릿이 없어요",
+                            reason: "다른 분류를 선택하거나 잠시 후 다시 새로고침해 주세요.",
+                            tone: .neutral
+                        )
+                    } else {
+                        VStack(spacing: AgentFlowSpace.u2) {
+                            ForEach(filteredTemplates) { template in
+                                Button {
+                                    guard sheetCoordinator?.presentSheet(id: "bot-template-\(template.id)") ?? true else { return }
+                                    selectedTemplate = template
+                                } label: {
+                                    templateCard(template, palette: palette)
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
             }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.top, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
-        }
-        .refreshable {
-            bots.send(.loadTemplates(botId: nil))
+            .refreshable {
+                bots.send(.loadTemplates(botId: nil))
+            }
+
+            if let bot = pendingDeleteBot {
+                palette.scrim
+                    .ignoresSafeArea()
+                    .onTapGesture { pendingDeleteBot = nil }
+                NaraAlert(
+                    model: NaraAlertModel(
+                        id: "catalog-delete-\(bot.id)",
+                        title: UserFacingCopy.deleteBotConfirmTitle,
+                        message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
+                        primaryLabel: "삭제",
+                        secondaryLabel: NaraCopy.cancelFallback,
+                        isDestructive: true
+                    ),
+                    onPrimary: {
+                        if !estopActive {
+                            onDeleteBot?(bot.id)
+                        }
+                        pendingDeleteBot = nil
+                    },
+                    onSecondary: {
+                        pendingDeleteBot = nil
+                    }
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
+            }
         }
         .onAppear {
             if bots.state.templatesCatalog == nil && !bots.state.templatesLoading {
                 bots.send(.loadTemplates(botId: nil))
             }
         }
-        .sheet(item: $selectedTemplate) { template in
+        .sheet(
+            item: $selectedTemplate,
+            onDismiss: {
+                sheetCoordinator?.dismissSheet()
+            }
+        ) { template in
             templateDetailSheet(template, palette: palette)
-        }
-        .alert(
-            UserFacingCopy.deleteBotConfirmTitle,
-            isPresented: Binding(
-                get: { pendingDeleteBot != nil },
-                set: { if !$0 { pendingDeleteBot = nil } }
-            ),
-            presenting: pendingDeleteBot
-        ) { bot in
-            Button("삭제", role: .destructive) {
-                onDeleteBot?(bot.id)
-                pendingDeleteBot = nil
-            }
-            Button("취소", role: .cancel) {
-                pendingDeleteBot = nil
-            }
-        } message: { bot in
-            Text(UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName))
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "bot-template-\(template.id)") }
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.botCatalogTitle)
@@ -190,7 +237,7 @@ public struct BotCatalogView: View {
     private func templateCard(_ template: BotTemplateSummary, palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text(template.titleKo)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -205,7 +252,7 @@ public struct BotCatalogView: View {
                 KindTag(template.categoryLabelKo)
             }
 
-            AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
+            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                 if let trigger = template.defaultTriggerWhenKo, !trigger.isEmpty {
                     KindTag(trigger)
                 }
@@ -217,95 +264,88 @@ public struct BotCatalogView: View {
                 }
             }
         }
-        .padding(AgentFlowLegacySpace.v13)
+        .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(cornerRadius: AgentFlowRadius.xl, elevation: .lift1)
     }
 
     private func templateDetailSheet(_ template: BotTemplateSummary, palette: AgentFlowPalette) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    HStack {
-                        KindTag(template.categoryLabelKo)
-                        Spacer(minLength: 0)
-                        KindTag("v\(template.packVersion)")
+        NaraSheet(
+            title: template.titleKo,
+            onClose: { selectedTemplate = nil },
+            footerTitle: NaraCopy.closeAction,
+            onFooterAction: { selectedTemplate = nil }
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                HStack {
+                    KindTag(template.categoryLabelKo)
+                    Spacer(minLength: 0)
+                    KindTag("v\(template.packVersion)")
+                }
+                Text(template.summaryKo)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg2)
+
+                NaraNote(
+                    message: UserFacingCopy.botCatalogDesktopOnlyNotice,
+                    reason: "기본 권한은 매번 확인, 예약 작업은 멈춤 상태로 안전하게 설치돼요.",
+                    tone: .neutral
+                )
+
+                if !template.firstStepsKo.isEmpty {
+                    Text("시작 안내")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                        ForEach(Array(template.firstStepsKo.enumerated()), id: \.offset) { idx, step in
+                            Text("\(idx + 1). \(step)")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                        }
                     }
-                    Text(template.summaryKo)
-                        .font(AgentFlowFont.body)
-                        .foregroundStyle(palette.fg2)
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
 
-                    InlineNotice(
-                        tone: .idle,
-                        icon: "desktopcomputer",
-                        title: UserFacingCopy.botCatalogDesktopOnlyNotice,
-                        detail: "기본 권한은 매번 확인, 예약 작업은 멈춤 상태로 안전하게 설치됩니다."
-                    )
+                if !template.bundledSkillNamesKo.isEmpty {
+                    Text("포함된 스킬")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                        ForEach(template.bundledSkillNamesKo, id: \.self) { name in
+                            Text("• \(name)")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
 
-                    if !template.firstStepsKo.isEmpty {
-                        SectionHeading(text: "시작 안내")
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                            ForEach(Array(template.firstStepsKo.enumerated()), id: \.offset) { idx, step in
-                                Text("\(idx + 1). \(step)")
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg2)
+                if !template.integrations.isEmpty {
+                    Text("필요한 연결")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: AgentFlowSpace.u1) {
+                        ForEach(template.integrations) { item in
+                            NaraRow(
+                                title: item.displayName,
+                                trailingText: item.isConnected ? "연결됨" : "미연결",
+                                state: item.isConnected ? .done : .normal
+                            ) {
+                                Image(systemName: item.isConnected ? "checkmark.circle" : "circle")
+                                    .foregroundStyle(item.isConnected ? palette.fg2 : palette.fg4)
                             }
                         }
-                        .padding(AgentFlowSpace.u3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .agentFlowCard()
-                    }
-
-                    if !template.bundledSkillNamesKo.isEmpty {
-                        SectionHeading(text: "포함된 스킬")
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                            ForEach(template.bundledSkillNamesKo, id: \.self) { name in
-                                Text("• \(name)")
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg)
-                            }
-                        }
-                        .padding(AgentFlowSpace.u3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .agentFlowCard()
-                    }
-
-                    if !template.integrations.isEmpty {
-                        SectionHeading(text: "필요한 연결")
-                        VStack(spacing: 0) {
-                            ForEach(Array(template.integrations.enumerated()), id: \.element.id) { index, item in
-                                HStack {
-                                    Text(item.displayName)
-                                        .font(AgentFlowFont.ui)
-                                        .foregroundStyle(palette.fg)
-                                    Spacer(minLength: 0)
-                                    KindTag(item.isConnected ? "연결됨" : "미연결")
-                                }
-                                .padding(.horizontal, AgentFlowSpace.u3)
-                                .frame(minHeight: 44)
-                                if index < template.integrations.count - 1 {
-                                    Rectangle().fill(palette.line).frame(height: 1)
-                                }
-                            }
-                        }
-                        .agentFlowCard()
                     }
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u4)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
-            .screenBackground(palette)
-            .navigationTitle(template.titleKo)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("닫기") { selectedTemplate = nil }
-                }
-            }
+            .padding(.bottom, AgentFlowSpace.u2)
         }
-        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 }

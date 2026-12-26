@@ -1,5 +1,7 @@
+import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
+import SwiftUI
 import XCTest
 @testable import AgentFlowData
 @testable import AgentFlowFeatures
@@ -401,5 +403,306 @@ final class WorkspaceNavigationTests: XCTestCase {
         }
         XCTAssertEqual(try overview(0).costLabel, UsageFormat.usd(0))
         XCTAssertEqual(try overview(2).costLabel, "비용 미상 · 미산정 2턴")
+    }
+
+    func testPriorityGroupingExcludesClosedAndNotificationOnlyAndCapsAtFive() {
+        let base = Date(timeIntervalSince1970: 1_000)
+        var sessions: [ProjectSessionSummary] = []
+        for idx in 1...7 {
+            sessions.append(
+                ProjectSessionSummary(
+                    id: "need-\(idx)",
+                    projectId: "p1",
+                    title: "대기 대화 \(idx)",
+                    status: "idle",
+                    updatedAt: base.addingTimeInterval(Double(idx * 10)),
+                    afRun: idx == 7 ? "run-approval-7" : nil
+                )
+            )
+            sessions.append(
+                ProjectSessionSummary(
+                    id: "run-\(idx)",
+                    projectId: "p1",
+                    title: "실행 대화 \(idx)",
+                    status: "running",
+                    updatedAt: base.addingTimeInterval(Double(idx * 10))
+                )
+            )
+        }
+        sessions.append(
+            ProjectSessionSummary(
+                id: "closed-only",
+                projectId: "p1",
+                title: "닫힌 요청",
+                status: "idle",
+                updatedAt: base
+            )
+        )
+        sessions.append(
+            ProjectSessionSummary(
+                id: "info-only",
+                projectId: "p1",
+                title: "알림 전용",
+                status: "idle",
+                updatedAt: base
+            )
+        )
+
+        let project = ProjectSummary(
+            id: "p1",
+            name: "Nara 앱",
+            path: "/repo",
+            activeSessions: 7,
+            needsYouCount: 7,
+            cardState: .needsYou,
+            sessions: sessions
+        )
+        var notifications: [NotificationItem] = (1...6).map { idx in
+            NotificationItem(
+                id: "n-\(idx)",
+                title: "배포 승인 \(idx)",
+                kind: .needsYou,
+                isError: false,
+                createdAt: base.addingTimeInterval(Double(idx * 20)),
+                isApproval: true,
+                sessionId: "need-\(idx)",
+                projectId: "p1",
+                isOpen: true
+            )
+        }
+        notifications.append(
+            NotificationItem(
+                id: "n-closed",
+                title: "이미 닫힌 승인",
+                kind: .needsYou,
+                isError: false,
+                createdAt: base.addingTimeInterval(500),
+                isApproval: true,
+                sessionId: "closed-only",
+                projectId: "p1",
+                isOpen: false
+            )
+        )
+        notifications.append(
+            NotificationItem(
+                id: "n-info",
+                title: "단순 정보 알림",
+                kind: .info,
+                isError: false,
+                createdAt: base.addingTimeInterval(600),
+                sessionId: "info-only",
+                projectId: "p1",
+                isOpen: true
+            )
+        )
+        let approval = ApprovalRequest(
+            id: "ap-7",
+            botId: "b1",
+            botName: "리뷰 봇",
+            runId: "run-approval-7",
+            actionId: "act-7",
+            actionClass: .writeExternal,
+            title: "외부 PR 머지 승인",
+            authorityTool: "github.merge",
+            authorityTarget: "chonamdoo/agentflow-desk#3564",
+            payloadSha256: "sha",
+            botExplanation: "머지 확인",
+            reversible: false,
+            tainted: false,
+            policyEpoch: 1,
+            createdAt: base.addingTimeInterval(700),
+            expiresAt: base.addingTimeInterval(900)
+        )
+
+        let full = ProjectSessionProjection.build(
+            projects: [project],
+            notifications: notifications,
+            approvals: [approval]
+        )
+        XCTAssertEqual(full.needsYou.count, 7)
+        XCTAssertFalse(full.needsYou.contains { $0.session.id == "closed-only" })
+        XCTAssertFalse(full.needsYou.contains { $0.session.id == "info-only" })
+        XCTAssertEqual(full.needsYou.first?.requestTitle, "외부 PR 머지 승인")
+        XCTAssertEqual(full.running.count, 7)
+
+        let collapsed = ProjectSessionProjection.visibleSlice(full.needsYou, expanded: false)
+        XCTAssertEqual(collapsed.items.count, 5)
+        XCTAssertEqual(collapsed.hiddenCount, 2)
+        XCTAssertTrue(collapsed.showsToggle)
+
+        let byApprovalTitle = ProjectSessionProjection.build(
+            projects: [project],
+            notifications: notifications,
+            approvals: [approval],
+            query: "외부 PR 머지"
+        )
+        XCTAssertEqual(byApprovalTitle.needsYou.map(\.session.id), ["need-7"])
+        let narrowedSlice = ProjectSessionProjection.visibleSlice(byApprovalTitle.needsYou, expanded: true)
+        XCTAssertFalse(narrowedSlice.showsToggle)
+    }
+
+    func testFilterCapsulesUseRealLastReadTimestampAndSingleReadIsolation() {
+        let reducer = NotificationsReducer()
+        let t1 = Date(timeIntervalSince1970: 1_000)
+        let t2 = Date(timeIntervalSince1970: 2_000)
+        let t3 = Date(timeIntervalSince1970: 3_000)
+        let items = [
+            NotificationItem(id: "n1", title: "오래된 요청", kind: .needsYou, isError: false, createdAt: t1, sessionId: "s1", isOpen: true),
+            NotificationItem(id: "n2", title: "중간 요청", kind: .info, isError: false, createdAt: t2, sessionId: "s2", isOpen: true),
+            NotificationItem(id: "n3", title: "최신 요청", kind: .needsYou, isError: false, createdAt: t3, sessionId: "s3", isOpen: true)
+        ]
+        let loaded = reducer.reduce(state: NotificationsState(), intent: .loaded(items))
+        let singleRead = reducer.reduce(state: loaded.state, intent: .markRead("n2"))
+        XCTAssertNil(singleRead.state.lastReadAt)
+        XCTAssertEqual(singleRead.effects, [.persistReadIds(["n2"])])
+
+        let allRead = reducer.reduce(state: singleRead.state, intent: .markAllRead)
+        XCTAssertEqual(allRead.state.lastReadAt, t3)
+        XCTAssertEqual(allRead.effects, [.persistReadIds(["n1", "n2", "n3"]), .persistLastRead(t3)])
+
+        let sessions = [
+            ProjectSessionSummary(id: "s1", projectId: "p1", title: "세션 1", status: "idle"),
+            ProjectSessionSummary(id: "s2", projectId: "p1", title: "세션 2", status: "running"),
+            ProjectSessionSummary(id: "s3", projectId: "p1", title: "세션 3", status: "idle")
+        ]
+        let project = ProjectSummary(id: "p1", name: "P1", path: "/p1", activeSessions: 1, needsYouCount: 2, cardState: .needsYou, sessions: sessions)
+
+        let midReadProjection = ProjectSessionProjection.build(
+            projects: [project],
+            notifications: items,
+            readNotificationIds: [],
+            lastReadAt: t2
+        )
+        XCTAssertEqual(midReadProjection.counts.all, 3)
+        XCTAssertEqual(midReadProjection.counts.running, 1)
+        XCTAssertEqual(midReadProjection.counts.waiting, 2)
+        XCTAssertEqual(midReadProjection.counts.unread, 1)
+
+        let unreadOnly = ProjectSessionProjection.build(
+            projects: [project],
+            notifications: items,
+            filter: .unread,
+            readNotificationIds: [],
+            lastReadAt: t2
+        )
+        XCTAssertEqual(unreadOnly.items.map(\.session.id), ["s3"])
+
+        let reset = reducer.reduce(state: allRead.state, intent: .resetForConnectionChange)
+        XCTAssertNil(reset.state.lastReadAt)
+    }
+
+    func testNaraBotFaceMapperUsesFourSilhouettesAndCanonicalSeed() {
+        let allowed = Set(NaraBotFaceMapper.allowedSilhouettes)
+        XCTAssertEqual(allowed, Set([.circle, .drop, .tri, .cloud]))
+        for seed in ["alpha", "beta", "gamma", "delta", "ops", "qa", "review", "release"] {
+            let identity = NaraBotFaceMapper.identity(for: seed)
+            XCTAssertTrue(allowed.contains(identity.silhouette))
+            XCTAssertTrue([1, 3, 4, 5].contains(identity.hueIndex))
+        }
+        for preset in BotProfilePreset.allCases {
+            let identity = NaraBotFaceMapper.identity(for: "seed-\(preset.rawValue)", preset: preset)
+            XCTAssertTrue(allowed.contains(identity.silhouette))
+        }
+        XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "planner")
+        XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "  ", id: "b-1"), "b-1")
+    }
+
+    @MainActor
+    func testRoomSheetsKeepSubmitButtonVisibleAndNonZeroHeightWithTwelveBots() {
+        #if os(macOS)
+        let bots = (1...12).map { idx in
+            BotSummary(
+                id: "bot-\(idx)",
+                slug: "bot-\(idx)",
+                displayName: "봇 \(idx)",
+                role: "ops",
+                state: .idle,
+                cardState: .idle,
+                autonomyLevel: 1,
+                policyEpoch: 1,
+                pendingApprovals: 0
+            )
+        }
+        let room = RoomSummary(
+            id: "room-12",
+            name: "12봇 점검실",
+            mode: "coordinator",
+            state: "idle",
+            memberCount: 2,
+            maxHops: 4,
+            turnSeq: 0,
+            hopCount: 0,
+            members: ["bot-1", "bot-2"]
+        )
+        let createScreen = HostedScreen(
+            CreateRoomSheetView(bots: bots, isCreating: false, errorMessage: nil) { _, _, _, _ in },
+            width: 390,
+            height: 640
+        )
+        defer { createScreen.close() }
+        let createFrame = createScreen.frame("create-room-submit")
+        XCTAssertNotNil(createFrame)
+        XCTAssertGreaterThanOrEqual(createFrame?.height ?? 0, AgentFlowComponentSize.controlMd)
+
+        let editScreen = HostedScreen(
+            EditRoomMembersSheetView(room: room, allBots: bots, isUpdating: false) { _, _, _ in },
+            width: 390,
+            height: 640
+        )
+        defer { editScreen.close() }
+        let editFrame = editScreen.frame("edit-room-members-save")
+        XCTAssertNotNil(editFrame)
+        XCTAssertGreaterThanOrEqual(editFrame?.height ?? 0, AgentFlowComponentSize.controlMd)
+        #endif
+    }
+
+    @MainActor
+    func testRealRouterNavigationDepthStaysWithinThreeSteps() {
+        let router = AppRouter()
+        router.selectedTab = .projects
+        XCTAssertTrue(router.isWithinPhoneDepthLimit)
+        router.push(.projectWork(projectId: "p1"))
+        XCTAssertEqual(router.projectsPath.count, 1)
+        XCTAssertTrue(router.isWithinPhoneDepthLimit)
+        router.push(.projectSession(projectId: "p1", sessionId: "s1", projectName: "P1", initialTitle: "S1"))
+        XCTAssertEqual(router.projectsPath.count, 2)
+        XCTAssertTrue(router.isWithinPhoneDepthLimit)
+        router.push(.runEvidence(cardId: "run-1"))
+        XCTAssertEqual(router.projectsPath.count, 3)
+        XCTAssertTrue(router.isWithinPhoneDepthLimit)
+        router.push(.notifications)
+        XCTAssertFalse(router.isWithinPhoneDepthLimit)
+
+        router.selectedTab = .bots
+        XCTAssertTrue(router.isWithinPhoneDepthLimit)
+        router.push(.roomDetail(roomId: "r1", roomName: "R1"))
+        router.push(.botThread(botId: "b1", botName: "B1", runId: nil))
+        router.push(.approval(approvalId: "a1"))
+        XCTAssertEqual(router.botsPath.count, 3)
+        XCTAssertTrue(router.isWithinPhoneDepthLimit)
+    }
+
+    @MainActor
+    func testEstopDisablesPrimaryActionsInThreadsView() {
+        #if os(macOS)
+        let bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+        let screen = HostedScreen(
+            ThreadsView(
+                bots: bots,
+                connection: connection,
+                estopActive: true,
+                onOpenBot: { _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 760
+        )
+        defer { screen.close() }
+        XCTAssertNotNil(screen.element("threads-estop-note"))
+        XCTAssertFalse(screen.isEnabled("threads-create-room-button"))
+        #endif
     }
 }

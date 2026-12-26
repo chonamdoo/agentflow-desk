@@ -372,6 +372,7 @@ public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDe
 /// Which notification ids the user has seen. Read state is local to this device.
 public struct ReadNotificationStore: Sendable {
     private let key = "agentflow.notifications.readIds.v1"
+    private let lastReadKey = "agentflow.notifications.lastReadEpochMs.v1"
 
     public init() {}
 
@@ -381,6 +382,21 @@ public struct ReadNotificationStore: Sendable {
 
     public func save(_ ids: Set<String>) {
         UserDefaults.standard.set(Array(ids).sorted(), forKey: key)
+    }
+
+    public func loadLastRead() -> Date? {
+        guard UserDefaults.standard.object(forKey: lastReadKey) != nil else { return nil }
+        let millis = UserDefaults.standard.double(forKey: lastReadKey)
+        guard millis > 0 else { return nil }
+        return Date(timeIntervalSince1970: millis / 1000.0)
+    }
+
+    public func saveLastRead(_ date: Date?) {
+        guard let date else {
+            UserDefaults.standard.removeObject(forKey: lastReadKey)
+            return
+        }
+        UserDefaults.standard.set(date.timeIntervalSince1970 * 1000.0, forKey: lastReadKey)
     }
 }
 

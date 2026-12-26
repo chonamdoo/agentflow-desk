@@ -1114,7 +1114,8 @@ enum SurfaceMapper {
             rawKind: rawKind,
             isApproval: dto.kind == "approval",
             sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
-            projectId: dto.projectId
+            projectId: dto.projectId,
+            isOpen: dto.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open"
         )
     }
 

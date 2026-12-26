@@ -1305,6 +1305,7 @@ public final class AppStores {
                 switch effect {
                 case .restoreReadIds:
                     dispatch(.readIdsRestored(readStore.load()))
+                    dispatch(.lastReadRestored(readStore.loadLastRead()))
                 case .fetchNotifications(let generation):
                     guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
@@ -1322,6 +1323,8 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .persistLastRead(let date):
+                    readStore.saveLastRead(date)
                 }
             }
         }
