@@ -3,7 +3,6 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.SessionCompactReceipt
-import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
@@ -21,6 +20,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -126,8 +127,9 @@ class SessionParityViewModelTest {
     }
 
     @Test
-    fun queueAndGlobalApprovalErrorsSurviveImmediateRefreshAndExportNotifiesAfterCopy() = runTest {
-        val events = mutableListOf<String>()
+    fun globalApprovalErrorSurvivesRefreshPolicyIncrementsRevisionAndExportWaitsForAsyncCopy() = runTest {
+        val copyGate = CompletableDeferred<Unit>()
+        var queueCalls = 0
         val repo = object : SessionParityRepository {
             override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
                 Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
@@ -139,26 +141,24 @@ class SessionParityViewModelTest {
                 Result.failure(ParityFailureException("already_decided", "이미 처리된 승인입니다."))
             override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
                 error("Unexpected respondToQuestion")
-            override suspend fun listQueuedMessages(host: HostProfile, sessionId: String): Result<List<SessionQueuedMessage>> =
-                Result.success(emptyList())
-            override suspend fun sendQueuedMessageNow(host: HostProfile, sessionId: String, messageId: String): Result<List<SessionQueuedMessage>> =
-                Result.failure(ParityFailureException("already_sent", "이미 보낸 말입니다."))
-            override suspend fun deleteQueuedMessage(host: HostProfile, sessionId: String, messageId: String): Result<List<SessionQueuedMessage>> =
-                Result.failure(ParityFailureException("already_sent", "이미 지운 말입니다."))
+            override suspend fun listQueuedMessages(host: HostProfile, sessionId: String): Result<List<com.agentflow.mobile.core.model.SessionQueuedMessage>> {
+                queueCalls += 1
+                return Result.success(emptyList())
+            }
+            override suspend fun updateCompactionPolicy(host: HostProfile, sessionId: String, mode: String, thresholdPercent: Int?): Result<Unit> =
+                Result.success(Unit)
             override suspend fun exportSessionJson(host: HostProfile, sessionId: String): Result<String> =
                 Result.success("""{"schemaVersion":1}""")
         }
         val vm = SessionParityViewModel(repo)
         vm.bind(host, "s1")
         advanceUntilIdle()
+        assertEquals(0, queueCalls)
 
-        vm.sendQueuedMessageNow("turn-t1")
+        vm.saveCompactionPolicy("custom", 70)
         advanceUntilIdle()
-        assertEquals("이미 보낸 말입니다.", vm.state.value.queueError)
-
-        vm.deleteQueuedMessage("turn-t1")
-        advanceUntilIdle()
-        assertEquals("이미 지운 말입니다.", vm.state.value.queueError)
+        assertEquals(1L, vm.state.value.compactionPolicyRevision)
+        assertEquals("압축 정책을 저장했어요.", vm.state.value.compactionPolicyNotice)
 
         vm.refreshGlobalToolApprovals(host)
         advanceUntilIdle()
@@ -166,11 +166,26 @@ class SessionParityViewModelTest {
         advanceUntilIdle()
         assertEquals("이미 처리된 승인입니다.", vm.state.value.globalApprovalsError)
 
+        var copiedText: String? = null
+        vm.exportSessionJson { jsonText ->
+            copiedText = jsonText
+            copyGate.await()
+        }
+        runCurrent()
+        assertEquals("""{"schemaVersion":1}""", copiedText)
+        assertTrue(vm.state.value.exportingSession)
+        assertNull(vm.state.value.answerMenuNotice)
+
+        copyGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.exportingSession)
+        assertEquals("대화 JSON을 복사했어요.", vm.state.value.answerMenuNotice)
+
         vm.exportSessionJson {
-            events.add("copied:${vm.state.value.answerMenuNotice}")
+            throw IllegalStateException("클립보드 오류")
         }
         advanceUntilIdle()
-        assertEquals(listOf("copied:null"), events)
-        assertEquals("대화 JSON을 복사했어요.", vm.state.value.answerMenuNotice)
+        assertNull(vm.state.value.answerMenuNotice)
+        assertEquals("클립보드 오류", vm.state.value.answerMenuError)
     }
 }

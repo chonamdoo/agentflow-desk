@@ -431,6 +431,8 @@ package struct WorkspaceClient: Sendable {
         package let requestId: String
         package let quoteRefs: [QuoteRef]?
         package let excludeMemoryIds: [String]?
+        package let issue: SessionIssueLink?
+        package let workKey: String?
     }
 
     private struct CreateGeneralSessionReceipt: Decodable {
@@ -446,7 +448,9 @@ package struct WorkspaceClient: Sendable {
         quoteRefs: [QuoteRef] = [],
         excludeMemoryIds: [String] = [],
         provider: String? = nil,
-        accountId: String? = nil
+        accountId: String? = nil,
+        issue: SessionIssueLink? = nil,
+        workKey: String? = nil
     ) throws -> (body: CreateGeneralSessionRequest, usesRecall: Bool) {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty || !attachments.isEmpty else {
@@ -458,6 +462,8 @@ package struct WorkspaceClient: Sendable {
         let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
         let cleanProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIssue = issue.flatMap { ($0.number > 0 && !$0.repo.isEmpty) ? $0 : nil }
+        let cleanWorkKey = workKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = CreateGeneralSessionRequest(
             projectId: projectId,
             role: "worker",
@@ -470,7 +476,9 @@ package struct WorkspaceClient: Sendable {
             clientMessageId: requestId,
             requestId: requestId,
             quoteRefs: canonicalQuotes.isEmpty ? nil : canonicalQuotes,
-            excludeMemoryIds: cleanExcludes.isEmpty ? nil : cleanExcludes
+            excludeMemoryIds: cleanExcludes.isEmpty ? nil : cleanExcludes,
+            issue: cleanIssue,
+            workKey: cleanWorkKey?.isEmpty == false ? cleanWorkKey : nil
         )
         return (body, usesRecall)
     }
@@ -483,7 +491,9 @@ package struct WorkspaceClient: Sendable {
         quoteRefs: [QuoteRef] = [],
         excludeMemoryIds: [String] = [],
         provider: String? = nil,
-        accountId: String? = nil
+        accountId: String? = nil,
+        issue: SessionIssueLink? = nil,
+        workKey: String? = nil
     ) async throws -> ProjectSessionSummary {
         let built = try Self.buildCreateGeneralSessionRequest(
             projectId: projectId,
@@ -493,7 +503,9 @@ package struct WorkspaceClient: Sendable {
             quoteRefs: quoteRefs,
             excludeMemoryIds: excludeMemoryIds,
             provider: provider,
-            accountId: accountId
+            accountId: accountId,
+            issue: issue,
+            workKey: workKey
         )
         return try await execute(write: true) { context in
             let receipt: CreateGeneralSessionReceipt = try await api.post(
@@ -743,6 +755,17 @@ extension WorkspaceClient {
         package init(enabled: Bool, minUsedPercent: Int) {
             self.enabled = enabled
             self.minUsedPercent = minUsedPercent
+        }
+    }
+
+    package func fetchFollowupsSettings() async throws -> FollowupsSettings {
+        try await execute { context in
+            let dto: DeskSettingsDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/settings",
+                bearerToken: context.token
+            )
+            return dto.followups?.domain ?? FollowupsSettings()
         }
     }
 

@@ -341,9 +341,10 @@ public struct MobileDevicesDTO: Decodable, Sendable {
         public let lastSeenAt: FlexibleTimestamp?
         public let isCurrent: Bool
         public let biometricKeyRegistered: Bool?
+        public let projectIds: [String]?
 
         enum CodingKeys: String, CodingKey {
-            case id, label, scope, biometricKeyRegistered
+            case id, label, scope, biometricKeyRegistered, projectIds
             case lastSeenAt = "last_seen_at"
             case isCurrent = "is_current"
         }
@@ -706,6 +707,8 @@ public struct CreateSessionRequestDTO: Encodable, Sendable {
     public let role: String?
     let modelSelection: ComposerSelectionDTO?
     public let materialRef: MaterialRef?
+    public let issue: SessionIssueLink?
+    public let workKey: String?
 
     public init(input: CreateSessionInput) {
         self.projectId = input.projectId
@@ -713,6 +716,9 @@ public struct CreateSessionRequestDTO: Encodable, Sendable {
         self.role = input.role
         self.modelSelection = input.model.flatMap { $0.isDefaultReset ? nil : ComposerSelectionDTO($0) }
         self.materialRef = input.materialRef
+        self.issue = input.issue.flatMap { ($0.number > 0 && !$0.repo.isEmpty) ? $0 : nil }
+        let trimmedWorkKey = input.workKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.workKey = trimmedWorkKey?.isEmpty == false ? trimmedWorkKey : nil
         let hasText = input.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         if hasText || !input.attachments.isEmpty {
             let encodedAttachments = input.attachments.isEmpty ? nil : input.attachments.map(ChatAttachmentUploadDTO.init)
@@ -2161,6 +2167,7 @@ extension DtoMapper {
             sortedItems.compactMap(mapSessionSubagent),
             sessionId: session.id
         )
+        let followups = mapSessionFollowups(from: sortedItems)
         let queuedMessages = (dto.queuedMessages ?? []).map {
             mapQueuedMessage($0, fallbackSessionId: session.id)
         }
@@ -2171,6 +2178,7 @@ extension DtoMapper {
             activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
             userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
+            followups: followups,
             queuedMessages: queuedMessages,
             completionChecks: CompletionCheckMapper.map(
                 sortedItems,
@@ -2211,6 +2219,58 @@ extension DtoMapper {
             editable: dto.editable,
             attachmentCount: attachmentCount
         )
+    }
+
+    static func mapSessionFollowups(itemObj: [String: JsonValue], turnId: String?, fallbackId: String = "followups") -> SessionFollowups? {
+        let kind = (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard kind == "followups" else { return nil }
+        let rawSuggestions = itemObj["suggestions"]?.arrayValue ?? []
+        let parsed: [FollowupSuggestion] = rawSuggestions.compactMap { entry in
+            guard let obj = entry.objectValue,
+                  let prompt = obj["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !prompt.isEmpty else {
+                return nil
+            }
+            let label = obj["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return FollowupSuggestion(prompt: prompt, label: (label?.isEmpty == false) ? label : nil)
+        }
+        guard !parsed.isEmpty else { return nil }
+        let rawId = itemObj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let itemId = (rawId?.isEmpty == false) ? rawId! : fallbackId
+        let cleanTurn = turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = SessionFollowups(
+            itemId: itemId,
+            turnId: (cleanTurn?.isEmpty == false) ? cleanTurn : nil,
+            suggestions: parsed
+        )
+        return result.suggestions.isEmpty ? nil : result
+    }
+
+    static func mapSessionFollowups(from sortedItems: [SessionItemDTO]) -> SessionFollowups? {
+        var latest: SessionFollowups?
+        var latestTurnId: String?
+        for entry in sortedItems {
+            guard let obj = entry.item?.objectValue else { continue }
+            let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanTurn = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entryTurnId = (cleanTurn?.isEmpty == false) ? cleanTurn : nil
+            switch kind {
+            case "user_message", "assistant_message", "agent_message":
+                latest = nil
+                if let entryTurnId { latestTurnId = entryTurnId }
+            case "followups":
+                if let latestTurnId, let entryTurnId, entryTurnId != latestTurnId {
+                    continue
+                }
+                let fallbackId = "\(entryTurnId ?? "turn")-followups-\(entry.position ?? 0)"
+                if let mapped = mapSessionFollowups(itemObj: obj, turnId: entryTurnId, fallbackId: fallbackId) {
+                    latest = mapped
+                }
+            default:
+                continue
+            }
+        }
+        return latest
     }
 
     private static func extractAttachmentSummary(_ value: JsonValue?) -> String? {
@@ -2678,19 +2738,36 @@ public struct IdleCompactionPatchRequestDTO: Encodable, Sendable, Equatable {
     }
 }
 
+public struct FollowupsSettingsDTO: Codable, Sendable {
+    public let enabled: Bool?
+    public let sendOnClick: Bool?
+
+    public init(enabled: Bool? = nil, sendOnClick: Bool? = nil) {
+        self.enabled = enabled
+        self.sendOnClick = sendOnClick
+    }
+
+    public var domain: FollowupsSettings {
+        FollowupsSettings(enabled: enabled ?? true, sendOnClick: sendOnClick ?? false)
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
     public let compaction: CompactionSettingsDTO?
+    public let followups: FollowupsSettingsDTO?
 
     public init(
         providers: ProvidersSettingsDTO? = nil,
         mobile: MobileSettingsDTO? = nil,
-        compaction: CompactionSettingsDTO? = nil
+        compaction: CompactionSettingsDTO? = nil,
+        followups: FollowupsSettingsDTO? = nil
     ) {
         self.providers = providers
         self.mobile = mobile
         self.compaction = compaction
+        self.followups = followups
     }
 }
 

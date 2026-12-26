@@ -479,7 +479,7 @@ fn local_hour_minute_for_tz(
     Ok((local.hour(), local.minute(), "local".to_string()))
 }
 
-pub(crate) fn is_in_quiet_hours_tz(
+pub fn is_in_quiet_hours_tz(
     now_ms: i64,
     quiet: &Value,
     default_tz: Option<&str>,

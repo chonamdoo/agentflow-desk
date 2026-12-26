@@ -3558,6 +3558,8 @@ class UsageViewModel @Inject constructor(
 ) : ViewModel() {
     suspend fun sessionUsage(host: HostProfile, id: String) = usageRepository.sessionUsage(host, id)
 
+    suspend fun completionCheckUsage(host: HostProfile, id: String) = usageRepository.completionCheckUsage(host, id)
+
     suspend fun composerDirectory(
         host: HostProfile,
         target: ComposerDirectoryTarget,
@@ -3741,10 +3743,7 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProvidersUpdated,
                     is DeskRealtimeEvent.SettingsUpdated,
                     -> loadAccountFailover()
-                    is DeskRealtimeEvent.Reconnected -> {
-                        roomChangesChannel.trySend(Unit)
-                        reconnectResyncChannel.trySend(Unit)
-                    }
+                    is DeskRealtimeEvent.Reconnected -> reconnectResyncChannel.trySend(Unit)
                     is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
                     else -> Unit
                 }

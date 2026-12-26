@@ -432,41 +432,58 @@ class RoomRepositoryImpl @Inject constructor(
         val deliveryState = checkHeldExecution(context, pending.id, resumeToken = null)
             .getOrElse { error ->
                 if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
-                HeldExecutionState.Unknown
+                val msg = "전송 상태를 확인하지 못했습니다. 중복 전송을 막기 위해 잠시 후 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg, error), message = msg)
             }
         when (deliveryState) {
             HeldExecutionState.Accepted -> {
                 outbox.discard(key(context), pending)
-                return@runCatching RoomSendResult(room = openThread(context.roomId).getOrNull()?.room)
+                RoomSendResult(room = openThread(context.roomId).getOrNull()?.room)
             }
             HeldExecutionState.Waiting -> {
-                throw RoomDeliveryDeferred(
-                    pending,
-                    IllegalStateException("메시지 실행 예약 상태를 확인 중입니다. 중복 전송을 막기 위해 잠시 후 다시 확인해 주세요."),
-                )
+                val msg = "메시지 실행 예약 상태를 확인 중입니다. 중복 전송을 막기 위해 잠시 후 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg), message = msg)
             }
             is HeldExecutionState.Resumable -> {
-                val resumed = checkHeldExecution(context, pending.id, resumeToken = deliveryState.token)
-                    .getOrElse { error ->
-                        if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
-                        HeldExecutionState.Unknown
-                    }
-                when (resumed) {
-                    HeldExecutionState.Accepted -> {
-                        outbox.discard(key(context), pending)
-                        return@runCatching RoomSendResult(room = openThread(context.roomId).getOrNull()?.room)
-                    }
-                    else -> {
-                        throw RoomDeliveryDeferred(
-                            pending,
-                            IllegalStateException("기존 전송의 재개 상태를 확인 중입니다. 중복 전송을 막기 위해 잠시 후 다시 확인해 주세요."),
-                        )
-                    }
-                }
+                val msg = "미실행 상태가 확인되었습니다. 실행을 이어가려면 다시 실행을 눌러 확인해 주세요."
+                throw RoomDeliveryDeferred(
+                    pending = pending,
+                    cause = IllegalStateException(msg),
+                    resumableToken = deliveryState.token,
+                    message = msg,
+                )
             }
-            is HeldExecutionState.Checking, HeldExecutionState.Unknown -> Unit
+            is HeldExecutionState.Checking, HeldExecutionState.Unknown -> {
+                val msg = "전송 실행 여부를 아직 확인할 수 없습니다. 중복 전송을 막기 위해 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg), message = msg)
+            }
         }
-        outbox.deliver(key(context), null, pending) { post(context, it) }
+    }
+
+    override suspend fun resumePendingDelivery(
+        context: RoomDeliveryContext,
+        pending: PendingRoomDelivery,
+        resumeToken: String,
+    ): Result<RoomSendResult> = runCatching {
+        requireMutableScope()
+        val cleanToken = resumeToken.trim()
+        require(cleanToken.isNotEmpty()) { "재개 토큰이 비어 있습니다. 상태를 다시 확인해 주세요." }
+        val resumed = checkHeldExecution(context, pending.id, resumeToken = cleanToken)
+            .getOrElse { error ->
+                if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
+                val msg = "재개 요청을 완료하지 못했습니다. 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg, error), message = msg)
+            }
+        when (resumed) {
+            HeldExecutionState.Accepted -> {
+                outbox.discard(key(context), pending)
+                RoomSendResult(room = openThread(context.roomId).getOrNull()?.room)
+            }
+            else -> {
+                val msg = "재개 요청을 완료하지 못했습니다. 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg), message = msg)
+            }
+        }
     }
 
     override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {

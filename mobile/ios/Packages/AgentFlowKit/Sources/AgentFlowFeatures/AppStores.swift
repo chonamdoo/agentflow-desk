@@ -3,9 +3,78 @@ import AgentFlowDomain
 import Factory
 import Foundation
 import Observation
+import SwiftUI
 #if canImport(UserNotifications)
 import UserNotifications
 #endif
+
+public struct DeskRealtimeSnapshot: Sendable, Equatable {
+    public var workflowRevision: UInt64 = 0
+    public var workflowByBotId: [String: UInt64] = [:]
+    public var scheduleRevision: UInt64 = 0
+    public var scheduleByBotId: [String: UInt64] = [:]
+    public var automationRevision: UInt64 = 0
+    public var automationByBotId: [String: UInt64] = [:]
+    public var botMemoryRevision: UInt64 = 0
+    public var botMemoryByBotId: [String: UInt64] = [:]
+    public var botDashboardRevision: UInt64 = 0
+    public var botDashboardByBotId: [String: UInt64] = [:]
+    public var connectorRevision: UInt64 = 0
+    public var channelTicketRevision: UInt64 = 0
+    public var personalActionRevision: UInt64 = 0
+    public var providersRevision: UInt64 = 0
+    public var settingsRevision: UInt64 = 0
+
+    public init() {}
+
+    public func workflowToken(for botId: String?) -> UInt64 {
+        workflowRevision &+ (botId.flatMap { workflowByBotId[$0] } ?? 0)
+    }
+
+    public var scheduleAnyToken: UInt64 {
+        scheduleRevision &+ scheduleByBotId.values.reduce(0, &+)
+    }
+
+    public func botMemoryToken(for botId: String) -> UInt64 {
+        botMemoryRevision &+ (botMemoryByBotId[botId] ?? 0)
+    }
+
+    public func botDashboardToken(for botId: String) -> UInt64 {
+        botDashboardRevision &+ (botDashboardByBotId[botId] ?? 0)
+    }
+
+    public mutating func bumpAll() {
+        workflowRevision &+= 1
+        scheduleRevision &+= 1
+        automationRevision &+= 1
+        botMemoryRevision &+= 1
+        botDashboardRevision &+= 1
+        connectorRevision &+= 1
+        channelTicketRevision &+= 1
+        personalActionRevision &+= 1
+        providersRevision &+= 1
+        settingsRevision &+= 1
+    }
+}
+
+@MainActor
+@Observable
+public final class DeskRealtimeSignals {
+    public var snapshot = DeskRealtimeSnapshot()
+
+    public init() {}
+}
+
+private struct DeskRealtimeSignalsKey: EnvironmentKey {
+    static let defaultValue: DeskRealtimeSnapshot = DeskRealtimeSnapshot()
+}
+
+public extension EnvironmentValues {
+    var deskRealtimeSignals: DeskRealtimeSnapshot {
+        get { self[DeskRealtimeSignalsKey.self] }
+        set { self[DeskRealtimeSignalsKey.self] = newValue }
+    }
+}
 
 public typealias BoardStore = MviStore<BoardState, BoardIntent, BoardEffect>
 public typealias InboxStore = MviStore<InboxState, InboxIntent, InboxEffect>
@@ -170,6 +239,7 @@ public final class AppStores {
     public let notificationTaps = NotificationTapInbox()
 
     public let roomRealtimeClient: any RoomRealtimeClient
+    public let realtimeSignals = DeskRealtimeSignals()
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
@@ -435,6 +505,15 @@ public final class AppStores {
                 clearRealtimeConnectionId()
             }
         }
+        if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
+            liveRealtime.setUnauthorizedHandler { [weak connection] profileId in
+                Task { @MainActor in
+                    guard let connection, connection.state.activeProfile?.id == profileId else { return }
+                    clearRealtimeConnectionId()
+                    connection.send(.sessionUnauthorized)
+                }
+            }
+        }
 
         let currentHost: @MainActor () -> String? = { connection.state.computerKey }
 
@@ -453,9 +532,9 @@ public final class AppStores {
                 case .fetchApprovals(let generation):
                     guard access.isCurrent(token) else { return }
                     do {
-                        let items = try await loadApprovals.execute()
+                        let result = try await loadApprovals.executeWithWarning()
                         guard access.isCurrent(token) else { return }
-                        dispatch(.loaded(items, generation: generation))
+                        dispatch(.loadedWithWarning(result.approvals, toolApprovalsWarning: result.toolApprovalsWarning, generation: generation))
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         access.revoke(token, error)
                     } catch {
@@ -1426,7 +1505,11 @@ public final class AppStores {
             }
         }
 
-        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
+        self.evidence = makeEvidenceStore(
+            repository: evidenceRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        ) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,
@@ -1775,6 +1858,75 @@ public final class AppStores {
         qa.send(.load(projectId: nil, afRun: nil))
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+    }
+
+    public func handleWorkspaceRealtimeEvent(_ event: DeskWorkspaceRealtimeEvent) {
+        syncConnectionBoundary()
+        guard !connection.state.requiresRepair, connection.state.activeProfile != nil else { return }
+        switch event {
+        case .workflow(let botId):
+            if let botId, !botId.isEmpty {
+                realtimeSignals.snapshot.workflowByBotId[botId, default: 0] &+= 1
+            } else {
+                realtimeSignals.snapshot.workflowRevision &+= 1
+            }
+            bots.send(.loadWorkflows(botId: nil))
+        case .schedule(let botId):
+            if let botId, !botId.isEmpty {
+                realtimeSignals.snapshot.scheduleByBotId[botId, default: 0] &+= 1
+            } else {
+                realtimeSignals.snapshot.scheduleRevision &+= 1
+            }
+        case .automation(let botId):
+            if let botId, !botId.isEmpty {
+                realtimeSignals.snapshot.automationByBotId[botId, default: 0] &+= 1
+                if bots.state.selectedBotId == botId {
+                    bots.send(.loadBotAutomations(botId: botId))
+                }
+            } else {
+                realtimeSignals.snapshot.automationRevision &+= 1
+                if let selectedBotId = bots.state.selectedBotId {
+                    bots.send(.loadBotAutomations(botId: selectedBotId))
+                }
+            }
+        case .botMemory(let botId):
+            if let botId, !botId.isEmpty {
+                realtimeSignals.snapshot.botMemoryByBotId[botId, default: 0] &+= 1
+            } else {
+                realtimeSignals.snapshot.botMemoryRevision &+= 1
+            }
+        case .botDashboard(let botId):
+            if let botId, !botId.isEmpty {
+                realtimeSignals.snapshot.botDashboardByBotId[botId, default: 0] &+= 1
+            } else {
+                realtimeSignals.snapshot.botDashboardRevision &+= 1
+            }
+        case .connector:
+            realtimeSignals.snapshot.connectorRevision &+= 1
+            bots.send(.loadConnectors)
+        case .channelTicket:
+            realtimeSignals.snapshot.channelTicketRevision &+= 1
+        case .personalAction:
+            realtimeSignals.snapshot.personalActionRevision &+= 1
+        case .toolApproval:
+            inbox.send(.load)
+            board.send(.load)
+        case .sessionLifecycle, .projectUpdated:
+            projects.send(.load)
+        case .settingsUpdated:
+            realtimeSignals.snapshot.settingsRevision &+= 1
+            projects.send(.load)
+            accountFailover.send(.load)
+        case .providersUpdated:
+            realtimeSignals.snapshot.providersRevision &+= 1
+            projects.send(.load)
+        case .resync:
+            realtimeSignals.snapshot.bumpAll()
+            refreshData()
+            if let selectedBotId = bots.state.selectedBotId {
+                bots.send(.loadBotAutomations(botId: selectedBotId))
+            }
+        }
     }
 
     private static func errorMessage(_ error: Error) -> String {
@@ -2440,7 +2592,10 @@ public final class AppStores {
                     }
                 case .disconnectCurrent(let profileId):
                     do {
-                        try await deviceRepo.revokeCurrentDevice()
+                        do {
+                            try await deviceRepo.revokeCurrentDevice()
+                        } catch DomainError.unauthorized {
+                        }
                         try await connectionRepo.deleteProfile(id: profileId)
                         resolvedPushSync.reset()
                         dispatch(.disconnected(profileId))
@@ -2449,16 +2604,23 @@ public final class AppStores {
                     }
                 case .signOutCurrent(let profileId):
                     do {
-                        let client = await MainActor.run { connectionRef.store?.state.workspace?.wave3ParityClient() }
-                        guard let client else {
-                            throw DomainError.noActiveProfile
+                        let (client, isAlreadyUnauthorized) = await MainActor.run {
+                            let state = connectionRef.store?.state
+                            return (state?.workspace?.wave3ParityClient(), state?.requiresRepair == true)
                         }
-                        let outcome = try await client.signOut()
-                        guard outcome.ok, outcome.hostId == profileId else {
-                            throw DomainError.serverRefused(
-                                code: "sign_out_unconfirmed",
-                                message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
-                            )
+                        if let client {
+                            do {
+                                let outcome = try await client.signOut()
+                                guard outcome.ok, outcome.hostId == profileId else {
+                                    throw DomainError.serverRefused(
+                                        code: "sign_out_unconfirmed",
+                                        message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
+                                    )
+                                }
+                            } catch DomainError.unauthorized {
+                            }
+                        } else if !isAlreadyUnauthorized {
+                            throw DomainError.noActiveProfile
                         }
                         try await connectionRepo.deleteProfile(id: profileId)
                         resolvedPushSync.reset()

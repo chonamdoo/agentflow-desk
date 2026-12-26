@@ -126,11 +126,6 @@ class ApprovalNotifier @Inject constructor(
         }
     }
 
-    fun refreshChannelWording() {
-        val manager = context.getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureChannel()
-    }
-
     fun ensureChannels() {
         ensureChannel()
         ensureSilentChannel()

@@ -195,11 +195,18 @@ public struct BoardSnapshot: Sendable, Equatable {
     public let cards: [BoardCard]
     public let pullRequests: [RunPullRequest]
     public let holdActive: Bool
+    public let toolApprovalsWarning: String?
 
-    public init(cards: [BoardCard], pullRequests: [RunPullRequest] = [], holdActive: Bool = false) {
+    public init(
+        cards: [BoardCard],
+        pullRequests: [RunPullRequest] = [],
+        holdActive: Bool = false,
+        toolApprovalsWarning: String? = nil
+    ) {
         self.cards = cards
         self.pullRequests = pullRequests
         self.holdActive = holdActive
+        self.toolApprovalsWarning = toolApprovalsWarning
     }
 }
 
@@ -215,6 +222,7 @@ public struct BoardState: Sendable, Equatable {
     public var isLoading: Bool
     public var hasLoaded: Bool
     public var errorMessage: String?
+    public var toolApprovalsWarning: String?
     public fileprivate(set) var loadGeneration = 0
     public fileprivate(set) var reloadPending = false
 
@@ -224,7 +232,8 @@ public struct BoardState: Sendable, Equatable {
         filter: BoardFilter = .all,
         isLoading: Bool = false,
         hasLoaded: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        toolApprovalsWarning: String? = nil
     ) {
         self.cards = cards
         self.pullRequests = pullRequests
@@ -232,6 +241,7 @@ public struct BoardState: Sendable, Equatable {
         self.isLoading = isLoading
         self.hasLoaded = hasLoaded
         self.errorMessage = errorMessage
+        self.toolApprovalsWarning = toolApprovalsWarning
     }
 
     /// Cards that need a person or are in play. Provider backoff is progress, not failure, so it
@@ -328,6 +338,7 @@ public struct BoardReducer: MviReducer {
             next.isLoading = followUp != nil
             next.hasLoaded = true
             next.errorMessage = nil
+            next.toolApprovalsWarning = snapshot.toolApprovalsWarning
             next.cards = BoardState.ordered(snapshot.cards)
             next.pullRequests = snapshot.pullRequests
             if !next.visibleFilters.contains(next.filter) {
@@ -359,6 +370,7 @@ public struct BoardReducer: MviReducer {
                 next.filter = .all
             }
             next.errorMessage = message
+            next.toolApprovalsWarning = nil
             return ReduceResult(state: next)
         case .resetForConnectionChange:
             next = BoardState()

@@ -74,6 +74,27 @@ public struct RootView: View {
         self.stores = stores
     }
 
+    private var hostResourcesStreamKey: String? {
+        guard stores.shouldPoll, let profileId = stores.connection.state.activeProfile?.id else {
+            return nil
+        }
+        return "\(profileId):\(stores.connection.state.pairedGeneration)"
+    }
+
+    private var workspaceStreamTaskId: String? {
+        guard scenePhase == .active else { return nil }
+        return hostResourcesStreamKey
+    }
+
+    @MainActor
+    private func runWorkspaceStream() async {
+        guard scenePhase == .active, stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
+        for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
+            if Task.isCancelled { break }
+            stores.handleWorkspaceRealtimeEvent(event)
+        }
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
@@ -87,6 +108,7 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .environment(\.deskRealtimeSignals, stores.realtimeSignals.snapshot)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
         .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .environment(
@@ -100,8 +122,8 @@ public struct RootView: View {
             )
         )
         .providerDirectory(from: stores.connection)
-        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
+        .onChange(of: HostDraftScope(stores.connection.state), initial: true) { previous, scope in
+            if previous != scope {
                 router.reconcileProjects([])
             }
             projectNotes.select(scope)
@@ -515,18 +537,20 @@ public struct RootView: View {
         .onChange(of: stores.hostMode.state.status?.mode) { _, _ in
             stores.cancelApprovalDecisionsIfBlocked()
         }
-        .task(id: stores.connection.state.activeProfile?.id) {
-            guard stores.connection.state.activeProfile != nil else { return }
+        .task(id: hostResourcesStreamKey) {
+            guard stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
-        .task(id: stores.connection.state.activeProfile?.id) {
-            guard let hostId = stores.connection.state.activeProfile?.id else {
-                stores.hostResources.send(.syncActiveHost(hostId: nil))
-                return
-            }
+        .task(id: workspaceStreamTaskId) {
+            await runWorkspaceStream()
+        }
+        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { _, hostId in
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
+        }
+        .task(id: hostResourcesStreamKey) {
+            guard stores.shouldPoll, let hostId = stores.connection.state.activeProfile?.id else { return }
             var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
                 Self.handleHostResourcesEvent(
@@ -733,12 +757,15 @@ public struct RootView: View {
                 hostId: stores.connection.state.activeProfile?.id,
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsSheetScopeKey: "\(projectId)|\(sessionId)|\(stores.connection.state.activeProfile?.id ?? "offline")|\(stores.connection.state.pairedGeneration)",
+                workItemsIsExpired: stores.connection.state.requiresRepair,
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 hostResourcesStore: stores.hostResources,
+                hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
             .followingMovedSession { movedId in
@@ -967,6 +994,7 @@ public struct RootView: View {
                 dashboardAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none")",
                 dashboardMemoryClient: stores.connection.state.workspace?.botDashboardMemoryClient(),
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                allowedProjectIds: stores.connection.state.currentDeviceAllowedProjectIds,
                 onOpenSettings: {
                     router.push(.settings)
                 },
@@ -993,6 +1021,8 @@ public struct RootView: View {
                 realtimeClient: stores.roomRealtimeClient,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
+                requiresRepair: stores.connection.state.requiresRepair,
+                pairedGeneration: stores.connection.state.pairedGeneration,
                 onOpenBotHandoff: { handoff in
                     let matchedBot = stores.bots.state.bots.first { $0.id == handoff.botId }
                     let resolvedName = handoff.displayName ?? matchedBot?.displayName ?? handoff.botId

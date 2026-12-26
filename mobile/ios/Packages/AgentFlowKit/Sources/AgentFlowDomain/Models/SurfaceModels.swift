@@ -1919,9 +1919,11 @@ public struct PairedDevice: Identifiable, Sendable, Equatable, Hashable {
     public let scope: String?
     /// The server's `biometricKeyRegistered`; nil when the server did not report it.
     public let biometricKeyRegistered: Bool?
+    public let projectIds: [String]?
 
-    public init(id: String, label: String, lastSeenAt: Date?, isCurrent: Bool, scope: String? = nil, biometricKeyRegistered: Bool? = nil) {
+    public init(id: String, label: String, lastSeenAt: Date?, isCurrent: Bool, scope: String? = nil, biometricKeyRegistered: Bool? = nil, projectIds: [String]? = nil) {
         self.biometricKeyRegistered = biometricKeyRegistered
+        self.projectIds = projectIds
         self.id = id
         self.label = label
         self.lastSeenAt = lastSeenAt

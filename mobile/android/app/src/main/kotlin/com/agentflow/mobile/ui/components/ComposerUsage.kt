@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ComposerUsage
 import java.text.NumberFormat
 import kotlin.math.roundToInt
@@ -59,6 +60,7 @@ internal data class CompactionPolicyUiAction(
     val isSaving: Boolean,
     val noticeMessage: String?,
     val errorMessage: String?,
+    val revision: Long = 0L,
     val onSave: (mode: String, thresholdPercent: Int?) -> Unit,
 )
 
@@ -68,6 +70,7 @@ internal data class ComposerUsageSource(
     val hostId: String,
     val baseUrl: String,
     val pairedAt: Long,
+    val readChecks: suspend (String) -> Result<CompletionCheckUsage?> = { Result.success(null) },
     val read: suspend (String) -> Result<ComposerUsage>,
 )
 
@@ -92,8 +95,9 @@ internal fun ComposerContextButton(
 ) {
     val colors = AgentFlowTokens.colors
     var expanded by remember(state) { mutableStateOf(false) }
-    LaunchedEffect(state, expanded) {
-        if (expanded) state.refresh(source.read)
+    val compactionPolicyRevision = LocalCompactionPolicyAction.current?.revision ?: 0L
+    LaunchedEffect(state, expanded, compactionPolicyRevision) {
+        if (expanded || compactionPolicyRevision > 0L) state.refresh(source.read)
     }
     val reading = state.reading ?: return
     val current = reading.usage

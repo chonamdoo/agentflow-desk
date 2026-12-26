@@ -347,7 +347,9 @@ class RoomThreadViewModel @Inject constructor(
     }
 
     fun retryDelivery(record: PendingRoomDelivery) {
-        if (record.canRetry) deliver(retry = record, consumeText = false)
+        if (!record.canRetry) return
+        val confirmedToken = (mutableState.value.heldExecutions[record.id] as? HeldExecutionState.Resumable)?.token
+        deliver(retry = record, confirmedResumeToken = confirmedToken, consumeText = false)
     }
 
     private fun currentDelivery(epoch: Long, context: RoomDeliveryContext): Boolean {
@@ -372,7 +374,12 @@ class RoomThreadViewModel @Inject constructor(
             val error = result.exceptionOrNull()?.message?.let(::formatUserFacingNetworkError)
             val next = RoomThreadReducer.sendFailed(mutableState.value, error.orEmpty(), context.roomId)
             if (next.roomId == context.roomId) {
-                mutableState.value = next.copy(errorMessage = error, pending = if (result.isSuccess) null else record)
+                val clearedHeld = if (result.isSuccess) next.heldExecutions.toPersistentMap().remove(record.id) else next.heldExecutions
+                mutableState.value = next.copy(
+                    errorMessage = error,
+                    pending = if (result.isSuccess) null else record,
+                    heldExecutions = clearedHeld,
+                )
                 if (result.isFailure) refresh()
             } else {
                 mutableState.value = next
@@ -383,6 +390,7 @@ class RoomThreadViewModel @Inject constructor(
     private fun deliver(
         submission: RoomSubmission? = null,
         retry: PendingRoomDelivery? = null,
+        confirmedResumeToken: String? = null,
         consumeText: Boolean = true,
     ) {
         val current = mutableState.value
@@ -392,10 +400,14 @@ class RoomThreadViewModel @Inject constructor(
         val epoch = connection
         val attachments = submission?.attachments.orEmpty()
         val sentIds = attachments.mapTo(mutableSetOf()) { it.id }
-        mutableState.value = RoomThreadReducer.sendStarted(current, attachments.size, roomId)
+        val clearedHeld = if (retry != null) current.heldExecutions.toPersistentMap().remove(retry.id) else current.heldExecutions
+        mutableState.value = RoomThreadReducer.sendStarted(current.copy(heldExecutions = clearedHeld), attachments.size, roomId)
         viewModelScope.launch {
-            val result = if (submission != null) roomRepository.submit(context, submission)
-                else roomRepository.retry(context, requireNotNull(retry))
+            val result = when {
+                submission != null -> roomRepository.submit(context, submission)
+                confirmedResumeToken != null -> roomRepository.resumePendingDelivery(context, requireNotNull(retry), confirmedResumeToken)
+                else -> roomRepository.retry(context, requireNotNull(retry))
+            }
             if (!currentDelivery(epoch, context)) return@launch
             val error = result.exceptionOrNull()
             val delivered = result.getOrNull()
@@ -416,11 +428,25 @@ class RoomThreadViewModel @Inject constructor(
                 val message = formatUserFacingNetworkError(error.message ?: "그룹 메시지를 보내지 못했습니다")
                 next = RoomThreadReducer.sendFailed(next, message, roomId)
                 if (next.roomId == roomId) {
-                    if (error is RoomDeliveryDeferred) next = next.copy(pending = error.pending)
+                    if (error is RoomDeliveryDeferred) {
+                        val resumableToken = error.resumableToken
+                        val nextHeld = if (resumableToken != null) {
+                            next.heldExecutions.toPersistentMap().putting(
+                                error.pending.id,
+                                HeldExecutionState.Resumable(resumableToken),
+                            )
+                        } else {
+                            next.heldExecutions.toPersistentMap().remove(error.pending.id)
+                        }
+                        next = next.copy(pending = error.pending, heldExecutions = nextHeld)
+                    }
                     messageChannel.trySend(message)
                 }
             } else {
-                if (next.roomId == roomId) next = next.copy(pending = null)
+                if (next.roomId == roomId) {
+                    val cleanedHeld = if (retry != null) next.heldExecutions.toPersistentMap().remove(retry.id) else next.heldExecutions
+                    next = next.copy(pending = null, heldExecutions = cleanedHeld)
+                }
                 mutatedChannel.trySend(roomId)
             }
             mutableState.value = next

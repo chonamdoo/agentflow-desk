@@ -3,6 +3,8 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostProfile
@@ -115,6 +117,88 @@ class HostFeatureRepositoriesTest {
                 assertNull(unknown.model)
                 assertNull(unknown.compactionOwner)
             }
+        }
+    }
+
+    @Test
+    fun automaticTurnUsageKeepsUnknownApartFromZero() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(hosts, api, registry)
+            suspend fun read(field: String, session: String = "s-1"): Result<CompletionCheckUsage?> {
+                val whole = """{"turns":9,"totalTokens":99999,"costUsd":9.9,"unpricedTurns":0}"""
+                server.enqueue(MockResponse().setBody("""{"sessionId":"$session","totals":$whole,"turns":[]$field}"""))
+                return repo.completionCheckUsage(host, "s-1")
+            }
+            fun field(turns: String, unknown: Int, status: String, totals: String) =
+                ""","completionChecks":{"turns":$turns,"unknownTurns":$unknown,"usageStatus":"$status","totals":$totals}"""
+            val priced = """{"turns":2,"totalTokens":18400,"inputTokens":18000,"costUsd":0.31,"unpricedTurns":0}"""
+            val unpriced = """{"turns":2,"totalTokens":18400,"costUsd":0,"unpricedTurns":1}"""
+
+            assertEquals(CompletionCheckUsage(2, 0, 18_400, 0.31), read(field("2", 0, "observed", priced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(2, 0, 18_400), read(field("2", 0, "observed", unpriced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(3, 1, 18_400, 0.31), read(field("3", 1, "partial", priced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(2), read(field("2", 0, "partial", priced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(2), read(field("2", 2, "unknown", "null")).getOrThrow())
+            assertEquals(CompletionCheckUsage(2), read(field("2", 0, "a_new_status", priced)).getOrThrow())
+            for (missing in listOf("", ""","completionChecks":null""", ""","completionChecks":[]""", field("null", 0, "observed", priced))) {
+                assertNull(missing, read(missing).getOrThrow())
+            }
+            fun reason(result: Result<CompletionCheckUsage?>) =
+                (result.exceptionOrNull() as CompletionCheckUsageFailure).reason
+            assertNull(reason(read(field("2", 0, "observed", priced), session = "s-2")))
+            assertEquals("/api/usage/sessions/s-1", server.takeRequest().path)
+
+            suspend fun refused(status: Int, body: String): String? {
+                server.enqueue(MockResponse().setResponseCode(status).setBody(body))
+                return reason(repo.completionCheckUsage(host, "s-1"))
+            }
+            assertNull(refused(500, ""))
+            assertEquals("처리하지 못했습니다 (internal)", refused(500, """{"error":{"code":"internal","message":"usage ledger is busy"}}"""))
+            assertNull(refused(500, """{"error":{"message":"usage ledger is busy"}}"""))
+            assertEquals(
+                "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+                refused(404, """{"error":{"code":"session_not_found","message":"session s-1 not found"}}"""),
+            )
+            assertEquals(
+                "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
+                refused(403, """{"error":{"code":"mobile_scope_denied","message":"scope denied"}}"""),
+            )
+            assertEquals(
+                "이 프로젝트에 접근할 권한이 없습니다.",
+                refused(403, """{"error":{"code":"project_forbidden","message":"project forbidden"}}"""),
+            )
+            val other = host.copy(id = "other-desk")
+            hosts.activeProfile.value = other
+            assertTrue(repo.completionCheckUsage(host, "s-1").isFailure)
+        }
+    }
+
+    @Test
+    fun aConversationWithAutomaticTurnsIsReadWithoutWaitingForItsUsage() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"local-llm"},
+                        "turns":[],"items":[{"sessionId":"s-1","turnId":"t-1","position":1,"item":{"id":"cc_1","kind":"completion_check",
+                        "state":"reported","status":"passed","returnedCount":1,"autoTurnIds":["t-2"]}}]}""",
+                ),
+            )
+            val detail = ProjectSessionRepositoryImpl(hosts, api).loadSession("s-1").getOrThrow()
+            assertEquals(listOf("t-2"), detail.completionChecks.single().autoTurnIds)
+            assertEquals(1, server.requestCount)
+            assertEquals("/api/sessions/s-1", server.takeRequest().path)
         }
     }
 

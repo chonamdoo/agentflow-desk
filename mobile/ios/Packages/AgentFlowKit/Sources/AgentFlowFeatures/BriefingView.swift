@@ -407,7 +407,7 @@ public struct BriefingView: View {
                 projects.send(.load)
             }
         }
-        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+        .onChange(of: HostDraftScope(connection.state)) { _, _ in
             quickAccessPresented = false
             if deviceUpdateMenuPresented { closeHomeSheet("home-device-menu") }
             deviceUpdateMenuPresented = false

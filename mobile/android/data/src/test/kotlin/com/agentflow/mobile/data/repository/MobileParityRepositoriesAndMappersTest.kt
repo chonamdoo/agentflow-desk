@@ -530,12 +530,17 @@ class MobileParityRepositoriesAndMappersTest {
     }
 
     @Test
-    fun roomRetryChecksDeliveryStatusKeepsUncertainRetryableAndSendsTurnSeq() = runTest {
+    fun roomRetryChecksDeliveryStatusNeverAutoResendsOnUnknownFailureOrResumableAndSeparatesExplicitResume() = runTest {
         var sendAttempts = 0
         var deliveryStatusChecks = 0
+        var resumeAttempts = 0
+        var lastResumeToken: String? = null
         var patchedTurnSeq: Int? = null
         val scope = "a".repeat(64)
         var deliveryStatusReply = "unknown"
+        var deliveryStatusResumeToken: String? = null
+        var deliveryStatusFailure: Throwable? = null
+        var resumeDeliveryReply = "accepted"
         val api = object : StubApiService() {
             override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> =
                 Response.success(
@@ -572,8 +577,22 @@ class MobileParityRepositoriesAndMappersTest {
                 binding: HostBinding,
             ): Response<JsonObject> {
                 deliveryStatusChecks += 1
+                deliveryStatusFailure?.let { throw it }
+                val tokenPart = deliveryStatusResumeToken?.let { ""","resumeToken":"$it"""" }.orEmpty()
                 return Response.success(
-                    json.parseToJsonElement("""{"status":"$deliveryStatusReply"}""").jsonObject,
+                    json.parseToJsonElement("""{"status":"$deliveryStatusReply"$tokenPart}""").jsonObject,
+                )
+            }
+
+            override suspend fun resumeRoomDelivery(
+                roomId: String,
+                request: Map<String, String>,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                resumeAttempts += 1
+                lastResumeToken = request["resumeToken"]
+                return Response.success(
+                    json.parseToJsonElement("""{"status":"$resumeDeliveryReply"}""").jsonObject,
                 )
             }
         }
@@ -593,11 +612,55 @@ class MobileParityRepositoriesAndMappersTest {
         assertNull(pending.refusal)
         assertEquals(1, sendAttempts)
 
-        deliveryStatusReply = "accepted"
-        val resolved = repo.retry(ctx, pending).getOrThrow()
-        assertEquals(1, deliveryStatusChecks)
+        deliveryStatusReply = "unknown"
+        val unknownErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(unknownErr.resumableToken)
         assertEquals(1, sendAttempts)
-        assertEquals("room-1", resolved.room?.roomId)
+        assertEquals(0, resumeAttempts)
+        assertEquals(pending, repo.openThread("room-1").getOrThrow().pending)
+
+        deliveryStatusFailure = java.io.IOException("timeout")
+        val lookupErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(lookupErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+        deliveryStatusFailure = null
+
+        deliveryStatusReply = "reserved"
+        val waitingErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(waitingErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+
+        deliveryStatusReply = "resumable"
+        deliveryStatusResumeToken = "tok-sig-123"
+        val resumableErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertEquals("tok-sig-123", resumableErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+
+        resumeDeliveryReply = "unknown"
+        val failedResume = repo.resumePendingDelivery(ctx, pending, "tok-sig-123").exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(failedResume.resumableToken)
+        assertEquals(1, resumeAttempts)
+        assertEquals("tok-sig-123", lastResumeToken)
+        assertEquals(pending, repo.openThread("room-1").getOrThrow().pending)
+
+        resumeDeliveryReply = "accepted"
+        val resumed = repo.resumePendingDelivery(ctx, pending, "tok-sig-123").getOrThrow()
+        assertEquals(2, resumeAttempts)
+        assertEquals(1, sendAttempts)
+        assertEquals("room-1", resumed.room?.roomId)
+        assertNull(repo.openThread("room-1").getOrThrow().pending)
+
+        val secondPending = (repo.submit(ctx, RoomSubmission(content = "둘째", turnSeq = 7)).exceptionOrNull() as RoomDeliveryDeferred).pending
+        assertEquals(2, sendAttempts)
+        deliveryStatusReply = "accepted"
+        deliveryStatusResumeToken = null
+        val accepted = repo.retry(ctx, secondPending).getOrThrow()
+        assertEquals(5, deliveryStatusChecks)
+        assertEquals(2, sendAttempts)
+        assertEquals("room-1", accepted.room?.roomId)
         assertNull(repo.openThread("room-1").getOrThrow().pending)
     }
 

@@ -6,7 +6,6 @@ import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionCompactReceipt
-import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionParityRepository
@@ -46,15 +45,10 @@ data class SessionParityUiState(
     val answeringRequestIds: ImmutableSet<String> = persistentSetOf(),
     val answeredRequestIds: ImmutableSet<String> = persistentSetOf(),
     val questionErrors: ImmutableMap<String, String> = persistentMapOf(),
-    val queuedMessages: ImmutableList<SessionQueuedMessage> = persistentListOf(),
-    val loadingQueue: Boolean = false,
-    val busyQueueIds: ImmutableSet<String> = persistentSetOf(),
-    val queueError: String? = null,
-    val queueNotice: String? = null,
     val savingCompactionPolicy: Boolean = false,
     val compactionPolicyError: String? = null,
     val compactionPolicyNotice: String? = null,
-    val creatingSideChat: Boolean = false,
+    val compactionPolicyRevision: Long = 0L,
     val tellingPm: Boolean = false,
     val exportingSession: Boolean = false,
     val answerMenuError: String? = null,
@@ -83,7 +77,6 @@ class SessionParityViewModel @Inject constructor(
     private val awaitingOutcome = mutableMapOf<String, SessionToolApproval>()
     private var lastQuestionId: String? = null
     private var unshownDecisionError: Pair<String, String>? = null
-    private var unshownQueueError: String? = null
     private var unshownGlobalApprovalError: String? = null
     private var globalHost: HostProfile? = null
     private var globalGeneration: Long = 0L
@@ -93,7 +86,6 @@ class SessionParityViewModel @Inject constructor(
         val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
         if (boundHost == host && boundSessionId == cleanSession) {
             refreshToolApprovals()
-            refreshQueue()
             return
         }
         generation++
@@ -106,7 +98,6 @@ class SessionParityViewModel @Inject constructor(
         awaitingOutcome.clear()
         lastQuestionId = null
         unshownDecisionError = null
-        unshownQueueError = null
         _state.update { current ->
             SessionParityUiState(
                 hostId = host?.id,
@@ -121,7 +112,6 @@ class SessionParityViewModel @Inject constructor(
         }
         if (host != null && cleanSession != null) {
             refreshToolApprovals()
-            refreshQueue()
         }
     }
 
@@ -133,123 +123,6 @@ class SessionParityViewModel @Inject constructor(
 
     private fun isCurrent(expectedGen: Long, host: HostProfile, sessionId: String): Boolean =
         generation == expectedGen && boundHost == host && boundSessionId == sessionId
-
-    fun refreshQueue() {
-        val host = boundHost ?: return
-        val sessionId = boundSessionId ?: return
-        val expectedGen = generation
-        _state.update { it.copy(loadingQueue = true) }
-        viewModelScope.launch {
-            try {
-                repository.listQueuedMessages(host, sessionId)
-                    .onSuccess { items ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            val preservedError = unshownQueueError
-                            unshownQueueError = null
-                            _state.update { it.copy(queuedMessages = items.toImmutableList(), queueError = preservedError) }
-                        }
-                    }
-                    .onFailure { err ->
-                        if (isCurrent(expectedGen, host, sessionId) && err !is UnsupportedOperationException) {
-                            unshownQueueError = null
-                            _state.update { it.copy(queueError = err.message) }
-                        }
-                    }
-            } finally {
-                if (isCurrent(expectedGen, host, sessionId)) {
-                    _state.update { it.copy(loadingQueue = false) }
-                }
-            }
-        }
-    }
-
-    fun deleteQueuedMessage(messageId: String, onChanged: (() -> Unit)? = null) {
-        val host = boundHost ?: return
-        val sessionId = boundSessionId ?: return
-        val current = _state.value
-        if (!current.writable || messageId in current.busyQueueIds) return
-        val expectedGen = generation
-        _state.update {
-            it.copy(
-                busyQueueIds = (it.busyQueueIds + messageId).toImmutableSet(),
-                queueError = null,
-                queueNotice = null,
-            )
-        }
-        viewModelScope.launch {
-            try {
-                repository.deleteQueuedMessage(host, sessionId, messageId)
-                    .onSuccess { remaining ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update {
-                                it.copy(
-                                    queuedMessages = remaining.toImmutableList(),
-                                    queueNotice = "대기 메시지를 삭제했어요.",
-                                    queueError = null,
-                                )
-                            }
-                            onChanged?.invoke()
-                        }
-                    }
-                    .onFailure { err ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            val message = err.message ?: "대기 메시지를 삭제하지 못했어요."
-                            unshownQueueError = message
-                            _state.update { it.copy(queueError = message) }
-                            refreshQueue()
-                        }
-                    }
-            } finally {
-                if (isCurrent(expectedGen, host, sessionId)) {
-                    _state.update { it.copy(busyQueueIds = (it.busyQueueIds - messageId).toImmutableSet()) }
-                }
-            }
-        }
-    }
-
-    fun sendQueuedMessageNow(messageId: String, onChanged: (() -> Unit)? = null) {
-        val host = boundHost ?: return
-        val sessionId = boundSessionId ?: return
-        val current = _state.value
-        if (!current.writable || messageId in current.busyQueueIds) return
-        val expectedGen = generation
-        _state.update {
-            it.copy(
-                busyQueueIds = (it.busyQueueIds + messageId).toImmutableSet(),
-                queueError = null,
-                queueNotice = null,
-            )
-        }
-        viewModelScope.launch {
-            try {
-                repository.sendQueuedMessageNow(host, sessionId, messageId)
-                    .onSuccess { remaining ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update {
-                                it.copy(
-                                    queuedMessages = remaining.toImmutableList(),
-                                    queueNotice = "고른 메시지를 지금 보냈어요.",
-                                    queueError = null,
-                                )
-                            }
-                            onChanged?.invoke()
-                        }
-                    }
-                    .onFailure { err ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            val message = err.message ?: "대기 메시지를 지금 보내지 못했어요."
-                            unshownQueueError = message
-                            _state.update { it.copy(queueError = message) }
-                            refreshQueue()
-                        }
-                    }
-            } finally {
-                if (isCurrent(expectedGen, host, sessionId)) {
-                    _state.update { it.copy(busyQueueIds = (it.busyQueueIds - messageId).toImmutableSet()) }
-                }
-            }
-        }
-    }
 
     fun saveCompactionPolicy(
         mode: String,
@@ -266,7 +139,13 @@ class SessionParityViewModel @Inject constructor(
                 repository.updateCompactionPolicy(host, sessionId, mode, thresholdPercent)
                     .onSuccess {
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(compactionPolicyNotice = "압축 정책을 저장했어요.", compactionPolicyError = null) }
+                            _state.update {
+                                it.copy(
+                                    compactionPolicyNotice = "압축 정책을 저장했어요.",
+                                    compactionPolicyError = null,
+                                    compactionPolicyRevision = it.compactionPolicyRevision + 1L,
+                                )
+                            }
                             onSaved?.invoke()
                         }
                     }
@@ -278,38 +157,6 @@ class SessionParityViewModel @Inject constructor(
             } finally {
                 if (isCurrent(expectedGen, host, sessionId)) {
                     _state.update { it.copy(savingCompactionPolicy = false) }
-                }
-            }
-        }
-    }
-
-    fun createSideChat(
-        turnId: String?,
-        question: String?,
-        onCreated: (String) -> Unit,
-    ) {
-        val host = boundHost ?: return
-        val sessionId = boundSessionId ?: return
-        if (!_state.value.writable || _state.value.creatingSideChat) return
-        val expectedGen = generation
-        _state.update { it.copy(creatingSideChat = true, answerMenuError = null, answerMenuNotice = null) }
-        viewModelScope.launch {
-            try {
-                repository.createSideChat(host, sessionId, turnId, question)
-                    .onSuccess { childSessionId ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(answerMenuNotice = "곁가지 대화를 열었어요.") }
-                            onCreated(childSessionId)
-                        }
-                    }
-                    .onFailure { err ->
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(answerMenuError = err.message ?: "곁가지 대화를 열지 못했어요.") }
-                        }
-                    }
-            } finally {
-                if (isCurrent(expectedGen, host, sessionId)) {
-                    _state.update { it.copy(creatingSideChat = false) }
                 }
             }
         }
@@ -349,19 +196,28 @@ class SessionParityViewModel @Inject constructor(
         }
     }
 
-    fun exportSessionJson(onExported: (String) -> Unit) {
+    fun exportSessionJson(onExported: suspend (String) -> Unit) {
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         if (_state.value.exportingSession) return
         val expectedGen = generation
-        _state.update { it.copy(exportingSession = true, answerMenuError = null) }
+        _state.update { it.copy(exportingSession = true, answerMenuError = null, answerMenuNotice = null) }
         viewModelScope.launch {
             try {
                 repository.exportSessionJson(host, sessionId)
                     .onSuccess { jsonText ->
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            onExported(jsonText)
-                            _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
+                            runCatching { onExported(jsonText) }
+                                .onSuccess {
+                                    if (isCurrent(expectedGen, host, sessionId)) {
+                                        _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
+                                    }
+                                }
+                                .onFailure { copyErr ->
+                                    if (isCurrent(expectedGen, host, sessionId)) {
+                                        _state.update { it.copy(answerMenuError = copyErr.message ?: "대화 JSON을 복사하지 못했어요.") }
+                                    }
+                                }
                         }
                     }
                     .onFailure { err ->

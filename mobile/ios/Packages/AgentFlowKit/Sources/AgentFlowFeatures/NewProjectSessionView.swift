@@ -37,6 +37,18 @@ public protocol NewProjectSessionClient: Sendable {
         provider: String?,
         accountId: String?
     ) async throws -> ProjectSessionSummary
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?,
+        issue: SessionIssueLink?,
+        workKey: String?
+    ) async throws -> ProjectSessionSummary
 }
 
 public extension NewProjectSessionClient {
@@ -73,6 +85,30 @@ public extension NewProjectSessionClient {
             requestId: requestId,
             quoteRefs: quoteRefs,
             excludeMemoryIds: excludeMemoryIds
+        )
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?,
+        issue: SessionIssueLink?,
+        workKey: String?
+    ) async throws -> ProjectSessionSummary {
+        try await createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId,
+            quoteRefs: quoteRefs,
+            excludeMemoryIds: excludeMemoryIds,
+            provider: provider,
+            accountId: accountId
         )
     }
 }
@@ -157,6 +193,32 @@ struct LiveNewProjectSessionClient: NewProjectSessionClient {
             excludeMemoryIds: excludeMemoryIds,
             provider: provider,
             accountId: accountId
+        )
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?,
+        issue: SessionIssueLink?,
+        workKey: String?
+    ) async throws -> ProjectSessionSummary {
+        try await workspace.createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId,
+            quoteRefs: quoteRefs,
+            excludeMemoryIds: excludeMemoryIds,
+            provider: provider,
+            accountId: accountId,
+            issue: issue,
+            workKey: workKey
         )
     }
 }
@@ -515,6 +577,8 @@ public final class NewProjectSessionViewModel {
         draftNotice = nil
         defer { isSending = false }
 
+        var verifiedIssueLink: SessionIssueLink?
+        var verifiedWorkKey: String?
         if let ref = cardState.selectedIssueRef {
             if ref.hostId != hostId || ref.projectId != projectId {
                 cardState.selectedIssueRef = nil
@@ -528,8 +592,16 @@ public final class NewProjectSessionViewModel {
             )
             guard contextGeneration == startContextGeneration else { return nil }
             switch decision {
-            case .allowed:
-                break
+            case .allowed(let verifiedIssue, let verifiedRef):
+                let cleanRepo = verifiedIssue.repo.isEmpty ? verifiedRef.repo : verifiedIssue.repo
+                if !cleanRepo.isEmpty, verifiedRef.number > 0 {
+                    verifiedIssueLink = SessionIssueLink(
+                        number: verifiedRef.number,
+                        repo: cleanRepo,
+                        title: verifiedIssue.title
+                    )
+                    verifiedWorkKey = "issue:\(cleanRepo)#\(verifiedRef.number)"
+                }
             case .blocked(let reason, let preservedDraft, _, let clearedIssueRef):
                 if draftText == submittedRawDraft {
                     draftText = preservedDraft
@@ -552,7 +624,9 @@ public final class NewProjectSessionViewModel {
                 quoteRefs: quoteRefs,
                 excludeMemoryIds: excludeMemoryIds,
                 provider: provider,
-                accountId: accountId
+                accountId: accountId,
+                issue: verifiedIssueLink,
+                workKey: verifiedWorkKey
             )
             if contextGeneration != startContextGeneration {
                 if draftsByScope[submittedScope] == submittedRawDraft {
@@ -950,8 +1024,10 @@ public struct NewProjectSessionView: View {
                 )
             }
         }
-        .task(id: "\(projectId)-\(connectionBoundaryKey)-\(connection.state.requiresRepair)") {
+        .onChange(of: "\(projectId)-\(connectionBoundaryKey)") { _, _ in
             showRecallSearch = false
+        }
+        .task(id: "\(projectId)-\(connectionBoundaryKey)-\(connection.state.requiresRepair)") {
             viewModel.activateProject(
                 projectId: projectId,
                 hostId: connection.state.activeProfile?.id,

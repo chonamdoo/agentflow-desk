@@ -768,7 +768,12 @@ fun AgentFlowAppShell(
                     readLimits = usageViewModel::subscriptionLimits,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
-                    com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
+                    com.agentflow.mobile.ui.components.ComposerUsageSource(
+                        host.id,
+                        host.baseUrl,
+                        host.pairedAtEpochMs,
+                        readChecks = { id -> usageViewModel.completionCheckUsage(host, id) },
+                    ) { id ->
                         usageViewModel.sessionUsage(host, id)
                     }
                 },
@@ -1187,11 +1192,6 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    LaunchedEffect(key.sessionId, projectSessionState.messages.size, projectSessionState.session?.status) {
-                        if (sessionParityState.sessionId == key.sessionId) {
-                            sessionParityViewModel.refreshQueue()
-                        }
-                    }
                     val sessionArchived = projectSessionState.session?.isArchived == true
                     val sessionActionBlockedReason = when {
                         homeState.authExpired -> "기기 인증이 만료됐거나 해제됐어요. 다시 연결해 주세요."
@@ -1211,6 +1211,7 @@ fun AgentFlowAppShell(
                             isSaving = sessionParityState.savingCompactionPolicy,
                             noticeMessage = sessionParityState.compactionPolicyNotice,
                             errorMessage = sessionParityState.compactionPolicyError,
+                            revision = sessionParityState.compactionPolicyRevision,
                             onSave = { mode, thresholdPercent ->
                                 sessionParityViewModel.saveCompactionPolicy(mode, thresholdPercent) {
                                     projectSessionViewModel.refresh()
@@ -1253,6 +1254,7 @@ fun AgentFlowAppShell(
                             hostResourcesState = hostResourcesState,
                             currentProjectId = currentHostProjectId,
                             onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
+                            showsCompletionChecks = snapshot?.completionChecksAvailable == true,
                             sideChatAvailable = snapshot?.sideChatAvailable == true,
                             providerSupportsReadOnly = snapshot?.providers?.entry(
                                 projectSessionState.session?.provider ?: cachedMatch?.second?.provider,
@@ -1305,15 +1307,6 @@ fun AgentFlowAppShell(
                             onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                                 { requestId, answers ->
                                     sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
-                                }
-                            } else {
-                                null
-                            },
-                            onCreateSideChat = if (sessionParityState.sessionId == key.sessionId) {
-                                { turnId, question ->
-                                    sessionParityViewModel.createSideChat(turnId, question) { childSessionId ->
-                                        openSession(childSessionId, key.projectName)
-                                    }
                                 }
                             } else {
                                 null
@@ -1694,9 +1687,12 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approval> { key ->
-                    LaunchedEffect(activeHost, realtimeConnected, key.approvalId) {
-                        if (realtimeConnected && activeHost != null) {
+                    val globalToolApprovalsOnline = realtimeConnected && !homeState.isHostOffline && !homeState.authExpired
+                    LaunchedEffect(activeHost, globalToolApprovalsOnline, homeState.authExpired, homeState.isHostOffline, key.approvalId) {
+                        if (globalToolApprovalsOnline && activeHost != null) {
                             sessionParityViewModel.refreshGlobalToolApprovals(activeHost)
+                        } else if (activeHost == null || homeState.authExpired || homeState.isHostOffline) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(null)
                         }
                     }
                     val listedApprovals = snapshot?.approvals.orEmpty()

@@ -633,7 +633,12 @@ fun RoomThreadScreen(
                 tone = NoticeTone.WARN,
             )
             if (pending.canRetry && canMutate) {
-                PrimaryActionButton("같은 요청 다시 보내기", { onRetryDelivery(pending) }, enabled = !state.isSending)
+                val pendingResumable = state.heldExecutions[pending.id] is HeldExecutionState.Resumable
+                PrimaryActionButton(
+                    if (pendingResumable) "다시 실행" else "전송 상태 확인",
+                    { onRetryDelivery(pending) },
+                    enabled = !state.isSending,
+                )
             }
             SecondaryActionButton("기록 지우기", { onDiscardDelivery(pending) }, enabled = !state.isSending)
         } else if (room != null && room.canSendMessage) {

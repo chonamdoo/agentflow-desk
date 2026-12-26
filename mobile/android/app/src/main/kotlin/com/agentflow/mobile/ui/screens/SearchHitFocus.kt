@@ -15,16 +15,23 @@ internal fun searchHitFocus(
     itemId: String?,
     indicatorShown: Boolean,
     approvalsAtEndShown: Boolean = false,
+    transcript: List<SessionTranscriptRow>? = null,
 ): ChatFocus? {
     if (itemId == null) return null
-    val index = state.messages.indexOfFirst { it.messageId == itemId }
-    if (index < 0) return null
-    val messagesBelow = state.messages.size - 1 - index
+    val itemsBelow = if (transcript != null) {
+        val index = transcript.indexOfFirst { it.messageIndex != null && it.key == itemId }
+        if (index < 0) return null
+        transcript.size - 1 - index
+    } else {
+        val index = state.messages.indexOfFirst { it.messageId == itemId }
+        if (index < 0) return null
+        state.messages.size - 1 - index
+    }
     val todoShown = state.activeTodoPlan != null || state.reportedTodo?.todos?.isNotEmpty() == true
     val extraBelow = (if (todoShown) 1 else 0) +
         (if (approvalsAtEndShown) 1 else 0) +
         (if (indicatorShown) 1 else 0) + 1
-    return ChatFocus(itemId, messagesBelow + extraBelow)
+    return ChatFocus(itemId, itemsBelow + extraBelow)
 }
 
 internal fun searchHitMissing(state: ProjectSessionUiState, itemId: String?): Boolean =

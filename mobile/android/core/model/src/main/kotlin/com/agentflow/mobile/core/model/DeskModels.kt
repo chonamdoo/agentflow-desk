@@ -583,6 +583,7 @@ data class DeskSnapshot(
     val liveSurfaceAvailable: Boolean = false,
     val sideChatAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
+    val completionChecksAvailable: Boolean = false,
     val followupsEnabled: Boolean = true,
     val followupsSendOnClick: Boolean = false,
     val knownSessionIds: Set<String>? = null,
@@ -1150,6 +1151,8 @@ data class ProjectSessionDetail(
     val activeTodoPlan: ActiveTodoPlan? = null,
     val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),
+    val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val followups: FollowupList? = null,
 )
 

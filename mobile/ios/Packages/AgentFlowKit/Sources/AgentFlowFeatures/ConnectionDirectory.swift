@@ -34,6 +34,34 @@ struct DirectoryScope: Hashable {
     }
 }
 
+public struct HostDraftScope: Hashable {
+    public let profile: String?
+    public let host: URL?
+    public let environment: String?
+    public let generation: UInt64
+    public let attempt: UInt64
+
+    public init(_ state: ConnectionState) {
+        profile = state.activeProfile?.id
+        host = state.activeProfile?.baseURL
+        environment = state.activeProfile?.environmentId
+        generation = state.pairedGeneration
+        attempt = state.pairingAttemptId
+    }
+
+    init(_ scope: DirectoryScope) {
+        profile = scope.profile
+        host = scope.host
+        environment = scope.environment
+        generation = scope.generation
+        attempt = scope.attempt
+    }
+
+    static func preservesDraft(from previous: HostDraftScope, to next: HostDraftScope) -> Bool {
+        previous == next
+    }
+}
+
 struct DirectoryLink: View {
     let title: String
     let detail: String
@@ -392,8 +420,10 @@ private struct ChannelBrowser: View {
     let scope: DirectoryScope
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @State private var filters = ChannelIndex()
     @State private var seeded = false
+    @State private var loadGeneration: UInt64 = 0
     @State private var rows = [ChannelIndex.Entry]()
     @State private var errors = [String]()
     @State private var loading = true
@@ -410,7 +440,7 @@ private struct ChannelBrowser: View {
                 case "기기 상태":
                     DirectoryLink(title: "기기와 업데이트", detail: "현재 연결과 등록 기기 확인") { directory.showDevice(pairing: false) }
                 case "승인 티켓":
-                    TicketPreview().id(scope)
+                    ChannelTicketsSectionView(connection: directory.connection, scope: scope).id(scope)
                 case "외부 수신":
                     InboundPreview(scope: scope, channels: rows.filter { $0.category != .tools }) { channel in
                         filters = ChannelIndex(group: channel?.category ?? .all, query: channel?.name ?? "")
@@ -437,6 +467,9 @@ private struct ChannelBrowser: View {
             seeded = true
         }
         .task(id: revision) { await load() }
+        .onChange(of: realtimeSignals.connectorRevision) { _, _ in
+            Task { await load(preserveContent: true) }
+        }
     }
 
     private var sections: some View {
@@ -539,43 +572,168 @@ private struct ChannelBrowser: View {
         }.pickerStyle(.menu).frame(minHeight: AgentFlowComponentSize.composerButton)
     }
 
-    private func load() async {
-        rows = []
-        errors = []
-        loading = true
-        defer { if !Task.isCancelled { loading = false } }
+    private func load(preserveContent: Bool = false) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        if !preserveContent {
+            rows = []
+            errors = []
+            loading = true
+        }
+        defer {
+            if !Task.isCancelled && loadGeneration == generation {
+                loading = false
+            }
+        }
         let connection = directory.connection
         guard scope.profile != nil, let client = connection.state.workspace else {
-            errors = ["등록된 기기를 확인하세요"]
+            if loadGeneration == generation {
+                errors = ["등록된 기기를 확인하세요"]
+            }
             return
         }
         let request = WorkspaceRequest(connection.state)
+        var nextRows = [ChannelIndex.Entry]()
+        var nextErrors = [String]()
         do {
             let accounts = try await client.channelAccounts()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
-            rows += accounts.map(ChannelIndex.Entry.channel)
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+            nextRows += accounts.map(ChannelIndex.Entry.channel)
             let services = ["Gmail", "Slack", "Discord", "Telegram", "WhatsApp", "IMAP / SMTP", "Threads", "LinkedIn", "X"]
-            rows += services.filter { name in !accounts.contains { $0.kindDisplayKo == name } }.map(ChannelIndex.Entry.service)
+            nextRows += services.filter { name in !accounts.contains { $0.kindDisplayKo == name } }.map(ChannelIndex.Entry.service)
         } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
-            errors.append("계정을 불러오지 못했습니다")
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
+            nextErrors.append("계정을 불러오지 못했습니다")
         }
         do {
             let installed = try await client.installedTools()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
-            rows += installed.map(ChannelIndex.Entry.installed)
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+            nextRows += installed.map(ChannelIndex.Entry.installed)
         } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
-            errors.append("설치한 도구를 불러오지 못했습니다")
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
+            nextErrors.append("설치한 도구를 불러오지 못했습니다")
         }
         do {
             let catalog = try await client.toolCatalog()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
             var ids = Set<String>()
-            rows += catalog.entries.filter { ids.insert($0.id).inserted }.map(ChannelIndex.Entry.tool)
+            nextRows += catalog.entries.filter { ids.insert($0.id).inserted }.map(ChannelIndex.Entry.tool)
         } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
-            errors.append("도구 목록을 불러오지 못했습니다")
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
+            nextErrors.append("도구 목록을 불러오지 못했습니다")
+        }
+        guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+        errors = nextErrors
+        if !preserveContent || nextErrors.count < 3 || !nextRows.isEmpty {
+            rows = nextRows
+        }
+    }
+}
+
+private struct ChannelTicketsSectionView: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
+    let connection: ConnectionStore
+    let scope: DirectoryScope
+    @State private var tickets: [ChannelActionTicketSummary]?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var loadGeneration: UInt64 = 0
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        let refreshToken = realtimeSignals.channelTicketRevision
+            &+ realtimeSignals.personalActionRevision
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack {
+                SectionHeading(text: "승인 티켓")
+                Spacer(minLength: 0)
+                Button {
+                    Task { await load(expectedScope: scope) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                }
+                .accessibilityLabel("새로 고침")
+                .disabled(isLoading)
+            }
+            if let errorMessage {
+                RefusalNoticeBanner(title: "승인 티켓을 불러오지 못했습니다", detail: errorMessage)
+            }
+            if isLoading && tickets == nil {
+                ProgressView("승인 티켓 확인 중")
+            } else if let tickets {
+                if tickets.isEmpty {
+                    EmptyStateCard(
+                        title: "발급된 승인 티켓이 없습니다",
+                        detail: "티켓 발급과 폐기는 데스크톱에서 해 주세요."
+                    )
+                } else {
+                    ForEach(tickets) { ticket in
+                        ticketRow(ticket, palette: palette)
+                    }
+                }
+                Text("모바일에서는 발급된 승인 티켓을 조회만 할 수 있어요. 티켓 발급과 폐기는 데스크톱에서 해 주세요.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+        }
+        .task(id: scope) {
+            await load(expectedScope: scope)
+        }
+        .onChange(of: refreshToken) { _, _ in
+            Task { await load(expectedScope: scope) }
+        }
+    }
+
+    private func ticketRow(_ ticket: ChannelActionTicketSummary, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack {
+                Text(ticket.actionKey.isEmpty ? ticket.actionId : ticket.actionKey)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: AgentFlowSpace.u2)
+                KindTag(ticket.statusLabelKo())
+            }
+            Text("\(UserFacingCopy.channelName(ticket.provider)) · \(ticket.op)")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(ticket.expiresAt))")
+                .font(AgentFlowFont.monoSmall)
+                .foregroundStyle(palette.fg3)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
+    @MainActor
+    private func load(expectedScope: DirectoryScope) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        guard expectedScope.profile != nil,
+              let client = connection.state.workspace?.wave3ParityClient() else {
+            if loadGeneration == generation {
+                isLoading = false
+                errorMessage = "등록된 기기를 확인하세요."
+            }
+            return
+        }
+        let request = WorkspaceRequest(connection.state)
+        isLoading = true
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+            }
+        }
+        do {
+            let loaded = try await client.fetchChannelTickets()
+            guard loadGeneration == generation, DirectoryScope(connection.state) == expectedScope, request.accepts(connection) else { return }
+            tickets = loaded
+            errorMessage = nil
+        } catch {
+            guard loadGeneration == generation, DirectoryScope(connection.state) == expectedScope, request.accepts(connection, error: error) else { return }
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 }

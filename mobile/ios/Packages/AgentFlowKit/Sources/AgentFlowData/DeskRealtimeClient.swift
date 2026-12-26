@@ -259,7 +259,9 @@ public enum DeskRealtimeFrameParser {
         enum RawSessionSignal {
             case progress(DeskSessionEvent)
             case explicitTerminal(DeskSessionEvent)
+            case deleted(DeskSessionEvent)
             case subagentUpdated(DeskSessionEvent)
+            case followupsUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -319,6 +321,24 @@ public enum DeskRealtimeFrameParser {
                     hasNonActiveSessionUpdate = true
                     signals.append(.sessionNonActiveTerminal)
                 }
+            case "session.archived":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["session"]?.objectValue?["id"]?.stringValue
+                guard eventSessionId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else {
+                    continue
+                }
+                signals.append(.resyncSignal)
+            case "session.deleted":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["session"]?.objectValue?["id"]?.stringValue
+                guard eventSessionId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else {
+                    continue
+                }
+                signals.append(.deleted(.deleted(sessionId: sessionId)))
             case "agent.item.started", "agent.item.updated":
                 if CompletionCheckMapper.isChangeEvent(envelope.payload?.objectValue, sessionId: sessionId) {
                     if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
@@ -341,14 +361,22 @@ public enum DeskRealtimeFrameParser {
                 guard let obj = envelope.payload?.objectValue,
                       obj["sessionId"]?.stringValue == sessionId,
                       cursor.accept(envelope.seq, ephemeral: false) else { continue }
-                if let itemObj = obj["item"]?.objectValue,
-                   (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subagent",
-                   let subagent = DtoMapper.mapSessionSubagent(
-                    itemObj: itemObj,
-                    turnId: obj["turnId"]?.stringValue,
-                    position: nil
-                   ) {
-                    signals.append(.subagentUpdated(.subagentUpdated(sessionId: sessionId, subagent: subagent.strippingControl())))
+                if let itemObj = obj["item"]?.objectValue {
+                    let itemKind = (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if itemKind == "subagent",
+                       let subagent = DtoMapper.mapSessionSubagent(
+                        itemObj: itemObj,
+                        turnId: obj["turnId"]?.stringValue,
+                        position: nil
+                       ) {
+                        signals.append(.subagentUpdated(.subagentUpdated(sessionId: sessionId, subagent: subagent.strippingControl())))
+                    } else if itemKind == "followups",
+                              let followups = DtoMapper.mapSessionFollowups(
+                                itemObj: itemObj,
+                                turnId: obj["turnId"]?.stringValue
+                              ) {
+                        signals.append(.followupsUpdated(.followupsUpdated(sessionId: sessionId, followups: followups)))
+                    }
                 }
                 signals.append(.resyncSignal)
             default:
@@ -361,7 +389,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .subagentUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {
@@ -376,6 +404,73 @@ public enum DeskRealtimeFrameParser {
             }
         }
         return output
+    }
+
+    public static func parseWorkspaceEvents(from data: Data) -> [DeskWorkspaceRealtimeEvent] {
+        let decoder = JSONDecoder()
+        let envelopes: [WsEventEnvelope]
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data), let events = frame.events {
+            envelopes = events
+        } else if let single = try? decoder.decode(WsEventEnvelope.self, from: data) {
+            envelopes = [single]
+        } else {
+            return []
+        }
+        return envelopes.compactMap { envelope in
+            let obj = envelope.payload?.objectValue
+            let botId = obj?["botId"]?.stringValue
+            let type = envelope.type
+            if type.hasPrefix("workflow.") {
+                return .workflow(botId: botId)
+            }
+            if type == "schedule.updated" || type.hasPrefix("bot.routine.") {
+                return .schedule(botId: botId)
+            }
+            if type.hasPrefix("automation.") {
+                return .automation(botId: botId)
+            }
+            if type.hasPrefix("bot.memory.") {
+                return .botMemory(botId: botId)
+            }
+            if type.hasPrefix("bot.dashboard.") {
+                return .botDashboard(botId: botId)
+            }
+            if type.hasPrefix("connector.") {
+                return .connector
+            }
+            if type.hasPrefix("channel_ticket.") {
+                return .channelTicket
+            }
+            if type.hasPrefix("personal_action.") {
+                return .personalAction
+            }
+            switch type {
+            case "session.tool_approval.requested", "session.tool_approval.resolved":
+                return .toolApproval(sessionId: obj?["sessionId"]?.stringValue)
+            case "session.created", "session.updated", "session.archived":
+                let projectId = obj?["projectId"]?.stringValue
+                    ?? obj?["session"]?.objectValue?["projectId"]?.stringValue
+                let sessionId = obj?["sessionId"]?.stringValue
+                    ?? obj?["session"]?.objectValue?["id"]?.stringValue
+                return .sessionLifecycle(projectId: projectId, sessionId: sessionId, deleted: false)
+            case "session.deleted":
+                let projectId = obj?["projectId"]?.stringValue
+                let sessionId = obj?["sessionId"]?.stringValue
+                    ?? obj?["session"]?.objectValue?["id"]?.stringValue
+                return .sessionLifecycle(projectId: projectId, sessionId: sessionId, deleted: true)
+            case "project.created", "project.updated", "project.archived", "project.removed",
+                 "project.github_disconnected", "projects.reordered":
+                let projectId = obj?["projectId"]?.stringValue
+                    ?? obj?["project"]?.objectValue?["id"]?.stringValue
+                return .projectUpdated(projectId: projectId)
+            case "settings.updated":
+                return .settingsUpdated
+            case "providers.updated":
+                return .providersUpdated
+            default:
+                return nil
+            }
+        }
     }
 
     public static func parseAccountFailoverEvents(from data: Data) -> [DeskFailoverRealtimeEvent] {
@@ -626,10 +721,17 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
 }
 
 protocol DeskWebSocketConnection: Sendable {
+    var closeCodeRawValue: Int { get }
+    var httpStatusCode: Int? { get }
     func resume()
     func receive() async throws -> URLSessionWebSocketTask.Message
     func send(_ message: URLSessionWebSocketTask.Message) async throws
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension DeskWebSocketConnection {
+    var closeCodeRawValue: Int { URLSessionWebSocketTask.CloseCode.invalid.rawValue }
+    var httpStatusCode: Int? { nil }
 }
 
 private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, @unchecked Sendable {
@@ -637,6 +739,14 @@ private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, 
 
     init(_ task: URLSessionWebSocketTask) {
         self.task = task
+    }
+
+    var closeCodeRawValue: Int {
+        task.closeCode.rawValue
+    }
+
+    var httpStatusCode: Int? {
+        (task.response as? HTTPURLResponse)?.statusCode
     }
 
     func resume() {
@@ -656,20 +766,45 @@ private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, 
     }
 }
 
+private final class UnauthorizedHandlerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (String) -> Void)?
+
+    init(_ handler: (@Sendable (String) -> Void)? = nil) {
+        self.handler = handler
+    }
+
+    func set(_ handler: (@Sendable (String) -> Void)?) {
+        lock.withLock {
+            self.handler = handler
+        }
+    }
+
+    func notify(_ profileId: String) {
+        let current = lock.withLock { handler }
+        current?(profileId)
+    }
+}
+
 /// Connects to Desk `/ws` and yields live `DeskRoomEvent` and progress `AgUiEvent` updates.
 public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressStreamingClient, Sendable {
+    public static let unauthorizedCloseCode = 4001
+
     private let profileStore: RemoteProfileStore
     private let webSocketFactory: @Sendable (URLRequest) -> any DeskWebSocketConnection
     private let retrySleep: @Sendable (Double) async -> Void
     private let connectionIdStore: RealtimeConnectionIdStore?
+    private let unauthorizedHandlerBox: UnauthorizedHandlerBox
 
     public init(
         profileStore: RemoteProfileStore,
         session: URLSession = URLSessionAgUiStreamClient.makeStreamSession(),
-        connectionIdStore: RealtimeConnectionIdStore? = nil
+        connectionIdStore: RealtimeConnectionIdStore? = nil,
+        onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
         self.profileStore = profileStore
         self.connectionIdStore = connectionIdStore
+        self.unauthorizedHandlerBox = UnauthorizedHandlerBox(onUnauthorized)
         self.webSocketFactory = { request in
             URLSessionDeskWebSocketConnection(session.webSocketTask(with: request))
         }
@@ -682,12 +817,25 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         profileStore: RemoteProfileStore,
         webSocketFactory: @escaping @Sendable (URLRequest) -> any DeskWebSocketConnection,
         retrySleep: @escaping @Sendable (Double) async -> Void = { _ in },
-        connectionIdStore: RealtimeConnectionIdStore? = nil
+        connectionIdStore: RealtimeConnectionIdStore? = nil,
+        onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
         self.profileStore = profileStore
         self.webSocketFactory = webSocketFactory
         self.retrySleep = retrySleep
         self.connectionIdStore = connectionIdStore
+        self.unauthorizedHandlerBox = UnauthorizedHandlerBox(onUnauthorized)
+    }
+
+    public func setUnauthorizedHandler(_ handler: (@Sendable (String) -> Void)?) {
+        unauthorizedHandlerBox.set(handler)
+    }
+
+    static func isUnauthorizedClosure(
+        closeCodeRawValue: Int,
+        httpStatusCode: Int?
+    ) -> Bool {
+        closeCodeRawValue == unauthorizedCloseCode || httpStatusCode == 401
     }
 
     public static func webSocketURL(for profile: RemoteHostProfile) -> URL? {
@@ -734,6 +882,15 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     public func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
         streamWebSocketFrames { data, _ in
             DeskRealtimeFrameParser.parseAccountFailoverEvents(from: data)
+        }
+    }
+
+    public func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent> {
+        streamWebSocketFrames(
+            onResync: { .resync },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
+            DeskRealtimeFrameParser.parseWorkspaceEvents(from: data)
         }
     }
 
@@ -836,6 +993,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         let webSocketFactory = self.webSocketFactory
         let retrySleep = self.retrySleep
         let connectionIdStore = trackConnectionId ? self.connectionIdStore : nil
+        let unauthorizedHandlerBox = self.unauthorizedHandlerBox
         let streamOwner = UUID()
         return AsyncStream { continuation in
             let task = Task {
@@ -867,6 +1025,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     }
                     let socket = webSocketFactory(request)
                     socket.resume()
+                    var shouldStopForUnauthorized = false
 
                     do {
                         while !Task.isCancelled {
@@ -947,6 +1106,19 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     } catch {
                         connectionIdStore?.clear(owner: streamOwner)
                         lastConnectionId = nil
+                        if !Task.isCancelled,
+                           Self.isUnauthorizedClosure(
+                               closeCodeRawValue: socket.closeCodeRawValue,
+                               httpStatusCode: socket.httpStatusCode
+                           ) {
+                            let activeId = await profileStore.activeProfile()?.id
+                            let currentToken = await profileStore.bearerToken(for: profile.id)
+                            if activeId == profile.id && currentToken == rawToken {
+                                shouldStopForUnauthorized = true
+                                connectionIdStore?.clear(for: profile.baseURL)
+                                unauthorizedHandlerBox.notify(profile.id)
+                            }
+                        }
                         socket.cancel(with: .goingAway, reason: nil)
                         if !Task.isCancelled, !needsReconnectResync, let disconnectItem = onDisconnect?() {
                             needsReconnectResync = true
@@ -957,7 +1129,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     connectionIdStore?.clear(owner: streamOwner)
                     lastConnectionId = nil
                     socket.cancel(with: .normalClosure, reason: nil)
-                    if Task.isCancelled { break }
+                    if Task.isCancelled || shouldStopForUnauthorized { break }
                     let delaySeconds = reconnectState.recordFailureDelaySeconds()
                     await retrySleep(delaySeconds)
                 }

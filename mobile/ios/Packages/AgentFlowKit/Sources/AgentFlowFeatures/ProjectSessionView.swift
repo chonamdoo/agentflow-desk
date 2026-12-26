@@ -29,12 +29,16 @@ public struct ProjectSessionView: View {
     private let hostId: String?
     private let projectId: String?
     private let workItemsAuthContextKey: String?
+    private let workItemsSheetScopeKey: String?
+    private let workItemsIsExpired: Bool
     private let workItemsRepository: (any SessionWorkItemsRepository)?
     private let swarmBatchRepository: (any SwarmBatchRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
+    private let followupsSettings: FollowupsSettings?
+    private let hasPendingApproval: Bool
     private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
 
@@ -52,12 +56,16 @@ public struct ProjectSessionView: View {
         hostId: String? = nil,
         projectId: String? = nil,
         workItemsAuthContextKey: String? = nil,
+        workItemsSheetScopeKey: String? = nil,
+        workItemsIsExpired: Bool = false,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         swarmBatchRepository: (any SwarmBatchRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
+        followupsSettings: FollowupsSettings? = nil,
+        hasPendingApproval: Bool = false,
         liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil
     ) {
         self.sessionId = sessionId
@@ -73,12 +81,16 @@ public struct ProjectSessionView: View {
         self.hostId = hostId
         self.projectId = projectId
         self.workItemsAuthContextKey = workItemsAuthContextKey
+        self.workItemsSheetScopeKey = workItemsSheetScopeKey
+        self.workItemsIsExpired = workItemsIsExpired
         self.workItemsRepository = workItemsRepository
         self.swarmBatchRepository = swarmBatchRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.hostResourcesStore = hostResourcesStore
+        self.followupsSettings = followupsSettings
+        self.hasPendingApproval = hasPendingApproval
         self.liveSurfaceClient = liveSurfaceClient
     }
 
@@ -99,6 +111,8 @@ public struct ProjectSessionView: View {
     @State private var activeRecallSheetId: String?
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
+    @State private var loadedFollowupsSettings: FollowupsSettings?
+    @State private var hasProposedSwarmBatch = false
     @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
@@ -217,6 +231,8 @@ public struct ProjectSessionView: View {
             && !estopActive
             && hostMode != .quarantine
             && hostMode != .adopting
+            && (store.state.session ?? cachedSession)?.isArchived != true
+            && !store.state.isDeleted
     }
 
     public var body: some View {
@@ -237,6 +253,7 @@ public struct ProjectSessionView: View {
         let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
         let isTurnInFlight = state.isTurnInFlight
             || (state.session == nil && cachedSession?.isActiveTurn == true)
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
         let connectionOffline = connectionStore.map {
             $0.state.activeProfile == nil
                 || $0.state.requiresRepair
@@ -286,16 +303,18 @@ public struct ProjectSessionView: View {
                     }
                 }
 
-                if workItemsRepository != nil {
+                if workItemsRepository != nil || workItemsIsExpired {
                     SessionWorkItemsSectionView(
                         sessionId: sessionId,
                         hostId: hostId,
                         authContextKey: workItemsAuthContextKey,
+                        sheetScopeKey: workItemsSheetScopeKey,
+                        isExpired: workItemsIsExpired,
                         canMutate: SessionWorkItemsPolicy.canMutate(
                             scope: sessionScope,
                             estopActive: estopActive,
                             hostMode: hostMode,
-                            isConnected: hostId != nil
+                            isConnected: hostId != nil && !workItemsIsExpired
                         ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
@@ -316,7 +335,8 @@ public struct ProjectSessionView: View {
                             isOffline: disconnected
                         ),
                         refreshTrigger: workItemsRefreshToken,
-                        repository: swarmBatchRepository
+                        repository: swarmBatchRepository,
+                        onProposedChange: { hasProposedSwarmBatch = $0 }
                     )
                 }
 
@@ -443,7 +463,7 @@ public struct ProjectSessionView: View {
                     }
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
-                composerBar(state: state, palette: palette)
+                composerBar(state: state, disconnected: disconnected, palette: palette)
             }
         }
         .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")-\(projectsStore?.state.serverCapabilities.liveSurface.surface == true)") {
@@ -505,6 +525,14 @@ public struct ProjectSessionView: View {
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(connectionStore?.state.pairedGeneration ?? 0)|\(disconnected)") {
+            guard followupsSettings == nil,
+                  !disconnected,
+                  let workspace = connectionStore?.state.workspace else { return }
+            let fetched = try? await workspace.fetchFollowupsSettings()
+            guard !Task.isCancelled else { return }
+            loadedFollowupsSettings = fetched
+        }
         .onDisappear {
             liveSurfaceModel.disconnect()
             dismissStopConfirmation()
@@ -531,6 +559,7 @@ public struct ProjectSessionView: View {
             closeMaterialPicker()
             dismissStopConfirmation()
             isVerifyingQuotes = false
+            loadedFollowupsSettings = nil
             store.send(.clearSubagentControls)
         }
         .onChange(of: choosingMaterial) { _, presented in
@@ -558,8 +587,8 @@ public struct ProjectSessionView: View {
                 .environment(\.searchHitHost, nil)
             }
         }
-        .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
-            guard scenePhase == .active else { return }
+        .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)") {
+            guard scenePhase == .active, !requiresRepair else { return }
             let refresh: @MainActor () -> Void = {
                 workItemsRefreshToken &+= 1
             }
@@ -571,8 +600,8 @@ public struct ProjectSessionView: View {
             )
         }
         .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
-        .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
-            guard scenePhase == .active, let realtimeClient else { return }
+        .task(id: "rt-\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
+            guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {
@@ -616,8 +645,12 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .deleted(let eventSessionId):
+            store.send(.realtimeDeleted(sessionId: eventSessionId))
         case .subagentUpdated(let eventSessionId, let subagent):
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
+        case .followupsUpdated(let eventSessionId, let followups):
+            store.send(.realtimeFollowupsUpdated(sessionId: eventSessionId, followups: followups))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
@@ -648,6 +681,7 @@ public struct ProjectSessionView: View {
                 break
             }
             if Task.isCancelled { break }
+            if store.state.isDeleted { break }
             if store.state.sessionId.isEmpty { continue }
             guard store.state.sessionId == sessionId else { break }
             if !store.state.isLoading && !store.state.isFetching {
@@ -668,6 +702,7 @@ public struct ProjectSessionView: View {
         let choiceSession = state.session ?? cachedSession
         let choiceBlocked = disconnected
             || state.accessState.isUnavailable
+            || state.isDeleted
             || sessionScope == nil
             || choiceSession?.isArchived == true
             || isTurnInFlight
@@ -754,6 +789,19 @@ public struct ProjectSessionView: View {
                 ),
                 send: { store.send($0) }
             )
+        }
+    }
+
+    static func hasActiveDecisionCard(
+        messages: [ProjectSessionMessage],
+        submittedChoiceBlockIds: Set<String>
+    ) -> Bool {
+        guard let offset = messages.lastIndex(where: { $0.role == .assistant }) else { return false }
+        guard !messages[(offset + 1)...].contains(where: { $0.role == .user }) else { return false }
+        let latest = messages[offset]
+        guard !submittedChoiceBlockIds.contains(latest.id) else { return false }
+        return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트").contains { core in
+            core.isSelectable || core.canSubmitForm
         }
     }
 
@@ -1072,16 +1120,24 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
+    private func composerBar(state: ProjectSessionState, disconnected: Bool, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
-            let notice = estopActive
-                ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
-                : (hostMode == .quarantine || hostMode == .adopting
-                    ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+            let notice: String = {
+                if state.isDeleted {
+                    return "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요."
+                } else if (state.session ?? cachedSession)?.isArchived == true {
+                    return "보관된 대화에는 메시지를 보낼 수 없어요."
+                } else if estopActive {
+                    return "전체 정지 중에는 메시지를 보낼 수 없습니다."
+                } else if hostMode == .quarantine || hostMode == .adopting {
+                    return "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+                } else {
+                    return "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."
+                }
+            }()
             VStack(spacing: 0) {
                 if let hostResourcesStore {
                     HostResourcesComposerCardSlot(
@@ -1090,13 +1146,24 @@ public struct ProjectSessionView: View {
                     )
                     .padding(.bottom, AgentFlowSpace.u1_5)
                 }
-                Rectangle().fill(palette.line2).frame(height: 0.5)
+                Rectangle().fill(palette.line2).frame(height: AgentFlowBorder.hairline)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u3)
+                    .padding(.top, AgentFlowSpace.u3)
+                if !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(state.composerText)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                } else {
+                    Spacer().frame(height: AgentFlowSpace.u3)
+                }
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {
@@ -1137,6 +1204,35 @@ public struct ProjectSessionView: View {
                 let canOpenRecallSearch = projectsStore != nil
                     && connectionStore != nil
                     && (recallClient != nil || connectionStore?.state.workspace != nil)
+                let hasPendingDecisionCard = Self.hasActiveDecisionCard(
+                    messages: state.messages,
+                    submittedChoiceBlockIds: submittedChoiceBlockIds
+                )
+                let effectiveFollowupsSettings = followupsSettings ?? loadedFollowupsSettings ?? FollowupsSettings(enabled: false, sendOnClick: false)
+                let followupConfig: ComposerFollowupSuggestionConfig? = state.visibleFollowupSuggestion(
+                    settings: effectiveFollowupsSettings,
+                    canCompose: canCompose && !disconnected,
+                    hasPendingApproval: hasPendingApproval,
+                    hasPendingDecisionCard: hasPendingDecisionCard || hasProposedSwarmBatch
+                ).map { visible in
+                    ComposerFollowupSuggestionConfig(
+                        suggestion: visible.suggestion,
+                        index: visible.index,
+                        total: visible.total,
+                        sendOnClick: effectiveFollowupsSettings.sendOnClick,
+                        busy: state.isSendBusy || isVerifyingQuotes,
+                        onCycle: { delta in store.send(.cycleFollowupSuggestion(delta: delta)) },
+                        onApply: { forceInsertOnly in
+                            store.send(.updateComposer(visible.suggestion.prompt))
+                            if forceInsertOnly || !effectiveFollowupsSettings.sendOnClick {
+                                composerFocused = true
+                            } else {
+                                store.send(.sendMessage)
+                            }
+                        },
+                        onDismiss: { store.send(.dismissFollowupSuggestion) }
+                    )
+                }
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
@@ -1175,6 +1271,7 @@ public struct ProjectSessionView: View {
                             isDisabled: state.isSending || isVerifyingQuotes
                         )
                     },
+                    followupSuggestion: followupConfig,
                     textFieldIdentifier: "project-composer-field",
                     sendButtonIdentifier: "project-composer-send",
                     onSubmit: {

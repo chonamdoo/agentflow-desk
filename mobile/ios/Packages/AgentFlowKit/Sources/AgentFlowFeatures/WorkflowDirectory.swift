@@ -189,6 +189,7 @@ private struct AgentSettingsDirectory: View {
 }
 
 private struct PlanBrowser: View {
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
     let connection: ConnectionStore
     let bots: [BotSummary]
     @Binding var draft: PlanningDraft
@@ -201,6 +202,7 @@ private struct PlanBrowser: View {
     @State private var error: String?
     @State private var revision = 0
     @State private var loaded: Load?
+    @State private var loadGeneration: UInt64 = 0
 
     private enum Panel: String, CaseIterable {
         case coding = "코딩 작업 흐름"
@@ -267,6 +269,10 @@ private struct PlanBrowser: View {
         }
         .sheet(isPresented: $editing) { PlanEditor(draft: $draft) }
         .task(id: request) { await load(request) }
+        .onChange(of: realtimeSignals.workflowToken(for: selection)) { _, _ in
+            guard selection != nil, tab != .coding else { return }
+            Task { await load(request, preserveContent: true) }
+        }
     }
 
     @ViewBuilder private func actions(for bot: String) -> some View {
@@ -276,27 +282,34 @@ private struct PlanBrowser: View {
             .buttonStyle(SurfaceSecondaryButtonStyle())
     }
 
-    private func load(_ request: Load) async {
+    private func load(_ request: Load, preserveContent: Bool = false) async {
         guard !Task.isCancelled else { return }
-        loaded = nil
-        error = nil
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        if !preserveContent {
+            loaded = nil
+            error = nil
+        }
         guard let bot = request.bot, request.tab != .coding else { return }
         let session = WorkspaceRequest(connection.state)
         do {
             guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
             if request.tab == .bots {
                 let result = try await client.workflowList(for: bot)
-                guard !Task.isCancelled, session.accepts(connection) else { return }
+                let currentBot = botID.isEmpty ? bots.first?.id : bots.first(where: { $0.id == botID })?.id
+                guard !Task.isCancelled, loadGeneration == generation, session.accepts(connection), currentBot == bot, tab == request.tab else { return }
                 workflows = result.workflows
             } else {
                 let result = try await client.runHistory(for: bot)
-                guard !Task.isCancelled, session.accepts(connection) else { return }
+                let currentBot = botID.isEmpty ? bots.first?.id : bots.first(where: { $0.id == botID })?.id
+                guard !Task.isCancelled, loadGeneration == generation, session.accepts(connection), currentBot == bot, tab == request.tab else { return }
                 runs = result.filter { $0.botId == bot }
             }
             error = nil
             loaded = request
         } catch {
-            guard !Task.isCancelled, session.accepts(connection, error: error) else { return }
+            let currentBot = botID.isEmpty ? bots.first?.id : bots.first(where: { $0.id == botID })?.id
+            guard !Task.isCancelled, loadGeneration == generation, session.accepts(connection, error: error), currentBot == bot, tab == request.tab else { return }
             self.error = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 권한을 확인하세요."
             loaded = request
         }

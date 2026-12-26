@@ -41,6 +41,18 @@ public final class LiveWave3ParityClient: Wave3ParityClientProtocol, Sendable {
         }
     }
 
+    public func fetchChannelTickets() async throws -> [ChannelActionTicketSummary] {
+        try await execute(requireWrite: false) { context in
+            let dto: ChannelTicketsResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/channels/tickets",
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            return Wave3ParityMapper.mapChannelTickets(dto)
+        }
+    }
+
     public func fetchImageEngines(projectId: String? = nil) async throws -> ImageEngineOverview {
         try await execute(requireWrite: false) { context in
             var query: [URLQueryItem] = []
