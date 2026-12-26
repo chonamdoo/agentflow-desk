@@ -23,12 +23,23 @@ import {
   Radio,
   RefreshCw,
   Smartphone,
+  Trash2,
   X,
 } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { QrCode } from "@/components/common/qr-code";
 import { useNow } from "@/components/factory-view/hooks";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
@@ -794,6 +805,8 @@ export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
+  const [confirmDeletePw, setConfirmDeletePw] = useState(false);
+  const [deletePwError, setDeletePwError] = useState<string | null>(null);
   const { data: status, error } = useQuery({
     queryKey: NETWORK_KEY,
     queryFn: () => client.network.status(),
@@ -824,6 +837,24 @@ export function NetworkSettings() {
       toast.success(next.enabled ? t("settings.network.onToast") : t("settings.network.offToast"));
     },
     onError: (e) => toast.error(t("settings.network.changeError"), { description: e.message }),
+  });
+  const deletePassword = useMutation({
+    mutationFn: () => client.network.deletePassword(),
+    onSuccess: () => {
+      setDeletePwError(null);
+      setConfirmDeletePw(false);
+      toast.success(t("settings.network.pw.deletedToast"));
+      void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
+    },
+    onError: (e) => {
+      const unsupported = e instanceof ApiRequestError && (e.status === 404 || e.status === 405);
+      const message = unsupported
+        ? t("settings.network.pw.deleteUnsupported")
+        : t("settings.network.pw.deleteFailed");
+      const detail = unsupported ? undefined : e instanceof Error ? e.message : String(e);
+      setDeletePwError(detail ? `${message} (${detail})` : message);
+      toast.error(message, detail ? { description: detail } : undefined);
+    },
   });
   const signOut = useMutation({
     mutationFn: async (id: string | null) => {
@@ -914,6 +945,77 @@ export function NetworkSettings() {
             )}
           >
             <NetworkPassword passwordSet={status.passwordSet} off />
+            {status.passwordSet && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                <p className="min-w-0 flex-1 text-2xs text-muted-foreground">
+                  {t("settings.network.pw.unprotected")}
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  className="pointer-coarse:min-h-11"
+                  data-testid="network-password-delete-btn"
+                  disabled={deletePassword.isPending}
+                  onClick={() => {
+                    setDeletePwError(null);
+                    setConfirmDeletePw(true);
+                  }}
+                >
+                  <Trash2 /> {t("settings.network.pw.delete")}
+                </Button>
+              </div>
+            )}
+            <AlertDialog
+              open={confirmDeletePw && status.passwordSet}
+              onOpenChange={(open) => {
+                if (deletePassword.isPending) return;
+                setConfirmDeletePw(open);
+                if (!open) setDeletePwError(null);
+              }}
+            >
+              <AlertDialogContent data-testid="network-password-delete-dialog">
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{t("settings.network.pw.deleteTitle")}</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    {t("settings.network.pw.deleteDesc")}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                {deletePwError && (
+                  <p
+                    role="alert"
+                    className="text-sm text-destructive"
+                    data-testid="network-password-delete-error"
+                  >
+                    {deletePwError}
+                  </p>
+                )}
+                <AlertDialogFooter>
+                  <AlertDialogCancel
+                    className="pointer-coarse:min-h-11"
+                    data-testid="network-password-delete-cancel"
+                    disabled={deletePassword.isPending}
+                  >
+                    {t("settings.network.pw.deleteCancel")}
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    variant="destructive"
+                    className="pointer-coarse:min-h-11"
+                    data-testid="network-password-delete-confirm"
+                    disabled={deletePassword.isPending}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      if (deletePassword.isPending) return;
+                      setDeletePwError(null);
+                      deletePassword.mutate();
+                    }}
+                  >
+                    {deletePassword.isPending && <Loader2 className="animate-spin" />}
+                    {t("settings.network.pw.deleteConfirm")}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
           </SettingRow>
         )}
       </SettingsSection>

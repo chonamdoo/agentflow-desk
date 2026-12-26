@@ -25,6 +25,7 @@ import dagger.Lazy
 import kotlinx.serialization.json.intOrNull
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
 import java.io.IOException
 import javax.inject.Inject
 import kotlinx.serialization.SerializationException
@@ -44,7 +45,7 @@ class WorkspaceRepository @Inject constructor(
     private val sessionExpiry: SessionExpiry,
     private val notes: Lazy<WorkspaceNotes>,
 ) : Workspace {
-    private class Rejected(message: String) : Exception(message)
+    private class Rejected(message: String?) : Exception(message)
 
     private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
         val endpoint = registry.snapshot()
@@ -226,6 +227,17 @@ class WorkspaceRepository @Inject constructor(
         api.archiveSession(binding, session).value().toSessionArchive()
     }
 
+    override suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+        request(host, write = true) { binding ->
+            val id = providerId.trim()
+            if (id.isEmpty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.any { it.isWhitespace() || it == '\u0000' }) {
+                throw Rejected("프로바이더를 확인할 수 없습니다.")
+            }
+            val payload = api.refreshProviderModels(binding, id).value()
+            if (payload.status == "failed") throw Rejected(payload.error?.trim()?.ifEmpty { null })
+            if (payload.status != "live") throw Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요.")
+        }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
@@ -349,6 +361,21 @@ internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     change.accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("accountId", it) }
     change.project.defaultModel?.let { put("model", it) }
     change.project.defaultEffort?.let { put("effort", it) }
+    val validIssue = change.issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+    val resolvedWorkKey = change.workKey?.trim()?.takeIf { it.isNotEmpty() }
+        ?: validIssue?.let { "issue:${it.repo.trim()}#${it.number}" }
+    resolvedWorkKey?.let { put("workKey", it) }
+    validIssue?.let { issue ->
+        val cleanRepo = issue.repo.trim()
+        val cleanTitle = StarterIssuesDraftPolicy.sanitizePlainTitle(issue.title)
+        val cleanState = issue.state.trim()
+        putJsonObject("issue") {
+            put("repo", cleanRepo)
+            put("number", issue.number)
+            if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+            if (cleanState.isNotEmpty()) put("state", cleanState)
+        }
+    }
 }
 
 private const val DAILY_ALERT = "mobile-daily-alert"

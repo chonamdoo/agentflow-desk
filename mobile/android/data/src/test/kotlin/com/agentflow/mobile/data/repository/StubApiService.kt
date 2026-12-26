@@ -265,6 +265,10 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> = unused()
     override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> = unused()
     override suspend fun triggerProviderCliUpdate(providerId: String, body: EmptyJsonBodyDto): Response<ProviderCliUpdateStatusDto> = unused()
+    override suspend fun createSideChat(
+        sessionId: String,
+        body: com.agentflow.mobile.core.network.dto.SideChatRequestDto,
+    ): Response<com.agentflow.mobile.core.network.dto.SideChatResponseDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

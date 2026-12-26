@@ -111,7 +111,8 @@ internal fun WorkspaceScreen(
     onFormVisibilityChange: (Boolean) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
-    val writable = !authExpired && online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val writable = !authExpired && online && canRefreshModels
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var showTools by rememberSaveable { mutableStateOf(false) }
@@ -671,6 +672,13 @@ internal fun WorkspaceScreen(
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
                 authExpired = authExpired,
                 onReconnect = onReconnect?.let { reconnect -> { show(null); reconnect() } },
+                onLoadStarterIssues = workspace::starterIssues,
+                onRevalidateStarterIssue = workspace::revalidateStarterIssue,
+                onRefreshModels = if (canRefreshModels && !authExpired) {
+                    { ids, names -> workspace.refreshProviderModels(host, ids, names) }
+                } else {
+                    null
+                },
                 onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
                 emptyProjectConflict = emptyConflict,
                 onOpenExistingProject = ::openExistingProject,

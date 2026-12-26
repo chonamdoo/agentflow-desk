@@ -79,6 +79,14 @@ public struct ProjectSessionView: View {
         self.liveSurfaceClient = liveSurfaceClient
     }
 
+    private var focus: TranscriptFocus?
+
+    func focusing(_ focus: TranscriptFocus) -> ProjectSessionView {
+        var view = self
+        view.focus = focus
+        return view
+    }
+
     var openMovedSession: ((String) -> Void)?
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -209,6 +217,17 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            conversation.modifier(SearchHitScroll(
+                focus: focus,
+                proxy: proxy,
+                isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
+            ))
+        }
+    }
+
+    @ViewBuilder
+    private var conversation: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
         let session = state.session ?? cachedSession
@@ -239,6 +258,7 @@ public struct ProjectSessionView: View {
                     )
                     .accessibilityIdentifier("session-unavailable-banner")
                 }
+                if focus?.hasEarlierTurns == true { SearchHitWindowLine() }
 
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
@@ -354,7 +374,10 @@ public struct ProjectSessionView: View {
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowSpace.u4)
             #if os(iOS)
-            .background(ChatBottomAnchor(snapToBottomToken: state.nextSendToken))
+            .background(ChatBottomAnchor(
+                snapToBottomToken: state.nextSendToken,
+                isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true
+            ))
             #endif
         }
         .refreshable {
@@ -369,6 +392,9 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let focus { SearchHitNotice(focus: focus) }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
@@ -507,6 +533,7 @@ public struct ProjectSessionView: View {
                         closeRecallSearch()
                     }
                 )
+                .environment(\.searchHitHost, nil)
             }
         }
         .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
@@ -622,7 +649,7 @@ public struct ProjectSessionView: View {
             || sessionScope == nil
             || choiceSession?.isArchived == true
             || isTurnInFlight
-            || state.isSending
+            || state.isSendBusy
             || state.isAwaitingReply
         let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
         let usageRequest = checkUsageRequest
@@ -637,11 +664,13 @@ public struct ProjectSessionView: View {
         ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
             let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
             let isLatest = offset == lastAssistantOffset && !trailingHasUser
+            if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
             messageCard(
                 message,
                 palette: palette,
                 canChoose: isLatest && canCompose && !choiceBlocked
             )
+            .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
@@ -954,7 +983,8 @@ public struct ProjectSessionView: View {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
+            let partitioned = NaraInlineReportParser.partition(coreBlocks)
+            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text("어")
@@ -971,6 +1001,9 @@ public struct ProjectSessionView: View {
                         CopyTextButton(text: message.content)
                     }
                 }
+                if !partitioned.reports.isEmpty {
+                    NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
+                }
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .text(let text):
@@ -982,7 +1015,7 @@ public struct ProjectSessionView: View {
                         )
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
-                        if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                        if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
                         }
                     }
@@ -1019,7 +1052,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
             let notice = estopActive

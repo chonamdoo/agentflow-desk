@@ -540,10 +540,12 @@ fun AgentFlowAppShell(
     val resolvedDevicePrefs = devicePrefs ?: remember(prefsContext) { DevicePrefs(prefsContext.applicationContext) }
     val recordLastConversation: (String, String) -> Unit = { sessionId, projectName ->
         val hostId = activeHost?.id
-        val projectId = snapshot?.projects.orEmpty().firstOrNull { project ->
+        val matchedProject = snapshot?.projects.orEmpty().firstOrNull { project ->
             project.sessions.any { it.sessionId == sessionId }
-        }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
-        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank()) {
+        }
+        val matchedSession = matchedProject?.sessions?.firstOrNull { it.sessionId == sessionId }
+        val projectId = matchedProject?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
+        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank() && matchedSession?.isSideChat != true) {
             resolvedDevicePrefs.setLastConversation(hostId, projectId, sessionId)
         }
     }
@@ -656,6 +658,14 @@ fun AgentFlowAppShell(
             effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.QUARANTINE &&
             effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.ADOPTING
     }
+    val refreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? =
+        remember(activeHost, allowEdit, workspace) {
+            if (activeHost != null && allowEdit) {
+                { ids, names -> workspace.refreshProviderModels(activeHost, ids, names) }
+            } else {
+                null
+            }
+        }
     val composerDirectorySource = remember(directoryHost, usageViewModel) {
         directoryHost?.let { host ->
             com.agentflow.mobile.ui.components.ComposerDirectorySource(
@@ -819,6 +829,7 @@ fun AgentFlowAppShell(
                             onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
                             onCachedMaterial = briefingViewModel::cachedProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
+                            onRefreshModels = refreshModels,
                             projects = activeProjects,
                             onSelectProjectTarget = { targetId ->
                                 engageHome()
@@ -1087,6 +1098,7 @@ fun AgentFlowAppShell(
                         onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                         onLoadModels = projectSessionViewModel::loadModels,
                         onSelectModel = projectSessionViewModel::selectModel,
+                        onRefreshModels = refreshModels,
                         onRetry = {
                             homeViewModel.refresh()
                             projectSessionViewModel.refresh()
@@ -1102,6 +1114,20 @@ fun AgentFlowAppShell(
                         hostResourcesState = hostResourcesState,
                         currentProjectId = currentHostProjectId,
                         onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
+                        sideChatAvailable = snapshot?.sideChatAvailable == true,
+                        providerSupportsReadOnly = snapshot?.providers?.entry(
+                            projectSessionState.session?.provider ?: cachedMatch?.second?.provider,
+                        )?.supportsReadOnly == true,
+                        onOpenSideChat = { prefill ->
+                            val allSessions = snapshot?.projects.orEmpty().flatMap { it.sessions }
+                            projectSessionViewModel.syncSideChatHistory(allSessions)
+                            projectSessionViewModel.openSideChat(prefill)
+                        },
+                        onCloseSideChat = projectSessionViewModel::closeSideChat,
+                        onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,
+                        onSelectSideChat = projectSessionViewModel::selectSideChat,
+                        onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,
+                        onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
                         followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
                         followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                         onSendFollowup = projectSessionViewModel::sendFollowup,
@@ -1634,6 +1660,7 @@ fun AgentFlowAppShell(
                         onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,
+                        onRefreshModels = refreshModels,
                         canToggleMcp = allowEdit,
                         onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,

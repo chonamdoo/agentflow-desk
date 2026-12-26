@@ -2,6 +2,7 @@ import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Factory
+import Foundation
 import SwiftUI
 
 public struct ProjectWorkspaceContext: Sendable, Equatable {
@@ -480,6 +481,33 @@ struct ProjectDirectory {
         guard !trimmed.isEmpty else { return projects }
         return projects.filter { $0.name.localizedStandardContains(trimmed) || $0.path.localizedStandardContains(trimmed) }
     }
+
+    static func matchingEmptyProject(
+        _ projects: [ProjectSummary],
+        name: String,
+        parentDir: String?
+    ) -> ProjectSummary? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        func normalize(_ raw: String) -> String {
+            var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while value.count > 1, value.hasSuffix("/") {
+                value.removeLast()
+            }
+            return value
+        }
+        let trimmedParent = parentDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedParent, !trimmedParent.isEmpty {
+            let base = normalize(trimmedParent)
+            let expected = base == "/" ? "/\(trimmedName)" : "\(base)/\(trimmedName)"
+            return projects.first { normalize($0.path) == expected }
+        }
+        return projects.first { project in
+            let url = URL(fileURLWithPath: normalize(project.path))
+            return url.lastPathComponent == trimmedName
+                && url.deletingLastPathComponent().lastPathComponent == "AgentFlow"
+        }
+    }
 }
 
 struct WorkspaceMatches {
@@ -653,6 +681,7 @@ struct ProjectChooser: View {
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
     @State private var adding = false
+    @State private var addingBusy = false
     @State private var registeredId: String?
     @State private var failure: String?
 
@@ -664,6 +693,7 @@ struct ProjectChooser: View {
             title: adding ? "프로젝트 추가" : (home ? "받는 곳" : "프로젝트 선택"),
             onClose: {
                 if adding {
+                    guard !addingBusy else { return }
                     adding = false
                 } else {
                     dismiss()
@@ -674,12 +704,13 @@ struct ProjectChooser: View {
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if adding {
-                    AddProjectForm(connection: connection) { id in
-                        registeredId = id
-                        adding = false
-                        query = ""
-                        store.send(.load)
-                    }
+                    AddProjectForm(
+                        store: store,
+                        connection: connection,
+                        onRefresh: { store.send(.load) },
+                        onOpen: { id in openProject(id) },
+                        onBusyChange: { addingBusy = $0 }
+                    )
                 } else {
                     WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
                         if matches.count == 1 { select(matches.first) }
@@ -735,6 +766,7 @@ struct ProjectChooser: View {
             else { failure = "등록한 프로젝트가 아직 목록에 없습니다. 목록을 다시 불러오세요." }
         }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+        .interactiveDismissDisabled(addingBusy)
         .presentationDetents([.fraction(0.8), .large])
     }
 
@@ -767,6 +799,20 @@ struct ProjectChooser: View {
         .id(project?.id ?? "")
     }
 
+    private func openProject(_ id: String) {
+        adding = false
+        query = ""
+        if let added = store.state.projects.first(where: { $0.id == id }) {
+            registeredId = nil
+            select(added)
+        } else {
+            registeredId = id
+            if !store.state.isLoading {
+                store.send(.load)
+            }
+        }
+    }
+
     private func select(_ project: ProjectSummary?) {
         guard connection.state.activeProfile != nil, registeredId == nil, allowsAll || project != nil else { return }
         if let project, !store.state.projects.contains(where: { $0.id == project.id }) { return }
@@ -775,59 +821,304 @@ struct ProjectChooser: View {
     }
 }
 
-private struct AddProjectForm: View {
+struct AddProjectForm: View {
+    private enum PendingAction: Equatable {
+        case empty
+        case localFolder
+    }
+
+    private struct ExistingProjectCheck {
+        let request: WorkspaceRequest
+        let name: String
+        let parentDir: String?
+    }
+
     @Environment(\.colorScheme) private var scheme
+    let store: ProjectsStore
     let connection: ConnectionStore
-    let added: (String) -> Void
+    let onRefresh: () -> Void
+    let onOpen: (String) -> Void
+    let onBusyChange: (Bool) -> Void
+
+    init(
+        store: ProjectsStore,
+        connection: ConnectionStore,
+        onRefresh: @escaping () -> Void,
+        onOpen: @escaping (String) -> Void,
+        initialName: String = "",
+        onBusyChange: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.store = store
+        self.connection = connection
+        self.onRefresh = onRefresh
+        self.onOpen = onOpen
+        self.onBusyChange = onBusyChange
+        _name = State(initialValue: initialName)
+    }
+
+    @State private var name = ""
+    @State private var parentDir = ""
+    @State private var showingParentDir = false
     @State private var path = ""
-    @State private var busy = false
-    @State private var failure: String?
+    @State private var activeAction: PendingAction?
+    @State private var created: WorkspaceClient.CreatedEmptyProject?
+    @State private var emptyFailure: String?
+    @State private var localFailure: String?
+    @State private var checkingExisting: ExistingProjectCheck?
+    @State private var existingProject: ProjectSummary?
+
+    private var busy: Bool { activeAction != nil }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedParentDir: String? {
+        let value = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+    private var trimmedPath: String { path.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var cannotEditReason: String {
+        if connection.state.activeProfile == nil {
+            return "연결된 Desk가 없어요. 기기를 먼저 연결해 주세요."
+        }
+        if connection.state.activeProfile?.scope != .standard {
+            return "보기 전용으로 연결된 기기에서는 프로젝트를 추가할 수 없어요."
+        }
+        if connection.state.requiresRepair {
+            return "연결 인증을 다시 확인한 뒤 시도해 주세요."
+        }
+        return "Desk와 연결이 끊어졌어요. 연결되면 다시 시도해 주세요."
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canAdd = !busy && connection.state.canEditWorkspace && trimmed.hasPrefix("/")
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            NaraForm(
-                summaryLine: "폴더 이름을 프로젝트 이름으로 사용해요. 필요하면 실행 도구를 설치해요.",
-                saveTitle: busy ? "추가 중…" : "추가",
-                isSaveDisabled: !canAdd,
-                onSave: register
-            ) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text("연결된 Nara의 저장소 경로")
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg3)
-                    TextField("저장소 절대 경로", text: $path, axis: .vertical)
-                        .font(AgentFlowFont.body)
-                        .foregroundStyle(palette.fg)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            if !connection.state.canEditWorkspace {
+                InlineNotice(
+                    tone: .needs,
+                    icon: "exclamationmark.triangle",
+                    title: "지금은 프로젝트를 추가할 수 없어요",
+                    detail: cannotEditReason
+                )
+            }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text("빈 프로젝트")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityAddTraits(.isHeader)
+                TextField("예: 우리 동네 지도", text: $name)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .submitLabel(.done)
+                    .disabled(busy || created != nil)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .accessibilityLabel("이름")
+                    .accessibilityIdentifier("empty-project-name-input")
+                DisclosureGroup("저장 위치 직접 정하기", isExpanded: $showingParentDir) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        TextField("절대 경로 (비우면 기본 폴더)", text: $parentDir, axis: .vertical)
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .urlInputTraits()
+                            .disabled(busy || created != nil)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .accessibilityLabel("저장 위치")
+                            .accessibilityIdentifier("empty-project-parent-input")
+                        Text("비우면 Desk의 홈 폴더 아래 AgentFlow 폴더에 만들어요.")
+                            .font(.footnote)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if created == nil {
+                    Button(action: createEmptyProject) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            if activeAction == .empty {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text("빈 프로젝트 만들기")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(busy || !connection.state.canEditWorkspace || trimmedName.isEmpty)
+                    .accessibilityIdentifier("empty-project-create-button")
+                } else if let created {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        InlineNotice(
+                            tone: .done,
+                            icon: "checkmark.circle",
+                            title: "빈 프로젝트를 만들었어요",
+                            detail: created.path
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("empty-project-created-notice")
+                        Button("프로젝트 열기") {
+                            onOpen(created.id)
+                        }
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .accessibilityIdentifier("empty-project-open-button")
+                    }
+                }
+                if checkingExisting != nil {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ProgressView().controlSize(.small)
+                        Text("목록에 이미 생겼는지 확인하는 중이에요.")
+                            .font(.footnote)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let existingProject {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "folder",
+                            title: "이미 목록에 있는 프로젝트예요",
+                            detail: existingProject.path
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("empty-project-existing-notice")
+                        Button("기존 프로젝트 열기") {
+                            onOpen(existingProject.id)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .accessibilityIdentifier("empty-project-open-existing-button")
+                    }
+                }
+                if let emptyFailure {
+                    RefusalNoticeBanner(title: "빈 프로젝트를 만들지 못했어요", detail: emptyFailure)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("empty-project-error-banner")
                 }
             }
-            if let failure {
-                NaraNote(message: "등록을 확인하지 못했어요", reason: failure, tone: .failed)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text("가진 것에서 시작")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityAddTraits(.isHeader)
+                Text("이 컴퓨터의 폴더")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                TextField("저장소 절대 경로", text: $path, axis: .vertical)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .urlInputTraits()
+                    .disabled(busy || created != nil)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .accessibilityLabel("컴퓨터의 폴더 경로")
+                    .accessibilityIdentifier("local-project-path-input")
+                Text("폴더는 컴퓨터에 있어요. 휴대폰에서는 경로를 적어 주세요. 폴더 이름을 프로젝트 이름으로 사용하고, 필요하면 저장소에 실행 도구를 설치해요.")
+                    .font(.footnote)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(action: register) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        if activeAction == .localFolder {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("이 폴더 추가")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(busy || created != nil || !connection.state.canEditWorkspace || !trimmedPath.hasPrefix("/"))
+                .accessibilityIdentifier("local-project-add-button")
+                if let localFailure {
+                    RefusalNoticeBanner(title: "등록을 확인하지 못했습니다", detail: localFailure)
+                }
             }
         }
         .interactiveDismissDisabled(busy)
+        .onChange(of: busy) { _, isBusy in
+            onBusyChange(isBusy)
+        }
+        .onDisappear {
+            onBusyChange(false)
+        }
+        .onChange(of: name) { _, _ in
+            checkingExisting = nil
+            existingProject = nil
+        }
+        .onChange(of: parentDir) { _, _ in
+            checkingExisting = nil
+            existingProject = nil
+        }
+        .onChange(of: store.state.isLoading) { _, loading in
+            guard !loading, created == nil, let check = checkingExisting else { return }
+            checkingExisting = nil
+            guard check.request.accepts(connection) else { return }
+            if store.state.errorMessage != nil {
+                emptyFailure = "같은 이름의 폴더가 이미 있어요. 목록을 다시 불러오지 못했어요. 연결을 확인한 뒤 다시 시도해 주세요."
+            } else if let matched = ProjectDirectory.matchingEmptyProject(
+                store.state.projects,
+                name: check.name,
+                parentDir: check.parentDir
+            ) {
+                existingProject = matched
+                emptyFailure = nil
+            } else {
+                emptyFailure = "같은 이름의 폴더가 이미 있어요. 목록을 다시 불러왔지만 등록된 프로젝트는 찾지 못했어요. 다른 이름을 써 주세요."
+            }
+        }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            checkingExisting = nil
+            created = nil
+            existingProject = nil
+            emptyFailure = nil
+            localFailure = nil
+        }
+    }
+
+    private func createEmptyProject() {
+        guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
+        let submittedName = trimmedName
+        guard !submittedName.isEmpty else { return }
+        let submittedParent = trimmedParentDir
+        let request = WorkspaceRequest(connection.state)
+        activeAction = .empty
+        emptyFailure = nil
+        existingProject = nil
+        checkingExisting = nil
+        Task {
+            defer { activeAction = nil }
+            do {
+                let result = try await workspace.createEmpty(name: submittedName, parentDir: submittedParent)
+                guard request.accepts(connection) else { return }
+                created = result
+                onRefresh()
+            } catch {
+                guard request.accepts(connection, error: error) else { return }
+                emptyFailure = WorkspaceClient.emptyProjectErrorMessage(for: error)
+                if WorkspaceClient.isProjectFolderExists(error) {
+                    checkingExisting = ExistingProjectCheck(
+                        request: request,
+                        name: submittedName,
+                        parentDir: submittedParent
+                    )
+                    existingProject = nil
+                    onRefresh()
+                }
+            }
+        }
     }
 
     private func register() {
-        guard !busy, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
-        let value = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
+        let value = trimmedPath
         let request = WorkspaceRequest(connection.state)
-        busy = true
+        activeAction = .localFolder
+        localFailure = nil
         Task {
-            defer { busy = false }
+            defer { activeAction = nil }
             do {
                 let id = try await workspace.register(path: value)
-                if request.accepts(connection) { added(id) }
+                if request.accepts(connection) { onOpen(id) }
             } catch {
                 guard request.accepts(connection, error: error) else { return }
-                failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 프로젝트 목록을 확인하세요."
+                localFailure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 프로젝트 목록을 확인하세요."
             }
         }
     }

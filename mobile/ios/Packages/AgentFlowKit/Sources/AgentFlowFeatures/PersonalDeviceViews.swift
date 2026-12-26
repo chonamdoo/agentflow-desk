@@ -157,6 +157,8 @@ public struct PersonalDeviceHubView: View {
             }
             store.observeScenePhase(mapped)
         }
+        .task(id: store.isReceivingQueries) { await store.followPendingQueries() }
+        .task(id: store.pendingQueries.isEmpty) { await store.expirePendingQueries() }
         .sheet(
             item: Binding(
                 get: { store.activeConsentPreview },
@@ -428,7 +430,24 @@ private struct PersonalQueriesSectionView: View, Equatable {
             .padding(AgentFlowSpace.u3)
             .agentFlowCard()
 
-            if slice.pendingQueries.isEmpty {
+            ForEach(slice.endedQueries) { request in
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(request.queryKind.localizedLabelKo)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                    Text("시간이 지났거나 취소된 질문이라 답할 수 없어요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("personal-query-ended-\(request.requestId)")
+            }
+
+            if slice.pendingQueries.isEmpty && slice.endedQueries.isEmpty {
                 EmptyStateCard(
                     title: "대기 중인 기기 조회 요청이 없습니다",
                     detail: "요청이 도착하면 대상 봇과 공유 필드를 미리 확인한 뒤 최소 범위만 전달합니다."
@@ -504,6 +523,7 @@ private struct PersonalQueriesSectionView: View, Equatable {
         .buttonStyle(.bordered)
         .disabled(slice.isSubmitting)
         .frame(minHeight: 44)
+        .accessibilityIdentifier("personal-query-deny-\(request.requestId)")
     }
 }
 

@@ -165,6 +165,17 @@ data class ProjectSessionSubagentActions(
 )
 
 @Immutable
+data class SideChatUiState(
+    val isOpen: Boolean = false,
+    val activeChildSessionId: String? = null,
+    val draft: String = "",
+    val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
+    val history: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+    val isSending: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+@Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
@@ -199,6 +210,7 @@ data class ProjectSessionUiState(
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val queueNoticeMessage: String? = null,
+    val sideChat: SideChatUiState = SideChatUiState(),
     val followups: com.agentflow.mobile.core.model.FollowupList? = null,
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
@@ -322,6 +334,9 @@ class ProjectSessionViewModel internal constructor(
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
+    private var sideChatPollJob: Job? = null
+    private var sideChatScopeGeneration: Long = 0L
+    private var sideChatRequestGeneration: Long = 0L
     private var expectActivePollsRemaining: Int = 0
     private var realtimeJob: Job? = null
     private var workItemsJob: Job? = null
@@ -423,6 +438,244 @@ class ProjectSessionViewModel internal constructor(
     private val movedSessions = MovedSessions()
     private val draftsBySessionId = mutableMapOf<String, SessionDraft>()
 
+    fun syncSideChatHistory(sessions: List<ProjectSessionSummary>) {
+        val parentId = mutableState.value.sessionId
+        if (parentId.isBlank()) return
+        val children = sessions
+            .filter { it.isSideChat && it.parentSessionId == parentId && !it.isArchived }
+            .sortedByDescending { it.updatedAtEpochMs }
+        val existingIds = children.map { it.sessionId }.toSet()
+        val keptLocal = mutableState.value.sideChat.history.filter {
+            it.parentSessionId == parentId && !it.isArchived && it.sessionId !in existingIds
+        }
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                history = (keptLocal + children).toImmutableList(),
+            ),
+        )
+    }
+
+    fun openSideChat(prefill: String = "") {
+        val current = mutableState.value
+        val existingDraft = current.sideChat.draft
+        val nextDraft = when {
+            prefill.isBlank() -> existingDraft
+            existingDraft.isBlank() -> prefill
+            existingDraft.contains(prefill.trim()) -> existingDraft
+            else -> "${existingDraft.trimEnd()}\n\n$prefill"
+        }
+        mutableState.value = current.copy(
+            sideChat = current.sideChat.copy(
+                isOpen = true,
+                draft = nextDraft,
+                errorMessage = null,
+            ),
+        )
+        val activeChild = current.sideChat.activeChildSessionId
+        if (!activeChild.isNullOrBlank()) {
+            loadSideChatMessages(activeChild, pollUntilIdle = true)
+        }
+    }
+
+    fun closeSideChat() {
+        cancelSideChatPoll()
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(isOpen = false, errorMessage = null),
+        )
+    }
+
+    fun editSideChatDraft(value: String) {
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(draft = value),
+        )
+    }
+
+    fun startNewSideChatQuestion() {
+        sideChatRequestGeneration += 1L
+        cancelSideChatPoll()
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                activeChildSessionId = null,
+                messages = persistentListOf(),
+                isSending = false,
+                errorMessage = null,
+            ),
+        )
+    }
+
+    fun selectSideChat(childSessionId: String) {
+        sideChatRequestGeneration += 1L
+        cancelSideChatPoll()
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                activeChildSessionId = childSessionId,
+                messages = persistentListOf(),
+                isSending = false,
+                errorMessage = null,
+            ),
+        )
+        loadSideChatMessages(childSessionId, pollUntilIdle = true)
+    }
+
+    private fun cancelSideChatPoll() {
+        sideChatPollJob?.cancel()
+        sideChatPollJob = null
+    }
+
+    private fun isCurrentSideChatRequest(
+        scopeGen: Long,
+        requestGen: Long,
+        parentId: String,
+        childSessionId: String?,
+    ): Boolean =
+        sideChatScopeGeneration == scopeGen &&
+            sideChatRequestGeneration == requestGen &&
+            mutableState.value.sessionId == parentId &&
+            mutableState.value.sideChat.activeChildSessionId == childSessionId
+
+    private fun loadSideChatMessages(childSessionId: String, pollUntilIdle: Boolean = false) {
+        cancelSideChatPoll()
+        val scopeGen = sideChatScopeGeneration
+        val requestGen = sideChatRequestGeneration
+        val parentId = mutableState.value.sessionId
+        if (parentId.isBlank()) return
+        val job = viewModelScope.launch {
+            var attempt = 0
+            while (attempt < SIDE_CHAT_MAX_POLLS) {
+                attempt += 1
+                var keepPolling = false
+                repository.loadSession(childSessionId).onSuccess { detail ->
+                    if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, childSessionId)) {
+                        return@launch
+                    }
+                    val side = mutableState.value.sideChat
+                    mutableState.value = mutableState.value.copy(
+                        sideChat = side.copy(messages = detail.messages),
+                    )
+                    keepPolling = pollUntilIdle && side.isOpen && detail.session.isActiveTurn
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, childSessionId)) {
+                        return@launch
+                    }
+                    mutableState.value = mutableState.value.copy(
+                        sideChat = mutableState.value.sideChat.copy(errorMessage = err.message),
+                    )
+                }
+                if (!keepPolling) break
+                delay(activePollIntervalMs)
+                if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, childSessionId) ||
+                    !mutableState.value.sideChat.isOpen
+                ) {
+                    break
+                }
+            }
+        }
+        sideChatPollJob = job
+        job.invokeOnCompletion {
+            if (sideChatPollJob === job) {
+                sideChatPollJob = null
+            }
+        }
+    }
+
+    fun sendSideChatQuestion() {
+        val current = mutableState.value
+        val question = current.sideChat.draft.trim()
+        val parentId = current.sessionId
+        if (parentId.isBlank() || question.isEmpty() || current.sideChat.isSending) return
+        val scopeGen = sideChatScopeGeneration
+        val requestGen = sideChatRequestGeneration
+        val existingChildId = current.sideChat.activeChildSessionId
+        mutableState.value = current.copy(
+            sideChat = current.sideChat.copy(isSending = true, errorMessage = null),
+        )
+        viewModelScope.launch {
+            if (existingChildId == null) {
+                repository.createSideChat(parentId, question)
+                    .onSuccess { child ->
+                        if (sideChatScopeGeneration != scopeGen || mutableState.value.sessionId != parentId) {
+                            return@onSuccess
+                        }
+                        val side = mutableState.value.sideChat
+                        val nextHistory = (listOf(child) + side.history.filterNot { it.sessionId == child.sessionId }).toImmutableList()
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, null)) {
+                            mutableState.value = mutableState.value.copy(
+                                sideChat = side.copy(history = nextHistory),
+                            )
+                            return@onSuccess
+                        }
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(
+                                activeChildSessionId = child.sessionId,
+                                draft = "",
+                                isSending = false,
+                                history = nextHistory,
+                                errorMessage = null,
+                                messages = (side.messages + ProjectSessionMessage(
+                                    messageId = "local-side-${child.sessionId}-q",
+                                    role = BotChatRole.USER,
+                                    content = question,
+                                )).toImmutableList(),
+                            ),
+                        )
+                        loadSideChatMessages(child.sessionId, pollUntilIdle = true)
+                    }
+                    .onFailure { err ->
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, null)) {
+                            return@onFailure
+                        }
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = mutableState.value.sideChat.copy(
+                                isSending = false,
+                                errorMessage = err.message ?: "질문을 보내지 못했어요",
+                            ),
+                        )
+                    }
+            } else {
+                repository.sendMessage(
+                    sessionId = existingChildId,
+                    text = question,
+                    selection = null,
+                    attachments = emptyList(),
+                    quoteRefs = emptyList(),
+                    excludeMemoryIds = emptyList(),
+                    clientMessageId = UUID.randomUUID().toString(),
+                )
+                    .onSuccess {
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, existingChildId)) {
+                            return@onSuccess
+                        }
+                        val side = mutableState.value.sideChat
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(
+                                draft = "",
+                                isSending = false,
+                                errorMessage = null,
+                                messages = (side.messages + ProjectSessionMessage(
+                                    messageId = "local-side-${System.currentTimeMillis()}",
+                                    role = BotChatRole.USER,
+                                    content = question,
+                                )).toImmutableList(),
+                            ),
+                        )
+                        loadSideChatMessages(existingChildId, pollUntilIdle = true)
+                    }
+                    .onFailure { err ->
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, existingChildId)) {
+                            return@onFailure
+                        }
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = mutableState.value.sideChat.copy(
+                                isSending = false,
+                                errorMessage = err.message ?: "이어 묻기를 보내지 못했어요",
+                            ),
+                        )
+                    }
+            }
+        }
+    }
+
     fun resetConnection() {
         visibleSessionId = null
         focusItemId = null
@@ -430,6 +683,8 @@ class ProjectSessionViewModel internal constructor(
         screenSessionId = null
         followedSessionId = null
         loadGeneration += 1L
+        sideChatScopeGeneration += 1L
+        sideChatRequestGeneration += 1L
         expectActivePollsRemaining = 0
         lastProgressTurnId = null
         terminalTurnIds.clear()
@@ -440,6 +695,12 @@ class ProjectSessionViewModel internal constructor(
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
+        cancelSideChatPoll()
+        if (mutableState.value.sideChat.isSending) {
+            mutableState.value = mutableState.value.copy(
+                sideChat = mutableState.value.sideChat.copy(isSending = false),
+            )
+        }
         realtimeJob?.cancel()
         realtimeJob = null
         workItemsJob?.cancel()
@@ -532,12 +793,15 @@ class ProjectSessionViewModel internal constructor(
                 errorMessage = null,
                 isConnectionLost = false,
                 subagents = nextSubagents,
+                sideChat = if (!wasVisible) current.sideChat.copy(isSending = false) else current.sideChat,
                 awaitingRefresh = current.awaitingRefresh || focusChanged,
             )
         } else {
             saveCurrentSessionDraft()
             activeSendId = null
             loadGeneration += 1L
+            sideChatScopeGeneration += 1L
+            sideChatRequestGeneration += 1L
             expectActivePollsRemaining = 0
             lastProgressTurnId = null
             terminalTurnIds.clear()
@@ -546,6 +810,7 @@ class ProjectSessionViewModel internal constructor(
             pollJob?.cancel()
             pollJob = null
             pollJobIsActiveMode = false
+            cancelSideChatPoll()
             realtimeJob?.cancel()
             realtimeJob = null
             workItemsJob?.cancel()
@@ -604,6 +869,12 @@ class ProjectSessionViewModel internal constructor(
             loadInternal(sessionId, forcePoll = followed, suppressFailureUi = false)
             loadWorkItemsInternal(sessionId, preserveError = false)
         }
+        if (sameSession && !wasVisible && mutableState.value.sideChat.isOpen) {
+            val activeChild = mutableState.value.sideChat.activeChildSessionId
+            if (!activeChild.isNullOrBlank()) {
+                loadSideChatMessages(activeChild, pollUntilIdle = true)
+            }
+        }
     }
 
     fun closeSession(sessionId: String? = null) {
@@ -614,12 +885,20 @@ class ProjectSessionViewModel internal constructor(
             mutableState.value = mutableState.value.copy(followSessionId = null)
         }
         loadGeneration += 1L
+        sideChatScopeGeneration += 1L
+        sideChatRequestGeneration += 1L
         expectActivePollsRemaining = 0
         loadJob?.cancel()
         loadJob = null
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
+        cancelSideChatPoll()
+        if (mutableState.value.sideChat.isSending) {
+            mutableState.value = mutableState.value.copy(
+                sideChat = mutableState.value.sideChat.copy(isSending = false),
+            )
+        }
         realtimeJob?.cancel()
         realtimeJob = null
         workItemsJob?.cancel()
@@ -3661,5 +3940,6 @@ class ProjectSessionViewModel internal constructor(
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4
         const val MAX_TERMINAL_TURN_IDS = 64
         const val MAX_SILENT_POLL_FAILURES = 3
+        const val SIDE_CHAT_MAX_POLLS = 120
     }
 }

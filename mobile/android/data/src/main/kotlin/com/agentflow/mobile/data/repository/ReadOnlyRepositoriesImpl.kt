@@ -101,6 +101,12 @@ class EvidenceRepositoryImpl @Inject constructor(
                 val body = response.body()
                 if (response.isSuccessful && body != null) {
                     files = body.files.map { UnifiedPatchParser.parse(it.path, it.patch, it.additions, it.deletions) }
+                } else if (
+                    response.code() == 409 &&
+                    parseApiError(response.errorBody()?.string())?.code == "session_file_evidence_unavailable"
+                ) {
+                    files = emptyList()
+                    unavailable = null
                 } else {
                     unavailable = "Diff를 불러오지 못했습니다 (HTTP ${response.code()})."
                 }
@@ -875,6 +881,36 @@ class ProjectSessionRepositoryImpl @Inject constructor(
                     ?: "하위 에이전트를 중지하지 못했습니다 (HTTP ${response.code()})",
             ),
         )
+    }
+
+    override suspend fun createSideChat(
+        parentSessionId: String,
+        question: String,
+    ): Result<ProjectSessionSummary> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        val response = api.createSideChat(
+            sessionId = parentSessionId,
+            body = com.agentflow.mobile.core.network.dto.SideChatRequestDto(question = question),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                com.agentflow.mobile.core.model.serverErrorMessageKo(err?.code, err?.message)
+                    ?: "잠깐 물어보기를 보내지 못했어요 (HTTP ${response.code()})",
+            )
+        }
+        val mapped = body.session?.let { DeskMappers.mapProjectSession(it) }
+            ?: ProjectSessionSummary(
+                sessionId = body.sessionId,
+                projectId = "",
+                title = question.take(40),
+                status = "running",
+                parentSessionId = parentSessionId,
+                forkKind = "side_chat",
+            )
+        mapped
     }
 }
 
