@@ -41,7 +41,6 @@ import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetCont
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
-import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
@@ -78,6 +77,7 @@ import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
+import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
@@ -90,6 +90,7 @@ internal enum class ProjectSessionComposerLockReason {
     HOST_MAINTENANCE,
     AUTH_EXPIRED,
     OFFLINE,
+    INACCESSIBLE,
     SYNCING,
     READ_ONLY,
 }
@@ -100,12 +101,14 @@ internal fun resolveProjectSessionComposerLockReason(
     hostMode: HostMode,
     authExpired: Boolean = false,
     isOffline: Boolean = false,
+    isInaccessible: Boolean = false,
     sessionSynced: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
         ProjectSessionComposerLockReason.HOST_MAINTENANCE
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
+    isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
     !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
@@ -116,6 +119,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.ESTOP -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.AUTH_EXPIRED -> NaraReconnectionCopy.COMPOSER_CLEARED
+    ProjectSessionComposerLockReason.INACCESSIBLE -> "이 대화에는 메시지를 보낼 수 없어요."
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
@@ -146,6 +150,7 @@ fun ProjectSessionScreen(
     starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
     subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
+    queueActions: ProjectSessionQueueActions = ProjectSessionQueueActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
@@ -156,6 +161,8 @@ fun ProjectSessionScreen(
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
     val session = state.session
+    val isInaccessible = state.errorMessage != null &&
+        isInaccessibleSessionError(state.errorHttpStatus, state.errorCode)
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
@@ -165,6 +172,7 @@ fun ProjectSessionScreen(
         hostMode = hostMode,
         authExpired = authExpired,
         isOffline = effectiveOffline,
+        isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
     )
     val canSendRole = lockReason == null
@@ -175,6 +183,14 @@ fun ProjectSessionScreen(
     var confirmingInterrupt by remember(state.sessionId, state.turnStartedAtEpochMs, canInterrupt) {
         mutableStateOf(false)
     }
+    var activeInterruptAlertSpec by remember { mutableStateOf<NaraAlertSpec?>(null) }
+    LaunchedEffect(state.sessionId, state.turnStartedAtEpochMs, canInterrupt, sheetController) {
+        val opened = activeInterruptAlertSpec
+        if (opened != null && sheetController != null && sheetController.activeAlert === opened) {
+            sheetController.dismissAlert()
+        }
+        activeInterruptAlertSpec = null
+    }
     val openInterruptAlert: () -> Unit = {
         val spec = NaraAlertSpec(
             title = NaraStoppedWorkCopy.INTERRUPT_TITLE,
@@ -182,9 +198,17 @@ fun ProjectSessionScreen(
             confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
             cancelLabel = "취소",
             destructive = true,
-            onConfirm = { onInterrupt?.invoke() },
+            onConfirm = {
+                activeInterruptAlertSpec = null
+                onInterrupt?.invoke()
+            },
+            onDismiss = { activeInterruptAlertSpec = null },
         )
-        if (sheetController == null || !sheetController.openAlert(spec)) {
+        if (sheetController != null) {
+            if (sheetController.openAlert(spec)) {
+                activeInterruptAlertSpec = spec
+            }
+        } else {
             confirmingInterrupt = true
         }
     }
@@ -239,17 +263,6 @@ fun ProjectSessionScreen(
             subtitle = state.projectName.takeIf { it.isNotBlank() },
             state = if (state.isLoading && state.messages.isEmpty()) NaraLoadState.LOADING else NaraLoadState.READY,
             onBack = onBack,
-            actions = if (state.sessionId.isNotBlank()) {
-                listOf(
-                    NaraHeadAction(
-                        contentDescription = "이전 지시 찾기",
-                        icon = DsIcons.Search,
-                        onClick = recallActions.onOpenSearchSheet,
-                    ),
-                )
-            } else {
-                emptyList()
-            },
         )
         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         ChatScreenList(
@@ -279,16 +292,22 @@ fun ProjectSessionScreen(
                     }
                 }
             }
-            if (state.errorMessage != null && isInaccessibleSessionError(state.errorMessage)) {
+            if (isInaccessible) {
                 item(key = "nara-inaccessible-session-note") {
-                    NaraNote(
-                        title = NaraStoppedWorkCopy.INACCESSIBLE_TITLE,
-                        reason = NaraStoppedWorkCopy.INACCESSIBLE_BODY,
-                        actionLabel = "목록으로",
-                        onAction = onBack,
-                        isError = true,
-                        modifier = Modifier.testTag("nara-inaccessible-session-note"),
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        NaraNote(
+                            title = NaraStoppedWorkCopy.INACCESSIBLE_TITLE,
+                            reason = NaraStoppedWorkCopy.INACCESSIBLE_BODY,
+                            actionLabel = "다시 확인",
+                            onAction = onRetry,
+                            isError = true,
+                            modifier = Modifier.testTag("nara-inaccessible-session-note"),
+                        )
+                        SecondaryActionButton(
+                            label = "목록으로",
+                            onClick = onBack,
+                        )
+                    }
                 }
             }
             if (state.sessionId.isNotBlank()) {
@@ -320,7 +339,7 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null && !isInaccessibleSessionError(state.errorMessage)) {
+            if (state.errorMessage != null && !isInaccessible) {
                 item {
                     NaraNote(
                         title = "대화를 불러오지 못했어요",
@@ -533,6 +552,22 @@ fun ProjectSessionScreen(
             hasBlockingAsk = hasPendingQuestion,
             deckKey = state.sessionId,
             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+        )
+        NaraPendingQueueBubble(
+            items = state.queuedMessages.map {
+                NaraQueuedMessageItem(
+                    messageId = it.messageId,
+                    text = it.text,
+                    holdForTurnEnd = it.messageId in state.heldQueuedMessageIds,
+                    busy = it.messageId in state.busyQueuedMessageIds,
+                )
+            },
+            offline = effectiveOffline,
+            noticeMessage = state.queueNoticeMessage,
+            onSendNow = queueActions.onSendNow,
+            onKeepAfterTurn = queueActions.onKeepAfterTurn,
+            onCancel = queueActions.onCancel,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
         )
         if (lockReason != null) {
             Column(

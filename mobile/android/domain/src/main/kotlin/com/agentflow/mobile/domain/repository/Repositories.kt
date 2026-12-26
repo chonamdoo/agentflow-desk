@@ -324,6 +324,10 @@ interface ProjectSessionRepository {
         clientMessageId: String?,
     ): Result<String>
     suspend fun interruptSession(sessionId: String): Result<String>
+    suspend fun sendQueuedMessageNow(sessionId: String, messageId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("대기 말 즉시 전송이 지원되지 않습니다"))
+    suspend fun cancelQueuedMessage(sessionId: String, messageId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("대기 말 취소가 지원되지 않습니다"))
     suspend fun stopSubagent(
         sessionId: String,
         itemId: String,

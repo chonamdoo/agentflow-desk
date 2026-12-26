@@ -933,6 +933,7 @@ object DeskMappers {
             isError = dto.notify == "failure" || dto.kind in errorKinds,
             cardState = state,
             sessionId = dto.sessionId,
+            rawKind = dto.kind,
         )
     }
 
@@ -1100,11 +1101,29 @@ object DeskMappers {
                 ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
                 ?.let(ReportedTodoJsonParser::parse)
         }
+        val queuedMessages = dto.queuedMessages
+            .filter { it.id.isNotBlank() }
+            .map { q ->
+                val text = when (val input = q.input) {
+                    is JsonObject -> input["text"].primitiveContentOrNull()?.trim().orEmpty()
+                    is JsonPrimitive -> input.contentOrNull?.trim().orEmpty()
+                    else -> ""
+                }
+                com.agentflow.mobile.core.model.QueuedSessionMessage(
+                    messageId = q.id,
+                    text = text,
+                    sender = q.sender,
+                    createdAt = q.createdAt,
+                    editable = q.editable == true,
+                )
+            }
+            .toImmutableList()
         return ProjectSessionDetail(
             session = session,
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            queuedMessages = queuedMessages,
         )
     }
 

@@ -998,6 +998,7 @@ fun AgentFlowAppShell(
                         starterActions = projectSessionViewModel.starterActions,
                         recallActions = projectSessionViewModel.recallActions,
                         subagentActions = projectSessionViewModel.subagentActions,
+                        queueActions = projectSessionViewModel.queueActions,
                         onOpenExistingSession = openSession,
                         compactAction = {
                             SessionCompactAction(

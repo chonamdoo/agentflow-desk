@@ -68,23 +68,6 @@ internal fun ProjectSubagentsSection(
             },
             detail = state.items.joinToString("\n") { "${it.title} · ${it.status.labelKo}" },
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "하위 에이전트 (${state.items.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = tokens.fg,
-            )
-            if (runningCount > 0) {
-                StatusPill(
-                    text = "실행 중 $runningCount",
-                    tone = StatusTone.RUNNING,
-                )
-            }
-        }
         state.items.forEach { item ->
             val isStopping = item.itemId in state.stoppingItemIds
             val isStopRequested = item.itemId in state.stopRequestedItemIds

@@ -350,6 +350,19 @@ interface AgentFlowApiService {
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<SendMessageResponseDto>
 
+    @POST("/api/sessions/{id}/queue/{messageId}/send-now")
+    suspend fun sendQueuedMessageNow(
+        @Path("id") sessionId: String,
+        @Path("messageId") messageId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<JsonObject>
+
+    @DELETE("/api/sessions/{id}/queue/{messageId}")
+    suspend fun deleteQueuedMessage(
+        @Path("id") sessionId: String,
+        @Path("messageId") messageId: String,
+    ): Response<JsonObject>
+
     @POST("/api/sessions/{id}/subagents/stop")
     suspend fun stopSubagent(
         @Path("id") sessionId: String,

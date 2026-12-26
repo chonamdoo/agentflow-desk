@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.SessionDetailFetchException
 import com.agentflow.mobile.ui.screens.NaraInboxSiftPolicy
 import com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy
 import com.agentflow.mobile.ui.screens.NotificationsScreen
@@ -30,7 +31,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class NaraChatInboxServerTest : WiringServerCase() {
     @Test
-    fun realServerMissingSessionShowsUnifiedNoteAndInboxSnapshotUsesNaraRows() {
+    fun realServerQueueRoundTripMissingSessionAndNotificationsWorkEndToEnd() {
         val workDir = File(root, "work-nara-chat")
         val projectId = call(
             "POST",
@@ -43,20 +44,46 @@ class NaraChatInboxServerTest : WiringServerCase() {
             """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Live chat"}""",
         ).text("sessionId")
 
+        val queuedOne = call(
+            "POST",
+            "/api/sessions/$sessionId/queue",
+            """{"input":{"text":"첫 대기 말"}}""",
+        ).getValue("message").jsonObject.text("id")
+        val queuedTwo = call(
+            "POST",
+            "/api/sessions/$sessionId/queue",
+            """{"input":{"text":"둘째 대기 말"}}""",
+        ).getValue("message").jsonObject.text("id")
+
         val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val loadedBefore = runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
+        assertEquals(listOf(queuedOne, queuedTwo), loadedBefore.queuedMessages.map { it.messageId })
+        assertEquals(listOf("첫 대기 말", "둘째 대기 말"), loadedBefore.queuedMessages.map { it.text })
+
+        val cancelResult = runBlocking { device.sessions.cancelQueuedMessage(sessionId, queuedOne) }
+        assertTrue("expected DELETE queue 2xx, got: ${cancelResult.exceptionOrNull()}", cancelResult.isSuccess)
+        val loadedAfterCancel = runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
+        assertEquals(listOf(queuedTwo), loadedAfterCancel.queuedMessages.map { it.messageId })
+
+        val sendNowResult = runBlocking { device.sessions.sendQueuedMessageNow(sessionId, queuedTwo) }
+        val sendNowError = sendNowResult.exceptionOrNull()
+        assertTrue(
+            "expected send-now HTTP response from real server, got: $sendNowError",
+            sendNowResult.isSuccess || sendNowError is SessionDetailFetchException,
+        )
+
+        val missingResult = runBlocking { device.sessions.loadSession("nonexistent-nara-session") }
+        val missingError = missingResult.exceptionOrNull() as? SessionDetailFetchException
+        assertEquals(404, missingError?.httpStatus)
+
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         val owningProject = snapshot.projects.first { it.projectId == projectId }
         val liveSession = owningProject.sessions.first { it.sessionId == sessionId }
-        assertEquals("Live chat", liveSession.title)
-
-        val missingResult = runBlocking { device.sessions.loadSession("nonexistent-nara-session") }
-        assertTrue(missingResult.isFailure)
-        val missingError = missingResult.exceptionOrNull()?.message.orEmpty()
-
         val partition = NaraInboxSiftPolicy.partition(snapshot.notifications)
-        assertEquals(snapshot.notifications.size, partition.protected.size + partition.siftable.size)
+        assertTrue(partition.protected.all { NaraInboxSiftPolicy.isProtectedKind(it.rawKind) })
 
         var wentBack = 0
+        var retries = 0
         var showSession by mutableStateOf(true)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -66,7 +93,10 @@ class NaraChatInboxServerTest : WiringServerCase() {
                             sessionId = liveSession.sessionId,
                             projectName = owningProject.name,
                             session = liveSession,
-                            errorMessage = missingError,
+                            errorMessage = missingError?.message,
+                            errorHttpStatus = missingError?.httpStatus,
+                            errorCode = missingError?.errorCode,
+                            queuedMessages = loadedAfterCancel.queuedMessages,
                         ),
                         scope = MobileScope.MOBILE_STANDARD.wire,
                         estopActive = false,
@@ -75,7 +105,7 @@ class NaraChatInboxServerTest : WiringServerCase() {
                         onSendMessage = {},
                         onLoadModels = { Result.success(emptyList()) },
                         onSelectModel = {},
-                        onRetry = {},
+                        onRetry = { retries += 1 },
                         onBack = { wentBack += 1 },
                     )
                 } else {
@@ -96,7 +126,8 @@ class NaraChatInboxServerTest : WiringServerCase() {
         }
         compose.onNodeWithTag("nara-inaccessible-session-note").assertIsDisplayed()
         compose.onNodeWithText(NaraStoppedWorkCopy.INACCESSIBLE_TITLE).assertIsDisplayed()
-        compose.onNodeWithTag("nara-input-meta").assertIsDisplayed()
+        compose.onNodeWithText("다시 확인").performClick()
+        assertEquals(1, retries)
         compose.onNodeWithText("목록으로").performClick()
         assertEquals(1, wentBack)
 

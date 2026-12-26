@@ -252,6 +252,7 @@ data class NotificationEntry(
     val isError: Boolean,
     val cardState: CardState,
     val sessionId: String? = null,
+    val rawKind: String = kindTag,
 )
 
 data class NotificationChip(val filter: NotificationFilter, val count: Int)

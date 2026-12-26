@@ -37,13 +37,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
-import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
-import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
-import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
-import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
-import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -65,14 +59,14 @@ internal object NaraInboxSiftPolicy {
         "setup_change",
     )
 
-    fun isProtectedKind(kindRaw: String): Boolean =
-        kindRaw.trim().lowercase() in PROTECTED_KINDS
+    fun isProtectedKind(rawKind: String): Boolean =
+        rawKind.trim().lowercase() in PROTECTED_KINDS
 
     fun partition(entries: List<NotificationEntry>): NaraSiftPartition {
         val protected = mutableListOf<NotificationEntry>()
         val siftable = mutableListOf<NotificationEntry>()
         entries.forEach { entry ->
-            if (isProtectedKind(entry.kindTag)) {
+            if (isProtectedKind(entry.rawKind)) {
                 protected += entry
             } else {
                 siftable += entry
@@ -93,6 +87,7 @@ internal data class NaraQueuedMessageItem(
     val messageId: String,
     val text: String,
     val holdForTurnEnd: Boolean = false,
+    val busy: Boolean = false,
 )
 
 @Immutable
@@ -105,34 +100,19 @@ internal data class NaraDeckEntry(
     val onClick: (() -> Unit)? = null,
 )
 
-@Immutable
-internal data class NaraTurnFileItem(
-    val name: String,
-    val sizeLabel: String,
-    val path: String = name,
+private val INACCESSIBLE_ERROR_CODES = setOf(
+    "session_not_found",
+    "project_forbidden",
+    "forbidden",
 )
 
-private val EXECUTABLE_FILE_SUFFIX = Regex("\\.(sh|app|command)$", RegexOption.IGNORE_CASE)
-
-internal fun isExecutableFileName(name: String): Boolean =
-    EXECUTABLE_FILE_SUFFIX.containsMatchIn(name.trim())
-
-internal fun isInaccessibleSessionError(message: String?): Boolean {
-    val text = message?.trim()?.lowercase() ?: return false
-    if (text.isEmpty()) return false
-    return listOf(
-        "404",
-        "403",
-        "session_not_found",
-        "project_forbidden",
-        "forbidden",
-        "not found",
-        "찾을 수 없",
-        "볼 수 없",
-        "없어진 대화",
-        "접근 권한",
-    ).any { text.contains(it) }
-}
+internal fun isInaccessibleSessionError(
+    httpStatus: Int?,
+    errorCode: String?,
+): Boolean =
+    httpStatus == 403 ||
+        httpStatus == 404 ||
+        errorCode?.trim()?.lowercase() in INACCESSIBLE_ERROR_CODES
 
 internal object NaraStoppedWorkCopy {
     const val INTERRUPT_TITLE: String = "이 대화의 작업을 모두 중단할까요?"
@@ -143,7 +123,7 @@ internal object NaraStoppedWorkCopy {
     const val STOP_UNKNOWN: String = "멈췄는지 아직 확인하지 못했어요"
     const val SEND_NOW_WARNING: String = "지금 보내면 하던 답을 멈춰요"
     const val INACCESSIBLE_TITLE: String = "볼 수 없거나 없어진 대화예요"
-    const val INACCESSIBLE_BODY: String = "삭제됐거나 이 기기에서 볼 수 없는 대화일 수 있어요. 목록으로 돌아가 다시 골라 주세요."
+    const val INACCESSIBLE_BODY: String = "삭제됐거나 이 기기에서 볼 수 없는 대화일 수 있어요. 다시 확인하거나 목록으로 돌아가 주세요."
 }
 
 @Composable
@@ -154,11 +134,10 @@ internal fun NaraPendingQueueBubble(
     onKeepAfterTurn: (String) -> Unit,
     onCancel: (String) -> Unit,
     modifier: Modifier = Modifier,
+    noticeMessage: String? = null,
 ) {
-    if (items.isEmpty()) return
+    if (items.isEmpty() && noticeMessage.isNullOrBlank()) return
     val tokens = AgentFlowTokens.colors
-    val latest = items.last()
-    val earlierCount = (items.size - 1).coerceAtLeast(0)
     val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
         modifier = modifier
@@ -167,6 +146,18 @@ internal fun NaraPendingQueueBubble(
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         horizontalAlignment = Alignment.End,
     ) {
+        if (!noticeMessage.isNullOrBlank()) {
+            Text(
+                text = noticeMessage,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg2,
+                modifier = Modifier.fillMaxWidth().testTag("nara-queue-notice"),
+            )
+        }
+        if (items.isEmpty()) return@Column
+        val latest = items.last()
+        val earlierCount = (items.size - 1).coerceAtLeast(0)
+        val buttonsEnabled = !offline && !latest.busy
         if (earlierCount > 0) {
             Text(
                 text = "기다리는 말 $earlierCount",
@@ -184,7 +175,7 @@ internal fun NaraPendingQueueBubble(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             Text(
-                text = latest.text,
+                text = latest.text.ifBlank { "(첨부 또는 빈 말)" },
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
                 maxLines = 3,
@@ -196,28 +187,32 @@ internal fun NaraPendingQueueBubble(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (latest.holdForTurnEnd) "답이 끝나면 보내요" else "대기 중",
+                    text = when {
+                        latest.busy -> "처리 중…"
+                        latest.holdForTurnEnd -> "답이 끝나면 보내요"
+                        else -> "대기 중"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = tokens.fg3,
                     modifier = Modifier.weight(1f),
                 )
                 QueueInlineButton(
                     label = "지금 보내기",
-                    enabled = !offline,
+                    enabled = buttonsEnabled,
                     emphasized = true,
                     onClick = { onSendNow(latest.messageId) },
                     testTag = "nara-queue-send-now",
                 )
                 QueueInlineButton(
                     label = "끝난 뒤",
-                    enabled = !offline,
+                    enabled = buttonsEnabled,
                     emphasized = false,
                     onClick = { onKeepAfterTurn(latest.messageId) },
                     testTag = "nara-queue-after-turn",
                 )
                 QueueInlineButton(
                     label = "취소",
-                    enabled = !offline,
+                    enabled = buttonsEnabled,
                     emphasized = false,
                     onClick = { onCancel(latest.messageId) },
                     testTag = "nara-queue-cancel",
@@ -448,129 +443,6 @@ private fun NaraDeckRow(
                 modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             )
         }
-    }
-}
-
-@Composable
-internal fun NaraTurnSummaryRow(
-    toolCount: Int,
-    timeLabel: String,
-    stepCount: Int? = null,
-    detail: String? = null,
-    state: NaraLoadState = NaraLoadState.DONE,
-    modifier: Modifier = Modifier,
-) {
-    val summary = if (toolCount > 0) "완료 · 도구 ${toolCount}회" else "완료"
-    val meta = if (stepCount != null && stepCount > 0) "$timeLabel · ${stepCount}단계" else timeLabel
-    NaraRun(
-        summary = summary,
-        timeLabel = meta,
-        state = state,
-        detail = detail,
-        modifier = modifier,
-    )
-}
-
-@Composable
-internal fun NaraTurnFileBundle(
-    files: List<NaraTurnFileItem>,
-    onViewContent: (NaraTurnFileItem) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    if (files.isEmpty()) return
-    val tokens = AgentFlowTokens.colors
-    val sheetController = LocalNaraSheetController.current
-    var pendingExecutable by remember { mutableStateOf<NaraTurnFileItem?>(null) }
-    val shape = RoundedCornerShape(AgentFlowRadius.lg)
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(tokens.s1, shape)
-            .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .padding(vertical = AgentFlowSpacing.s1_5u)
-            .testTag("nara-turn-file-bundle"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-        ) {
-            Icon(
-                imageVector = DsIcons.TabProjects,
-                contentDescription = null,
-                tint = tokens.fg3,
-                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-            )
-            Text(
-                text = "파일 ${files.size}개 만듦",
-                style = MaterialTheme.typography.labelLarge,
-                color = tokens.fg,
-            )
-        }
-        files.forEach { file ->
-            val executable = isExecutableFileName(file.name)
-            NaraRow(
-                title = file.name,
-                subtitle = file.sizeLabel,
-                trailing = if (executable) "실행 금지" else "보기",
-                leading = {
-                    Icon(
-                        imageVector = if (executable) DsIcons.Shield else DsIcons.TabEvidence,
-                        contentDescription = null,
-                        tint = tokens.fg3,
-                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                    )
-                },
-                onClick = {
-                    if (executable) {
-                        val spec = NaraAlertSpec(
-                            title = "이 파일은 여기서 실행하지 않아요",
-                            body = "${file.name} 파일은 컴퓨터에서 명령을 실행할 수 있어요. 여기서는 내용만 볼 수 있어요.",
-                            confirmLabel = "내용 보기",
-                            cancelLabel = "닫기",
-                            onConfirm = { onViewContent(file) },
-                        )
-                        if (sheetController == null || !sheetController.openAlert(spec)) {
-                            pendingExecutable = file
-                        }
-                    } else {
-                        onViewContent(file)
-                    }
-                },
-            )
-        }
-        if (files.any { isExecutableFileName(it.name) }) {
-            Text(
-                text = "실행할 수 있는 파일은 앱에서 바로 실행하지 않아요. 컴퓨터에서 확인해 주세요.",
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.fg3,
-                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-            )
-        }
-    }
-    pendingExecutable?.let { file ->
-        NaraAlert(
-            spec = NaraAlertSpec(
-                title = "이 파일은 여기서 실행하지 않아요",
-                body = "${file.name} 파일은 컴퓨터에서 명령을 실행할 수 있어요. 여기서는 내용만 볼 수 있어요.",
-                confirmLabel = "내용 보기",
-                cancelLabel = "닫기",
-                onConfirm = {
-                    pendingExecutable = null
-                    onViewContent(file)
-                },
-                onDismiss = { pendingExecutable = null },
-            ),
-            onConfirm = {
-                pendingExecutable = null
-                onViewContent(file)
-            },
-            onDismiss = { pendingExecutable = null },
-        )
     }
 }
 

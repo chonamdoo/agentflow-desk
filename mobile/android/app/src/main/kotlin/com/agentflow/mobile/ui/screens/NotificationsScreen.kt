@@ -11,6 +11,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -20,6 +24,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSift
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -47,18 +52,26 @@ fun NotificationsScreen(
     val tokens = AgentFlowTokens.colors
     val view = NotificationProjection.project(entries, filter, lastReadEpochMs)
     val siftPartition = NaraInboxSiftPolicy.partition(view.entries)
+    var sifting by remember { mutableStateOf(false) }
+    var siftSkippedIds by remember { mutableStateOf(emptySet<String>()) }
+    val pendingSift = siftPartition.siftable.filter { it.id !in siftSkippedIds }
     ScreenList(modifier = modifier) {
         item {
             NaraHead(
                 title = "알림함",
                 onBack = onBack,
             )
-            if (view.unreadCount > 0) {
+            if (view.unreadCount > 0 || siftPartition.siftable.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
                 ) {
-                    TextAction("모두 읽음", onMarkAllRead)
+                    if (siftPartition.siftable.isNotEmpty()) {
+                        TextAction(if (sifting) "정리 닫기" else "한 장씩 정리", onClick = { sifting = !sifting })
+                    }
+                    if (view.unreadCount > 0) {
+                        TextAction("모두 읽음", onMarkAllRead)
+                    }
                 }
             }
         }
@@ -82,6 +95,18 @@ fun NotificationsScreen(
                 }
             }
         }
+        if (sifting && pendingSift.isNotEmpty()) {
+            val head = pendingSift.first()
+            item(key = "nara-sift-card") {
+                NaraSift(
+                    title = head.title,
+                    reason = "${head.kindTag} · ${head.cardState.labelKo}",
+                    remainingCount = pendingSift.size,
+                    onKeep = { siftSkippedIds = siftSkippedIds + head.id },
+                    onSkip = { siftSkippedIds = siftSkippedIds + head.id },
+                )
+            }
+        }
         if (siftPartition.protected.isNotEmpty() && siftPartition.siftable.isNotEmpty()) {
             item(key = "nara-sift-protected-note") {
                 NaraInboxSiftGuardNote(partition = siftPartition)
@@ -99,7 +124,7 @@ fun NotificationsScreen(
             val entry = view.entries[index]
             val unread = NotificationProjection.isUnread(entry, lastReadEpochMs)
             val route = routeFor(entry)
-            val isProtected = NaraInboxSiftPolicy.isProtectedKind(entry.kindTag)
+            val isProtected = NaraInboxSiftPolicy.isProtectedKind(entry.rawKind)
             val subtitle = buildList {
                 add(entry.kindTag)
                 add(entry.cardState.labelKo)

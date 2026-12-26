@@ -149,6 +149,13 @@ data class ProjectSessionStarterActions(
 )
 
 @Immutable
+data class ProjectSessionQueueActions(
+    val onSendNow: (messageId: String) -> Unit = {},
+    val onKeepAfterTurn: (messageId: String) -> Unit = {},
+    val onCancel: (messageId: String) -> Unit = {},
+)
+
+@Immutable
 data class ProjectSessionSubagentActions(
     val onStopSubagent: (itemId: String) -> Unit = {},
     val onDismissNotice: (itemId: String) -> Unit = {},
@@ -178,6 +185,12 @@ data class ProjectSessionUiState(
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
     val reportedTodo: ReportedTodoList? = null,
+    val queuedMessages: ImmutableList<com.agentflow.mobile.core.model.QueuedSessionMessage> = persistentListOf(),
+    val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
+    val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
+    val queueNoticeMessage: String? = null,
+    val errorHttpStatus: Int? = null,
+    val errorCode: String? = null,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -304,6 +317,12 @@ class ProjectSessionViewModel internal constructor(
     private var subagentStopEpoch: Long = 0L
     private var hasSeenRealtimeDisconnect: Boolean = false
     private var reportedTodoRevision: Long = 0L
+
+    val queueActions: ProjectSessionQueueActions = ProjectSessionQueueActions(
+        onSendNow = ::sendQueuedNow,
+        onKeepAfterTurn = ::toggleKeepQueuedAfterTurn,
+        onCancel = ::cancelQueuedMessage,
+    )
 
     val subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(
         onStopSubagent = ::stopSubagent,
@@ -1499,6 +1518,98 @@ class ProjectSessionViewModel internal constructor(
                             isLoadingHistory = false,
                             errorMessage = error.message ?: "작업 변경 이력을 불러오지 못했습니다",
                         ),
+                    )
+                }
+        }
+    }
+
+    fun sendQueuedNow(messageId: String) {
+        val current = mutableState.value
+        val sid = current.sessionId
+        if (sid.isBlank() || messageId in current.busyQueuedMessageIds) return
+        mutableState.value = current.copy(
+            busyQueuedMessageIds = (current.busyQueuedMessageIds + messageId).toImmutableSet(),
+            queueNoticeMessage = null,
+        )
+        viewModelScope.launch {
+            repository.sendQueuedMessageNow(sid, messageId)
+                .onSuccess {
+                    if (mutableState.value.sessionId != sid) return@onSuccess
+                    val latest = mutableState.value
+                    mutableState.value = latest.copy(
+                        queuedMessages = latest.queuedMessages.filterNot { it.messageId == messageId }.toImmutableList(),
+                        heldQueuedMessageIds = (latest.heldQueuedMessageIds - messageId).toImmutableSet(),
+                        busyQueuedMessageIds = (latest.busyQueuedMessageIds - messageId).toImmutableSet(),
+                        queueNoticeMessage = "하던 답을 멈추고 보냈어요.",
+                    )
+                    refresh()
+                }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (error is UnauthorizedSessionException) {
+                        hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+                    }
+                    if (mutableState.value.sessionId != sid) return@onFailure
+                    val latest = mutableState.value
+                    mutableState.value = latest.copy(
+                        busyQueuedMessageIds = (latest.busyQueuedMessageIds - messageId).toImmutableSet(),
+                        queueNoticeMessage = error.message ?: "대기 말을 바로 보내지 못했어요.",
+                    )
+                }
+        }
+    }
+
+    fun toggleKeepQueuedAfterTurn(messageId: String) {
+        val current = mutableState.value
+        val nextHeld = if (messageId in current.heldQueuedMessageIds) {
+            current.heldQueuedMessageIds - messageId
+        } else {
+            current.heldQueuedMessageIds + messageId
+        }
+        mutableState.value = current.copy(
+            heldQueuedMessageIds = nextHeld.toImmutableSet(),
+            queueNoticeMessage = null,
+        )
+    }
+
+    fun cancelQueuedMessage(messageId: String) {
+        val current = mutableState.value
+        val sid = current.sessionId
+        val target = current.queuedMessages.firstOrNull { it.messageId == messageId } ?: return
+        if (sid.isBlank() || messageId in current.busyQueuedMessageIds) return
+        mutableState.value = current.copy(
+            busyQueuedMessageIds = (current.busyQueuedMessageIds + messageId).toImmutableSet(),
+            queueNoticeMessage = null,
+        )
+        viewModelScope.launch {
+            repository.cancelQueuedMessage(sid, messageId)
+                .onSuccess {
+                    if (mutableState.value.sessionId != sid) return@onSuccess
+                    val latest = mutableState.value
+                    val restoredInput = when {
+                        target.text.isBlank() -> latest.inputText
+                        latest.inputText.isBlank() -> target.text
+                        else -> "${latest.inputText}\n${target.text}"
+                    }
+                    mutableState.value = latest.copy(
+                        queuedMessages = latest.queuedMessages.filterNot { it.messageId == messageId }.toImmutableList(),
+                        heldQueuedMessageIds = (latest.heldQueuedMessageIds - messageId).toImmutableSet(),
+                        busyQueuedMessageIds = (latest.busyQueuedMessageIds - messageId).toImmutableSet(),
+                        inputText = restoredInput,
+                        queueNoticeMessage = "줄에서 빼고 입력창에 돌려놨어요.",
+                    )
+                    saveCurrentSessionDraft()
+                }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (error is UnauthorizedSessionException) {
+                        hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+                    }
+                    if (mutableState.value.sessionId != sid) return@onFailure
+                    val latest = mutableState.value
+                    mutableState.value = latest.copy(
+                        busyQueuedMessageIds = (latest.busyQueuedMessageIds - messageId).toImmutableSet(),
+                        queueNoticeMessage = error.message ?: "대기 말을 취소하지 못했어요.",
                     )
                 }
         }
@@ -3015,10 +3126,13 @@ class ProjectSessionViewModel internal constructor(
             if (error is UnauthorizedSessionException) {
                 hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
             }
+            val fetchErr = error as? com.agentflow.mobile.core.model.SessionDetailFetchException
             if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",
+                    errorHttpStatus = fetchErr?.httpStatus,
+                    errorCode = fetchErr?.errorCode,
                     isConnectionLost = offlineError,
                     subagents = clearedSubagents,
                 )
@@ -3112,11 +3226,15 @@ class ProjectSessionViewModel internal constructor(
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
+            errorHttpStatus = null,
+            errorCode = null,
             isConnectionLost = false,
             starter = nextStarter,
             recall = nextRecall,
             subagents = nextSubagents,
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
+            queuedMessages = detail.queuedMessages,
+            heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
