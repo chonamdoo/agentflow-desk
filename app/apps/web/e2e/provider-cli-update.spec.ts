@@ -99,6 +99,13 @@ test.describe("provider CLI manual update (§32)", () => {
 
     const callsAfter = readFileSync(callLogFile, "utf8");
     expect(callsAfter.split("\n").filter((l) => l.trim() === "update")).toHaveLength(1);
+
+    await page.setViewportSize({ width: 320, height: 720 });
+    const rowBox = await row.boundingBox();
+    const textBox = await row.locator(":scope > div").first().boundingBox();
+    expect(rowBox).not.toBeNull();
+    expect(textBox).not.toBeNull();
+    expect(textBox?.width ?? 0).toBeGreaterThanOrEqual((rowBox?.width ?? Infinity) * 0.6);
   });
 
   test("routes from updates settings to unified model-account CLI updates tab with zero unsolicited installs", async ({

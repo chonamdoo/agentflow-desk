@@ -1,4 +1,5 @@
 import type { InboxItem, InboxNotify, Settings } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 import { isBlockingKind } from "./blocking";
 
 /**
@@ -69,10 +70,10 @@ export function updateLine(item: Pick<InboxItem, "title" | "body">): string | un
 }
 
 const GROUP_TITLE: Record<InboxNotify, (n: number) => string> = {
-  needs_you: (n) => `${n} things need you`,
-  failure: (n) => `${n} failures need a look`,
-  factory: (n) => `${n} updates from the factory`,
-  automation: (n) => `${n} automation results`,
+  needs_you: (n) => t("attention.groupNeedsYou", { count: n }),
+  failure: (n) => t("attention.groupFailure", { count: n }),
+  factory: (n) => t("attention.groupFactory", { count: n }),
+  automation: (n) => t("attention.groupAutomation", { count: n }),
 };
 
 /** What an update toast (or notification) shows. */
@@ -81,7 +82,7 @@ export interface UpdateView {
   description: string | undefined;
   /** Failures show as errors. */
   tone: "default" | "error";
-  action: "Open" | "Open inbox";
+  action: string;
   target: UpdateTarget;
 }
 
@@ -96,17 +97,19 @@ export function describeUpdates(items: readonly InboxItem[]): UpdateView {
       title: latest.title,
       description: updateLine(latest),
       tone,
-      action: "Open",
+      action: t("stopAll.open"),
       target: updateTarget(latest),
     };
   }
   const categories = new Set(items.map((i) => i.notify));
   const only = categories.size === 1 ? latest.notify : null;
   return {
-    title: only ? GROUP_TITLE[only](items.length) : `${items.length} new inbox items`,
-    description: `Latest: ${latest.title}`,
+    title: only
+      ? GROUP_TITLE[only](items.length)
+      : t("attention.groupMixed", { count: items.length }),
+    description: t("attention.latest", { title: latest.title }),
     tone,
-    action: "Open inbox",
+    action: t("attention.openInbox"),
     target: { to: "/inbox", search: {} },
   };
 }

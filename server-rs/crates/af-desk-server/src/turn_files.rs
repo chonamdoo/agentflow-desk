@@ -6,9 +6,18 @@ use af_redact::redact_sensitive_text_untruncated;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[cfg(not(any(test, feature = "test-support")))]
 const MAX_FILES: usize = 64;
+#[cfg(any(test, feature = "test-support"))]
+pub const MAX_FILES: usize = 64;
+#[cfg(not(any(test, feature = "test-support")))]
 const MAX_PATCH: usize = 4096;
+#[cfg(any(test, feature = "test-support"))]
+pub const MAX_PATCH: usize = 4096;
+#[cfg(not(any(test, feature = "test-support")))]
 const MAX_TURN_PATCH: usize = 16384;
+#[cfg(any(test, feature = "test-support"))]
+pub const MAX_TURN_PATCH: usize = 16384;
 const MAX_PATH: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -72,7 +81,7 @@ struct File {
 }
 
 #[derive(Default, Serialize)]
-pub(crate) struct FileEvidence {
+pub struct FileEvidence {
     files: Vec<File>,
     truncated: bool,
     #[serde(skip)]
@@ -108,15 +117,15 @@ fn supplied_patch(v: &Value) -> Option<&str> {
 }
 
 impl FileEvidence {
-    pub(crate) fn has_records(&self) -> bool {
+    pub fn has_records(&self) -> bool {
         !self.files.is_empty() || self.truncated
     }
 
-    pub(crate) fn mark_truncated(&mut self) {
+    pub fn mark_truncated(&mut self) {
         self.truncated = true;
     }
 
-    pub(crate) fn finish(mut self, stream_truncated: bool) -> Option<Value> {
+    pub fn finish(mut self, stream_truncated: bool) -> Option<Value> {
         self.truncated |= stream_truncated;
         if !self.has_records() {
             return None;
@@ -236,7 +245,7 @@ impl FileEvidence {
         }
     }
 
-    pub(crate) fn codex(&mut self, event: &Value) {
+    pub fn codex(&mut self, event: &Value) {
         let pending = match field(event, "type") {
             Some("item.started") => true,
             Some("item.completed" | "item.updated") => false,
@@ -400,7 +409,7 @@ impl FileEvidence {
         }
     }
 
-    pub(crate) fn cli_message(&mut self, event: &Value) {
+    pub fn cli_message(&mut self, event: &Value) {
         if event["isReplay"] == true || event["is_replay"] == true {
             return;
         }
@@ -446,7 +455,7 @@ impl FileEvidence {
         }
     }
 
-    pub(crate) fn acp(&mut self, update: &Value) {
+    pub fn acp(&mut self, update: &Value) {
         let Some(id) = call_id(field(update, "toolCallId")) else {
             return;
         };
@@ -550,7 +559,6 @@ fn structured_patch(hunks: &Value) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_runner::capture_test_cli_stream;
 
     #[test]
     fn codex_shell_output_requires_a_successful_completed_event() {
@@ -599,90 +607,6 @@ mod tests {
             assert_eq!(files[1]["action"], "read");
             assert_eq!(files[1]["path"], "in");
         }
-    }
-
-    #[test]
-    fn turn_diff_caps_file_count_and_patch_bytes_before_persistence() {
-        let large = "한".repeat(MAX_PATCH);
-        let changes = (0..MAX_FILES * 3).map(|n| {
-            json!({"path": format!("src/file{n}"), "kind":"update", "diff": if n < 7 { large.as_str() } else { "" }})
-        }).collect::<Vec<_>>();
-        let line = json!({"type":"item.completed","item":{"type":"file_change","id":"i1","status":"completed","changes":changes}});
-        let (out, files) = capture_test_cli_stream(
-            "codex",
-            &format!("{line}\n{{\"last_agent_message\":\"ok\"}}"),
-        );
-        assert_eq!(out.text, "ok");
-        let evidence = files.unwrap();
-        assert_eq!(evidence["truncated"], true);
-        let files = evidence["files"].as_array().unwrap();
-        assert_eq!(files.len(), MAX_FILES);
-        assert_eq!(
-            files.last().unwrap()["path"],
-            format!("src/file{}", MAX_FILES - 1)
-        );
-        assert!(
-            files
-                .iter()
-                .all(|f| f["patch"].as_str().is_none_or(|p| p.len() <= MAX_PATCH))
-        );
-        assert!(
-            files
-                .iter()
-                .filter_map(|f| f["patch"].as_str())
-                .map(str::len)
-                .sum::<usize>()
-                <= MAX_TURN_PATCH
-        );
-        assert_eq!(files[0]["patch"].as_str().unwrap().len(), 4095);
-        assert_eq!(files[0]["patchTruncated"], true);
-        assert!(files[6].get("patch").is_none());
-        assert_eq!(files[6]["patchTruncated"], true);
-        assert_eq!(files[7]["patch"], "");
-        assert_eq!(files[7]["patchTruncated"], false);
-    }
-
-    #[test]
-    fn turn_diff_does_not_promote_a_proposal_patch_to_an_applied_patch() {
-        let start = json!({"type":"item.started","item":{"type":"file_change","id":"f",
-            "changes":[{"path":"app.rs","kind":"update","diff":"+proposal"}]}});
-        let end = json!({"type":"item.completed","item":{"type":"file_change","id":"f","status":"completed",
-            "changes":[{"path":"app.rs","kind":"update"}]}});
-        let (output, files) = capture_test_cli_stream("codex", &format!("{start}\n{end}"));
-        assert!(output.text.is_empty());
-        let evidence = files.unwrap();
-        assert_eq!(evidence["files"][0]["state"], "proposed");
-        assert_eq!(evidence["files"][0]["patch"], "+proposal");
-        assert_eq!(evidence["files"][1]["state"], "applied");
-        assert!(evidence["files"][1].get("patch").is_none());
-    }
-
-    #[test]
-    fn turn_diff_claude_matches_tool_results_by_id_not_order() {
-        let calls = json!({"type":"assistant","message":{"content":[
-            {"type":"tool_use","id":"r","name":"Read","input":{"file_path":"a.rs"}},
-            {"type":"tool_use","id":"w","name":"Edit","input":{"file_path":"b.rs"}},
-            {"type":"tool_use","id":"p","name":"Write","input":{"file_path":"c.rs","content":"not a patch"}},
-            {"type":"tool_use","id":"x","name":"Edit","input":{"file_path":"d.rs"}}
-        ]}});
-        let edit = json!({"type":"user","tool_use_result":{"filePath":"/repo/b.rs","structuredPatch":[
-            {"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-x","+y"]}
-        ]},"message":{"content":[{"type":"tool_result","tool_use_id":"w"}]}});
-        let results = json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"x","is_error":true},
-            {"type":"tool_result","tool_use_id":"r"}
-        ]}});
-        let (_, files) = capture_test_cli_stream("claude", &format!("{calls}\n{edit}\n{results}"));
-        let evidence = files.unwrap();
-        let files = evidence["files"].as_array().unwrap();
-        assert_eq!(files.len(), 4);
-        assert_eq!(files[0]["state"], "read");
-        assert_eq!(files[1]["path"], "/repo/b.rs");
-        assert_eq!(files[1]["state"], "applied");
-        assert_eq!(files[1]["patch"], "@@ -1,1 +1,1 @@\n-x\n+y\n");
-        assert_eq!(files[2]["state"], "proposed");
-        assert!(files[2].get("patch").is_none());
-        assert_eq!(files[3]["state"], "failed");
     }
 
     #[test]
@@ -749,14 +673,5 @@ mod tests {
         assert_eq!(files[2]["action"], "read");
         assert_eq!(files[2]["state"], "requested");
         assert!(!evidence.to_string().contains("private"));
-    }
-
-    #[test]
-    fn turn_diff_does_not_treat_summaries_or_replayed_conversation_as_file_evidence() {
-        let source = json!({"messages":[{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"earlier"}}]}}],
-            "toolEvents":[{"name":"file_change","detail":"not an attributed path"}],"result":"I edited something"});
-        let (output, files) = capture_test_cli_stream("claude", &source.to_string());
-        assert_eq!(output.text, "I edited something");
-        assert!(files.is_none());
     }
 }

@@ -12,11 +12,12 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 
 use crate::approved_recall::{
-    RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_for_request,
-    recall_scope_unverified,
+    RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_unverified,
 };
 use crate::auth::try_decode_uri_component;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::VerifiedMobileSession;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::http1::{BoxBody, boxed_response};
 use crate::mobile_project_scope::{
     Binding, ForeignOwners, MobileReadScopePolicy, bot_binding, classify_mobile_read_route,
@@ -25,32 +26,16 @@ use crate::mobile_project_scope::{
 use crate::mobile_project_writes::{
     Refusal, WriteCheck, foreign_write_refusal, is_fixed_path_word,
 };
-use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
-use crate::routes_batch3::Batch3Context;
+pub use crate::recall_scope::REQUEST_SCOPE;
 use crate::routes_wave0::json_error_opts;
 
-tokio::task_local! {
-    static REQUEST_SCOPE: RecallProjectScope;
-}
+pub use crate::recall_scope::read_scope;
 
-pub(crate) async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
+pub async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
     REQUEST_SCOPE.scope(scope, work).await
 }
 
-pub(crate) fn read_scope(fallback: &RecallScope) -> RecallProjectScope {
-    REQUEST_SCOPE.try_with(Clone::clone).unwrap_or_else(|_| {
-        fallback
-            .clone()
-            .unwrap_or_else(|_| RecallProjectScope::nothing())
-    })
-}
-
-pub(crate) fn request_read_scope(ctx: &Batch3Context<'_>) -> RecallProjectScope {
-    read_scope(&recall_scope_for_request(ctx))
-}
-
-pub(crate) fn mobile_session_scope(
+pub fn mobile_session_scope(
     actor: &str,
     bearer: Option<&str>,
     verify: impl Fn(&str) -> Option<VerifiedMobileSession>,
@@ -61,18 +46,22 @@ pub(crate) fn mobile_session_scope(
     recall_scope_for_bearer(actor, bearer, verify)
 }
 
-pub(crate) fn actor_read_scope(actor: &str) -> RecallProjectScope {
+pub fn actor_read_scope(actor: &str) -> RecallProjectScope {
     read_scope(&mobile_session_scope(actor, None, |_| None))
 }
 
-pub(crate) struct GuardedRequest<'a> {
+pub trait DeviceTokens: Sync {
+    fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession>;
+}
+
+pub struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
     pub body: &'a Bytes,
     pub actor: &'a str,
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
-    pub b2: &'a Batch2State,
+    pub b2: &'a dyn DeviceTokens,
     pub data_dir: Option<&'a Path>,
     pub starts_held: bool,
     pub csp_host: Option<&'a str>,
@@ -92,14 +81,14 @@ impl GuardedRequest<'_> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Authorized {
+pub struct Authorized {
     pub scope: RecallProjectScope,
     pub strip_foreign_items: bool,
     missing: Option<Refusal>,
 }
 
 impl Authorized {
-    pub(crate) fn missing_answer(
+    pub fn missing_answer(
         &self,
         csp_host: Option<&str>,
         skip_csp: bool,
@@ -127,7 +116,7 @@ fn pass(
     })
 }
 
-pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &Batch2State) -> bool {
+pub fn is_project_scoped(parts: &Parts, actor: &str, b2: &dyn DeviceTokens) -> bool {
     let presented = crate::auth::presented_bearer(parts);
     mobile_session_scope(actor, presented.as_deref(), |token| {
         b2.verify_cds_token(token)
@@ -135,9 +124,7 @@ pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &Batch2State) ->
     .is_ok_and(|scope| scope.is_restricted())
 }
 
-pub(crate) async fn authorize(
-    req: GuardedRequest<'_>,
-) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
+pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
     let presented = crate::auth::presented_bearer(req.parts);
     let scope = mobile_session_scope(req.actor, presented.as_deref(), |token| {
         req.b2.verify_cds_token(token)
@@ -187,7 +174,6 @@ fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
             "/api/projects" | "/api/projects/clone" | "/api/projects/empty"
         )
 }
-
 async fn refuse_foreign_write(
     req: &GuardedRequest<'_>,
     scope: &RecallProjectScope,
@@ -276,11 +262,7 @@ async fn authorize_resource(
             message: "This session is not permitted to access this conversation.".to_string(),
         }
     } else if !is_read && is_session_git_path(req.path) {
-        Refusal {
-            status: StatusCode::FORBIDDEN,
-            code: "project_forbidden",
-            message: "This session is not permitted to access this project.".to_string(),
-        }
+        Refusal::project_forbidden()
     } else {
         resource.not_found()
     };
@@ -327,7 +309,7 @@ fn is_orchestrator_path(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-pub(crate) async fn strip_foreign_items(
+pub async fn strip_foreign_items(
     db: Option<&Arc<DeskDb>>,
     scope: RecallProjectScope,
     response: Response<BoxBody>,

@@ -235,8 +235,10 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
 
     useComposerStore.getState().setText(newKey, "@doc.md before signout");
     useComposerStore.getState().addAttachments(newKey, [att]);
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
-    await httpAuthApi("http://localhost:4317").signOut();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ remote: false, signedIn: false, networkEnabled: false }),
+    );
+    await httpAuthApi("http://localhost:4317").status();
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
@@ -1280,17 +1282,17 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
 
     useConnectionStore.setState({ auth: "ok", draftScope: scope });
-    useComposerStore.getState().setText(draftKey, "@README.md keep on failed signOut");
+    useComposerStore.getState().setText(draftKey, "@README.md keep on failed status");
     useComposerStore.getState().addAttachments(draftKey, [att]);
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 500 }));
-    await httpAuthApi("http://localhost:4317").signOut();
+    await expect(httpAuthApi("http://localhost:4317").status()).rejects.toThrow();
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
-      text: "@README.md keep on failed signOut",
+      text: "@README.md keep on failed status",
       attachments: [att],
     });
 
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 401 }));
-    await httpAuthApi("http://localhost:4317").signOut();
+    await expect(httpAuthApi("http://localhost:4317").status()).rejects.toThrow();
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
   });

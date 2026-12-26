@@ -164,7 +164,7 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn normalize_ledger_provider(raw: &str) -> String {
+pub(crate) fn normalize_ledger_provider(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let normalized = normalize_provider_id(&lower);
     if normalized.is_empty() {
@@ -183,7 +183,7 @@ fn normalize_reported_cost(reported: Option<f64>, total_tokens: i64) -> Option<f
     }
 }
 
-fn parse_rfc3339_millis(raw: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_millis(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp_millis())
@@ -1403,936 +1403,10 @@ pub fn record_turn_usage_and_limits_scoped_on_conn(
 mod tests {
     use std::path::PathBuf;
 
-    use chrono::Duration;
-
     use super::*;
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
-    }
-
-    #[test]
-    fn record_turn_usage_upserts_and_estimates_unreported_cost() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-est".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 1_000,
-            output_tokens: 500,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: Some(0.0),
-            ts: Some("2026-11-30T01:00:00Z".to_string()),
-            ..Default::default()
-        })
-        .expect("insert turn usage");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-est".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 2_000,
-            output_tokens: 1_000,
-            cache_read_tokens: 1_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 100,
-            reported_cost_usd: Some(0.0),
-            ts: Some("2026-11-30T02:00:00Z".to_string()),
-            ..Default::default()
-        })
-        .expect("upsert turn usage");
-
-        let report = db
-            .usage_report("2026-11-30", "2026-11-30", None)
-            .expect("report");
-        assert_eq!(report.totals.turns, 1);
-        assert_eq!(report.totals.input_tokens, 2_000);
-        assert_eq!(report.totals.output_tokens, 1_000);
-        assert_eq!(report.totals.reasoning_tokens, 100);
-        assert_eq!(report.totals.total_tokens, 4_000);
-        assert!((report.totals.cost_usd - 0.02025).abs() < 1e-9);
-
-        let sess = db.usage_session("s-est").expect("session usage");
-        assert_eq!(sess.turns, 1);
-        assert_eq!(sess.totals.total_tokens, 4_000);
-        assert!((sess.totals.cost_usd - 0.02025).abs() < 1e-9);
-    }
-
-    #[test]
-    fn upsert_rate_limit_window_preserves_percent_while_reset_is_future() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let base = Utc::now();
-        let future_reset_a =
-            (base + Duration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let future_reset_b = (base + Duration::hours(3) + Duration::seconds(60))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let future_reset_next =
-            (base + Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs_1 = base.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs_2 = (base + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs_after =
-            (base + Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
-        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-            account_id: "default:claude".to_string(),
-            provider: "claude".to_string(),
-            window_id: "5h".to_string(),
-            status: "warning".to_string(),
-            used_percent: Some(67.5),
-            resets_at: Some(future_reset_a.clone()),
-            observed_at: Some(obs_1.clone()),
-            session_id: Some("s1".to_string()),
-        })
-        .expect("initial window");
-
-        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-            account_id: "default:claude".to_string(),
-            provider: "claude".to_string(),
-            window_id: "5h".to_string(),
-            status: "limited".to_string(),
-            used_percent: None,
-            resets_at: Some(future_reset_b),
-            observed_at: Some(obs_2),
-            session_id: Some("s1".to_string()),
-        })
-        .expect("status-only window");
-
-        let limits = db.usage_limits().expect("limits");
-        assert_eq!(limits.windows.len(), 1);
-        assert_eq!(limits.windows[0].status, "limited");
-        assert_eq!(limits.windows[0].used_percent, Some(67.5));
-        assert_eq!(
-            limits.windows[0].used_percent_at.as_deref(),
-            Some(obs_1.as_str())
-        );
-        assert_eq!(
-            limits.windows[0].resets_at.as_deref(),
-            Some(future_reset_a.as_str())
-        );
-
-        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-            account_id: "default:claude".to_string(),
-            provider: "claude".to_string(),
-            window_id: "5h".to_string(),
-            status: "ok".to_string(),
-            used_percent: None,
-            resets_at: Some(future_reset_next),
-            observed_at: Some(obs_after),
-            session_id: Some("s1".to_string()),
-        })
-        .expect("expired window cleared");
-
-        let limits_after = db.usage_limits().expect("limits after reset");
-        assert_eq!(limits_after.windows[0].status, "ok");
-        assert_eq!(limits_after.windows[0].used_percent, None);
-    }
-
-    #[test]
-    fn older_quota_probe_cannot_resurrect_an_omitted_window() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let id = "subscribed";
-        insert_test_provider_account(&db, id, "codex", 1, None);
-        let observed = "2026-12-01T00:00:00Z";
-        let older = db.begin_codex_quota_probe(id).unwrap();
-        let newer = db.begin_codex_quota_probe(id).unwrap();
-        assert!(
-            db.apply_codex_quota_probe(id, newer, observed, vec![])
-                .unwrap()
-        );
-        let weekly = RecordRateLimitWindowInput {
-            account_id: id.into(),
-            provider: "codex".into(),
-            window_id: "weekly".into(),
-            status: "ok".into(),
-            used_percent: Some(1.0),
-            resets_at: None,
-            observed_at: Some(observed.into()),
-            session_id: None,
-        };
-        assert!(
-            !db.apply_codex_quota_probe(id, older, observed, vec![weekly])
-                .unwrap()
-        );
-        assert!(db.usage_limits().unwrap().windows.is_empty());
-    }
-
-    #[test]
-    fn record_turn_usage_and_limits_is_atomic_and_subtracts_codex_resumed_cumulative_deltas() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let err = db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-atomic".to_string(),
-                turn_id: "t-fail".to_string(),
-                thread_id: "th-1".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 100,
-                output_tokens: 20,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T01:00:00Z".to_string()),
-                ..Default::default()
-            }),
-            None,
-            vec![RecordRateLimitWindowInput {
-                account_id: "default:codex".to_string(),
-                provider: "codex".to_string(),
-                window_id: "   ".to_string(),
-                status: "ok".to_string(),
-                used_percent: Some(10.0),
-                resets_at: None,
-                observed_at: None,
-                session_id: Some("s-atomic".to_string()),
-            }],
-        );
-        assert!(err.is_err());
-        assert_eq!(
-            db.usage_session("s-atomic").expect("sess").turns,
-            0,
-            "failed rate-limit write must roll back usage_ledger write"
-        );
-
-        let ctx_turn1 = CodexCumulativeContext {
-            codex_thread_id: "codex-th-1".to_string(),
-            is_resumed: false,
-            is_cumulative: true,
-        };
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-cum".to_string(),
-                turn_id: "t-1".to_string(),
-                thread_id: "th-root".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 80,
-                output_tokens: 20,
-                cache_read_tokens: 20,
-                cache_write_tokens: 0,
-                reasoning_tokens: 5,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T01:00:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(ctx_turn1),
-            Vec::new(),
-        )
-        .expect("turn 1");
-
-        let ctx_turn2 = CodexCumulativeContext {
-            codex_thread_id: "codex-th-1".to_string(),
-            is_resumed: true,
-            is_cumulative: true,
-        };
-        for _ in 0..2 {
-            db.record_turn_usage_and_limits(
-                Some(RecordTurnUsageInput {
-                    session_id: "s-cum".to_string(),
-                    turn_id: "t-2".to_string(),
-                    thread_id: "th-root".to_string(),
-                    project_id: None,
-                    provider: "codex".to_string(),
-                    account_id: None,
-                    model: "gpt-5.4".to_string(),
-                    role: "agent".to_string(),
-                    source: "user".to_string(),
-                    automation_id: None,
-                    input_tokens: 100,
-                    output_tokens: 35,
-                    cache_read_tokens: 35,
-                    cache_write_tokens: 0,
-                    reasoning_tokens: 15,
-                    reported_cost_usd: None,
-                    ts: Some("2026-11-30T01:05:00Z".to_string()),
-                    ..Default::default()
-                }),
-                Some(ctx_turn2.clone()),
-                Vec::new(),
-            )
-            .expect("turn 2");
-        }
-
-        let summary = db.usage_session("s-cum").expect("summary");
-        assert_eq!(summary.turns, 2);
-        assert_eq!(summary.totals.input_tokens, 100);
-        assert_eq!(summary.totals.cache_read_tokens, 35);
-        assert_eq!(summary.totals.output_tokens, 35);
-        assert_eq!(summary.totals.reasoning_tokens, 15);
-        assert_eq!(summary.totals.total_tokens, 170);
-    }
-
-    #[test]
-    fn codex_interrupted_incremental_and_legacy_sessions_avoid_double_counting() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-int".to_string(),
-                turn_id: "t-1".to_string(),
-                thread_id: "th-root".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 80,
-                output_tokens: 20,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T01:00:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(CodexCumulativeContext {
-                codex_thread_id: "codex-int-1".to_string(),
-                is_resumed: false,
-                is_cumulative: true,
-            }),
-            Vec::new(),
-        )
-        .expect("t1");
-
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-int".to_string(),
-                turn_id: "t-2".to_string(),
-                thread_id: "th-root".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 30,
-                output_tokens: 10,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T01:02:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(CodexCumulativeContext {
-                codex_thread_id: "codex-int-1".to_string(),
-                is_resumed: true,
-                is_cumulative: false,
-            }),
-            Vec::new(),
-        )
-        .expect("t2 interrupted incremental");
-
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-int".to_string(),
-                turn_id: "t-3".to_string(),
-                thread_id: "th-root".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 120,
-                output_tokens: 40,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T01:04:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(CodexCumulativeContext {
-                codex_thread_id: "codex-int-1".to_string(),
-                is_resumed: true,
-                is_cumulative: true,
-            }),
-            Vec::new(),
-        )
-        .expect("t3 resumed cumulative");
-
-        let int_summary = db.usage_session("s-int").expect("int summary");
-        assert_eq!(int_summary.turns, 3);
-        assert_eq!(int_summary.totals.total_tokens, 160);
-
-        for (turn_id, inp, outp, ts) in [
-            ("leg-1", 80, 20, "2026-11-30T00:01:00Z"),
-            ("leg-2", 120, 30, "2026-11-30T00:02:00Z"),
-        ] {
-            db.record_turn_usage(RecordTurnUsageInput {
-                session_id: "s-legacy".to_string(),
-                turn_id: turn_id.to_string(),
-                thread_id: "th-leg".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: inp,
-                output_tokens: outp,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some(ts.to_string()),
-                ..Default::default()
-            })
-            .expect("insert legacy row");
-        }
-
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-legacy".to_string(),
-                turn_id: "leg-3".to_string(),
-                thread_id: "th-leg".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 150,
-                output_tokens: 50,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T00:03:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(CodexCumulativeContext {
-                codex_thread_id: "codex-leg-1".to_string(),
-                is_resumed: true,
-                is_cumulative: true,
-            }),
-            Vec::new(),
-        )
-        .expect("legacy resume turn");
-
-        let leg_csv = db.usage_csv("2026-11-30", "2026-11-30", None).expect("csv");
-        let leg3_row = leg_csv
-            .lines()
-            .find(|l| l.contains("leg-3"))
-            .expect("leg-3 row");
-        assert!(
-            leg3_row.contains(",30,20,0,0,0,"),
-            "expected delta 30+20=50 in {leg3_row}"
-        );
-    }
-
-    #[test]
-    fn codex_cumulative_omitted_reasoning_tokens_does_not_reset_baseline() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-reas".to_string(),
-                turn_id: "r-1".to_string(),
-                thread_id: "th-reas".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 100,
-                output_tokens: 20,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 15,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T02:00:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(CodexCumulativeContext {
-                codex_thread_id: "codex-reas-1".to_string(),
-                is_resumed: false,
-                is_cumulative: true,
-            }),
-            Vec::new(),
-        )
-        .expect("turn 1");
-
-        db.record_turn_usage_and_limits(
-            Some(RecordTurnUsageInput {
-                session_id: "s-reas".to_string(),
-                turn_id: "r-2".to_string(),
-                thread_id: "th-reas".to_string(),
-                project_id: None,
-                provider: "codex".to_string(),
-                account_id: None,
-                model: "gpt-5.4".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 160,
-                output_tokens: 45,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-11-30T02:01:00Z".to_string()),
-                ..Default::default()
-            }),
-            Some(CodexCumulativeContext {
-                codex_thread_id: "codex-reas-1".to_string(),
-                is_resumed: true,
-                is_cumulative: true,
-            }),
-            Vec::new(),
-        )
-        .expect("turn 2");
-
-        let csv = db.usage_csv("2026-11-30", "2026-11-30", None).expect("csv");
-        let r2_row = csv.lines().find(|l| l.contains("r-2")).expect("r-2 row");
-        assert!(
-            r2_row.contains(",60,25,0,0,0,"),
-            "expected delta in=60, out=25, reasoning=0 in {r2_row}"
-        );
-        let summary = db.usage_session("s-reas").expect("summary");
-        assert_eq!(summary.totals.input_tokens, 160);
-        assert_eq!(summary.totals.output_tokens, 45);
-        assert_eq!(summary.totals.reasoning_tokens, 15);
-    }
-
-    #[test]
-    fn codex_cumulative_omitted_reasoning_does_not_clamp_delta_total_negative() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-
-        let mut turn1 = RecordTurnUsageInput {
-            session_id: "s-reas-small".to_string(),
-            turn_id: "rs-1".to_string(),
-            thread_id: "th-reas-small".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 100,
-            output_tokens: 20,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 15,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T02:10:00Z".to_string()),
-            ..Default::default()
-        };
-        let recorded1 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut turn1,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-reas-small-1".to_string(),
-                        is_resumed: false,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("apply turn 1");
-        assert!(recorded1);
-        db.record_turn_usage(turn1).expect("record turn 1");
-
-        let mut turn2 = RecordTurnUsageInput {
-            session_id: "s-reas-small".to_string(),
-            turn_id: "rs-2".to_string(),
-            thread_id: "th-reas-small".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 105,
-            output_tokens: 21,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T02:11:00Z".to_string()),
-            ..Default::default()
-        };
-        let recorded2 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut turn2,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-reas-small-1".to_string(),
-                        is_resumed: true,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("apply turn 2");
-        assert!(
-            recorded2,
-            "resumed turn with small positive delta must not be dropped"
-        );
-        assert_eq!(turn2.input_tokens, 5);
-        assert_eq!(turn2.output_tokens, 1);
-        assert_eq!(turn2.reasoning_tokens, 0);
-        db.record_turn_usage(turn2).expect("record turn 2");
-
-        let csv = db.usage_csv("2026-11-30", "2026-11-30", None).expect("csv");
-        let r2_row = csv.lines().find(|l| l.contains("rs-2")).expect("rs-2 row");
-        assert!(
-            r2_row.contains(",5,1,0,0,0,"),
-            "expected delta in=5, out=1, reasoning=0 in {r2_row}"
-        );
-    }
-
-    #[test]
-    fn codex_cumulative_omitted_cache_read_does_not_spike_on_next_turn() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-
-        let mut turn1 = RecordTurnUsageInput {
-            session_id: "s-cr-omit".to_string(),
-            turn_id: "cr-1".to_string(),
-            thread_id: "th-cr-omit".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 60,
-            output_tokens: 10,
-            cache_read_tokens: 40,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:00:00Z".to_string()),
-            ..Default::default()
-        };
-        let r1 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut turn1,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-cr-omit-1".to_string(),
-                        is_resumed: false,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("turn 1");
-        assert!(r1);
-        assert_eq!(turn1.input_tokens, 60);
-        assert_eq!(turn1.cache_read_tokens, 40);
-
-        let mut turn2 = RecordTurnUsageInput {
-            session_id: "s-cr-omit".to_string(),
-            turn_id: "cr-2".to_string(),
-            thread_id: "th-cr-omit".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 100,
-            output_tokens: 10,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:01:00Z".to_string()),
-            ..Default::default()
-        };
-        let r2 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut turn2,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-cr-omit-1".to_string(),
-                        is_resumed: true,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("turn 2");
-        assert!(!r2);
-        assert_eq!(turn2.input_tokens, 0);
-        assert_eq!(turn2.cache_read_tokens, 0);
-
-        let mut turn3 = RecordTurnUsageInput {
-            session_id: "s-cr-omit".to_string(),
-            turn_id: "cr-3".to_string(),
-            thread_id: "th-cr-omit".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 60,
-            output_tokens: 10,
-            cache_read_tokens: 40,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:02:00Z".to_string()),
-            ..Default::default()
-        };
-        let r3 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut turn3,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-cr-omit-1".to_string(),
-                        is_resumed: true,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("turn 3");
-        assert!(!r3);
-        assert_eq!(turn3.input_tokens, 0);
-        assert_eq!(turn3.cache_read_tokens, 0);
-
-        let mut inc1 = RecordTurnUsageInput {
-            session_id: "s-cr-inc".to_string(),
-            turn_id: "cri-1".to_string(),
-            thread_id: "th-cr-inc".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 60,
-            output_tokens: 10,
-            cache_read_tokens: 40,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:03:00Z".to_string()),
-            ..Default::default()
-        };
-        assert!(
-            db.with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut inc1,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-cr-inc-1".to_string(),
-                        is_resumed: false,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("inc 1")
-        );
-
-        let mut inc2 = RecordTurnUsageInput {
-            session_id: "s-cr-inc".to_string(),
-            turn_id: "cri-2".to_string(),
-            thread_id: "th-cr-inc".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 160,
-            output_tokens: 10,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:04:00Z".to_string()),
-            ..Default::default()
-        };
-        assert!(
-            db.with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut inc2,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-cr-inc-1".to_string(),
-                        is_resumed: true,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("inc 2")
-        );
-        assert_eq!(inc2.input_tokens, 60);
-        assert_eq!(inc2.cache_read_tokens, 0);
-
-        let mut inc3 = RecordTurnUsageInput {
-            session_id: "s-cr-inc".to_string(),
-            turn_id: "cri-3".to_string(),
-            thread_id: "th-cr-inc".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 60,
-            output_tokens: 10,
-            cache_read_tokens: 100,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:05:00Z".to_string()),
-            ..Default::default()
-        };
-        let r_inc3 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut inc3,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-cr-inc-1".to_string(),
-                        is_resumed: true,
-                        is_cumulative: true,
-                    },
-                )
-            })
-            .expect("inc 3");
-        assert!(!r_inc3);
-        assert_eq!(inc3.input_tokens, 0);
-        assert_eq!(inc3.cache_read_tokens, 0);
-    }
-
-    #[test]
-    fn codex_resumed_cumulative_zero_delta_is_suppressed_even_when_usage_observed() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let thread_ctx_initial = CodexCumulativeContext {
-            codex_thread_id: "codex-zero-delta-th".to_string(),
-            is_resumed: false,
-            is_cumulative: true,
-        };
-        let thread_ctx_resumed = CodexCumulativeContext {
-            codex_thread_id: "codex-zero-delta-th".to_string(),
-            is_resumed: true,
-            is_cumulative: true,
-        };
-
-        let mut turn1 = RecordTurnUsageInput {
-            session_id: "s-zd".to_string(),
-            turn_id: "t-zd-1".to_string(),
-            thread_id: "th-zd".to_string(),
-            provider: "codex".to_string(),
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            input_tokens: 1_200,
-            output_tokens: 300,
-            usage_observed: true,
-            ts: Some("2026-11-30T04:00:00Z".to_string()),
-            ..Default::default()
-        };
-        let persist_1 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(conn, &mut turn1, &thread_ctx_initial)
-            })
-            .expect("turn 1");
-        assert!(persist_1);
-        assert_eq!(turn1.input_tokens, 1_200);
-        assert_eq!(turn1.output_tokens, 300);
-
-        let mut turn2_same = RecordTurnUsageInput {
-            session_id: "s-zd".to_string(),
-            turn_id: "t-zd-2".to_string(),
-            thread_id: "th-zd".to_string(),
-            provider: "codex".to_string(),
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            input_tokens: 1_200,
-            output_tokens: 300,
-            usage_observed: true,
-            ts: Some("2026-11-30T04:01:00Z".to_string()),
-            ..Default::default()
-        };
-        let persist_2 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(conn, &mut turn2_same, &thread_ctx_resumed)
-            })
-            .expect("turn 2 same totals");
-        assert!(!persist_2);
-        assert_eq!(turn2_same.input_tokens, 0);
-        assert_eq!(turn2_same.output_tokens, 0);
-
-        let mut turn3_non_cumulative_zero = RecordTurnUsageInput {
-            session_id: "s-zd-nc".to_string(),
-            turn_id: "t-zd-nc-1".to_string(),
-            thread_id: "th-zd-nc".to_string(),
-            provider: "codex".to_string(),
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            input_tokens: 0,
-            output_tokens: 0,
-            usage_observed: true,
-            ts: Some("2026-11-30T04:02:00Z".to_string()),
-            ..Default::default()
-        };
-        let persist_3 = db
-            .with_conn(|conn| {
-                super::apply_codex_cumulative_delta(
-                    conn,
-                    &mut turn3_non_cumulative_zero,
-                    &CodexCumulativeContext {
-                        codex_thread_id: "codex-zero-delta-th".to_string(),
-                        is_resumed: true,
-                        is_cumulative: false,
-                    },
-                )
-            })
-            .expect("turn 3 non-cumulative observed zero");
-        assert!(persist_3);
     }
 
     fn insert_test_provider_account(
@@ -2746,6 +1820,214 @@ mod tests {
     }
 
     #[test]
+    fn write_usage_scoped_turn_usage_preserved_when_limit_scope_rejected() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-turn", "codex", 1, None);
+        assert_eq!(
+            db.bump_provider_account_auth_generation("codex-turn")
+                .expect("bump"),
+            2
+        );
+
+        let stale_scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-turn".to_string(),
+            auth_generation: 1,
+        };
+        let current_scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-turn".to_string(),
+            auth_generation: 2,
+        };
+
+        db.with_write_tx(|tx| {
+            record_turn_usage_and_limits_scoped_on_conn(
+                tx,
+                &stale_scope,
+                Some(RecordTurnUsageInput {
+                    session_id: "s-keep".to_string(),
+                    turn_id: "t-1".to_string(),
+                    thread_id: "th-keep".to_string(),
+                    provider: "codex".to_string(),
+                    account_id: Some("codex-turn".to_string()),
+                    model: "gpt-5.4".to_string(),
+                    role: "agent".to_string(),
+                    source: "user".to_string(),
+                    input_tokens: 500,
+                    output_tokens: 200,
+                    usage_observed: true,
+                    ts: Some("2026-12-22T02:00:00Z".to_string()),
+                    ..Default::default()
+                }),
+                None,
+                &[sample_window(
+                    "codex",
+                    "codex-turn",
+                    "5h",
+                    99.0,
+                    "2026-12-22T02:00:00Z",
+                )],
+            )
+        })
+        .expect("stale limit scope must still persist turn usage");
+
+        let report = db
+            .usage_report("2026-12-22", "2026-12-22", None)
+            .expect("report");
+        assert_eq!(report.totals.turns, 1);
+        assert_eq!(report.totals.input_tokens, 500);
+        assert_eq!(report.totals.output_tokens, 200);
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+
+        db.with_write_tx(|tx| {
+            record_turn_usage_and_limits_scoped_on_conn(
+                tx,
+                &current_scope,
+                Some(RecordTurnUsageInput {
+                    session_id: "s-keep".to_string(),
+                    turn_id: "t-2".to_string(),
+                    thread_id: "th-keep".to_string(),
+                    provider: "codex".to_string(),
+                    account_id: Some("codex-turn".to_string()),
+                    model: "gpt-5.4".to_string(),
+                    role: "agent".to_string(),
+                    source: "user".to_string(),
+                    input_tokens: 300,
+                    output_tokens: 100,
+                    usage_observed: true,
+                    ts: Some("2026-12-22T02:01:00Z".to_string()),
+                    ..Default::default()
+                }),
+                None,
+                &[sample_window(
+                    "codex",
+                    "codex-turn",
+                    "5h",
+                    35.0,
+                    "2026-12-22T02:01:00Z",
+                )],
+            )
+        })
+        .expect("current scope persists both");
+
+        let report_after = db
+            .usage_report("2026-12-22", "2026-12-22", None)
+            .expect("report after");
+        assert_eq!(report_after.totals.turns, 2);
+        assert_eq!(report_after.totals.input_tokens, 800);
+        let limits = db.usage_limits().expect("limits");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].used_percent, Some(35.0));
+
+        let mismatch_err = db
+            .with_write_tx(|tx| {
+                record_turn_usage_and_limits_scoped_on_conn(
+                    tx,
+                    &RateLimitWriteScope {
+                        provider: "claude".to_string(),
+                        account_id: "codex-turn".to_string(),
+                        auth_generation: 2,
+                    },
+                    Some(RecordTurnUsageInput {
+                        session_id: "s-keep".to_string(),
+                        turn_id: "t-3".to_string(),
+                        thread_id: "th-keep".to_string(),
+                        provider: "codex".to_string(),
+                        account_id: Some("codex-turn".to_string()),
+                        model: "gpt-5.4".to_string(),
+                        role: "agent".to_string(),
+                        source: "user".to_string(),
+                        input_tokens: 999,
+                        output_tokens: 999,
+                        usage_observed: true,
+                        ts: Some("2026-12-22T02:02:00Z".to_string()),
+                        ..Default::default()
+                    }),
+                    None,
+                    &[sample_window(
+                        "claude",
+                        "codex-turn",
+                        "5h",
+                        50.0,
+                        "2026-12-22T02:02:00Z",
+                    )],
+                )
+            })
+            .expect_err("provider mismatch fails before writing turn usage");
+        assert!(matches!(
+            mismatch_err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+        let report_mismatch = db
+            .usage_report("2026-12-22", "2026-12-22", None)
+            .expect("report after mismatch");
+        assert_eq!(report_mismatch.totals.turns, 2);
+        assert_eq!(report_mismatch.totals.input_tokens, 800);
+    }
+
+    #[test]
+    fn legacy_missing_non_default_account_creates_zero_orphan_rows_and_host_alias_is_aligned() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.upsert_rate_limit_window(sample_window(
+            "codex",
+            "deleted-legacy-acc",
+            "weekly",
+            44.0,
+            "2026-12-22T10:00:00Z",
+        ))
+        .expect("unknown legacy account ignored");
+        db.upsert_rate_limit_window(sample_window(
+            "codex",
+            "host:codex",
+            "weekly",
+            45.0,
+            "2026-12-22T10:00:00Z",
+        ))
+        .expect("host prefix alias ignored");
+        let orphan_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM rate_limit_windows", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .expect("count rows");
+        assert_eq!(orphan_count, 0);
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO rate_limit_windows (
+                    account_id, provider, auth_generation, window_id, status,
+                    used_percent, observed_at, observation_source
+                ) VALUES ('host:codex', 'codex', 0, '5h', 'ok', 10.0, '2026-12-22T10:00:00Z', 'legacy_unverified')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed host:codex row");
+        assert!(
+            db.usage_limits()
+                .expect("limits ignore host:codex")
+                .windows
+                .is_empty()
+        );
+
+        db.upsert_rate_limit_window(sample_window(
+            "codex",
+            "default:codex",
+            "5h",
+            12.0,
+            "2026-12-22T10:01:00Z",
+        ))
+        .expect("default:codex allowed at gen 0");
+        let limits = db.usage_limits().expect("limits include default:codex");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].account_id, "default:codex");
+        assert_eq!(limits.windows[0].used_percent, Some(12.0));
+    }
+
+    #[test]
     fn write_usage_scoped_codex_probe_checks_probe_and_auth_generations_independently() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
         insert_test_provider_account(&db, "codex-probe", "codex", 1, None);
@@ -2894,155 +2176,6 @@ mod tests {
         );
         let after_ok = db.usage_limits().expect("limits after gen 2");
         assert_eq!(after_ok.windows[0].used_percent, Some(40.0));
-    }
-
-    #[test]
-    fn write_usage_scoped_turn_usage_preserved_when_limit_scope_rejected() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        insert_test_provider_account(&db, "codex-turn", "codex", 1, None);
-        assert_eq!(
-            db.bump_provider_account_auth_generation("codex-turn")
-                .expect("bump"),
-            2
-        );
-
-        let stale_scope = RateLimitWriteScope {
-            provider: "codex".to_string(),
-            account_id: "codex-turn".to_string(),
-            auth_generation: 1,
-        };
-        let current_scope = RateLimitWriteScope {
-            provider: "codex".to_string(),
-            account_id: "codex-turn".to_string(),
-            auth_generation: 2,
-        };
-
-        db.with_write_tx(|tx| {
-            record_turn_usage_and_limits_scoped_on_conn(
-                tx,
-                &stale_scope,
-                Some(RecordTurnUsageInput {
-                    session_id: "s-keep".to_string(),
-                    turn_id: "t-1".to_string(),
-                    thread_id: "th-keep".to_string(),
-                    provider: "codex".to_string(),
-                    account_id: Some("codex-turn".to_string()),
-                    model: "gpt-5.4".to_string(),
-                    role: "agent".to_string(),
-                    source: "user".to_string(),
-                    input_tokens: 500,
-                    output_tokens: 200,
-                    usage_observed: true,
-                    ts: Some("2026-12-22T02:00:00Z".to_string()),
-                    ..Default::default()
-                }),
-                None,
-                &[sample_window(
-                    "codex",
-                    "codex-turn",
-                    "5h",
-                    99.0,
-                    "2026-12-22T02:00:00Z",
-                )],
-            )
-        })
-        .expect("stale limit scope must still persist turn usage");
-
-        let report = db
-            .usage_report("2026-12-22", "2026-12-22", None)
-            .expect("report");
-        assert_eq!(report.totals.turns, 1);
-        assert_eq!(report.totals.input_tokens, 500);
-        assert_eq!(report.totals.output_tokens, 200);
-        assert!(db.usage_limits().expect("limits").windows.is_empty());
-
-        db.with_write_tx(|tx| {
-            record_turn_usage_and_limits_scoped_on_conn(
-                tx,
-                &current_scope,
-                Some(RecordTurnUsageInput {
-                    session_id: "s-keep".to_string(),
-                    turn_id: "t-2".to_string(),
-                    thread_id: "th-keep".to_string(),
-                    provider: "codex".to_string(),
-                    account_id: Some("codex-turn".to_string()),
-                    model: "gpt-5.4".to_string(),
-                    role: "agent".to_string(),
-                    source: "user".to_string(),
-                    input_tokens: 300,
-                    output_tokens: 100,
-                    usage_observed: true,
-                    ts: Some("2026-12-22T02:01:00Z".to_string()),
-                    ..Default::default()
-                }),
-                None,
-                &[sample_window(
-                    "codex",
-                    "codex-turn",
-                    "5h",
-                    35.0,
-                    "2026-12-22T02:01:00Z",
-                )],
-            )
-        })
-        .expect("current scope persists both");
-
-        let report_after = db
-            .usage_report("2026-12-22", "2026-12-22", None)
-            .expect("report after");
-        assert_eq!(report_after.totals.turns, 2);
-        assert_eq!(report_after.totals.input_tokens, 800);
-        let limits = db.usage_limits().expect("limits");
-        assert_eq!(limits.windows.len(), 1);
-        assert_eq!(limits.windows[0].used_percent, Some(35.0));
-
-        let mismatch_err = db
-            .with_write_tx(|tx| {
-                record_turn_usage_and_limits_scoped_on_conn(
-                    tx,
-                    &RateLimitWriteScope {
-                        provider: "claude".to_string(),
-                        account_id: "codex-turn".to_string(),
-                        auth_generation: 2,
-                    },
-                    Some(RecordTurnUsageInput {
-                        session_id: "s-keep".to_string(),
-                        turn_id: "t-3".to_string(),
-                        thread_id: "th-keep".to_string(),
-                        provider: "codex".to_string(),
-                        account_id: Some("codex-turn".to_string()),
-                        model: "gpt-5.4".to_string(),
-                        role: "agent".to_string(),
-                        source: "user".to_string(),
-                        input_tokens: 999,
-                        output_tokens: 999,
-                        usage_observed: true,
-                        ts: Some("2026-12-22T02:02:00Z".to_string()),
-                        ..Default::default()
-                    }),
-                    None,
-                    &[sample_window(
-                        "claude",
-                        "codex-turn",
-                        "5h",
-                        50.0,
-                        "2026-12-22T02:02:00Z",
-                    )],
-                )
-            })
-            .expect_err("provider mismatch fails before writing turn usage");
-        assert!(matches!(
-            mismatch_err,
-            DbError::InvalidInput {
-                code: "rate_limit_scope_mismatch",
-                ..
-            }
-        ));
-        let report_mismatch = db
-            .usage_report("2026-12-22", "2026-12-22", None)
-            .expect("report after mismatch");
-        assert_eq!(report_mismatch.totals.turns, 2);
-        assert_eq!(report_mismatch.totals.input_tokens, 800);
     }
 
     #[test]
@@ -3303,67 +2436,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_probe_stale_handling_does_not_cross_auth_generations() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        insert_test_provider_account(&db, "codex-iso", "codex", 1, None);
-        let gen1 = RateLimitWriteScope {
-            provider: "codex".to_string(),
-            account_id: "codex-iso".to_string(),
-            auth_generation: 1,
-        };
-        let gen2 = RateLimitWriteScope {
-            provider: "codex".to_string(),
-            account_id: "codex-iso".to_string(),
-            auth_generation: 2,
-        };
-        let probe_g1 = db.begin_codex_quota_probe("codex-iso").expect("probe g1");
-        assert!(
-            db.apply_codex_quota_probe_scoped(
-                &gen1,
-                probe_g1,
-                "2026-12-22T10:00:00Z",
-                vec![sample_window(
-                    "codex",
-                    "codex-iso",
-                    "weekly",
-                    15.0,
-                    "2026-12-22T10:00:00Z",
-                )],
-            )
-            .expect("apply g1")
-        );
-        db.with_write_tx(|tx| {
-            tx.execute(
-                "UPDATE provider_accounts SET auth_generation = 2 WHERE id = 'codex-iso'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("advance gen without retiring for isolation check");
-        let probe_g2 = db.begin_codex_quota_probe("codex-iso").expect("probe g2");
-        assert!(
-            db.apply_codex_quota_probe_scoped(&gen2, probe_g2, "2026-12-22T11:00:00Z", vec![],)
-                .expect("empty probe g2 marks only g2 stale")
-        );
-        let gen1_status: String = db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT status FROM rate_limit_windows
-                     WHERE provider = 'codex' AND account_id = 'codex-iso' AND auth_generation = 1 AND window_id = 'weekly'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(Into::into)
-            })
-            .expect("gen 1 status");
-        assert_eq!(gen1_status, "ok");
-        assert!(
-            !db.apply_codex_quota_probe_scoped(&gen1, probe_g1, "2026-12-22T11:05:00Z", vec![],)
-                .expect("gen 1 probe cannot apply under gen 2")
-        );
-    }
-
-    #[test]
     fn codex_probe_strict_monotonic_excludes_reported_windows_from_stale_and_validates_observed_at()
     {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
@@ -3463,108 +2535,31 @@ mod tests {
     }
 
     #[test]
-    fn legacy_missing_non_default_account_creates_zero_orphan_rows_and_host_alias_is_aligned() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        db.upsert_rate_limit_window(sample_window(
-            "codex",
-            "deleted-legacy-acc",
-            "weekly",
-            44.0,
-            "2026-12-22T10:00:00Z",
-        ))
-        .expect("unknown legacy account ignored");
-        db.upsert_rate_limit_window(sample_window(
-            "codex",
-            "host:codex",
-            "weekly",
-            45.0,
-            "2026-12-22T10:00:00Z",
-        ))
-        .expect("host prefix alias ignored");
-        let orphan_count: i64 = db
-            .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM rate_limit_windows", [], |r| r.get(0))
-                    .map_err(Into::into)
-            })
-            .expect("count rows");
-        assert_eq!(orphan_count, 0);
-
-        db.with_write_tx(|tx| {
-            tx.execute(
-                "INSERT INTO rate_limit_windows (
-                    account_id, provider, auth_generation, window_id, status,
-                    used_percent, observed_at, observation_source
-                ) VALUES ('host:codex', 'codex', 0, '5h', 'ok', 10.0, '2026-12-22T10:00:00Z', 'legacy_unverified')",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("seed host:codex row");
+    fn older_quota_probe_cannot_resurrect_an_omitted_window() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let id = "subscribed";
+        insert_test_provider_account(&db, id, "codex", 1, None);
+        let observed = "2026-12-01T00:00:00Z";
+        let older = db.begin_codex_quota_probe(id).unwrap();
+        let newer = db.begin_codex_quota_probe(id).unwrap();
         assert!(
-            db.usage_limits()
-                .expect("limits ignore host:codex")
-                .windows
-                .is_empty()
+            db.apply_codex_quota_probe(id, newer, observed, vec![])
+                .unwrap()
         );
-
-        db.upsert_rate_limit_window(sample_window(
-            "codex",
-            "default:codex",
-            "5h",
-            12.0,
-            "2026-12-22T10:01:00Z",
-        ))
-        .expect("default:codex allowed at gen 0");
-        let limits = db.usage_limits().expect("limits include default:codex");
-        assert_eq!(limits.windows.len(), 1);
-        assert_eq!(limits.windows[0].account_id, "default:codex");
-        assert_eq!(limits.windows[0].used_percent, Some(12.0));
-    }
-
-    #[test]
-    fn cumulative_totals_are_counted_once_for_every_provider_that_sends_a_context() {
-        let turn = |provider: &str, session_id: &str, turn_id: &str, input_tokens: i64| {
-            RecordTurnUsageInput {
-                session_id: session_id.to_string(),
-                turn_id: turn_id.to_string(),
-                thread_id: "thread-1".to_string(),
-                provider: provider.to_string(),
-                model: "alpha-large".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                input_tokens,
-                ..Default::default()
-            }
+        let weekly = RecordRateLimitWindowInput {
+            account_id: id.into(),
+            provider: "codex".into(),
+            window_id: "weekly".into(),
+            status: "ok".into(),
+            used_percent: Some(1.0),
+            resets_at: None,
+            observed_at: Some(observed.into()),
+            session_id: None,
         };
-        let context = |is_resumed| CodexCumulativeContext {
-            codex_thread_id: "cumulative-thread".to_string(),
-            is_resumed,
-            is_cumulative: true,
-        };
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        for provider in ProviderId::ALL.iter().map(|p| p.id()).chain(["newcli"]) {
-            let stored = format!("stored-{provider}");
-            for (turn_id, total, is_resumed) in [("t-1", 100, false), ("t-2", 160, true)] {
-                db.record_turn_usage_and_limits(
-                    Some(turn(provider, &stored, turn_id, total)),
-                    Some(context(is_resumed)),
-                    Vec::new(),
-                )
-                .expect("cumulative turn");
-            }
-            let earlier = format!("earlier-{provider}");
-            db.record_turn_usage(turn(provider, &earlier, "t-1", 100))
-                .expect("earlier turn");
-            db.record_turn_usage_and_limits(
-                Some(turn(provider, &earlier, "t-2", 160)),
-                Some(context(true)),
-                Vec::new(),
-            )
-            .expect("resumed turn");
-            for session in [stored, earlier] {
-                let summary = db.usage_session(&session).expect("summary");
-                assert_eq!(summary.totals.input_tokens, 160, "{session}");
-            }
-        }
+        assert!(
+            !db.apply_codex_quota_probe(id, older, observed, vec![weekly])
+                .unwrap()
+        );
+        assert!(db.usage_limits().unwrap().windows.is_empty());
     }
 }

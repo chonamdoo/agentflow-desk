@@ -136,7 +136,7 @@ export function ShortcutsDialog() {
             className="absolute top-2 right-2 size-11 min-h-11 min-w-11"
           >
             <X className="size-4" />
-            <span className="sr-only">Close</span>
+            <span className="sr-only">{t("common.close")}</span>
           </Button>
         </DialogClose>
         <ShortcutList />

@@ -19,7 +19,7 @@ private final class LockedBox<Value>: @unchecked Sendable {
     }
 }
 
-private final class InMemoryRoomConfirmationStore: RoomConfirmationStore, @unchecked Sendable {
+final class InMemoryRoomConfirmationStore: RoomConfirmationStore, @unchecked Sendable {
     private let keys = LockedBox<Set<String>>([])
 
     func isConfirmed(_ key: RoomConfirmationKey) -> Bool {
@@ -499,19 +499,21 @@ final class RoomOutboxRedesignTests: XCTestCase {
             XCTAssertEqual(stillPendingA, PendingRoomDelivery(id: "req-room-a-001", damaged: false, confirmed: false))
         }
 
-        let preExec409 = SendRoomMessageRequestDTO(
-            content: "turn_seq_conflict",
-            roomSendScope: scopeB,
-            clientMessageId: "req-room-b-seq"
-        )
-        do {
-            _ = try await repo.deliverRoomMessage(contextB, request: preExec409)
-            XCTFail("Expected pre-execution 409 refusal")
-        } catch let DomainError.serverRefused(code, _) {
-            XCTAssertEqual(code, "turn_seq_conflict")
+        for refusedCode in ["turn_seq_conflict", "material_version_mismatch", "material_recipient_mismatch", "material_request_mismatch"] {
+            let preExec409 = SendRoomMessageRequestDTO(
+                content: refusedCode,
+                roomSendScope: scopeB,
+                clientMessageId: "req-room-b-\(refusedCode)"
+            )
+            do {
+                _ = try await repo.deliverRoomMessage(contextB, request: preExec409)
+                XCTFail("Expected pre-execution 409 refusal for \(refusedCode)")
+            } catch let DomainError.serverRefused(code, _) {
+                XCTAssertEqual(code, refusedCode)
+            }
+            let pendingBAfterPreExec = try await repo.pendingRoomMessage(contextB)
+            XCTAssertNil(pendingBAfterPreExec)
         }
-        let pendingBAfterPreExec = try await repo.pendingRoomMessage(contextB)
-        XCTAssertNil(pendingBAfterPreExec)
         let preservedPendingA = try await repo.pendingRoomMessage(contextA)
         XCTAssertEqual(preservedPendingA, PendingRoomDelivery(id: "req-room-a-001", damaged: false, confirmed: false))
 
@@ -724,11 +726,22 @@ final class RoomOutboxRedesignTests: XCTestCase {
 
         do {
             _ = try await outbox.deliver(key, request: nil, retry: pending403) { _ in
-                throw RoomRequestRefused(cause: .serverRefused(code: "turn_seq_conflict", message: "conflict"))
+                throw RoomRequestRefused(cause: .serverRefused(code: "room_sender_changed", message: "sender"))
             }
-            XCTFail("Expected RoomRetryRejected")
-        } catch let rejected as RoomRetryRejected {
-            XCTAssertEqual(rejected.draft.composerText, "keep-on-403")
+            XCTFail("Expected deferred on sender change")
+        } catch let deferred as RoomDeliveryDeferred {
+            XCTAssertEqual(deferred.record, pending403)
+        }
+
+        for refusedCode in ["turn_seq_conflict", "room_not_active", "material_version_mismatch", "material_recipient_mismatch", "material_request_mismatch"] {
+            do {
+                _ = try await outbox.deliver(key, request: nil, retry: pending403) { _ in
+                    throw RoomRequestRefused(cause: .serverRefused(code: refusedCode, message: "conflict"))
+                }
+                XCTFail("Expected RoomRetryRejected for \(refusedCode)")
+            } catch let rejected as RoomRetryRejected {
+                XCTAssertEqual(rejected.draft.composerText, "keep-on-403")
+            }
         }
         let keptAfterTurnSeq = try await outbox.pending(key)
         XCTAssertEqual(keptAfterTurnSeq, pending403)

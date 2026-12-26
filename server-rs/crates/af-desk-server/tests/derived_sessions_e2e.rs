@@ -382,6 +382,216 @@ async fn wait_for_checkpoint_count(
     }
 }
 
+async fn start_restore_session(harness: &DerivedHarness, seed: &[(&str, &str)]) -> String {
+    harness.install_provider(SupportedProvider::Codex);
+    init_git_repo(&harness.repo_dir);
+    for (file, content) in seed {
+        let target = harness.repo_dir.join(file);
+        fs::create_dir_all(target.parent().expect("parent")).expect("seed parent");
+        fs::write(target, content).expect("seed");
+    }
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": proj["project"]["id"],
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Rename a file",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Step 1" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    wait_for_session_idle(harness, &sid).await;
+    wait_for_checkpoint_count(harness, &sid, 2).await;
+    sid
+}
+
+#[tokio::test]
+async fn restoring_one_renamed_file_brings_back_the_old_name() {
+    let harness = DerivedHarness::start("restore-rename").await;
+    let sid = start_restore_session(&harness, &[]).await;
+    let repo = &harness.repo_dir;
+    fs::create_dir(repo.join("moved")).expect("create moved");
+    run_git_sync(repo, &["mv", "src/lib.rs", "moved/lib.rs"]);
+    fs::write(
+        repo.join("moved/lib.rs"),
+        "pub fn v() -> i32 { 1 }\npub fn w() {}\n",
+    )
+    .expect("edit renamed file");
+    fs::write(repo.join("other.txt"), "keep\n").expect("write other");
+    let (st, diff) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/diff"),
+            Some(json!({ "kind": "uncommitted" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+
+    let (st, restored) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["moved/lib.rs"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).ok().as_deref(),
+        Some("pub fn v() -> i32 { 1 }\n"),
+        "{restored} {diff}"
+    );
+    assert!(!repo.join("moved/lib.rs").exists(), "{restored}");
+    assert_eq!(
+        fs::read_to_string(repo.join("other.txt")).expect("read other"),
+        "keep\n"
+    );
+    assert_eq!(diff["files"][0]["path"], "moved/lib.rs", "{diff}");
+    assert_eq!(diff["files"][0]["previousPath"], "src/lib.rs", "{diff}");
+    assert_eq!(diff["files"][0]["change"], "rename", "{diff}");
+}
+
+type Files<'a> = &'a [(&'a str, Option<&'a str>)];
+
+#[tokio::test]
+async fn restoring_a_new_file_never_overwrites_and_never_refuses() {
+    let old = "pub fn v() -> i32 { 1 }\n";
+    let edited = "pub fn v() -> i32 { 1 }\npub fn w() {}\n";
+    let grown = "pub fn v() -> i32 { 1 }\npub fn grown_one() {}\npub fn grown_two() {}\npub fn grown_three() {}\n";
+    let lines: Vec<String> = (0..10)
+        .map(|i| format!("pub fn part_{i}() {{}}\n"))
+        .collect();
+    let (whole, kept, moved_out) = (lines.concat(), lines[..3].concat(), lines[3..].concat());
+    let twin = "pub fn init() {}\n";
+    let work = "user work\n";
+    let harness = DerivedHarness::start("restore-new-file").await;
+    let sid = start_restore_session(
+        &harness,
+        &[("big.rs", &whole), ("a/mod.rs", twin), ("b/mod.rs", twin)],
+    )
+    .await;
+    let repo = &harness.repo_dir;
+    let rows: [(&str, Files, &str, Files); 8] = [
+        (
+            "renamed",
+            &[("src/lib.rs", None), ("moved/lib.rs", Some(edited))],
+            "moved/lib.rs",
+            &[("src/lib.rs", Some(old)), ("moved/lib.rs", None)],
+        ),
+        (
+            "new file at the old name",
+            &[("moved.rs", Some(old)), ("src/lib.rs", Some(work))],
+            "moved.rs",
+            &[("src/lib.rs", Some(work)), ("moved.rs", None)],
+        ),
+        (
+            "ignored file at the old name",
+            &[
+                ("moved.rs", Some(old)),
+                ("src/lib.rs", Some(work)),
+                (".git/info/exclude", Some("src/lib.rs\n")),
+            ],
+            "moved.rs",
+            &[("src/lib.rs", Some(work)), ("moved.rs", None)],
+        ),
+        (
+            "file where the old folder was",
+            &[
+                ("src/lib.rs", None),
+                ("moved.rs", Some(old)),
+                ("src", Some(work)),
+            ],
+            "moved.rs",
+            &[("src", Some(work)), ("moved.rs", None)],
+        ),
+        (
+            "copied, original edited",
+            &[("copy.rs", Some(old)), ("src/lib.rs", Some(edited))],
+            "copy.rs",
+            &[("src/lib.rs", Some(edited)), ("copy.rs", None)],
+        ),
+        (
+            "copied, original grown",
+            &[("copy.rs", Some(old)), ("src/lib.rs", Some(grown))],
+            "copy.rs",
+            &[("src/lib.rs", Some(grown)), ("copy.rs", None)],
+        ),
+        (
+            "most of a file split out",
+            &[("part.rs", Some(&moved_out)), ("big.rs", Some(&kept))],
+            "part.rs",
+            &[("big.rs", Some(&kept)), ("part.rs", None)],
+        ),
+        (
+            "renamed beside a rewritten twin",
+            &[
+                ("a/mod.rs", Some(work)),
+                ("b/mod.rs", None),
+                ("c/mod.rs", Some(twin)),
+            ],
+            "c/mod.rs",
+            &[
+                ("a/mod.rs", Some(work)),
+                ("b/mod.rs", Some(twin)),
+                ("c/mod.rs", None),
+            ],
+        ),
+    ];
+    let url = format!("/api/sessions/{sid}/restore");
+    let mut wrong = Vec::new();
+    for (name, changes, path, expected) in rows {
+        for (file, content) in changes {
+            let target = repo.join(file);
+            let parent = target.parent().expect("parent");
+            if let Some(content) = content {
+                fs::create_dir_all(parent).expect("create parent");
+                fs::write(&target, content).expect("write");
+            } else {
+                fs::remove_file(&target).expect("remove");
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        let (st, body) = harness
+            .call(
+                Method::POST,
+                &url,
+                Some(json!({ "index": 0, "paths": [path] })),
+            )
+            .await;
+        if st != StatusCode::OK {
+            wrong.push(format!("{name}: {st} {body}"));
+        }
+        for (file, content) in expected {
+            let found = fs::read_to_string(repo.join(file)).ok();
+            if found.as_deref() != *content {
+                wrong.push(format!("{name}: {file} is {found:?}"));
+            }
+        }
+        fs::write(repo.join(".git/info/exclude"), "").expect("clear exclude");
+        let (st, body) = harness
+            .call(Method::POST, &url, Some(json!({ "index": 0 })))
+            .await;
+        assert_eq!(st, StatusCode::OK, "reset after {name}: {body}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     let harness = DerivedHarness::start("git-flow").await;
@@ -3433,14 +3643,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
             "jobs": { "followups": followups }
         })
     };
-    patch_settings_ok(
-        &harness,
-        json!({
-            "providers": claude_only(),
-            "utilityModel": utility(false)
-        }),
-    )
-    .await;
+    patch_settings_ok(&harness, json!({ "providers": claude_only() })).await;
     let (st, proj) = harness
         .call(
             Method::POST,
@@ -3470,13 +3673,25 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
         completed_turns(detail) == 1 && detail["session"]["status"] == "idle"
     })
     .await;
+    settle_post_turn_jobs().await;
+    let (st, auto_detail) = harness
+        .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{auto_detail}");
+    assert!(followup_items(&auto_detail).is_empty(), "{auto_detail}");
+    assert_eq!(utility_calls(&harness, "followups"), 0);
+
+    patch_settings_ok(&harness, json!({ "utilityModel": utility(false) })).await;
+    send_and_wait(&harness, &sid, 2).await;
+    settle_post_turn_jobs().await;
+    assert_eq!(utility_calls(&harness, "followups"), 0);
 
     patch_settings_ok(
         &harness,
         json!({ "utilityModel": utility(true), "followups": { "enabled": false } }),
     )
     .await;
-    send_and_wait(&harness, &sid, 2).await;
+    send_and_wait(&harness, &sid, 3).await;
     settle_post_turn_jobs().await;
 
     patch_settings_ok(&harness, json!({ "followups": { "enabled": true } })).await;
@@ -3490,7 +3705,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(refused["error"]["code"], "unknown_provider");
     save_unknown_utility_provider(&harness.data_dir);
-    send_and_wait(&harness, &sid, 3).await;
+    send_and_wait(&harness, &sid, 4).await;
     settle_post_turn_jobs().await;
     assert_eq!(utility_calls(&harness, "followups"), 0);
 
@@ -3500,14 +3715,14 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     )
     .await;
     fs::write(harness.root.join("utility-fails"), "").expect("make the utility cli fail");
-    send_and_wait(&harness, &sid, 4).await;
+    send_and_wait(&harness, &sid, 5).await;
     wait_for_session_detail(&harness, &sid, "the failed utility call", |_| {
         utility_calls(&harness, "followups") == 1
     })
     .await;
 
     fs::remove_file(harness.root.join("utility-fails")).expect("let the utility cli work");
-    let last_turn = send_and_wait(&harness, &sid, 5).await;
+    let last_turn = send_and_wait(&harness, &sid, 6).await;
     let detail = wait_for_session_detail(&harness, &sid, "the follow-ups", |detail| {
         !followup_items(detail).is_empty()
     })
@@ -3521,7 +3736,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
         json!([{ "prompt": "Add one more test" }, { "prompt": "Update the guide" }])
     );
     assert_eq!(utility_calls(&harness, "followups"), 2);
-    assert_eq!(completed_turns(&detail), 5);
+    assert_eq!(completed_turns(&detail), 6);
 
     harness.shutdown().await;
 }

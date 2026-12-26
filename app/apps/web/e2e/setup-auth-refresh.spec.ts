@@ -128,6 +128,9 @@ test.describe("provider login status after OAuth 401", () => {
           PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
           AFDESK_ISOLATED_BIN_DIR: fakeBin,
           AFDESK_TEST_PROVIDER_BIN: claudeBin,
+          AFDESK_TEST_DISCOVERY_BIN_CLAUDE: claudeBin,
+          AFDESK_TEST_DISCOVERY_BIN_CODEX: join(fakeBin, "codex"),
+          AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
           AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
         };
       },

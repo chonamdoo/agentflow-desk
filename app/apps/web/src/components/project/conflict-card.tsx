@@ -72,6 +72,7 @@ export function ConflictCard({
   replace?: boolean;
   startBlocked?: string | null;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const { lang } = useI18n();
   const supports = (action: ConflictDecision["resolution"]) =>
@@ -165,7 +166,7 @@ export function ConflictCard({
                   params={{ sessionId: work.sessionId }}
                   className="shrink-0 text-3xs font-medium text-[var(--ember)] hover:underline"
                 >
-                  Open
+                  {t("stopAll.open")}
                 </Link>
               )}
             </div>
@@ -190,7 +191,7 @@ export function ConflictCard({
               Start anyway
             </Button>
             <Button size="sm" variant="ghost" onClick={() => setForcing(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
           </div>
         ) : (

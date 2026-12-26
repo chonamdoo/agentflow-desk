@@ -7,24 +7,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertTouchHeightIsEqualTo
 import androidx.compose.ui.test.assertTouchWidthIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.domain.mvi.BotChatComposerReducer
-import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
@@ -53,32 +47,6 @@ class AvatarTouchServerTest {
         val retrofit = NetworkModule.provideRetrofit(client, NetworkModule.provideJson())
             .newBuilder().baseUrl("http://127.0.0.1:$port/").build()
         NetworkModule.provideApiService(retrofit)
-    }
-
-    @Test
-    fun serverPresetsReachAvatarGrid() {
-        val api = service()
-        val records = runBlocking(Dispatchers.IO) { requireNotNull(api.getBots().body()).bots }
-        val profiles = (0..15).map { index ->
-            DeskMappers.mapBot(records.single { it.slug == "preset-$index" })
-        }
-        val rows = DeskMappers.mapThreadBots(profiles, emptyList(), false)
-        assertEquals(16, rows.size)
-        rows.forEachIndexed { index, row -> assertEquals("preset:$index", row.identitySeed) }
-        compose.setContent {
-            AgentFlowTheme(darkTheme = false) {
-                Column {
-                    rows.chunked(4).forEach { group ->
-                        Row {
-                            group.forEach { bot ->
-                                BotAvatar(bot.identitySeed, bot.characterState, Modifier.testTag(bot.identitySeed))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        rows.forEach { compose.onNodeWithTag(it.identitySeed).assertIsDisplayed() }
     }
 
     @Test

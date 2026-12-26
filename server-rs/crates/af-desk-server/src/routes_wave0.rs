@@ -263,6 +263,13 @@ impl HostRuntimeState {
         }
     }
 
+    pub fn from_mode_handle(handle: HostModeHandle) -> Self {
+        Self {
+            mode: handle.mode,
+            resuming: AtomicBool::new(false),
+        }
+    }
+
     pub fn current_mode(&self) -> HostMode {
         self.mode.read().map(|g| *g).unwrap_or(HostMode::Normal)
     }

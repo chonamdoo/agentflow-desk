@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::approved_recall::RecallProjectScope;
 use crate::auth::try_decode_uri_component;
-use crate::automation_engine::runs_in_every_project;
+pub use crate::automation_scope::runs_in_every_project;
 use crate::features::read_api::registry::Registry;
 use crate::mobile_project_guard::BoundResource;
 use crate::mobile_project_scope::{
@@ -28,6 +28,14 @@ impl Refusal {
             status: StatusCode::NOT_FOUND,
             code,
             message,
+        }
+    }
+
+    pub(crate) fn project_forbidden() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "project_forbidden",
+            message: "This session is not permitted to access this project.".to_string(),
         }
     }
 
@@ -106,7 +114,7 @@ struct NamedItem {
 }
 
 impl NamedItem {
-    fn new(item: Item, id: &str, code: &'static str, message: String) -> Self {
+    pub fn new(item: Item, id: &str, code: &'static str, message: String) -> Self {
         Self {
             item,
             id: id.to_string(),
@@ -293,6 +301,20 @@ impl WriteScope<'_> {
             .then(|| Refusal::missing("automation_not_found", format!("No automation {id}"))))
     }
 
+    fn shared_binding_refusal(&self, path: &str) -> Result<Option<Refusal>, DbError> {
+        let Some(rest) = path.strip_prefix("/api/bots/provider-bindings/") else {
+            return Ok(None);
+        };
+        for binding_id in std::iter::once(rest).chain(rest.strip_suffix("/preview")) {
+            for bot_id in self.db.provider_binding_bot_ids(binding_id.trim())? {
+                if !bot_in_scope(self.db, self.aliases, self.scope, &bot_id)? {
+                    return Ok(Some(Refusal::project_forbidden()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn foreign_quoted_project(&self, path: &str, body: &Value) -> Option<String> {
         let quotes = body["quoteRefs"]
             .as_array()
@@ -456,6 +478,9 @@ pub(crate) fn foreign_write_refusal(
         }
     }
     if let Some(refusal) = writes.shared_automation_refusal(path, &body)? {
+        return Ok(WriteCheck::Refused(refusal));
+    }
+    if let Some(refusal) = writes.shared_binding_refusal(path)? {
         return Ok(WriteCheck::Refused(refusal));
     }
     for named in [&query, &body] {

@@ -7,8 +7,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::computer_use::ComputerUseManager;
+use crate::http_primitives::run_db;
 use crate::pty_registry::PtySessionRegistry;
-use crate::routes_batch1::run_db;
 
 pub const EVENT_DRAIN_PAGE_SIZE: usize = 500;
 
@@ -42,8 +42,14 @@ pub struct Batch4State {
     pub pty_sessions: Arc<PtySessionRegistry>,
     publish_lock: Mutex<()>,
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    delegation_poll_interval: std::sync::Mutex<Option<Duration>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
-    setup_status_cache: std::sync::Mutex<Option<Arc<crate::setup_status::SetupStatusCache>>>,
+    setup_status_cache: std::sync::Mutex<Option<Arc<dyn ProviderLoginStatusCache>>>,
+}
+
+pub trait ProviderLoginStatusCache: Send + Sync {
+    fn invalidate_provider(&self, provider_id: &str);
 }
 
 impl Default for Batch4State {
@@ -64,6 +70,8 @@ impl Default for Batch4State {
             pty_sessions: Arc::new(PtySessionRegistry::new()),
             publish_lock: Mutex::new(()),
             ws_reconcile_interval: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            delegation_poll_interval: std::sync::Mutex::new(None),
             host_mode: std::sync::Mutex::new(None),
             setup_status_cache: std::sync::Mutex::new(None),
         }
@@ -71,7 +79,8 @@ impl Default for Batch4State {
 }
 
 impl Batch4State {
-    pub(crate) fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
         if let Ok(mut guard) = self.ws_reconcile_interval.lock() {
             *guard = interval;
         }
@@ -84,10 +93,22 @@ impl Batch4State {
             .and_then(|guard| *guard)
     }
 
-    pub fn set_setup_status_cache(
-        &self,
-        cache: Option<Arc<crate::setup_status::SetupStatusCache>>,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_delegation_poll_interval(&self, interval: Option<Duration>) {
+        if let Ok(mut guard) = self.delegation_poll_interval.lock() {
+            *guard = interval;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delegation_poll_interval(&self) -> Option<Duration> {
+        self.delegation_poll_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    pub fn set_setup_status_cache(&self, cache: Option<Arc<dyn ProviderLoginStatusCache>>) {
         if let Ok(mut guard) = self.setup_status_cache.lock() {
             *guard = cache;
         }

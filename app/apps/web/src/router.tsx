@@ -13,7 +13,7 @@ import {
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { PanelLoading, ReloadPrompt } from "@/components/common/lazy-component";
-import { FactoryGuideSheet } from "@/components/factory/factory-guide";
+import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
 import { AppShell } from "@/components/shell/app-shell";
 import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
@@ -100,7 +100,7 @@ function Root() {
     <>
       <Outlet />
       <AppToaster />
-      <FactoryGuideSheet />
+      <FactoryGuideHost />
     </>
   );
 }
@@ -379,7 +379,7 @@ const botDetailRoute = createRoute({
   path: "/bots/$botId",
   component: withPage(BotsPage, function BotDetail() {
     const { botId } = botDetailRoute.useParams();
-    return <BotsPage key={botId} routeBotId={botId} />;
+    return <BotsPage routeBotId={botId} />;
   }),
 });
 

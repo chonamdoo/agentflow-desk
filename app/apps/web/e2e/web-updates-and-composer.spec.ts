@@ -160,7 +160,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       };
     });
     expect(noticeMetrics.height).toBeGreaterThanOrEqual(44);
-    expect(noticeMetrics.borderRadius).toBe("12px");
+    expect(noticeMetrics.borderRadius).toBe("16px");
     expect(noticeMetrics.gap).toBe("8px");
 
     await page.evaluate(() => {

@@ -3,7 +3,7 @@
     <style name="Theme.AgentFlow.Bars" parent="android:Theme.Material.NoActionBar" />
     <bool name="agentflow_light_bars">true</bool>
     <style name="Theme.AgentFlow" parent="Theme.AgentFlow.Bars">
-        <item name="android:windowBackground">#F6F7FA</item>
+        <item name="android:windowBackground">#F6F6F7</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">@bool/agentflow_light_bars</item>

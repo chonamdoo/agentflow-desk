@@ -136,23 +136,6 @@ fn tree_listing(raw: &Value) -> Result<TreeListing, PortError> {
     Ok(TreeListing { truncated, files })
 }
 
-impl GhCli {
-    pub(super) async fn api_rows(&self, path: &str, label: &str) -> Result<Vec<Value>, PortError> {
-        let joint = if path.contains('?') { '&' } else { '?' };
-        let mut rows = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let path = format!("{path}{joint}per_page={PAGE_SIZE}&page={page}");
-            let raw = self.run_gh_json(&["api", &path], label).await?;
-            let found = raw.as_array().ok_or_else(|| unreadable(label))?;
-            rows.extend(found.iter().cloned());
-            if found.len() < PAGE_SIZE {
-                return Ok(rows);
-            }
-        }
-        Err(PortError::ParseError(format!("incomplete {label}")))
-    }
-}
-
 impl RevertPort for GhCli {
     fn pull_request<'a>(
         &'a self,

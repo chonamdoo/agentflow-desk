@@ -170,7 +170,9 @@ describe("Issue / PR tab: Open pull request", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /Open pull request/ }));
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
-    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: OPEN_PR_PROMPT }, "queue");
+    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: OPEN_PR_PROMPT }, "queue", {
+      clientMessageId: expect.any(String),
+    });
     await waitFor(() =>
       expect(success).toHaveBeenCalledWith("Asked the agent to open a pull request"),
     );

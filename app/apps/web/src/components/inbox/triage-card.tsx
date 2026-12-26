@@ -25,6 +25,7 @@ import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 
@@ -78,6 +79,7 @@ function outcomeMessage(status: string | undefined): string {
 }
 
 export function TriageCard({ item }: { item: InboxItem }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -273,7 +275,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
                   Start anyway
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => setForcing(false)}>
-                  Cancel
+                  {t("ambient.cancel")}
                 </Button>
               </div>
             ) : (
@@ -348,7 +350,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
               Decline
             </Button>
             <Button size="sm" variant="ghost" onClick={() => setDeclining(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
           </div>
         ) : (

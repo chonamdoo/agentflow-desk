@@ -29,8 +29,9 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
+use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::run_db;
 
 const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;
@@ -150,7 +151,13 @@ pub enum PolledAfRunStatus {
     },
 }
 
-fn delegation_poll_interval() -> Duration {
+fn delegation_poll_interval(realtime: &Batch4State) -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(interval) = realtime.delegation_poll_interval() {
+        return interval;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = realtime;
     let raw_ms = std::env::var("AFDESK_DELEGATION_POLL_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -330,7 +337,7 @@ pub fn is_real_git_repo(path: &Path) -> bool {
         })
 }
 
-fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = val
             .get(*key)
@@ -1639,6 +1646,7 @@ async fn submit_persisted_delegation(
     };
     let provider = start_provider_from_argv(&argv);
     let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
+    let preset = capped_worker_preset(data_dir, preset, false).await;
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let deleg_host_mode = realtime.current_host_mode();
@@ -2225,7 +2233,7 @@ pub fn resume_active_af_delegations_on_boot(
             let shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut shutdown_rx = shutdown_rx;
-                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                     return;
                 }
                 if attempted {
@@ -2270,7 +2278,7 @@ pub fn resume_active_af_delegations_on_boot(
                 let realtime = Arc::clone(&realtime);
                 let mut shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                         return;
                     }
                     mark_workflow_delegation_needs_you(
@@ -2328,7 +2336,7 @@ pub fn resume_active_af_delegations_on_boot(
             let realtime = Arc::clone(&realtime);
             let mut shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
-                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                     return;
                 }
                 resume_workflow_after_verified_delegation_safe(
@@ -2377,7 +2385,7 @@ pub fn resume_active_af_delegations_on_boot(
                     }
                     None => {
                         let mut shutdown_rx = shutdown_rx;
-                        if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                        if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                             return;
                         }
                         fail_unconfirmed_delegation(
@@ -2397,9 +2405,10 @@ pub fn resume_active_af_delegations_on_boot(
             Ok(p) if Path::new(&p.path).is_dir() => p,
             _ => {
                 let db = Arc::clone(&db);
+                let realtime = Arc::clone(&realtime);
                 let mut shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                         return;
                     }
                     fail_unconfirmed_delegation(
@@ -2888,6 +2897,7 @@ async fn fail_unconfirmed_delegation(
 
 async fn wait_until_estop_clear(
     db: &Arc<DeskDb>,
+    realtime: &Batch4State,
     shutdown_rx: &mut Option<watch::Receiver<bool>>,
 ) -> bool {
     loop {
@@ -2895,7 +2905,7 @@ async fn wait_until_estop_clear(
         if !active {
             return false;
         }
-        if sleep_or_shutdown(delegation_poll_interval(), shutdown_rx).await {
+        if sleep_or_shutdown(delegation_poll_interval(realtime), shutdown_rx).await {
             return true;
         }
     }
@@ -2911,7 +2921,7 @@ async fn resubmit_pending_delegation(
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let mut shutdown_rx = shutdown_rx;
-    if wait_until_estop_clear(db, &mut shutdown_rx).await {
+    if wait_until_estop_clear(db, realtime, &mut shutdown_rx).await {
         return;
     }
     let attempted_before = {
@@ -3001,7 +3011,7 @@ fn spawn_af_delegation_poller_with_delay(
         {
             return;
         }
-        let poll_interval = delegation_poll_interval();
+        let poll_interval = delegation_poll_interval(&ctx.realtime);
         let max_wait = delegation_max_wait();
         poll_af_delegation_until_terminal(ctx, poll_interval, max_wait, RUN_DONE_TOTAL_BUDGET)
             .await;
