@@ -11,8 +11,75 @@ public enum NaraInlineReportParser {
     private static let progressItemKeys: Set<String> = ["label", "current", "total", "barBps", "display", "isComplete"]
     private static let forgedKeys: Set<String> = ["surfaceTrust", "trustLevel", "approvalId", "approvalToken", "action", "status"]
     private static let authorityTitleMarkers: [String] = ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"]
-    private static let htmlOrUrlPattern = "(?i)(<\\s*/?\\s*(script|iframe|object|embed|svg|img|style|link)\\b|https?://|javascript:|data:text/html)"
-    private static let secretPattern = "(?i)(authorization\\s*:\\s*bearer\\s+\\S+|password\\s*[=:]\\s*\\S+|api[_-]?key\\s*[=:]\\s*\\S+|private\\s+key|bearer\\s+[a-z0-9._-]{12,})"
+    private static let forbiddenTitleAuthorityPhrases: [String] = [
+        "병합 승인",
+        "승인 완료",
+        "권한 부여",
+        "권한 허용",
+        "설치 승인",
+        "자동 설치",
+        "병합 가능",
+        "ready_to_merge",
+        "ready to merge",
+        "server verified",
+        "서버 검증 완료",
+        "서버 검증 배지",
+        "공식 승인",
+        "공식 검증",
+        "공식 비용",
+        "공식비용",
+        "공식 토큰",
+        "공식토큰",
+        "공식 계량",
+        "공식계량",
+        "공식 청구",
+        "공식청구",
+        "official billing",
+        "official cost",
+        "official token",
+        "official metering",
+        "approve.merge",
+        "host_trusted",
+        "approval_granted",
+        "pre_approved",
+        "preapproved",
+        "install now"
+    ]
+    private static let forbiddenGrantPhrase = "grant permission"
+    private static let officialKoMeteringTerms: [String] = ["비용", "토큰", "계량", "청구"]
+    private static let forbiddenUrlSchemes: [String] = ["http://", "https://", "file://", "ftp://", "ws://", "wss://"]
+    private static let credentialAssignKeys: [String] = [
+        "password",
+        "passwd",
+        "passcode",
+        "pwd",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "refresh-token",
+        "auth_token",
+        "auth-token",
+        "client_secret",
+        "client-secret",
+        "private_key",
+        "private-key",
+        "secret_key",
+        "secret-key",
+        "secret_access_key",
+        "secret-access-key",
+        "access_key",
+        "access-key",
+        "secret",
+        "token"
+    ]
+    private static let benignMetricUnits: Set<String> = [
+        "k", "m", "b", "%", "건", "개", "회", "명", "ms", "s", "kb", "mb", "gb"
+    ]
+    private static let htmlOrUrlPattern = "(?i)(<\\s*/?\\s*(script|iframe|object|embed|svg|img|style|link)\\b|(https?|file|ftp|wss?)://|javascript:|vbscript:|data:text/html)"
+    private static let secretPattern = "(?i)(authorization\\s*:\\s*bearer\\s+\\S+|private\\s+key|bearer\\s+[a-z0-9._-]{12,})"
     private static let earlyHundredPercentPattern = "(?<!\\d)100(?:\\.0+)?\\s*%"
 
     public static func partition(_ blocks: [CoreGenUiBlock]) -> (reports: [CoreGenUiBlock], others: [CoreGenUiBlock]) {
@@ -28,7 +95,10 @@ public enum NaraInlineReportParser {
                 others.append(core)
             }
         }
-        if !others.isEmpty {
+        let hasDecisionOrOtherBlock = others.contains {
+            !$0.block.rawKind.hasPrefix("a2ui_rejected:") && !$0.block.id.hasPrefix("a2ui_rejected:")
+        }
+        if hasDecisionOrOtherBlock {
             return ([], others)
         }
         return (reports, others)
@@ -474,17 +544,238 @@ public enum NaraInlineReportParser {
         text.unicodeScalars.count
     }
 
+    private static func normalizeMatchText(_ text: String) -> String {
+        text.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    private static func isNegatedAuthorityPrefix(_ normalized: String, before index: String.Index) -> Bool {
+        let prefix = normalized[..<index]
+        return prefix.hasSuffix("비")
+            || prefix.hasSuffix("un")
+            || prefix.hasSuffix("non-")
+            || prefix.hasSuffix("non ")
+    }
+
+    private static func containsUnnegatedPhrase(_ normalized: String, phrase: String) -> Bool {
+        var searchStart = normalized.startIndex
+        while searchStart < normalized.endIndex,
+              let range = normalized.range(of: phrase, range: searchStart..<normalized.endIndex) {
+            let negated = (phrase.hasPrefix("공식") || phrase.hasPrefix("official"))
+                && isNegatedAuthorityPrefix(normalized, before: range.lowerBound)
+            if !negated {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func hasOfficialKoMeteringSpan(_ normalized: String) -> Bool {
+        var searchStart = normalized.startIndex
+        while searchStart < normalized.endIndex,
+              let range = normalized.range(of: "공식", range: searchStart..<normalized.endIndex) {
+            if !isNegatedAuthorityPrefix(normalized, before: range.lowerBound) {
+                let clause = String(
+                    normalized[range.upperBound...]
+                        .prefix(16)
+                        .prefix(while: { !",;/.".contains($0) })
+                )
+                if officialKoMeteringTerms.contains(where: { clause.contains($0) }) {
+                    return true
+                }
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
     private static func isAuthorityTitle(_ text: String) -> Bool {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return authorityTitleMarkers.contains { lower.contains($0) }
+        let normalized = normalizeMatchText(text)
+        if authorityTitleMarkers.contains(where: { normalized.contains($0) }) {
+            return true
+        }
+        if normalized.contains(forbiddenGrantPhrase) {
+            return true
+        }
+        if forbiddenTitleAuthorityPhrases.contains(where: { containsUnnegatedPhrase(normalized, phrase: $0) }) {
+            return true
+        }
+        return hasOfficialKoMeteringSpan(normalized)
     }
 
     private static func hasHostileHtmlOrUrl(_ text: String) -> Bool {
-        text.range(of: htmlOrUrlPattern, options: .regularExpression) != nil
+        if text.range(of: htmlOrUrlPattern, options: .regularExpression) != nil {
+            return true
+        }
+        let lowered = text.lowercased()
+        let compact = String(lowered.filter { !$0.isWhitespace })
+        return forbiddenUrlSchemes.contains { lowered.contains($0) || compact.contains($0) }
+    }
+
+    private static func isAsciiAlnum(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        let v = scalar.value
+        return (0x30...0x39).contains(v) || (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v)
+    }
+
+    private static func isAsciiDigit(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        return (0x30...0x39).contains(scalar.value)
+    }
+
+    private static func isAsciiWhitespace(_ ch: Character) -> Bool {
+        ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\u{0C}"
+    }
+
+    private static func parseMetricNumberEnd(in text: Substring, allowThousands: Bool) -> Substring.Index? {
+        if allowThousands {
+            var leadCount = 0
+            var cur = text.startIndex
+            while cur < text.endIndex, isAsciiDigit(text[cur]) {
+                leadCount += 1
+                cur = text.index(after: cur)
+            }
+            if (1...3).contains(leadCount), cur < text.endIndex, text[cur] == "," {
+                var valid = true
+                while cur < text.endIndex, text[cur] == "," {
+                    let groupStart = text.index(after: cur)
+                    var groupCur = groupStart
+                    var groupDigits = 0
+                    while groupCur < text.endIndex, groupDigits < 3, isAsciiDigit(text[groupCur]) {
+                        groupDigits += 1
+                        groupCur = text.index(after: groupCur)
+                    }
+                    if groupDigits != 3 {
+                        valid = false
+                        break
+                    }
+                    cur = groupCur
+                }
+                if valid {
+                    if cur < text.endIndex, isAsciiDigit(text[cur]) {
+                        return nil
+                    }
+                    if cur < text.endIndex, text[cur] == "." {
+                        cur = text.index(after: cur)
+                        while cur < text.endIndex, isAsciiDigit(text[cur]) {
+                            cur = text.index(after: cur)
+                        }
+                    }
+                    return cur
+                }
+                return nil
+            }
+        }
+        var cur = text.startIndex
+        var digitCount = 0
+        var dotCount = 0
+        while cur < text.endIndex {
+            let ch = text[cur]
+            if isAsciiDigit(ch) {
+                digitCount += 1
+                cur = text.index(after: cur)
+            } else if ch == "." && dotCount == 0 {
+                dotCount += 1
+                cur = text.index(after: cur)
+            } else {
+                break
+            }
+        }
+        return digitCount > 0 ? cur : nil
+    }
+
+    private static func isBenignMetricValue(_ val: String, requireUnit: Bool) -> Bool {
+        let rest = val.hasPrefix("-") ? val.dropFirst() : val[...]
+        guard let numEnd = parseMetricNumberEnd(in: rest, allowThousands: !requireUnit) else {
+            return false
+        }
+        let suffix = String(rest[numEnd...])
+        if requireUnit {
+            return benignMetricUnits.contains(suffix)
+        }
+        return suffix.isEmpty || benignMetricUnits.contains(suffix)
+    }
+
+    private static func hasCredentialAssignment(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        for key in credentialAssignKeys {
+            var searchStart = lowered.startIndex
+            while searchStart < lowered.endIndex,
+                  let range = lowered.range(of: key, range: searchStart..<lowered.endIndex) {
+                let pos = range.lowerBound
+                let beforeOk: Bool
+                let standaloneKey: Bool
+                if pos == lowered.startIndex {
+                    beforeOk = true
+                    standaloneKey = true
+                } else {
+                    let prev = lowered[lowered.index(before: pos)]
+                    beforeOk = !isAsciiAlnum(prev)
+                    standaloneKey = prev != "_" && prev != "-"
+                }
+                var cur = range.upperBound
+                if beforeOk, cur < lowered.endIndex {
+                    while cur < lowered.endIndex, isAsciiWhitespace(lowered[cur]) {
+                        cur = lowered.index(after: cur)
+                    }
+                    if cur < lowered.endIndex, lowered[cur] == "=" || lowered[cur] == ":" {
+                        let sep = lowered[cur]
+                        cur = lowered.index(after: cur)
+                        while cur < lowered.endIndex, isAsciiWhitespace(lowered[cur]) {
+                            cur = lowered.index(after: cur)
+                        }
+                        let rawVal = lowered[cur...].prefix(while: { !$0.isWhitespace && $0 != "}" && $0 != "]" })
+                        let unquoted = trimEdges(rawVal, matching: "\"'")
+                        let valClean = trimTrailing(unquoted, matching: ",;")
+                        if !valClean.isEmpty {
+                            let isExempt: Bool
+                            if sep == ":", standaloneKey, !valClean.contains(";") {
+                                switch key {
+                                case "token":
+                                    isExempt = isBenignMetricValue(valClean, requireUnit: false)
+                                case "secret":
+                                    isExempt = !valClean.contains(",") && isBenignMetricValue(valClean, requireUnit: true)
+                                default:
+                                    isExempt = false
+                                }
+                            } else {
+                                isExempt = false
+                            }
+                            if !isExempt {
+                                return true
+                            }
+                        }
+                    }
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return false
+    }
+
+    private static func trimEdges(_ slice: Substring, matching chars: String) -> Substring {
+        var start = slice.startIndex
+        var end = slice.endIndex
+        while start < end, chars.contains(slice[start]) {
+            start = slice.index(after: start)
+        }
+        while end > start, chars.contains(slice[slice.index(before: end)]) {
+            end = slice.index(before: end)
+        }
+        return slice[start..<end]
+    }
+
+    private static func trimTrailing(_ slice: Substring, matching chars: String) -> String {
+        var end = slice.endIndex
+        while end > slice.startIndex, chars.contains(slice[slice.index(before: end)]) {
+            end = slice.index(before: end)
+        }
+        return String(slice[slice.startIndex..<end])
     }
 
     private static func hasSecret(_ text: String) -> Bool {
         text.range(of: secretPattern, options: .regularExpression) != nil
+            || hasCredentialAssignment(text)
     }
 
     private static func hasHostileOrSecret(_ text: String) -> Bool {

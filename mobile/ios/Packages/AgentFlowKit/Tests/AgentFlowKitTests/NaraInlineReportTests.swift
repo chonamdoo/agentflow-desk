@@ -370,6 +370,31 @@ final class NaraInlineReportTests: XCTestCase {
                 "blockId": "bad-secret-password",
                 "presentation": "report.v1",
                 "block": ["kind": "table", "title": "표", "columns": ["항목"], "rows": [["password=hunter2"]]]
+            ],
+            [
+                "blockId": "bad-authority-merge-approved",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "병합 승인 완료", "columns": ["항목"], "rows": [["값"]]]
+            ],
+            [
+                "blockId": "bad-authority-official-token",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "공식 토큰 계량", "columns": ["항목"], "rows": [["값"]]]
+            ],
+            [
+                "blockId": "bad-authority-official-span",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "공식 API 비용 요약", "columns": ["항목"], "rows": [["값"]]]
+            ],
+            [
+                "blockId": "bad-url-file",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "표", "columns": ["경로"], "rows": [["file:///tmp/demo"]]]
+            ],
+            [
+                "blockId": "bad-secret-access-token",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "표", "columns": ["값"], "rows": [["access_token=fixture-dummy-token-0000"]]]
             ]
         ]
         for entry in hostileCases {
@@ -377,6 +402,25 @@ final class NaraInlineReportTests: XCTestCase {
             let data = try JSONSerialization.data(withJSONObject: [entry], options: [])
             let cores = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: String(decoding: data, as: UTF8.self), agentName: "어시스턴트")
             XCTAssertTrue(cores.isEmpty, "expected dropped block for \(blockId)")
+        }
+
+        let benignCases: [[String: Any]] = [
+            [
+                "blockId": "ok-unofficial-token",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "비공식 토큰 추정", "columns": ["항목"], "rows": [["token: 1200"]]]
+            ],
+            [
+                "blockId": "ok-secret-count",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "보안 점검", "columns": ["항목"], "rows": [["secret: 3개"]]]
+            ]
+        ]
+        for entry in benignCases {
+            let blockId = try XCTUnwrap(entry["blockId"] as? String)
+            let data = try JSONSerialization.data(withJSONObject: [entry], options: [])
+            let cores = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: String(decoding: data, as: UTF8.self), agentName: "어시스턴트")
+            XCTAssertEqual(cores.count, 1, "expected kept benign block for \(blockId)")
         }
     }
 
@@ -412,6 +456,59 @@ final class NaraInlineReportTests: XCTestCase {
         let mixed = NaraInlineReportParser.partition([report, decision])
         XCTAssertTrue(mixed.reports.isEmpty)
         XCTAssertEqual(mixed.others.map(\.id), ["dec-1"])
+
+        let rejected = CoreGenUiBlock(
+            fenceIndex: 2,
+            block: GenUiBlock(
+                id: "rej-2",
+                rawKind: "a2ui_rejected:invalid_block_id",
+                agentName: "어시스턴트",
+                title: "",
+                plainTextFallback: "유효하지 않은 A2UI 블록입니다.",
+                isSubmitted: true
+            ),
+            isReplayed: false
+        )
+        let rejectedByKind = NaraInlineReportParser.partition([report, rejected])
+        XCTAssertEqual(rejectedByKind.reports.map(\.id), ["rep-1"])
+        XCTAssertEqual(rejectedByKind.others.map(\.id), ["rej-2"])
+
+        let rejectedById = CoreGenUiBlock(
+            fenceIndex: 3,
+            block: GenUiBlock(
+                id: "a2ui_rejected:invalid_block_id",
+                rawKind: "text",
+                agentName: "어시스턴트",
+                title: "",
+                plainTextFallback: "유효하지 않은 A2UI 블록입니다.",
+                isSubmitted: true
+            ),
+            isReplayed: false
+        )
+        let withRejectedId = NaraInlineReportParser.partition([report, rejectedById])
+        XCTAssertEqual(withRejectedId.reports.map(\.id), ["rep-1"])
+        XCTAssertEqual(withRejectedId.others.map(\.id), ["a2ui_rejected:invalid_block_id"])
+    }
+
+    func testMapperOutputPreservesReportWhenBlankBlockIdRejectionIsInSameTurn() throws {
+        let entries: [[String: Any]] = [
+            [
+                "blockId": "rep-ok",
+                "fenceIndex": 0,
+                "presentation": "report.v1",
+                "block": ["kind": "table", "title": "요약", "columns": ["항목"], "rows": [["정상"]]]
+            ],
+            [
+                "blockId": "",
+                "fenceIndex": 1,
+                "block": ["kind": "table", "title": "깨짐", "columns": ["항목"], "rows": [["오류"]]]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: entries, options: [])
+        let cores = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: String(decoding: data, as: UTF8.self), agentName: "어시스턴트")
+        let partitioned = NaraInlineReportParser.partition(cores)
+        XCTAssertEqual(partitioned.reports.map(\.id), ["rep-ok"])
+        XCTAssertTrue(partitioned.others.contains { $0.block.rawKind == "a2ui_rejected:invalid_block_id" })
     }
 
     @MainActor
