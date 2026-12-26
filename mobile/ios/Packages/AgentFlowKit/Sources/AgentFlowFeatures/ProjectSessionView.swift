@@ -889,6 +889,49 @@ public struct ProjectSessionView: View {
         }
     }
 
+    nonisolated public static func isSessionActiveForQueue(
+        state: ProjectSessionState,
+        session: ProjectSessionSummary?,
+        cachedSession: ProjectSessionSummary? = nil
+    ) -> Bool {
+        let resolvedSession = session ?? cachedSession
+        guard resolvedSession?.isArchived != true else { return false }
+        return state.isTurnInFlight || resolvedSession?.isActiveTurn == true
+    }
+
+    nonisolated public static func canRestoreUnsent(
+        canCompose: Bool,
+        sessionScope: MobileScope?,
+        disconnected: Bool,
+        state: ProjectSessionState,
+        session: ProjectSessionSummary?
+    ) -> Bool {
+        canCompose
+            && sessionScope != nil
+            && sessionScope != .readonly
+            && !disconnected
+            && !state.accessState.isUnavailable
+            && !state.isDeleted
+            && session?.isArchived != true
+    }
+
+    nonisolated public static func turnStateCaption(
+        for message: ProjectSessionMessage,
+        isSessionActive: Bool
+    ) -> String? {
+        guard message.role == .user else { return nil }
+        switch message.turnState {
+        case .sent:
+            return nil
+        case .queued:
+            return isSessionActive ? "답변이 끝나면 이어서 볼게요" : "아직 보내지 않았어요"
+        case .cancelled:
+            return message.hasAttachments
+                ? "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                : "보내지 않은 말이에요."
+        }
+    }
+
     @ViewBuilder
     private func messagesListSection(
         state: ProjectSessionState,
@@ -906,25 +949,43 @@ public struct ProjectSessionView: View {
             || isTurnInFlight
             || state.isSendBusy
             || state.isAwaitingReply
-        let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+        let regularMessages = state.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+        let queuedUserMessages = state.messages.filter { $0.role == .user && $0.turnState == .queued }
+        let latestChoiceId = ProjectSessionState.latestChoiceMessageId(in: state.messages)
+        let isSessionActive = Self.isSessionActiveForQueue(
+            state: state,
+            session: session,
+            cachedSession: cachedSession
+        )
+        let allowRestoreUnsent = Self.canRestoreUnsent(
+            canCompose: canCompose,
+            sessionScope: sessionScope,
+            disconnected: disconnected,
+            state: state,
+            session: session
+        )
         let usageRequest = checkUsageRequest
         let completionChecks = CompletionCheckPlacement(
             checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
             returns: state.automaticReturns,
-            messageIds: state.messages.map(\.id),
+            messageIds: regularMessages.filter { $0.turnState.isSent }.map(\.id),
             isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
         )
         questionCards(after: nil, state: state, isConnected: !disconnected)
         CompletionCheckList(entries: completionChecks.leading)
-        ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
-            let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
-            let isLatest = offset == lastAssistantOffset && !trailingHasUser
+        ForEach(regularMessages) { message in
+            let isLatest = message.id == latestChoiceId
             if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
             messageCard(
                 message,
                 palette: palette,
                 canChoose: isLatest && canCompose && !choiceBlocked,
-                isDisconnected: disconnected
+                isDisconnected: disconnected,
+                isSessionActive: isSessionActive,
+                onRestoreUnsent: allowRestoreUnsent ? { restoreText in
+                    let nextDraft = SessionUnsentDraftPolicy.appendUnsentText(restoreText, to: store.state.composerText)
+                    store.send(.updateComposer(nextDraft))
+                } : nil
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             CompletionCheckList(entries: completionChecks.after(message.id))
@@ -945,6 +1006,18 @@ public struct ProjectSessionView: View {
         } else if isTurnInFlight {
             turnProgressRow(state: state, session: session)
         }
+        ForEach(queuedUserMessages) { message in
+            if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
+            messageCard(
+                message,
+                palette: palette,
+                canChoose: false,
+                isDisconnected: disconnected,
+                isSessionActive: isSessionActive,
+                onRestoreUnsent: nil
+            )
+            .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+        }
     }
 
     private func turnProgressRow(state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
@@ -954,7 +1027,7 @@ public struct ProjectSessionView: View {
     }
 
     private func turnProgressContent(date: Date, state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
-        let fallbackStart = state.messages.last?.role == .user ? state.messages.last?.createdAt : nil
+        let fallbackStart = state.lastSentMessage?.role == .user ? state.lastSentMessage?.createdAt : nil
         let start = state.turnStartedAt ?? fallbackStart ?? date
         let secs = max(0, Int(date.timeIntervalSince(start)))
         let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
@@ -996,9 +1069,10 @@ public struct ProjectSessionView: View {
         messages: [ProjectSessionMessage],
         submittedChoiceBlockIds: Set<String>
     ) -> Bool {
-        guard let offset = messages.lastIndex(where: { $0.role == .assistant }) else { return false }
-        guard !messages[(offset + 1)...].contains(where: { $0.role == .user }) else { return false }
-        let latest = messages[offset]
+        guard let latestId = ProjectSessionState.latestChoiceMessageId(in: messages),
+              let latest = messages.first(where: { $0.id == latestId }) else {
+            return false
+        }
         guard !submittedChoiceBlockIds.contains(latest.id) else { return false }
         return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트").contains { core in
             core.isSelectable || core.canSubmitForm
@@ -1234,25 +1308,50 @@ public struct ProjectSessionView: View {
         _ message: ProjectSessionMessage,
         palette: AgentFlowPalette,
         canChoose: Bool,
-        isDisconnected: Bool
+        isDisconnected: Bool,
+        isSessionActive: Bool = false,
+        onRestoreUnsent: ((String) -> Void)? = nil
     ) -> some View {
         if message.role == .user {
+            let isQueued = message.turnState == .queued
+            let isCancelled = message.turnState == .cancelled
+            let isMuted = isQueued || isCancelled
             HStack {
                 Spacer(minLength: AgentFlowSpace.u7)
-                Text(message.content)
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.userBubbleFg)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, AgentFlowSpace.u3_5)
-                    .padding(.vertical, AgentFlowSpace.u2_5)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .fill(palette.userBubbleBg)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
+                VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                    Text(message.content)
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(isMuted ? palette.fg2 : palette.userBubbleFg)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, AgentFlowSpace.u3_5)
+                        .padding(.vertical, AgentFlowSpace.u2_5)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                                .fill(isMuted ? palette.s1 : palette.userBubbleBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                        )
+                    if let caption = Self.turnStateCaption(for: message, isSessionActive: isSessionActive) {
+                        Text(caption)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier(
+                                isQueued ? "session-msg-queued-caption" : "session-msg-cancelled-caption"
+                            )
+                    }
+                    if isCancelled,
+                       let onRestoreUnsent,
+                       let restoreText = message.restorableUnsentText {
+                        Button("입력창에 넣기") {
+                            onRestoreUnsent(restoreText)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                        .accessibilityIdentifier("session-msg-restore-button")
+                    }
+                }
             }
         } else if message.isError {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)

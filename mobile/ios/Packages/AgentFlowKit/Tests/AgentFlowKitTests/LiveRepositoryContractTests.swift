@@ -1724,7 +1724,8 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
 
         let detail = try await repo.fetchSessionDetail(sessionId: "sess-1")
-        XCTAssertEqual(detail.messages.map(\.id), ["m-1"])
+        XCTAssertEqual(detail.messages.map(\.id), ["m-1", "m-2"])
+        XCTAssertEqual(detail.messages.map(\.turnState), [.sent, .queued])
         XCTAssertEqual(detail.queuedMessages.map(\.id), ["turn-t-queued"])
         XCTAssertEqual(detail.queuedMessages.first?.text, "대기 중")
 

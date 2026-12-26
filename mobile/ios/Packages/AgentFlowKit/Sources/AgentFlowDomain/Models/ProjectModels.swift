@@ -222,6 +222,32 @@ public struct SessionMessageAttachment: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum SessionMessageTurnState: String, Codable, Sendable, Equatable, Hashable {
+    case sent
+    case queued
+    case cancelled
+
+    public var isSent: Bool {
+        self == .sent
+    }
+}
+
+public enum SessionUnsentDraftPolicy {
+    public static func appendUnsentText(_ unsentText: String, to existingDraft: String) -> String {
+        let trimmedUnsent = unsentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUnsent.isEmpty else { return existingDraft }
+        if existingDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return trimmedUnsent
+        }
+        let trimmedEnd = existingDraft.replacingOccurrences(
+            of: #"[ \t\r\n]+$"#,
+            with: "",
+            options: .regularExpression
+        )
+        return "\(trimmedEnd)\n\(trimmedUnsent)"
+    }
+}
+
 public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let turnId: String?
@@ -233,6 +259,13 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let createdAt: Date?
     public let isError: Bool
     public let genuiBlocksJson: String?
+    public let turnState: SessionMessageTurnState
+    public let hasAttachments: Bool
+
+    public var restorableUnsentText: String? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     public init(
         id: String,
@@ -244,7 +277,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         attachments: [SessionMessageAttachment] = [],
         createdAt: Date? = nil,
         isError: Bool = false,
-        genuiBlocksJson: String? = nil
+        genuiBlocksJson: String? = nil,
+        turnState: SessionMessageTurnState = .sent,
+        hasAttachments: Bool? = nil
     ) {
         self.id = id
         self.turnId = turnId
@@ -256,6 +291,53 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         self.createdAt = createdAt
         self.isError = isError
         self.genuiBlocksJson = genuiBlocksJson
+        self.turnState = turnState
+        self.hasAttachments = hasAttachments ?? !attachments.isEmpty
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case turnId
+        case clientMessageId
+        case role
+        case content
+        case rawText
+        case attachments
+        case createdAt
+        case isError
+        case genuiBlocksJson
+        case turnState
+        case hasAttachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let turnId = try container.decodeIfPresent(String.self, forKey: .turnId)
+        let clientMessageId = try container.decodeIfPresent(String.self, forKey: .clientMessageId)
+        let role = try container.decode(BotChatRole.self, forKey: .role)
+        let content = try container.decode(String.self, forKey: .content)
+        let rawText = try container.decodeIfPresent(String.self, forKey: .rawText)
+        let attachments = try container.decodeIfPresent([SessionMessageAttachment].self, forKey: .attachments) ?? []
+        let createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
+        let isError = try container.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        let genuiBlocksJson = try container.decodeIfPresent(String.self, forKey: .genuiBlocksJson)
+        let turnState = try container.decodeIfPresent(SessionMessageTurnState.self, forKey: .turnState) ?? .sent
+        let hasAttachments = try container.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? !attachments.isEmpty
+        self.init(
+            id: id,
+            turnId: turnId,
+            clientMessageId: clientMessageId,
+            role: role,
+            content: content,
+            rawText: rawText,
+            attachments: attachments,
+            createdAt: createdAt,
+            isError: isError,
+            genuiBlocksJson: genuiBlocksJson,
+            turnState: turnState,
+            hasAttachments: hasAttachments
+        )
     }
 }
 

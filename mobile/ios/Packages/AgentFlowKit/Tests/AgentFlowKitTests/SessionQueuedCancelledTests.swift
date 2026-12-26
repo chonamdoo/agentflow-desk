@@ -1,0 +1,467 @@
+@testable import AgentFlowData
+@testable import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Foundation
+import SwiftUI
+import XCTest
+
+final class SessionQueuedCancelledTests: XCTestCase {
+    func testDtoMapperPreservesQueuedAndCancelledStatesOrdersQueuedLastAndTracksAttachments() throws {
+        let json = #"""
+        {
+          "session": { "id": "s-1", "projectId": "p-1", "title": "대화", "status": "running", "role": "agent" },
+          "turns": [
+            { "id": "t-sent", "status": "completed", "kind": "messages" },
+            { "id": "t-queued", "status": "queued", "kind": "messages" },
+            { "id": "t-cancelled", "status": "cancelled", "kind": "messages", "stopReason": "user_interrupt" }
+          ],
+          "items": [
+            { "turnId": "t-queued", "position": 1, "item": { "id": "m-q", "kind": "user_message", "input": { "text": "줄 선 질문" } } },
+            { "turnId": "t-sent", "position": 2, "item": { "id": "m-a", "kind": "assistant_message", "text": "이전 답변" } },
+            {
+              "turnId": "t-cancelled",
+              "position": 3,
+              "item": {
+                "id": "m-c",
+                "kind": "user_message",
+                "input": {
+                  "text": "취소된 질문",
+                  "attachments": [{ "name": "shot.png", "mimeType": "image/png" }]
+                }
+              }
+            },
+            {
+              "turnId": "t-cancelled",
+              "position": 4,
+              "item": {
+                "id": "m-c-att-only",
+                "kind": "user_message",
+                "input": {
+                  "text": "",
+                  "attachments": [{ "name": "only.png" }]
+                }
+              }
+            }
+          ],
+          "queuedMessages": []
+        }
+        """#
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(json.utf8))
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s-1")
+
+        XCTAssertEqual(detail.messages.map(\.id), ["m-a", "m-c", "m-c-att-only", "m-q"])
+        XCTAssertEqual(detail.messages[0].turnState, .sent)
+        XCTAssertFalse(detail.messages[0].hasAttachments)
+
+        XCTAssertEqual(detail.messages[1].turnState, .cancelled)
+        XCTAssertTrue(detail.messages[1].hasAttachments)
+        XCTAssertEqual(detail.messages[1].rawText, "취소된 질문")
+        XCTAssertEqual(detail.messages[1].restorableUnsentText, "취소된 질문")
+
+        XCTAssertEqual(detail.messages[2].turnState, .cancelled)
+        XCTAssertTrue(detail.messages[2].hasAttachments)
+        XCTAssertEqual(detail.messages[2].rawText, "")
+        XCTAssertNil(detail.messages[2].restorableUnsentText)
+
+        XCTAssertEqual(detail.messages[3].turnState, .queued)
+        XCTAssertFalse(detail.messages[3].hasAttachments)
+    }
+
+    func testDtoMapperMarksItemStatusCancelledEvenWhenTurnIsCompleted() throws {
+        let json = #"""
+        {
+          "session": { "id": "s-item", "projectId": "p-1", "title": "취소", "status": "idle", "role": "agent" },
+          "turns": [
+            { "id": "t-done", "status": "completed", "kind": "messages" }
+          ],
+          "items": [
+            {
+              "turnId": "t-done",
+              "position": 1,
+              "item": { "id": "m-item-cancel", "kind": "user_message", "status": "cancelled", "input": { "text": "중단된 질문" } }
+            }
+          ],
+          "queuedMessages": []
+        }
+        """#
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(json.utf8))
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s-item")
+
+        XCTAssertEqual(detail.messages.count, 1)
+        XCTAssertEqual(detail.messages[0].turnState, .cancelled)
+        XCTAssertFalse(detail.messages[0].hasAttachments)
+        XCTAssertEqual(detail.messages[0].restorableUnsentText, "중단된 질문")
+    }
+
+    func testTurnStateCaptionsCoverRunningIdleArchivedAndCancelledAttachments() {
+        let sent = ProjectSessionMessage(id: "m-s", role: .user, content: "보낸 말", turnState: .sent)
+        let queued = ProjectSessionMessage(id: "m-q", role: .user, content: "줄 선 말", turnState: .queued)
+        let cancelledPlain = ProjectSessionMessage(
+            id: "m-cp",
+            role: .user,
+            content: "취소 말",
+            turnState: .cancelled,
+            hasAttachments: false
+        )
+        let cancelledWithAttachment = ProjectSessionMessage(
+            id: "m-ca",
+            role: .user,
+            content: "취소 말\n\n첨부 파일: a.png",
+            rawText: "취소 말",
+            turnState: .cancelled,
+            hasAttachments: true
+        )
+        let assistantCancelled = ProjectSessionMessage(
+            id: "m-ac",
+            role: .assistant,
+            content: "부분 답",
+            turnState: .cancelled
+        )
+
+        XCTAssertNil(ProjectSessionView.turnStateCaption(for: sent, isSessionActive: true))
+        XCTAssertEqual(
+            ProjectSessionView.turnStateCaption(for: queued, isSessionActive: true),
+            "답변이 끝나면 이어서 볼게요"
+        )
+        XCTAssertEqual(
+            ProjectSessionView.turnStateCaption(for: queued, isSessionActive: false),
+            "아직 보내지 않았어요"
+        )
+        XCTAssertEqual(
+            ProjectSessionView.turnStateCaption(for: cancelledPlain, isSessionActive: false),
+            "보내지 않은 말이에요."
+        )
+        XCTAssertEqual(
+            ProjectSessionView.turnStateCaption(for: cancelledWithAttachment, isSessionActive: false),
+            "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+        )
+        XCTAssertNil(ProjectSessionView.turnStateCaption(for: assistantCancelled, isSessionActive: false))
+
+        let archivedRunning = ProjectSessionSummary(
+            id: "s-arch",
+            projectId: "p-1",
+            title: "보관 대화",
+            status: "running",
+            archivedAt: "2026-12-26T00:00:00Z"
+        )
+        let archivedState = ProjectSessionState(sessionId: "s-arch", session: archivedRunning)
+        XCTAssertFalse(
+            ProjectSessionView.isSessionActiveForQueue(state: archivedState, session: archivedRunning)
+        )
+    }
+
+    func testAppendUnsentTextPreservesDraftWithoutServerRequest() {
+        XCTAssertEqual(SessionUnsentDraftPolicy.appendUnsentText("새 말", to: ""), "새 말")
+        XCTAssertEqual(SessionUnsentDraftPolicy.appendUnsentText("새 말", to: "   \n"), "새 말")
+        XCTAssertEqual(SessionUnsentDraftPolicy.appendUnsentText("새 말", to: "쓰던 글"), "쓰던 글\n새 말")
+        XCTAssertEqual(SessionUnsentDraftPolicy.appendUnsentText("새 말", to: "쓰던 글  \n"), "쓰던 글\n새 말")
+        XCTAssertEqual(SessionUnsentDraftPolicy.appendUnsentText("   ", to: "쓰던 글"), "쓰던 글")
+
+        let reducer = ProjectSessionReducer()
+        let session = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "대화", status: "idle")
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "s-1", projectName: "P", cachedSession: session)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("기존 초안")).state
+        let appended = SessionUnsentDraftPolicy.appendUnsentText("취소된 말", to: state.composerText)
+        let restored = reducer.reduce(state: state, intent: .updateComposer(appended))
+        XCTAssertEqual(restored.state.composerText, "기존 초안\n취소된 말")
+        XCTAssertTrue(restored.effects.isEmpty)
+        XCTAssertEqual(restored.state.draftsBySessionId["s-1"]?.text, "기존 초안\n취소된 말")
+    }
+
+    func testCanRestoreUnsentHidesButtonForReadonlyArchivedDeletedOfflineAndUnavailable() {
+        let activeSession = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "대화", status: "idle")
+        let archivedSession = ProjectSessionSummary(
+            id: "s-1",
+            projectId: "p-1",
+            title: "대화",
+            status: "idle",
+            archivedAt: "2026-12-26T00:00:00Z"
+        )
+        let normalState = ProjectSessionState(sessionId: "s-1", session: activeSession)
+        var deletedState = normalState
+        deletedState.isDeleted = true
+        var unavailableState = normalState
+        unavailableState.accessState = .unavailable(statusCode: 404, code: "session_not_found")
+
+        XCTAssertTrue(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: true,
+                sessionScope: .standard,
+                disconnected: false,
+                state: normalState,
+                session: activeSession
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: false,
+                sessionScope: .readonly,
+                disconnected: false,
+                state: normalState,
+                session: activeSession
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: true,
+                sessionScope: .readonly,
+                disconnected: false,
+                state: normalState,
+                session: activeSession
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: true,
+                sessionScope: .standard,
+                disconnected: false,
+                state: normalState,
+                session: archivedSession
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: true,
+                sessionScope: .standard,
+                disconnected: true,
+                state: normalState,
+                session: activeSession
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: true,
+                sessionScope: .standard,
+                disconnected: false,
+                state: deletedState,
+                session: activeSession
+            )
+        )
+        XCTAssertFalse(
+            ProjectSessionView.canRestoreUnsent(
+                canCompose: true,
+                sessionScope: .standard,
+                disconnected: false,
+                state: unavailableState,
+                session: activeSession
+            )
+        )
+    }
+
+    @MainActor
+    func testChoicesLimitAnchorAndReadAloudUseLastSentMessageOnly() throws {
+        let genuiChoiceJson = #"""
+            [{"blockId":"item:0","fenceIndex":0,"block":{"catalogId":"agentflow.a2ui.v1","dataModel":{"selected":""},"root":"root","surfaceId":"express-0","version":"1.0","components":[
+            {"child":"c1","component":"Card","id":"root"},
+            {"children":["c2","c4","c5"],"component":"Column","id":"c1"},
+            {"component":"Text","id":"c2","text":"선택","variant":"h2"},
+            {"component":"ChoicePicker","id":"c4","options":[{"id":"a","label":"옵션 A"},{"id":"b","label":"옵션 B"}],"value":{"@path":"/selected"}},
+            {"action":{"event":{"context":{"selected":{"@path":"/selected"}},"name":"choice.submit"}},"child":"c6","component":"Button","id":"c5"},
+            {"component":"Text","id":"c6","text":"계속"}
+            ]}}]
+            """#
+        let assistantSent = ProjectSessionMessage(
+            id: "m-assistant",
+            turnId: "t-1",
+            role: .assistant,
+            content: "골라 주세요",
+            genuiBlocksJson: genuiChoiceJson,
+            turnState: .sent
+        )
+        let cancelledUser = ProjectSessionMessage(
+            id: "m-cancelled",
+            turnId: "t-2",
+            role: .user,
+            content: "취소된 말",
+            turnState: .cancelled
+        )
+        let queuedUser = ProjectSessionMessage(
+            id: "m-queued",
+            turnId: "t-3",
+            role: .user,
+            content: "줄 선 말",
+            turnState: .queued
+        )
+        let cancelledAssistant = ProjectSessionMessage(
+            id: "m-cancelled-assistant",
+            turnId: "t-2",
+            role: .assistant,
+            content: "취소된 답변",
+            turnState: .cancelled
+        )
+        let messages = [assistantSent, cancelledUser, cancelledAssistant, queuedUser]
+
+        XCTAssertEqual(ProjectSessionState.latestChoiceMessageId(in: messages), "m-assistant")
+        XCTAssertTrue(
+            ProjectSessionView.hasActiveDecisionCard(
+                messages: messages,
+                submittedChoiceBlockIds: []
+            )
+        )
+
+        let spoken = SpokenAnswer.all(in: messages)
+        XCTAssertEqual(spoken, [SpokenAnswer(id: "m-assistant", markdown: "골라 주세요")])
+
+        let reducer = ProjectSessionReducer()
+        let session = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "대화", status: "idle")
+        var state = ProjectSessionState(sessionId: "s-1", session: session, messages: messages)
+        XCTAssertEqual(state.lastSentMessageIndex, 0)
+        XCTAssertEqual(state.lastSentMessage?.id, "m-assistant")
+
+        let submitted = reducer.reduce(state: state, intent: .submitChoice("옵션 A"))
+        XCTAssertEqual(submitted.state.choiceClientMessageIds.keys.first?.anchorMessageId, "m-assistant")
+
+        let sentFollowupUser = ProjectSessionMessage(
+            id: "m-user-sent",
+            turnId: "t-4",
+            role: .user,
+            content: "실제 후속 질문",
+            turnState: .sent
+        )
+        XCTAssertNil(ProjectSessionState.latestChoiceMessageId(in: [assistantSent, sentFollowupUser]))
+
+        let limitDtoJson = #"""
+        {
+          "session": { "id": "s-limit", "projectId": "p-1", "title": "한도", "status": "idle", "role": "agent" },
+          "turns": [
+            { "id": "t-1", "status": "completed", "kind": "messages" },
+            { "id": "t-2", "status": "cancelled", "kind": "messages" }
+          ],
+          "items": [
+            { "turnId": "t-1", "position": 1, "item": { "id": "m-a1", "kind": "assistant_message", "text": "답변" } },
+            { "turnId": "t-2", "position": 2, "item": { "id": "m-u-cancel", "kind": "user_message", "input": { "text": "취소 질문" } } },
+            {
+              "turnId": "t-1",
+              "position": 3,
+              "item": { "id": "cc-limit", "kind": "completion_check", "state": "stopped", "reason": "usage_limit" }
+            }
+          ],
+          "queuedMessages": []
+        }
+        """#
+        let limitDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(limitDtoJson.utf8))
+        let limitDetail = DtoMapper.mapSessionDetail(limitDto, fallbackSessionId: "s-limit")
+        XCTAssertEqual(limitDetail.completionChecks.first?.afterMessageId, "m-a1")
+
+        state.queuedMessages = [QueuedSessionMessage(id: "q-1", sessionId: "s-1", text: "대기 말")]
+        let cancelledQueue = reducer.reduce(
+            state: state,
+            intent: .queuedMessageCancelled(sessionId: "s-1", messageId: "q-1", restoredText: "대기 말", attachmentCount: 0, remaining: [])
+        )
+        XCTAssertEqual(
+            cancelledQueue.effects,
+            [.fetchSession(sessionId: "s-1", generation: cancelledQueue.state.loadGeneration)]
+        )
+    }
+
+    @MainActor
+    func testProjectSessionViewRendersQueuedCancelledCaptionsRestoreAndReadonlyHidden() {
+        #if os(macOS)
+        let idleSession = ProjectSessionSummary(id: "s-ui", projectId: "p-1", title: "UI", status: "idle")
+        let messages = [
+            ProjectSessionMessage(id: "m-a", role: .assistant, content: "완료된 답변"),
+            ProjectSessionMessage(
+                id: "m-c-plain",
+                role: .user,
+                content: "단순 취소",
+                rawText: "단순 취소",
+                turnState: .cancelled,
+                hasAttachments: false
+            ),
+            ProjectSessionMessage(
+                id: "m-c-att",
+                role: .user,
+                content: "첨부 취소\n\n첨부 파일: shot.png",
+                rawText: "첨부 취소",
+                turnState: .cancelled,
+                hasAttachments: true
+            ),
+            ProjectSessionMessage(
+                id: "m-q",
+                role: .user,
+                content: "대기 질문",
+                turnState: .queued
+            )
+        ]
+        var postEffects = 0
+        let standardStore = ProjectSessionStore(
+            initialState: ProjectSessionState(
+                sessionId: "s-ui",
+                projectName: "P",
+                session: idleSession,
+                messages: messages,
+                composerText: "쓰던 글"
+            ),
+            reducer: ProjectSessionReducer()
+        ) { effect, _ in
+            if case .postMessage = effect { postEffects += 1 }
+        }
+        let standardScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-ui",
+                projectName: "P",
+                initialTitle: "UI",
+                store: standardStore,
+                cachedSession: idleSession,
+                sessionScope: .standard
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { standardScreen.close() }
+        XCTAssertTrue(standardScreen.shows("아직 보내지 않았어요"))
+        XCTAssertTrue(standardScreen.shows("보내지 않은 말이에요."))
+        XCTAssertTrue(standardScreen.shows("보내지 않은 말이에요. 첨부는 다시 골라 주세요."))
+        XCTAssertNotNil(standardScreen.element("session-msg-restore-button"))
+        XCTAssertTrue(standardScreen.press("session-msg-restore-button"))
+        XCTAssertEqual(standardStore.state.composerText, "쓰던 글\n단순 취소")
+        XCTAssertEqual(postEffects, 0)
+
+        let runningSession = ProjectSessionSummary(id: "s-ro", projectId: "p-1", title: "RO", status: "running")
+        let roMessages = [
+            ProjectSessionMessage(
+                id: "m-ro-c",
+                role: .user,
+                content: "취소 말",
+                rawText: "취소 말",
+                turnState: .cancelled,
+                hasAttachments: false
+            ),
+            ProjectSessionMessage(
+                id: "m-ro-q",
+                role: .user,
+                content: "줄 선 말",
+                turnState: .queued
+            )
+        ]
+        let roStore = ProjectSessionStore(
+            initialState: ProjectSessionState(
+                sessionId: "s-ro",
+                projectName: "P",
+                session: runningSession,
+                messages: roMessages
+            ),
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+        let roScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-ro",
+                projectName: "P",
+                initialTitle: "RO",
+                store: roStore,
+                cachedSession: runningSession,
+                sessionScope: .readonly
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { roScreen.close() }
+        XCTAssertTrue(roScreen.shows("답변이 끝나면 이어서 볼게요"))
+        XCTAssertTrue(roScreen.shows("보내지 않은 말이에요."))
+        XCTAssertNil(roScreen.element("session-msg-restore-button"))
+        #endif
+    }
+}

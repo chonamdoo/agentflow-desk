@@ -612,6 +612,19 @@ public struct SessionTurnDTO: Decodable, Sendable {
     public let id: String?
     public let status: String?
     public let kind: String?
+    public let stopReason: String?
+
+    public init(
+        id: String? = nil,
+        status: String? = nil,
+        kind: String? = nil,
+        stopReason: String? = nil
+    ) {
+        self.id = id
+        self.status = status
+        self.kind = kind
+        self.stopReason = stopReason
+    }
 }
 
 public struct QueuedMessageDTO: Decodable, Sendable {
@@ -2203,40 +2216,46 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let queuedTurnIds = Set((dto.turns ?? []).compactMap { turn -> String? in
-            let status = turn.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard status == "queued", let id = turn.id, !id.isEmpty else { return nil }
-            return id
-        })
-        let isHiddenQueuedOrCancelled: (SessionItemDTO) -> Bool = { entry in
-            guard let obj = entry.item?.objectValue else { return true }
-            let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard kind == "user_message" else { return false }
-            if let turnId = entry.turnId, queuedTurnIds.contains(turnId) {
-                return true
-            }
-            if obj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cancelled" {
-                return true
-            }
-            return false
-        }
+        let turnStatesById: [String: SessionMessageTurnState] = Dictionary(
+            (dto.turns ?? []).compactMap { turn -> (String, SessionMessageTurnState)? in
+                guard let id = turn.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                    return nil
+                }
+                let state: SessionMessageTurnState
+                switch turn.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "queued":
+                    state = .queued
+                case "cancelled", "canceled":
+                    state = .cancelled
+                default:
+                    state = .sent
+                }
+                return (id, state)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(
             items: sortedItems, turns: dto.turns ?? [], sessionId: session.id
         )
         let mappedMessages = sortedItems.map { entry -> ProjectSessionMessage? in
-            if isHiddenQueuedOrCancelled(entry)
-                || CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) {
+            if CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) {
                 return nil
             }
-            return mapSessionItem(entry)
+            let cleanTurnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let turnState = cleanTurnId.flatMap { turnStatesById[$0] } ?? .sent
+            return mapSessionItem(entry, turnState: turnState)
         }
-        let messages = mappedMessages.compactMap { $0 }
+        let rawMessages = mappedMessages.compactMap { $0 }
+        let queuedUserMessages = rawMessages.filter { $0.role == .user && $0.turnState == .queued }
+        let regularMessages = rawMessages.filter { !($0.role == .user && $0.turnState == .queued) }
+        let messages = regularMessages + queuedUserMessages
+        let sentMessageIds = mappedMessages.map { ($0?.turnState.isSent == true) ? $0?.id : nil }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
             sessionId: session.id
         )
-        let followups = mapSessionFollowups(from: sortedItems)
+        let followups = mapSessionFollowups(from: sortedItems, turnStatesById: turnStatesById)
         let queuedMessages = (dto.queuedMessages ?? []).map {
             mapQueuedMessage($0, fallbackSessionId: session.id)
         }
@@ -2247,22 +2266,26 @@ extension DtoMapper {
             activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
             userQuestions: mapSessionUserQuestions(sortedItems) { entry in
-                if isHiddenQueuedOrCancelled(entry)
-                    || CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) {
+                if CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) {
                     return nil
                 }
-                return mapSessionItem(entry)?.id
+                let cleanTurnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let turnState = cleanTurnId.flatMap { turnStatesById[$0] } ?? .sent
+                guard let mapped = mapSessionItem(entry, turnState: turnState), mapped.turnState.isSent else {
+                    return nil
+                }
+                return mapped.id
             },
             followups: followups,
             queuedMessages: queuedMessages,
             completionChecks: CompletionCheckMapper.map(
                 sortedItems,
-                messageIds: mappedMessages.map { $0?.id },
+                messageIds: sentMessageIds,
                 sessionId: session.id
             ),
             automaticReturns: CompletionCheckMapper.automaticReturns(
                 sortedItems,
-                messageIds: mappedMessages.map { $0?.id },
+                messageIds: sentMessageIds,
                 automaticTurnIds: automaticTurnIds,
                 sessionId: session.id
             )
@@ -2321,7 +2344,10 @@ extension DtoMapper {
         return result.suggestions.isEmpty ? nil : result
     }
 
-    static func mapSessionFollowups(from sortedItems: [SessionItemDTO]) -> SessionFollowups? {
+    static func mapSessionFollowups(
+        from sortedItems: [SessionItemDTO],
+        turnStatesById: [String: SessionMessageTurnState] = [:]
+    ) -> SessionFollowups? {
         var latest: SessionFollowups?
         var latestTurnId: String?
         for entry in sortedItems {
@@ -2331,6 +2357,19 @@ extension DtoMapper {
             let entryTurnId = (cleanTurn?.isEmpty == false) ? cleanTurn : nil
             switch kind {
             case "user_message", "assistant_message", "agent_message":
+                let itemStatus = (obj["status"]?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let resolvedState: SessionMessageTurnState
+                switch itemStatus {
+                case "cancelled", "canceled":
+                    resolvedState = .cancelled
+                case "queued":
+                    resolvedState = .queued
+                default:
+                    resolvedState = entryTurnId.flatMap { turnStatesById[$0] } ?? .sent
+                }
+                guard resolvedState.isSent else { continue }
                 latest = nil
                 if let entryTurnId { latestTurnId = entryTurnId }
             case "followups":
@@ -2462,7 +2501,10 @@ extension DtoMapper {
         }
     }
 
-    private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
+    private static func mapSessionItem(
+        _ entry: SessionItemDTO,
+        turnState: SessionMessageTurnState = .sent
+    ) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -2473,6 +2515,18 @@ extension DtoMapper {
         let rawClientId = obj["clientMessageId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientMessageId = (rawClientId?.isEmpty == false) ? rawClientId : nil
         let createdAt = entry.createdAt?.date ?? entry.updatedAt?.date
+        let itemStatus = (obj["status"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let resolvedTurnState: SessionMessageTurnState
+        switch itemStatus {
+        case "cancelled", "canceled":
+            resolvedTurnState = .cancelled
+        case "queued":
+            resolvedTurnState = .queued
+        default:
+            resolvedTurnState = turnState
+        }
         switch kind {
         case "user_message":
             let text = [
@@ -2482,6 +2536,7 @@ extension DtoMapper {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
             let attachments = obj["input"]?.objectValue?["attachments"] ?? obj["attachments"]
+            let hasAttachments = (attachments?.arrayValue?.isEmpty == false)
             let structuredAttachments = extractStructuredAttachments(attachments)
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
             return ProjectSessionMessage(
@@ -2492,7 +2547,9 @@ extension DtoMapper {
                 content: content,
                 rawText: text ?? "",
                 attachments: structuredAttachments,
-                createdAt: createdAt
+                createdAt: createdAt,
+                turnState: resolvedTurnState,
+                hasAttachments: hasAttachments
             )
         case "assistant_message", "agent_message":
             let text = [
@@ -2503,6 +2560,7 @@ extension DtoMapper {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
             let attachments = obj["attachments"] ?? obj["output"]?.objectValue?["attachments"]
+            let hasAttachments = (attachments?.arrayValue?.isEmpty == false)
             let structuredAttachments = extractStructuredAttachments(attachments)
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
             return ProjectSessionMessage(
@@ -2514,7 +2572,9 @@ extension DtoMapper {
                 rawText: text ?? "",
                 attachments: structuredAttachments,
                 createdAt: createdAt,
-                genuiBlocksJson: genuiBlocksJson(of: entry, decoded: obj["genuiBlocks"])
+                genuiBlocksJson: genuiBlocksJson(of: entry, decoded: obj["genuiBlocks"]),
+                turnState: resolvedTurnState,
+                hasAttachments: hasAttachments
             )
         case "error":
             let text = [

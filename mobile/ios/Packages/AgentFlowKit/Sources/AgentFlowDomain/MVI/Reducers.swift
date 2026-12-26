@@ -3332,6 +3332,32 @@ public struct ProjectSessionState: Sendable, Equatable {
             || (liveProgressLabel?.isEmpty == false)
     }
 
+    public var lastSentMessageIndex: Int? {
+        messages.lastIndex { $0.turnState.isSent }
+    }
+
+    public var lastSentMessage: ProjectSessionMessage? {
+        messages.last { $0.turnState.isSent }
+    }
+
+    public var sentMessageCount: Int {
+        messages.reduce(into: 0) { count, message in
+            if message.turnState.isSent {
+                count += 1
+            }
+        }
+    }
+
+    public static func latestChoiceMessageId(in messages: [ProjectSessionMessage]) -> String? {
+        guard let offset = messages.lastIndex(where: { $0.role == .assistant && $0.turnState.isSent }) else {
+            return nil
+        }
+        guard !messages[(offset + 1)...].contains(where: { $0.role == .user && $0.turnState.isSent }) else {
+            return nil
+        }
+        return messages[offset].id
+    }
+
     public func canStopSubagent(
         _ child: SessionObservedSubagent,
         sessionScope: MobileScope?,
@@ -3675,19 +3701,20 @@ public struct ProjectSessionReducer: MviReducer {
             next.completionChecks = detail.completionChecks
             next.automaticReturns = detail.automaticReturns
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
+            let sentMessages = detail.messages.filter { $0.turnState.isSent }
             if next.session?.isActiveTurn == true {
                 next.isAwaitingReply = false
                 next.awaitingReplyBaselineCount = nil
                 next.awaitingReplyIdlePolls = 0
                 if next.turnStartedAt == nil {
-                    let latestUserDate = detail.messages.last?.role == .user ? detail.messages.last?.createdAt : nil
+                    let latestUserDate = sentMessages.last?.role == .user ? sentMessages.last?.createdAt : nil
                     next.turnStartedAt = latestUserDate ?? Date()
                 }
             } else if next.isAwaitingReply {
                 let baseline = next.awaitingReplyBaselineCount ?? 0
-                let movedPastSend = next.awaitingReplyBaselineMessageId.map { detail.messages.last?.id != $0 } ?? false
-                let hasNewNonUserReply = (detail.messages.count > baseline || movedPastSend)
-                    && (detail.messages.last?.role != .user || detail.messages.last?.isError == true)
+                let movedPastSend = next.awaitingReplyBaselineMessageId.map { sentMessages.last?.id != $0 } ?? false
+                let hasNewNonUserReply = (sentMessages.count > baseline || movedPastSend)
+                    && (sentMessages.last?.role != .user || sentMessages.last?.isError == true)
                 let reachedGraceLimit = (next.awaitingReplyIdlePolls + 1) >= ProjectSessionState.maxAwaitingReplyIdlePolls
                 if detail.session.isTerminalStatus || hasNewNonUserReply || reachedGraceLimit {
                     next.isAwaitingReply = false
@@ -3791,7 +3818,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.queuedMessages.removeAll { $0.id == messageId }
             }
             next.isAwaitingReply = true
-            next.awaitingReplyBaselineCount = next.messages.count
+            next.awaitingReplyBaselineCount = next.sentMessageCount
+            next.awaitingReplyBaselineMessageId = next.lastSentMessage?.id
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
             next.liveProgressLabel = nil
@@ -3829,7 +3857,9 @@ public struct ProjectSessionReducer: MviReducer {
             } else {
                 next.queueNotice = "기다리던 말을 취소했어요."
             }
-            return ReduceResult(state: next)
+            next.loadGeneration += 1
+            next.isFetching = true
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sid, generation: next.loadGeneration)])
 
         case .queuedMessageActionFailed(let sid, let messageId, let code, let message):
             guard next.sessionId == sid else { return ReduceResult(state: next) }
@@ -4232,7 +4262,7 @@ public struct ProjectSessionReducer: MviReducer {
             let token = next.nextSendToken
             let choiceKey = SessionChoiceClientMessageKey(
                 sessionId: next.sessionId,
-                anchorMessageId: next.messages.last?.id,
+                anchorMessageId: next.lastSentMessage?.id,
                 text: trimmed
             )
             let clientMessageId = Self.resolveChoiceClientMessageId(in: &next, key: choiceKey)
@@ -4305,8 +4335,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = nil
             }
             next.isAwaitingReply = true
-            next.awaitingReplyBaselineCount = next.messages.count
-            next.awaitingReplyBaselineMessageId = next.messages.last?.id
+            next.awaitingReplyBaselineCount = next.sentMessageCount
+            next.awaitingReplyBaselineMessageId = next.lastSentMessage?.id
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
             next.liveProgressLabel = nil
@@ -4518,7 +4548,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isRealtimeConnected = true
             if let incomingTurnId = followups?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !incomingTurnId.isEmpty,
-               let latestTurnId = next.messages.last(where: { $0.turnId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let latestTurnId = next.messages.last(where: { $0.turnState.isSent && $0.turnId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
                incomingTurnId != latestTurnId {
                 return ReduceResult(state: next)
             }

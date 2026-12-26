@@ -62,7 +62,12 @@ extension WorkspaceClient {
                 .items ?? []
             let items = older + (latest.items ?? [])
             let detail = DtoMapper.mapSessionDetail(
-                SessionDetailResponseDTO(session: latest.session, items: items, queuedMessages: latest.queuedMessages),
+                SessionDetailResponseDTO(
+                    session: latest.session,
+                    items: items,
+                    turns: latest.turns,
+                    queuedMessages: latest.queuedMessages
+                ),
                 fallbackSessionId: sessionId
             )
             let recent = Set((latest.items ?? []).compactMap(Self.itemId))
