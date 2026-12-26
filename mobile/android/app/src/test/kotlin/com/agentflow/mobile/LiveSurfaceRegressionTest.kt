@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
+import com.agentflow.mobile.core.model.LiveSurfaceFrame
 import com.agentflow.mobile.core.model.LiveSurfaceFrameCodec
 import com.agentflow.mobile.core.model.LiveSurfaceFrameHeader
 import com.agentflow.mobile.core.model.LiveSurfaceInputAction
@@ -389,12 +390,12 @@ class LiveSurfaceRegressionTest {
         listener.onReady("s-1", LiveSurfaceState.LIVE, 1L, 1L, LiveSurfaceControlOwner.USER, true, null)
         runCurrent()
 
-        listener.onFrame(LiveSurfaceFrame(LiveSurfaceFrameHeader(1L, 10L, 1_000L, 360, 640, 1), byteArrayOf(10)))
+        listener.onFrame(LiveSurfaceFrame(LiveSurfaceFrameHeader(1, LiveSurfaceFrameCodec.PNG, 0, 1L, 10L, 1_000L, 360, 640), byteArrayOf(10)))
         runCurrent()
         assertEquals(10L, vm.state.value.latestFrameHeader?.frameSeq)
         assertEquals(10.toByte(), vm.frameBytes.value?.firstOrNull())
 
-        listener.onFrame(LiveSurfaceFrame(LiveSurfaceFrameHeader(1L, 9L, 900L, 360, 640, 1), byteArrayOf(9)))
+        listener.onFrame(LiveSurfaceFrame(LiveSurfaceFrameHeader(1, LiveSurfaceFrameCodec.PNG, 0, 1L, 9L, 900L, 360, 640), byteArrayOf(9)))
         runCurrent()
         assertEquals(10L, vm.state.value.latestFrameHeader?.frameSeq)
         assertEquals(10.toByte(), vm.frameBytes.value?.firstOrNull())
@@ -406,7 +407,7 @@ class LiveSurfaceRegressionTest {
         vm.editTextDraft("권한 상실 전 초안")
         runCurrent()
 
-        listener.onControlChanged("s-1", 3L, LiveSurfaceControlOwner.OTHER_CLIENT, "other", true)
+        listener.onControlChanged("s-1", 3L, LiveSurfaceControlOwner.AGENT, "other", true)
         runCurrent()
         assertFalse(vm.state.value.holdsLocalControlLease)
         assertFalse(vm.state.value.textInputOpen)
