@@ -616,9 +616,17 @@ final class SubagentStopControlTests: XCTestCase {
         private var steps: [Step]
         private var cancelled = false
         private var cancelWaiter: CheckedContinuation<Void, Never>?
+        let closeCodeRawValue: Int
+        let httpStatusCode: Int?
 
-        init(steps: [Step]) {
+        init(
+            steps: [Step],
+            closeCodeRawValue: Int = URLSessionWebSocketTask.CloseCode.invalid.rawValue,
+            httpStatusCode: Int? = nil
+        ) {
             self.steps = steps
+            self.closeCodeRawValue = closeCodeRawValue
+            self.httpStatusCode = httpStatusCode
         }
 
         func resume() {}
@@ -1085,6 +1093,190 @@ final class SubagentStopControlTests: XCTestCase {
         }
         XCTAssertEqual(roEvents, [.progress(sessionId: "sess-ro", turnId: "t-1", label: "working")])
         XCTAssertNil(connectionIdStore.currentConnectionId)
+    }
+
+    func testStreamSessionEventsStopsAndNotifiesUnauthorizedOn4001And401() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://desk-ws-unauth.tail.ts.net"))
+        for scenario in [(code: 4001, http: nil as Int?), (code: URLSessionWebSocketTask.CloseCode.invalid.rawValue, http: 401)] {
+            let connectionIdStore = RealtimeConnectionIdStore()
+            let tokenStore = ConnectionIdTestTokenStore()
+            let profileStore = RemoteProfileStore(
+                tokenStore: tokenStore,
+                apiClient: AgentFlowAPIClient(connectionIdStore: connectionIdStore)
+            )
+            let profile = RemoteHostProfile(id: "host-ws-\(scenario.code)", label: "Desk", baseURL: baseURL, scope: .standard)
+            try await profileStore.saveProfile(profile, bearerToken: "cds_ws")
+            _ = try await profileStore.selectProfile(id: profile.id)
+            connectionIdStore.set("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", baseURL: baseURL, owner: UUID())
+
+            final class Recorder: @unchecked Sendable {
+                private let lock = NSLock()
+                var socketCount = 0
+                var unauthorizedIds: [String] = []
+                func recordSocket() -> Int { lock.withLock { socketCount += 1; return socketCount } }
+                func recordUnauthorized(_ id: String) { lock.withLock { unauthorizedIds.append(id) } }
+            }
+            let recorder = Recorder()
+            let client = LiveDeskRoomRealtimeClient(
+                profileStore: profileStore,
+                webSocketFactory: { _ in
+                    _ = recorder.recordSocket()
+                    return ConnectionIdTestSocket(
+                        steps: [.fail(.networkConnectionLost)],
+                        closeCodeRawValue: scenario.code,
+                        httpStatusCode: scenario.http
+                    )
+                },
+                retrySleep: { _ in },
+                connectionIdStore: connectionIdStore,
+                onUnauthorized: { recorder.recordUnauthorized($0) }
+            )
+
+            for await _ in client.streamSessionEvents(sessionId: "sess-1") {}
+            XCTAssertEqual(recorder.socketCount, 1)
+            XCTAssertEqual(recorder.unauthorizedIds, [profile.id])
+            XCTAssertNil(connectionIdStore.connectionId(for: baseURL))
+        }
+
+        let connectionIdStore = RealtimeConnectionIdStore()
+        let tokenStore = ConnectionIdTestTokenStore()
+        let profileStore = RemoteProfileStore(
+            tokenStore: tokenStore,
+            apiClient: AgentFlowAPIClient(connectionIdStore: connectionIdStore)
+        )
+        let profile = RemoteHostProfile(id: "host-ws-retry", label: "Desk", baseURL: baseURL, scope: .standard)
+        try await profileStore.saveProfile(profile, bearerToken: "cds_ws")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        final class RetryRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var socketCount = 0
+            var unauthorizedIds: [String] = []
+            func nextSocket() -> ConnectionIdTestSocket {
+                let index = lock.withLock { socketCount += 1; return socketCount }
+                if index == 1 {
+                    return ConnectionIdTestSocket(steps: [.fail(.networkConnectionLost)])
+                }
+                return ConnectionIdTestSocket(steps: [
+                    .receive(#"{"type":"hello","protocolVersion":1,"seq":5}"#),
+                    .suspendUntilCancelled
+                ])
+            }
+            func recordUnauthorized(_ id: String) { lock.withLock { unauthorizedIds.append(id) } }
+        }
+        let retryRecorder = RetryRecorder()
+        let retryClient = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in retryRecorder.nextSocket() },
+            retrySleep: { _ in },
+            connectionIdStore: connectionIdStore,
+            onUnauthorized: { retryRecorder.recordUnauthorized($0) }
+        )
+
+        var seen: [DeskSessionEvent] = []
+        for await event in retryClient.streamSessionEvents(sessionId: "sess-retry") {
+            seen.append(event)
+            if seen.count == 2 { break }
+        }
+        XCTAssertEqual(retryRecorder.socketCount, 2)
+        XCTAssertTrue(retryRecorder.unauthorizedIds.isEmpty)
+        XCTAssertEqual(seen, [.disconnected(sessionId: "sess-retry"), .resync(sessionId: "sess-retry")])
+    }
+
+    func testStreamSessionEventsReconnectsWithReplacedTokenWhenStaleSocketClosesWith4001Or401() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://desk-ws-rotate.tail.ts.net"))
+        for scenario in [(code: 4001, http: nil as Int?), (code: URLSessionWebSocketTask.CloseCode.invalid.rawValue, http: 401)] {
+            let connectionIdStore = RealtimeConnectionIdStore()
+            let tokenStore = ConnectionIdTestTokenStore()
+            let profileStore = RemoteProfileStore(
+                tokenStore: tokenStore,
+                apiClient: AgentFlowAPIClient(connectionIdStore: connectionIdStore)
+            )
+            let profile = RemoteHostProfile(id: "host-rotate-\(scenario.code)", label: "Desk", baseURL: baseURL, scope: .standard)
+            try await profileStore.saveProfile(profile, bearerToken: "cds_old")
+            _ = try await profileStore.selectProfile(id: profile.id)
+
+            let socket1Created = TestGate()
+            let allowStaleClose = TestGate()
+            final class RotateRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                var authHeaders: [String?] = []
+                var unauthorizedIds: [String] = []
+                var connIdOnSecondSocket: String?
+                func nextSocket(
+                    request: URLRequest,
+                    code: Int,
+                    http: Int?,
+                    socket1Created: TestGate,
+                    allowStaleClose: TestGate,
+                    connectionIdStore: RealtimeConnectionIdStore,
+                    baseURL: URL
+                ) -> ConnectionIdTestSocket {
+                    let index = lock.withLock { () -> Int in
+                        authHeaders.append(request.value(forHTTPHeaderField: "Authorization"))
+                        return authHeaders.count
+                    }
+                    if index == 1 {
+                        Task { await socket1Created.release() }
+                        return ConnectionIdTestSocket(
+                            steps: [.wait(allowStaleClose), .fail(.networkConnectionLost)],
+                            closeCodeRawValue: code,
+                            httpStatusCode: http
+                        )
+                    }
+                    lock.withLock {
+                        connIdOnSecondSocket = connectionIdStore.connectionId(for: baseURL)
+                    }
+                    return ConnectionIdTestSocket(steps: [
+                        .receive(#"{"type":"hello","protocolVersion":1,"seq":7,"connectionId":"wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#),
+                        .suspendUntilCancelled
+                    ])
+                }
+                func recordUnauthorized(_ id: String) { lock.withLock { unauthorizedIds.append(id) } }
+                func snapshot() -> ([String?], [String], String?) {
+                    lock.withLock { (authHeaders, unauthorizedIds, connIdOnSecondSocket) }
+                }
+            }
+
+            let recorder = RotateRecorder()
+            let client = LiveDeskRoomRealtimeClient(
+                profileStore: profileStore,
+                webSocketFactory: { request in
+                    recorder.nextSocket(
+                        request: request,
+                        code: scenario.code,
+                        http: scenario.http,
+                        socket1Created: socket1Created,
+                        allowStaleClose: allowStaleClose,
+                        connectionIdStore: connectionIdStore,
+                        baseURL: baseURL
+                    )
+                },
+                retrySleep: { _ in },
+                connectionIdStore: connectionIdStore,
+                onUnauthorized: { recorder.recordUnauthorized($0) }
+            )
+
+            let rotateTask = Task {
+                await socket1Created.wait()
+                try await profileStore.saveProfile(profile, bearerToken: "cds_new")
+                connectionIdStore.set("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", baseURL: baseURL, owner: UUID())
+                await allowStaleClose.release()
+            }
+
+            var seen: [DeskSessionEvent] = []
+            for await event in client.streamSessionEvents(sessionId: "sess-rotate") {
+                seen.append(event)
+                if seen.count == 2 { break }
+            }
+            try await rotateTask.value
+
+            let (authHeaders, unauthorizedIds, connIdOnSecondSocket) = recorder.snapshot()
+            XCTAssertEqual(authHeaders, ["Bearer cds_old", "Bearer cds_new"])
+            XCTAssertTrue(unauthorizedIds.isEmpty)
+            XCTAssertEqual(connIdOnSecondSocket, "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            XCTAssertEqual(seen, [.disconnected(sessionId: "sess-rotate"), .resync(sessionId: "sess-rotate")])
+        }
     }
 
     @MainActor

@@ -362,6 +362,14 @@ final class MviReducersTests: XCTestCase {
         XCTAssertNil(unauthorized.state.health)
         XCTAssertNotNil(unauthorized.state.errorMessage)
 
+        let afterPublicHealth = reducer.reduce(
+            state: unauthorized.state,
+            intent: .healthChecked(ServerHealth(ok: true, name: "Desk", version: "0.7.12", uptimeSec: 30))
+        )
+        XCTAssertTrue(afterPublicHealth.state.requiresRepair)
+        XCTAssertFalse(afterPublicHealth.state.shouldPollInForeground)
+        XCTAssertEqual(afterPublicHealth.state.errorMessage, unauthorized.state.errorMessage)
+
         let repaired = reducer.reduce(state: unauthorized.state, intent: .pairingSucceeded(profile, attemptId: unauthorized.state.pairingAttemptId))
         XCTAssertEqual(repaired.state.pairedGeneration, unauthorized.state.pairedGeneration + 1)
         let stale = reducer.reduce(state: repaired.state, intent: .pairingSucceeded(profile, attemptId: unauthorized.state.pairingAttemptId))
@@ -967,6 +975,47 @@ final class MviReducersTests: XCTestCase {
             )
         )
 
+        XCTAssertNil(
+            ProjectSessionView.sideChatUnavailableReason(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: supportedCaps
+            )
+        )
+        XCTAssertNotNil(
+            ProjectSessionView.sideChatUnavailableReason(
+                writable: true,
+                hasProjectRepository: true,
+                session: nestedSideChat,
+                capabilities: supportedCaps
+            )
+        )
+        XCTAssertNotNil(
+            ProjectSessionView.sideChatUnavailableReason(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: disabledCaps
+            )
+        )
+        XCTAssertNotNil(
+            ProjectSessionView.sideChatUnavailableReason(
+                writable: true,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: missingKeyCaps
+            )
+        )
+        XCTAssertNotNil(
+            ProjectSessionView.sideChatUnavailableReason(
+                writable: false,
+                hasProjectRepository: true,
+                session: normalSession,
+                capabilities: supportedCaps
+            )
+        )
+
         let targetId = UUID()
         let context = ProjectSessionView.SideActionRequestContext(
             generation: 3,
@@ -1018,6 +1067,138 @@ final class MviReducersTests: XCTestCase {
                 currentHostId: "host-a",
                 currentAuthContextKey: "auth-1",
                 currentTargetId: targetId
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-1",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-2",
+                currentTargetId: targetId
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-1",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: targetId,
+                isDisconnected: true,
+                requiresRepair: false
+            )
+        )
+        XCTAssertFalse(
+            context.matches(
+                currentGeneration: 3,
+                currentSessionId: "sess-1",
+                currentHostId: "host-a",
+                currentAuthContextKey: "auth-1",
+                currentTargetId: targetId,
+                isDisconnected: false,
+                requiresRepair: true
+            )
+        )
+
+        let connectionReducer = ConnectionReducer()
+        let baseURL = URL(string: "http://127.0.0.1:4317")!
+        let standardProfile = RemoteHostProfile(
+            id: "host-a",
+            label: "Desk",
+            baseURL: baseURL,
+            scope: .standard
+        )
+        let readonlyProfile = RemoteHostProfile(
+            id: "host-a",
+            label: "Desk",
+            baseURL: baseURL,
+            scope: .readonly
+        )
+        let paired = connectionReducer.reduce(
+            state: ConnectionState(),
+            intent: .pairingSucceeded(standardProfile, attemptId: 0)
+        ).state
+        let initialAuthKey = ProjectSessionView.liveAuthContextKey(
+            propAuthContextKey: nil,
+            connectionState: paired
+        )
+        let liveContext = ProjectSessionView.SideActionRequestContext(
+            generation: 1,
+            sessionId: "sess-1",
+            hostId: paired.activeProfile?.id,
+            authContextKey: initialAuthKey,
+            targetId: targetId
+        )
+        XCTAssertTrue(
+            liveContext.matches(
+                currentGeneration: 1,
+                currentSessionId: "sess-1",
+                currentHostId: paired.activeProfile?.id,
+                currentAuthContextKey: ProjectSessionView.liveAuthContextKey(
+                    propAuthContextKey: initialAuthKey,
+                    connectionState: paired
+                ),
+                currentTargetId: targetId,
+                isDisconnected: false,
+                requiresRepair: paired.requiresRepair
+            )
+        )
+
+        let unauthorized = connectionReducer.reduce(
+            state: paired,
+            intent: .sessionUnauthorized
+        ).state
+        XCTAssertFalse(
+            liveContext.matches(
+                currentGeneration: 1,
+                currentSessionId: "sess-1",
+                currentHostId: unauthorized.activeProfile?.id,
+                currentAuthContextKey: ProjectSessionView.liveAuthContextKey(
+                    propAuthContextKey: initialAuthKey,
+                    connectionState: unauthorized
+                ),
+                currentTargetId: targetId,
+                isDisconnected: false,
+                requiresRepair: unauthorized.requiresRepair
+            )
+        )
+
+        let repairedSameHost = connectionReducer.reduce(
+            state: unauthorized,
+            intent: .pairingSucceeded(standardProfile, attemptId: unauthorized.pairingAttemptId)
+        ).state
+        XCTAssertFalse(
+            liveContext.matches(
+                currentGeneration: 1,
+                currentSessionId: "sess-1",
+                currentHostId: repairedSameHost.activeProfile?.id,
+                currentAuthContextKey: ProjectSessionView.liveAuthContextKey(
+                    propAuthContextKey: initialAuthKey,
+                    connectionState: repairedSameHost
+                ),
+                currentTargetId: targetId,
+                isDisconnected: false,
+                requiresRepair: repairedSameHost.requiresRepair
+            )
+        )
+
+        let downgradedSameHost = connectionReducer.reduce(
+            state: paired,
+            intent: .pairingSucceeded(readonlyProfile, attemptId: paired.pairingAttemptId)
+        ).state
+        XCTAssertFalse(
+            liveContext.matches(
+                currentGeneration: 1,
+                currentSessionId: "sess-1",
+                currentHostId: downgradedSameHost.activeProfile?.id,
+                currentAuthContextKey: ProjectSessionView.liveAuthContextKey(
+                    propAuthContextKey: initialAuthKey,
+                    connectionState: downgradedSameHost
+                ),
+                currentTargetId: targetId,
+                isDisconnected: false,
+                requiresRepair: downgradedSameHost.requiresRepair
             )
         )
     }

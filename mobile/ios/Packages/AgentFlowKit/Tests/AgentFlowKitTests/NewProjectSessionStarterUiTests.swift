@@ -76,6 +76,7 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
     var createDelayNanos: UInt64 = 0
     var createError: Error?
     private(set) var createCalls: [(projectId: String, prompt: String, attachmentCount: Int, requestId: String)] = []
+    private(set) var createMetadata: [(issue: SessionIssueLink?, workKey: String?)] = []
     private(set) var revalidateCalls: [StarterIssueRef] = []
     private var startedCreateCount = 0
     private var createStartWaiter: CheckedContinuation<Void, Never>?
@@ -160,6 +161,27 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
             status: "running",
             role: "worker",
             updatedAt: Date()
+        )
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?,
+        issue: SessionIssueLink?,
+        workKey: String?
+    ) async throws -> ProjectSessionSummary {
+        createMetadata.append((issue: issue, workKey: workKey))
+        return try await createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId
         )
     }
 }
@@ -590,5 +612,108 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
         XCTAssertEqual(calls.count, 1)
         XCTAssertEqual(calls.first?.prompt, "첫 번째 요청")
         XCTAssertEqual(calls.first?.attachmentCount, 1)
+    }
+
+    @MainActor
+    func testSubmitExplicitSendIncludesVerifiedIssueAndWorkKeyAndOmitsWhenUnselectedOrBlocked() async throws {
+        let client = FakeNewProjectSessionClient()
+        let vm = NewProjectSessionViewModel()
+        vm.activateProject(
+            projectId: "proj-a",
+            hostId: "host-1",
+            hostBoundaryKey: "host-1:env-1:1",
+            isLocked: false,
+            client: client
+        )
+        let issue = StarterIssueItem(
+            repo: "org/app",
+            number: 42,
+            title: "로그인 오류 수정",
+            state: "open",
+            reasonKind: .linkedOpen,
+            lastActivityAt: "2026-12-15T01:00:00Z",
+            latestSessionId: nil,
+            latestSessionTitle: nil,
+            linkedSessionCount: 1,
+            linkSource: .session
+        )
+
+        XCTAssertTrue(vm.selectIssueForDraft(issue, projectId: "proj-a", hostId: "host-1"))
+        let createdWithIssue = await vm.submitExplicitSend(
+            projectId: "proj-a",
+            hostId: "host-1",
+            hostBoundaryKey: "host-1:env-1:1",
+            canCompose: true,
+            client: client
+        )
+        XCTAssertNotNil(createdWithIssue)
+        let meta = await client.createMetadata
+        XCTAssertEqual(meta.count, 1)
+        XCTAssertEqual(meta[0].issue, SessionIssueLink(number: 42, repo: "org/app", title: "Verified open issue"))
+        XCTAssertEqual(meta[0].workKey, "issue:org/app#42")
+
+        vm.draftText = "일반 질문"
+        let createdWithoutIssue = await vm.submitExplicitSend(
+            projectId: "proj-a",
+            hostId: "host-1",
+            hostBoundaryKey: "host-1:env-1:1",
+            canCompose: true,
+            client: client
+        )
+        XCTAssertNotNil(createdWithoutIssue)
+        let metaAfterPlain = await client.createMetadata
+        XCTAssertEqual(metaAfterPlain.count, 2)
+        XCTAssertNil(metaAfterPlain[1].issue)
+        XCTAssertNil(metaAfterPlain[1].workKey)
+
+        XCTAssertTrue(vm.selectIssueForDraft(issue, projectId: "proj-a", hostId: "host-1"))
+        await client.setPreSendDecision(.blocked(
+            reason: .invalidIssue(.closed),
+            preservedDraft: vm.draftText,
+            preservedAttachmentCount: 0,
+            clearedIssueRef: true
+        ))
+        let blocked = await vm.submitExplicitSend(
+            projectId: "proj-a",
+            hostId: "host-1",
+            hostBoundaryKey: "host-1:env-1:1",
+            canCompose: true,
+            client: client
+        )
+        XCTAssertNil(blocked)
+        XCTAssertEqual(vm.draftText, "#42 이슈의 현재 상태와 다음 작업을 확인해 주세요.")
+        let metaAfterBlock = await client.createMetadata
+        XCTAssertEqual(metaAfterBlock.count, 2)
+
+        let built = try WorkspaceClient.buildCreateGeneralSessionRequest(
+            projectId: "proj-a",
+            prompt: "확인",
+            attachments: [],
+            requestId: "req-1",
+            issue: SessionIssueLink(number: 42, repo: "org/app", title: "로그인 오류 수정"),
+            workKey: " issue:org/app#42 "
+        )
+        let jsonObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(built.body)) as? [String: Any]
+        )
+        XCTAssertEqual(jsonObject["workKey"] as? String, "issue:org/app#42")
+        let encodedIssue = try XCTUnwrap(jsonObject["issue"] as? [String: Any])
+        XCTAssertEqual(encodedIssue["number"] as? Int, 42)
+        XCTAssertEqual(encodedIssue["repo"] as? String, "org/app")
+        XCTAssertEqual(encodedIssue["title"] as? String, "로그인 오류 수정")
+
+        let dto = CreateSessionRequestDTO(
+            input: CreateSessionInput(
+                projectId: "proj-a",
+                text: "확인",
+                issue: SessionIssueLink(number: 0, repo: "org/app"),
+                workKey: "   "
+            )
+        )
+        let dtoObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(dto)) as? [String: Any]
+        )
+        XCTAssertNil(dtoObject["issue"])
+        XCTAssertNil(dtoObject["workKey"])
     }
 }

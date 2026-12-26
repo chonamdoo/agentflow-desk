@@ -74,13 +74,21 @@ public struct RootView: View {
         self.stores = stores
     }
 
+    private var hostResourcesStreamKey: String? {
+        guard stores.shouldPoll, let profileId = stores.connection.state.activeProfile?.id else {
+            return nil
+        }
+        return "\(profileId):\(stores.connection.state.pairedGeneration)"
+    }
+
     private var workspaceStreamTaskId: String? {
-        scenePhase == .active ? stores.connection.state.activeProfile?.id : nil
+        guard scenePhase == .active else { return nil }
+        return hostResourcesStreamKey
     }
 
     @MainActor
     private func runWorkspaceStream() async {
-        guard scenePhase == .active, stores.connection.state.activeProfile != nil else { return }
+        guard scenePhase == .active, stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
         for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
             if Task.isCancelled { break }
             stores.handleWorkspaceRealtimeEvent(event)
@@ -530,8 +538,8 @@ public struct RootView: View {
         .onChange(of: stores.hostMode.state.status?.mode) { _, _ in
             stores.cancelApprovalDecisionsIfBlocked()
         }
-        .task(id: stores.connection.state.activeProfile?.id) {
-            guard stores.connection.state.activeProfile != nil else { return }
+        .task(id: hostResourcesStreamKey) {
+            guard stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
@@ -546,12 +554,11 @@ public struct RootView: View {
         .task(id: workspaceStreamTaskId) {
             await runWorkspaceStream()
         }
-        .task(id: stores.connection.state.activeProfile?.id) {
-            guard let hostId = stores.connection.state.activeProfile?.id else {
-                stores.hostResources.send(.syncActiveHost(hostId: nil))
-                return
-            }
+        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { _, hostId in
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
+        }
+        .task(id: hostResourcesStreamKey) {
+            guard stores.shouldPoll, let hostId = stores.connection.state.activeProfile?.id else { return }
             var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
                 Self.handleHostResourcesEvent(
@@ -1030,6 +1037,8 @@ public struct RootView: View {
                 realtimeClient: stores.roomRealtimeClient,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
+                requiresRepair: stores.connection.state.requiresRepair,
+                pairedGeneration: stores.connection.state.pairedGeneration,
                 onOpenBotHandoff: { handoff in
                     let matchedBot = stores.bots.state.bots.first { $0.id == handoff.botId }
                     let resolvedName = handoff.displayName ?? matchedBot?.displayName ?? handoff.botId

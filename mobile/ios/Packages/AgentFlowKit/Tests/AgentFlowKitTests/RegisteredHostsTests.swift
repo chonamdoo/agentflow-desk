@@ -2,6 +2,7 @@
 @testable import AgentFlowData
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+import Factory
 import SwiftUI
 import XCTest
 
@@ -164,6 +165,64 @@ final class RegisteredHostsTests: XCTestCase {
         let stored = await desk.profiles.loadProfiles()
         XCTAssertEqual(stored.map(\.id), [studio.id])
         XCTAssertTrue(desk.server.requests("GET /api/health").contains { $0.host == "studio.tail.ts.net" })
+    }
+
+    func testDisconnectAndSignOutDeleteLocalProfileOnUnauthorizedAndKeepItOnServerError() async throws {
+        Container.shared.manager.reset()
+        defer { Container.shared.manager.reset() }
+        let desk = try await ScreenActionDesk()
+        Container.shared.apiClient.register { desk.api }
+        Container.shared.remoteProfileStore.register { desk.profiles }
+        Container.shared.biometricSigner.register { ScreenActionSigner() }
+
+        let (store, studio) = try await connect(desk)
+        desk.server.reply(
+            "DELETE /api/mobile/devices/current",
+            status: 401,
+            #"{"error":{"code":"unauthorized","message":"만료"}}"#
+        )
+        store.send(.disconnectThisDevice)
+        await waitForScreen("401 연결 해제 로컬 삭제") {
+            store.state.activeProfile?.id == studio.id && store.state.profileAction == nil
+        }
+        XCTAssertNil(store.state.disconnectError)
+        let afterDisconnect = await desk.profiles.loadProfiles()
+        XCTAssertEqual(afterDisconnect.map(\.id), [studio.id])
+
+        try await desk.profiles.saveProfile(desk.profile, bearerToken: "revoked-token")
+        _ = try await desk.profiles.selectProfile(id: desk.profile.id)
+        store.send(.load)
+        await waitForScreen("프로필 재적재") { store.state.activeProfile?.id == desk.profile.id && !store.state.isCheckingHealth }
+
+        desk.server.reply(
+            "POST /api/auth/sign-out",
+            status: 500,
+            #"{"error":{"code":"internal","message":"오류"}}"#
+        )
+        store.send(.signOutThisDevice)
+        await waitForScreen("로그아웃 500 유지") { store.state.disconnectError != nil && !store.state.isSigningOut }
+        XCTAssertEqual(store.state.activeProfile?.id, desk.profile.id)
+
+        desk.server.reply(
+            "POST /api/auth/sign-out",
+            status: 401,
+            #"{"error":{"code":"unauthorized","message":"만료"}}"#
+        )
+        store.send(.signOutThisDevice)
+        await waitForScreen("401 로그아웃 로컬 삭제") {
+            store.state.activeProfile?.id == studio.id && !store.state.isSigningOut
+        }
+        XCTAssertNil(store.state.disconnectError)
+        let afterSignOut = await desk.profiles.loadProfiles()
+        XCTAssertEqual(afterSignOut.map(\.id), [studio.id])
+
+        store.send(.sessionUnauthorized)
+        XCTAssertTrue(store.state.requiresRepair)
+        store.send(.signOutThisDevice)
+        await waitForScreen("requiresRepair 상태에서 로그아웃 로컬 삭제") {
+            store.state.profiles.isEmpty && !store.state.isSigningOut
+        }
+        XCTAssertNil(store.state.disconnectError)
     }
 
     func testLateAnswersFromTheOldComputerAreIgnored() async throws {

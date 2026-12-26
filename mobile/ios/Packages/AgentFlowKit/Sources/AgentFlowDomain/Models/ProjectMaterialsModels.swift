@@ -254,6 +254,19 @@ public struct ProjectMaterialPreview: Sendable, Equatable, Hashable {
     }
 }
 
+public struct SessionIssueLink: Encodable, Sendable, Equatable, Hashable {
+    public let number: Int
+    public let repo: String
+    public let title: String?
+
+    public init(number: Int, repo: String, title: String? = nil) {
+        self.number = number
+        self.repo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
+    }
+}
+
 public struct CreateSessionInput: Sendable, Equatable, Hashable {
     public let projectId: String?
     public let text: String?
@@ -262,6 +275,8 @@ public struct CreateSessionInput: Sendable, Equatable, Hashable {
     public let model: ComposerModel?
     public let attachments: [ChatAttachmentDraft]
     public let materialRef: MaterialRef?
+    public let issue: SessionIssueLink?
+    public let workKey: String?
 
     public init(
         projectId: String? = nil,
@@ -270,7 +285,9 @@ public struct CreateSessionInput: Sendable, Equatable, Hashable {
         role: String? = nil,
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft] = [],
-        materialRef: MaterialRef? = nil
+        materialRef: MaterialRef? = nil,
+        issue: SessionIssueLink? = nil,
+        workKey: String? = nil
     ) {
         self.projectId = projectId
         self.text = text
@@ -279,6 +296,8 @@ public struct CreateSessionInput: Sendable, Equatable, Hashable {
         self.model = model
         self.attachments = attachments
         self.materialRef = materialRef
+        self.issue = issue
+        self.workKey = workKey
     }
 }
 
