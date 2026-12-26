@@ -424,7 +424,7 @@ class BotParityViewModel private constructor(
                 BotDashboardMilestoneDraft(
                     milestoneId = item.milestoneId,
                     title = if (index == 0) milestoneTitle else item.title,
-                    status = item.status,
+                    status = if (item.status == "completed" || item.status == "done") "in_progress" else item.status,
                     evidenceLinks = item.evidenceLinks,
                 )
             }
