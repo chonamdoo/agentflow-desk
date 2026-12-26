@@ -2110,9 +2110,317 @@ async fn run_connected_journey(
         ));
     }
 
+    let real_resolved_from_server = rt
+        .block_on(client.list_resolved_inbox(50))
+        .map_err(|e| format!("GET /api/inbox?status=resolved&limit=50: {e}"))?;
+    let real_snapshot_for_inbox = rt
+        .block_on(client.get_snapshot())
+        .map_err(|e| format!("GET /api/snapshot for inbox persistence check: {e}"))?;
+    if real_snapshot_for_inbox
+        .inbox
+        .iter()
+        .any(|it| it.status == desk_protocol::InboxItemStatus::Resolved)
+    {
+        return Err("expected GET /api/snapshot inbox to exclude resolved items".to_string());
+    }
+    let live_session_sid = real_snapshot_for_inbox
+        .sessions
+        .first()
+        .map(|s| s.id.clone())
+        .ok_or_else(|| "expected at least one real live session in snapshot".to_string())?;
+    let real_resolved_count = real_resolved_from_server.len();
+
+    let resolved_live: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-live",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "라이브 세션 승인 완료",
+        "projectId": "proj-live",
+        "sessionId": live_session_sid,
+        "resolvedAt": "2026-12-27T01:30:00Z"
+    }))
+    .map_err(|e| format!("build resolved_live: {e}"))?;
+    let resolved_deleted: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-deleted",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "삭제된 세션 승인 완료",
+        "projectId": "proj-live",
+        "sessionId": "sess-deleted-missing"
+    }))
+    .map_err(|e| format!("build resolved_deleted: {e}"))?;
+    let resolved_blank: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-blank",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "공백 세션 승인 완료",
+        "projectId": "   ",
+        "sessionId": "   "
+    }))
+    .map_err(|e| format!("build resolved_blank: {e}"))?;
+    let resolved_stale_gen: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-stale-gen",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "이전 세대 응답"
+    }))
+    .map_err(|e| format!("build resolved_stale_gen: {e}"))?;
+    let resolved_stale_seq: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-stale-seq",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "이전 순번 응답"
+    }))
+    .map_err(|e| format!("build resolved_stale_seq: {e}"))?;
+    let question_proto: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-q-live",
+        "kind": "question",
+        "status": "open",
+        "priority": "normal",
+        "title": "질문 항목",
+        "sessionId": live_session_sid,
+        "itemId": "item-q-1",
+        "requestId": "req-q-1",
+        "questions": [
+            {
+                "id": "q1",
+                "header": "확인",
+                "question": "계속할까요?",
+                "options": [
+                    { "id": "opt-1", "label": "예", "description": "진행" }
+                ]
+            }
+        ]
+    }))
+    .map_err(|e| format!("build question_proto: {e}"))?;
+    let question_meta =
+        crate::session_question_card::SessionQuestionMeta::from_inbox_item(&question_proto)
+            .ok_or_else(|| "expected valid SessionQuestionMeta for question_proto".to_string())?;
+
+    let verified_sids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let verified_sids_cb = Arc::clone(&verified_sids);
+    let snap_seq = real_snapshot_for_inbox.seq;
+    let snap_inbox = real_snapshot_for_inbox.inbox.clone();
+
+    app.update(cx, |a, cx| {
+        a.inbox_pane.update(cx, |pane, _| {
+            pane.set_on_verify_sent(Some(Arc::new(move |sid| {
+                verified_sids_cb.lock().expect("verified_sids").push(sid);
+            })));
+        });
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id,
+                request_seq: 1,
+                result: Ok(real_resolved_from_server),
+            },
+            &session_slot,
+            cx,
+        );
+        if a.inbox_pane.read(cx).sent_items.len() != real_resolved_count {
+            return Err(format!(
+                "expected real resolved inbox count {real_resolved_count}, got {}",
+                a.inbox_pane.read(cx).sent_items.len()
+            ));
+        }
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id,
+                request_seq: 2,
+                result: Ok(vec![resolved_live, resolved_deleted, resolved_blank]),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id.wrapping_sub(1),
+                request_seq: 99,
+                result: Ok(vec![resolved_stale_gen]),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id,
+                request_seq: 1,
+                result: Ok(vec![resolved_stale_seq]),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::StateUpdated(Box::new(desk_protocol::DeskState {
+                snapshot: Some(real_snapshot_for_inbox),
+                inbox: snap_inbox,
+                last_seq: snap_seq,
+                connection: desk_protocol::ConnectionState::Open,
+                resync_count: 0,
+                last_error: None,
+            })),
+            &session_slot,
+            cx,
+        );
+        let q_item = crate::inbox_pane::InboxItemView {
+            id: "inb-q-live".to_string(),
+            kind: "question".to_string(),
+            status: "open".to_string(),
+            priority: "normal".to_string(),
+            title: "질문 항목".to_string(),
+            body: String::new(),
+            project_id: None,
+            session_id: Some(live_session_sid.clone()),
+            request_id: Some("req-q-1".to_string()),
+        };
+        let a_item = crate::inbox_pane::InboxItemView {
+            id: "inb-a-live".to_string(),
+            kind: "approval".to_string(),
+            status: "open".to_string(),
+            priority: "normal".to_string(),
+            title: "승인 항목".to_string(),
+            body: "실행 승인 요청".to_string(),
+            project_id: None,
+            session_id: Some(live_session_sid.clone()),
+            request_id: Some("req-a-1".to_string()),
+        };
+        let mut stale_item = a_item.clone();
+        stale_item.request_id = Some("req-a-stale".to_string());
+
+        a.inbox_pane.update(cx, |pane, cx| {
+            pane.set_items(vec![q_item.clone(), a_item.clone()]);
+            pane.set_question_metas(HashMap::from([(q_item.id.clone(), question_meta)]));
+            pane.selected_item_id = Some(q_item.id.clone());
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sift;
+            pane.gate_blocked = false;
+            if pane.is_sift_eligible(&q_item) || pane.current_sift_target(&q_item).is_some() {
+                return Err("question item must not be sift-eligible".to_string());
+            }
+            if !pane.is_sift_eligible(&a_item) || pane.current_sift_target(&a_item).is_none() {
+                return Err("approval item must be sift-eligible".to_string());
+            }
+            if pane.current_sift_target(&stale_item).is_some() {
+                return Err("stale request_id item must fail sift revalidation".to_string());
+            }
+            if crate::inbox_pane::sift_action_button_id("confirm", &a_item)
+                == crate::inbox_pane::sift_action_button_id("confirm", &stale_item)
+            {
+                return Err("sift button ids must distinguish request_id".to_string());
+            }
+            pane.defer_sift_item(&a_item);
+            if !pane
+                .deferred_item_keys
+                .contains(&crate::inbox_pane::sift_defer_key(&a_item))
+            {
+                return Err("defer_sift_item must record defer key".to_string());
+            }
+            if pane.sent_items.len() != 3 {
+                return Err(format!(
+                    "expected 3 sent items to survive snapshot refresh and stale responses, got {}",
+                    pane.sent_items.len()
+                ));
+            }
+            if pane
+                .sent_items
+                .iter()
+                .any(|it| it.id == "inb-r-stale-gen" || it.id == "inb-r-stale-seq")
+            {
+                return Err("stale generation or request_seq overwrote sent_items".to_string());
+            }
+            if pane
+                .sent_items
+                .iter()
+                .any(|it| it.status != crate::ui_components::nara::NaraSentStatus::Resolved)
+            {
+                return Err("resolved inbox items must map to NaraSentStatus::Resolved".to_string());
+            }
+            if pane.sent_items[2].recipient != "확인함" {
+                return Err(format!(
+                    "blank project_id must normalize to 확인함, got {}",
+                    pane.sent_items[2].recipient
+                ));
+            }
+            if crate::inbox_pane::sent_item_verify_label(
+                pane.sent_items[0].status,
+                pane.sent_sessions.get("inb-r-live").map(String::as_str),
+                pane.gate_blocked,
+                true,
+            ) != Some("확인")
+            {
+                return Err("live session sent item must expose 확인 button".to_string());
+            }
+            if !pane.verify_sent_item("inb-r-live") {
+                return Err("verify_sent_item must succeed for live session".to_string());
+            }
+            for missing_id in ["inb-r-deleted", "inb-r-blank"] {
+                if pane.sent_sessions.contains_key(missing_id) {
+                    return Err(format!("{missing_id} must not be present in sent_sessions"));
+                }
+                if crate::inbox_pane::sent_item_verify_label(
+                    crate::ui_components::nara::NaraSentStatus::Resolved,
+                    pane.sent_sessions.get(missing_id).map(String::as_str),
+                    pane.gate_blocked,
+                    true,
+                )
+                .is_some()
+                {
+                    return Err(format!("{missing_id} must not expose verify button"));
+                }
+                if pane.verify_sent_item(missing_id) {
+                    return Err(format!(
+                        "verify_sent_item must return false for {missing_id}"
+                    ));
+                }
+            }
+            cx.notify();
+            Ok::<(), String>(())
+        })?;
+        a.center_mode = crate::CenterMode::Confirm;
+        if !a.inbox_detail_question_card_visible(cx) {
+            return Err(
+                "selected answerable question card must be visible in Sift view".to_string(),
+            );
+        }
+        a.inbox_pane.update(cx, |pane, cx| {
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sent;
+            cx.notify();
+        });
+        if a.inbox_detail_question_card_visible(cx) {
+            return Err("hidden question card must not accept keyboard in Sent view".to_string());
+        }
+        a.sessions_meta.remove(&live_session_sid);
+        a.sync_inbox_sent_items(cx);
+        let removed_after_delete = a
+            .inbox_pane
+            .read(cx)
+            .sent_sessions
+            .contains_key("inb-r-live");
+        if removed_after_delete {
+            return Err("deleted session must be pruned from sent_sessions".to_string());
+        }
+        a.inbox_pane.update(cx, |pane, cx| {
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sift;
+            cx.notify();
+        });
+        Ok::<(), String>(())
+    })
+    .map_err(|e| format!("verify inbox sift/sent invariants: {e}"))??;
+
+    let got_verified = verified_sids.lock().expect("verified_sids").clone();
+    if got_verified.as_slice() != [live_session_sid.as_str()] {
+        return Err(format!(
+            "expected verified session [{live_session_sid}], got {got_verified:?}"
+        ));
+    }
+
     rt.block_on(realtime.shutdown());
     println!(
-        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account)"
+        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard)"
     );
     Ok(())
 }
