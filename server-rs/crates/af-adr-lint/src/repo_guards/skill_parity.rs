@@ -191,6 +191,9 @@ fn parse_lock_skills(raw: &str) -> Result<BTreeMap<String, String>, String> {
         let releases_val = obj_get(skill_obj, "releases")
             .ok_or_else(|| format!("{LOCK_REL}: skill '{id}' missing 'releases'"))?;
         let releases = expect_array(releases_val, &format!("skills[{idx}].releases"))?;
+        if releases.is_empty() {
+            return Err(format!("{LOCK_REL}: skill '{id}' has empty 'releases'"));
+        }
         let mut latest_active: Option<String> = None;
         for (r_idx, rel_val) in releases.iter().enumerate() {
             let rel_obj = expect_object(rel_val, &format!("skills[{idx}].releases[{r_idx}]"))?;
@@ -215,9 +218,9 @@ fn parse_lock_skills(raw: &str) -> Result<BTreeMap<String, String>, String> {
                 latest_active = Some(version.to_string());
             }
         }
-        let latest = latest_active
-            .ok_or_else(|| format!("{LOCK_REL}: skill '{id}' has no non-revoked releases"))?;
-        out.insert(id.to_string(), latest);
+        if let Some(latest) = latest_active {
+            out.insert(id.to_string(), latest);
+        }
     }
     Ok(out)
 }

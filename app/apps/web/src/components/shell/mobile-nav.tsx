@@ -59,7 +59,7 @@ export function MobileNavDrawer() {
         side="left"
         showCloseButton={false}
         data-e810-shell="true"
-        className="gap-0 border-sidebar-border bg-[var(--sunk,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
+        className="gap-0 border-sidebar-border bg-[var(--rail,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>
@@ -99,7 +99,7 @@ export function MobileBottomNav({
   const isBots = activeTab === "bots";
 
   const tabClass =
-    "outline-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-[-2px]";
+    "outline-none transition-colors focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]";
 
   return (
     <nav

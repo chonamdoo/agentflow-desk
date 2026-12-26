@@ -7,11 +7,11 @@ use af_desk_db::{
 };
 use serde_json::{Value, json};
 
-use crate::approved_recall::RecallProjectScope;
+use crate::af_inbox_id::{AF_INBOX_FRAME_DB_LIMIT, is_af_inbox_id};
 use crate::event_hub::EphemeralEvent;
-use crate::features::af_cli::attach_inbox::{AF_INBOX_FRAME_DB_LIMIT, is_af_inbox_id};
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
+use crate::recall_scope::RecallProjectScope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileReadScopePolicy {
@@ -1638,7 +1638,7 @@ pub fn realtime_frame_policy(frame_type: &str) -> Option<RealtimeFrameScopePolic
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Binding {
+pub enum Binding {
     Visible,
     Foreign,
     Projectless,
@@ -1663,7 +1663,7 @@ impl Binding {
         matches!(self, Self::Visible | Self::Projectless)
     }
 
-    pub(crate) fn of_item(in_scope: Option<bool>) -> Self {
+    pub fn of_item(in_scope: Option<bool>) -> Self {
         match in_scope {
             Some(true) => Self::Visible,
             Some(false) => Self::Foreign,
@@ -1671,7 +1671,7 @@ impl Binding {
         }
     }
 
-    pub(crate) fn or(self, other: Self) -> Self {
+    pub fn or(self, other: Self) -> Self {
         [Self::Foreign, Self::Visible, Self::Projectless]
             .into_iter()
             .find(|kind| [self, other].contains(kind))
@@ -1698,7 +1698,7 @@ impl Binding {
     }
 }
 
-pub(crate) fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
+pub fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
     match res {
         Ok(value) => Ok(Some(value)),
         Err(DbError::NotFound { .. }) => Ok(None),
@@ -1706,7 +1706,7 @@ pub(crate) fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
     }
 }
 
-pub(crate) fn project_binding(
+pub fn project_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1723,7 +1723,7 @@ pub(crate) fn project_binding(
     })
 }
 
-pub(crate) fn session_binding(
+pub fn session_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1735,7 +1735,7 @@ pub(crate) fn session_binding(
     })
 }
 
-pub(crate) fn bot_binding(
+pub fn bot_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1749,7 +1749,7 @@ pub(crate) fn bot_binding(
     })
 }
 
-pub(crate) fn room_binding(
+pub fn room_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1776,7 +1776,7 @@ pub(crate) fn room_binding(
     Ok(Binding::of_owners(bindings, aliases, scope))
 }
 
-pub(crate) fn automation_binding(
+pub fn automation_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1804,7 +1804,7 @@ fn automation_record_binding(
     Ok(if names_foreign { Binding::Foreign } else { own })
 }
 
-pub(crate) fn retain_automations(
+pub fn retain_automations(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1823,7 +1823,7 @@ pub(crate) fn retain_automations(
     Ok(())
 }
 
-pub(crate) fn automation_run_binding(
+pub fn automation_run_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1838,7 +1838,7 @@ pub(crate) fn automation_run_binding(
     Ok(Binding::of_owners(owners, aliases, scope))
 }
 
-pub(crate) fn automation_run_in_scope(
+pub fn automation_run_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1847,7 +1847,7 @@ pub(crate) fn automation_run_in_scope(
     Ok(!scope.is_restricted() || automation_run_binding(db, aliases, scope, run_id)?.permits())
 }
 
-pub(crate) fn default_project_in_scope(
+pub fn default_project_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1862,14 +1862,14 @@ pub(crate) fn default_project_in_scope(
         })
 }
 
-pub(crate) fn keep_automation_in_scope(
+pub fn keep_automation_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
     automation: &mut Value,
 ) -> Result<(), DbError> {
     if !scope.is_restricted()
-        || !crate::automation_engine::runs_in_every_project(&automation["target"])
+        || !crate::automation_scope::runs_in_every_project(&automation["target"])
     {
         return Ok(());
     }
@@ -1883,7 +1883,7 @@ pub(crate) fn keep_automation_in_scope(
     Ok(())
 }
 
-pub(crate) fn check_settings_projects(
+pub fn check_settings_projects(
     aliases: &Registry,
     scope: &RecallProjectScope,
     settings: &Value,
@@ -1908,7 +1908,7 @@ pub(crate) fn check_settings_projects(
     Ok(())
 }
 
-pub(crate) fn owner_bot_in_scope(
+pub fn owner_bot_in_scope(
     db: &DeskDb,
     scope: &RecallProjectScope,
     kind: BotOwned,
@@ -1923,7 +1923,7 @@ pub(crate) fn owner_bot_in_scope(
     bot_in_scope(db, &Registry::aliases(db)?, scope, &bot_id)
 }
 
-pub(crate) fn session_in_scope(
+pub fn session_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1932,7 +1932,7 @@ pub(crate) fn session_in_scope(
     Ok(!scope.is_restricted() || session_binding(db, aliases, scope, session_id)?.permits())
 }
 
-pub(crate) fn bot_in_scope(
+pub fn bot_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1941,7 +1941,7 @@ pub(crate) fn bot_in_scope(
     Ok(!scope.is_restricted() || bot_binding(db, aliases, scope, bot_id)?.permits())
 }
 
-pub(crate) fn room_in_scope(
+pub fn room_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1974,7 +1974,7 @@ fn row_in_scope(
     }
 }
 
-pub(crate) fn retain_rows_in_scope(
+pub fn retain_rows_in_scope(
     db: &DeskDb,
     scope: &RecallProjectScope,
     rows: &mut Vec<Value>,
@@ -1993,11 +1993,7 @@ pub(crate) fn retain_rows_in_scope(
     Ok(())
 }
 
-pub(crate) fn filter_settings_value(
-    aliases: &Registry,
-    scope: &RecallProjectScope,
-    settings: &mut Value,
-) {
+pub fn filter_settings_value(aliases: &Registry, scope: &RecallProjectScope, settings: &mut Value) {
     if !scope.is_restricted() {
         return;
     }
@@ -2025,7 +2021,7 @@ pub(crate) fn filter_settings_value(
     }
 }
 
-pub(crate) fn keep_hidden_budgets(
+pub fn keep_hidden_budgets(
     aliases: &Registry,
     scope: &RecallProjectScope,
     stored: &Value,
@@ -2121,7 +2117,7 @@ fn check_session_bound(
     }
 }
 
-pub(crate) fn inbox_item_in_scope(
+pub fn inbox_item_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2134,7 +2130,7 @@ pub(crate) fn inbox_item_in_scope(
     record_in_scope(db, aliases, scope, project_id, session_id)
 }
 
-pub(crate) fn record_in_scope(
+pub fn record_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2329,7 +2325,7 @@ fn check_runner_bound(
     }
 }
 
-pub(crate) fn runner_in_scope(
+pub fn runner_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2367,7 +2363,7 @@ fn retain_automations_in_scope(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum OwnerKind {
+pub enum OwnerKind {
     Project,
     NamedProject,
     Session,
@@ -2376,7 +2372,7 @@ pub(crate) enum OwnerKind {
 }
 
 impl OwnerKind {
-    pub(crate) fn of_key(key: &str) -> Option<Self> {
+    pub fn of_key(key: &str) -> Option<Self> {
         let key = key.replace('_', "").to_ascii_lowercase();
         let key = key.strip_suffix('s').unwrap_or(&key);
         if key == "project" {
@@ -2393,7 +2389,7 @@ impl OwnerKind {
     }
 }
 
-pub(crate) struct ForeignOwners<'a> {
+pub struct ForeignOwners<'a> {
     db: &'a DeskDb,
     aliases: &'a Registry,
     scope: &'a RecallProjectScope,
@@ -2401,11 +2397,7 @@ pub(crate) struct ForeignOwners<'a> {
 }
 
 impl<'a> ForeignOwners<'a> {
-    pub(crate) fn new(
-        db: &'a DeskDb,
-        aliases: &'a Registry,
-        scope: &'a RecallProjectScope,
-    ) -> Self {
+    pub fn new(db: &'a DeskDb, aliases: &'a Registry, scope: &'a RecallProjectScope) -> Self {
         Self {
             db,
             aliases,
@@ -2450,7 +2442,7 @@ impl<'a> ForeignOwners<'a> {
         Ok(false)
     }
 
-    pub(crate) fn named_in(&self, value: &Value) -> Result<bool, DbError> {
+    pub fn named_in(&self, value: &Value) -> Result<bool, DbError> {
         match value {
             Value::Object(fields) => {
                 for (key, child) in fields {
@@ -2472,7 +2464,7 @@ impl<'a> ForeignOwners<'a> {
         }
     }
 
-    pub(crate) fn retain(&self, rows: &mut Vec<Value>) -> Result<(), DbError> {
+    pub fn retain(&self, rows: &mut Vec<Value>) -> Result<(), DbError> {
         if !self.scope.is_restricted() {
             return Ok(());
         }
@@ -2528,7 +2520,7 @@ impl<'a> ForeignOwners<'a> {
         }
     }
 
-    pub(crate) fn strip_response(&self, body: &mut Value) -> Result<(), DbError> {
+    pub fn strip_response(&self, body: &mut Value) -> Result<(), DbError> {
         let Value::Object(fields) = body else {
             self.strip_items(body)?;
             return Ok(());
@@ -2549,7 +2541,7 @@ impl<'a> ForeignOwners<'a> {
     }
 }
 
-pub(crate) fn filter_persisted_ws_event(
+pub fn filter_persisted_ws_event(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2640,7 +2632,7 @@ pub(crate) fn filter_persisted_ws_event(
     }
 }
 
-pub(crate) async fn ephemeral_event_in_scope(
+pub async fn ephemeral_event_in_scope(
     db: &Arc<DeskDb>,
     scope: &RecallProjectScope,
     event: &EphemeralEvent,
@@ -2723,7 +2715,7 @@ fn filter_ephemeral_ws_event(
     }
 }
 
-pub(crate) fn filter_raw_ws_frame(
+pub fn filter_raw_ws_frame(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2769,11 +2761,7 @@ pub(crate) fn filter_raw_ws_frame(
     }
 }
 
-pub(crate) fn filter_af_state_value(
-    aliases: &Registry,
-    scope: &RecallProjectScope,
-    af: &mut Value,
-) {
+pub fn filter_af_state_value(aliases: &Registry, scope: &RecallProjectScope, af: &mut Value) {
     if !scope.is_restricted() {
         return;
     }

@@ -262,7 +262,9 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     index: number;
     key: string | null;
   }>({ resetKey, index: 0, key: null });
-  const initialItem = open && trigger?.kind === "mention" ? items[0] : undefined;
+  const firstItem = open && trigger?.kind === "mention" ? items[0] : undefined;
+  const initialItem =
+    firstItem && (firstItem.icon === "bot" || !mentions.isPlaceholderData) ? firstItem : undefined;
   const nextSelection =
     selection.resetKey !== resetKey
       ? {

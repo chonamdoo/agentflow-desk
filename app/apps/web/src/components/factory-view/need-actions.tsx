@@ -7,6 +7,7 @@ import { useRetryItem } from "@/components/factory/use-retry-item";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { cardNumber, type ViewCard } from "./stages";
@@ -28,6 +29,7 @@ export function NeedActions({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const need = card.need;
   const name = cardNumber(card.item);
   const refresh = () => void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
@@ -67,9 +69,9 @@ export function NeedActions({
           variant={need.kind === "merge" && prUrl ? "ghost" : "action"}
           onClick={() => retry.mutate()}
           disabled={busy}
-          aria-label={`Retry ${name}`}
+          aria-label={`${t("update.retry")} ${name}`}
         >
-          <RotateCcw /> Retry
+          <RotateCcw /> {t("update.retry")}
         </Button>
       )}
       {need.kind === "retry_or_dismiss" && (
@@ -78,9 +80,9 @@ export function NeedActions({
           variant="ghost"
           onClick={() => dismiss.mutate()}
           disabled={busy}
-          aria-label={`Dismiss ${name}`}
+          aria-label={`${t("update.dismiss")} ${name}`}
         >
-          <X /> Dismiss
+          <X /> {t("update.dismiss")}
         </Button>
       )}
       {need.kind === "answer" && card.sessionId && (

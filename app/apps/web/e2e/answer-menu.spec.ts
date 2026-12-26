@@ -291,6 +291,12 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await expect(side).toHaveCount(0);
     await expect(closedNote).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-closed-narrow.png") });
+    await openAnswerMenu();
+    await past.first().click();
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(page.getByRole("main").getByRole("combobox", { name: "메시지" })).toBeFocused();
 
     await page.setViewportSize({ width: 1280, height: 800 });
     const answered = page.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });

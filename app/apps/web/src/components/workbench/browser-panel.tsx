@@ -23,7 +23,7 @@ import { VisualDecisionPanel } from "./browser/visual-decision-panel";
  * page is laid out at the panel's own size, and clicks, keys and scrolling go straight to it.
  */
 export function BrowserPanel({ sessionId }: { sessionId: string }) {
-  const { lang } = useI18n();
+  const { t } = useI18n();
   const capabilities = useCapabilities();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const unavailable =
@@ -33,25 +33,12 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
   if (unavailable?.state === "unavailable") {
     return (
       <div className="flex h-full items-center justify-center" data-testid="browser-unavailable">
-        <EmptyState
-          icon={<Globe />}
-          title={
-            lang === "ko"
-              ? "이 서버에서는 브라우저 화면을 쓸 수 없어요"
-              : "The session browser is unavailable on this server"
-          }
-        >
+        <EmptyState icon={<Globe />} title={t("browser.unavailableTitle")}>
           {unavailable.reason === "missing_dependency"
-            ? lang === "ko"
-              ? "Chromium 브라우저가 설치돼 있지 않아요."
-              : "Chromium is not installed on this server."
+            ? t("browser.unavailableMissingDep")
             : unavailable.reason === "disabled"
-              ? lang === "ko"
-                ? "브라우저 기능이 꺼져 있어요."
-                : "The browser feature is turned off."
-              : lang === "ko"
-                ? "현재 환경에서는 지원하지 않아요."
-                : "This environment does not support the session browser."}
+              ? t("browser.unavailableDisabled")
+              : t("browser.unavailableUnsupported")}
         </EmptyState>
       </div>
     );
@@ -59,10 +46,7 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
   if (viewOnly) {
     return (
       <div className="flex h-full items-center justify-center" data-testid="browser-unavailable">
-        <EmptyState
-          icon={<Globe />}
-          title={lang === "ko" ? "브라우저 화면을 열 수 없어요" : "Cannot open the session browser"}
-        >
+        <EmptyState icon={<Globe />} title={t("browser.cannotOpenTitle")}>
           {VIEW_ONLY_CHANGE_REASON}
         </EmptyState>
       </div>
@@ -72,7 +56,7 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
 }
 
 function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
-  const { lang } = useI18n();
+  const { t } = useI18n();
   const browser = useSessionBrowser(sessionId);
   const [mode, setMode] = useState<ViewportMode>("fit");
   const channel = browser.channel;
@@ -84,10 +68,12 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
   const onDialogAnswer = useCallback(
     (dialogId: string, accept: boolean, text?: string) => {
       if (channel?.dialog(dialogId, accept, text)) return true;
-      toast.error("Not connected to the browser", { description: "Answer again once it's back." });
+      toast.error(t("browser.notConnectedTitle"), {
+        description: t("browser.notConnectedDesc"),
+      });
       return false;
     },
-    [channel],
+    [channel, t],
   );
 
   if (browser.fatalError) {
@@ -97,21 +83,17 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
           icon={<Globe />}
           title={
             browser.fatalError.code === "unauthorized" || browser.fatalError.status === 401
-              ? lang === "ko"
-                ? "다시 로그인한 뒤 브라우저 화면을 열어 주세요"
-                : "Sign in again to open the session browser"
-              : lang === "ko"
-                ? "브라우저 화면을 열 수 없어요"
-                : "Cannot open the session browser"
+              ? t("browser.unauthorizedTitle")
+              : t("browser.cannotOpenTitle")
           }
           action={
             <Button size="sm" variant="outline" onClick={() => browser.reconnect()}>
-              {lang === "ko" ? "다시 연결" : "Reconnect"}
+              {t("browser.reconnect")}
             </Button>
           }
         >
-          {browser.fatalError.code === "connection_refused" && lang === "ko"
-            ? "서버가 이 기기의 연결을 받지 않았어요. 보기 전용 기기라면 컴퓨터의 앱에서 열어 주세요."
+          {browser.fatalError.code === "connection_refused"
+            ? t("browser.connectionRefusedBody")
             : browser.fatalError.message}
         </EmptyState>
       </div>
@@ -122,9 +104,7 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />
-        {browser.connection === "closed"
-          ? "Reconnecting to the session browser…"
-          : "Connecting to the session browser…"}
+        {browser.connection === "closed" ? t("browser.reconnecting") : t("browser.connecting")}
       </div>
     );
   }
@@ -166,7 +146,7 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
           // Fill only when the page follows this panel; a preset or another viewer's size is
           // fitted inside instead of stretched.
           fit={mode === "fit" && browser.viewport?.mine ? "fill" : "contain"}
-          title={browser.activeTab?.title || "Session browser"}
+          title={browser.activeTab?.title || t("browser.title")}
         />
         <PageDialogLayer
           dialogs={browser.dialogs}
@@ -181,19 +161,20 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
 
 function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: SessionBrowser }) {
   const client = useClient();
+  const { t } = useI18n();
   if (browser.tabs.length < 2) return null;
   return (
     <div
       className="flex h-8 shrink-0 items-end gap-0.5 overflow-x-auto border-b border-border px-2 scroll-thin"
       role="tablist"
-      aria-label="Browser tabs"
+      aria-label={t("browser.tabsLabel")}
     >
-      {browser.tabs.map((t) => (
+      {browser.tabs.map((tab) => (
         <div
-          key={t.tabId}
+          key={tab.tabId}
           className={cn(
             "group flex h-7 max-w-44 min-w-0 items-center gap-1 rounded-t-md border border-b-0 px-2 text-2xs",
-            t.active
+            tab.active
               ? "border-border bg-background text-foreground"
               : "border-transparent text-muted-foreground hover:bg-accent/50",
           )}
@@ -201,23 +182,23 @@ function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: Sessi
           <button
             type="button"
             role="tab"
-            aria-selected={t.active}
+            aria-selected={tab.active}
             onClick={() =>
-              void browser.run("Couldn't switch tabs", () =>
-                client.browser.activateTab(sessionId, t.tabId),
+              void browser.run(t("browser.switchTabError"), () =>
+                client.browser.activateTab(sessionId, tab.tabId),
               )
             }
             className="min-w-0 flex-1 truncate text-left"
-            title={t.url}
+            title={tab.url}
           >
-            {t.title || t.url}
+            {tab.title || tab.url}
           </button>
           <button
             type="button"
-            aria-label={`Close ${t.title || t.url}`}
+            aria-label={t("browser.closeTab", { name: tab.title || tab.url })}
             onClick={() =>
-              void browser.run("Couldn't close the tab", () =>
-                client.browser.closeTab(sessionId, t.tabId),
+              void browser.run(t("browser.closeTabError"), () =>
+                client.browser.closeTab(sessionId, tab.tabId),
               )
             }
             className="rounded p-0.5 opacity-0 group-hover:opacity-100 hover:bg-accent touch:opacity-100"
@@ -231,14 +212,14 @@ function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: Sessi
 }
 
 function ClosedState({ sessionId, browser }: { sessionId: string; browser: SessionBrowser }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const disconnected = useClientDisconnected();
   const blockedReason = disconnected ? offlineActionErrorMessage(lang) : undefined;
   return (
     <div className="flex h-full items-center justify-center" data-testid="browser-closed">
       <EmptyState
         icon={<Globe />}
-        title="The session browser is closed"
+        title={t("browser.closedTitle")}
         action={
           <div className="flex flex-col items-center gap-2">
             <div className="flex items-center gap-2">
@@ -248,7 +229,7 @@ function ClosedState({ sessionId, browser }: { sessionId: string; browser: Sessi
                 title={blockedReason}
                 onClick={() => void browser.openBrowser()}
               >
-                <Globe /> Open browser
+                <Globe /> {t("browser.open")}
               </Button>
               <DevServerMenu
                 sessionId={sessionId}
@@ -266,8 +247,7 @@ function ClosedState({ sessionId, browser }: { sessionId: string; browser: Sessi
           </div>
         }
       >
-        It opens on its own when the agent uses a browser tool. Open it yourself to look at a dev
-        server, and the agent will see the same page.
+        {t("browser.closedBody")}
       </EmptyState>
     </div>
   );

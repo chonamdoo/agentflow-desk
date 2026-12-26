@@ -855,6 +855,8 @@ card_state(req, run):
 
 장애 `link`·`merge`·`reassign`·`tracking`은 필요한 값이 없으면 `400 invalid_request`로 거절하고 아무것도 바꾸지 않는다. `tracking`에서 `assigned`의 `false`와, `coreTrack`·`deskTrack`·트랙 안 `issueRef`·`independentReview`의 `reviewer`·`reviewedSha`의 `null`은 지우는 값으로 받는다. 그 밖의 칸의 `null`은 바꿀 값으로 치지 않는다. 지우기도 기존 기록 보호와 리뷰 판정 검사를 통과해야 한다. 병합된 트랙을 통째로 지우면 `409 immutable_merge_history`(트랙 안 `issueRef`의 `null`은 병합 뒤에도 받는다), 판정에 필요한 리뷰어나 SHA를 비우면 `400 reviewer_required`·`400 review_sha_required`로 거절한다.
 
+`POST /api/prs/:id/merge`는 본문에 비어 있지 않은 `sha` 또는 `headSha`를 필수로 요구한다(둘 다 주면 대소문자를 구분하지 않고 일치해야 한다). 형식 오류·비문자열·불일치는 `400 invalid_request`다. 프로젝트 범위·권한과 PR 조회를 통과한 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 실시간 PR head SHA가 다르면 `409 head_sha_mismatch`, PR이 열려 있지 않으면 `409 github_merge_conflict`다. 병합 실행 시에는 검증된 SHA를 `--match-head-commit`으로 그대로 전달한다.
+
 ---
 
 ## 12. 기한
@@ -4615,7 +4617,29 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 56. 턴 중단 사유 구분 (`turns.stop_reason`, `#39`)
+
+- `turns.status = 'interrupted'`는 그대로 유지한다. 기존 상태 전이와 중단 모델(`design/model/src/bin/abort_model.rs`)은 바꾸지 않는다.
+- 추가 이관(`20261226090000_turn_stop_reason`)으로 `turns` 표에 nullable `stop_reason TEXT` 열을 더한다. 기존 행과 비-중단 행은 `NULL`이며 직렬화·역직렬화에서 `null`/생략으로 호환된다.
+- 중단 사유 값은 다음과 같다.
+  - `"user_stop"`: 소유자의 `stop`/`interrupt` 요청 또는 대기 턴 삭제.
+  - `"server_restart"`: 서버 부팅 시 고아 `running`/`starting` 턴 복구(`repair_orphaned_running_turns_on_conn`).
+  - `"policy_stop"`: 호스트가 정책 중지·estop 사유(`reason`)로 턴을 중단한 경우.
+  - `"system_interrupted"`: 세션 보관, 압축, 새 턴 교체, 사유 없는 호스트 중단 등 그 밖의 중단 경로.
+- `TurnRecord`와 `GET /api/sessions/:id`의 턴 객체, `agent.turn.completed`/`agent.turn.cancelled`(`turn.interrupted`) 이벤트의 최상위와 `turn` 객체에 camelCase `stopReason`을 싣는다.
+- `app/packages/contracts`의 `Turn`, `TurnCompletedEvent`, `TurnInterruptedEvent`는 `stopReason: z.string().nullable().optional()`로 하위 호환을 유지한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-26 · #39 턴 중단 사유 구분 (`turns.stop_reason`)
+
+소유자 승인("전체다 하자")에 따라 `turns` 표에 nullable `stop_reason TEXT` 열(`20261226090000_turn_stop_reason`)을 더하고, `turns.status = 'interrupted'` 전이와 `abort_model`을 바꾸지 않은 채 `"user_stop"`, `"server_restart"`, `"policy_stop"`, `"system_interrupted"`를 기록·노출한다. `TurnRecord`, `GET /api/sessions/:id`, `agent.turn.completed`/`agent.turn.cancelled` 이벤트, `app/packages/contracts`의 `Turn`/`TurnCompletedEvent`/`TurnInterruptedEvent`에 선택적 `stopReason` 필드를 더했다. 적용 대상은 `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
+
+### 2026-12-26 · #38 PR 병합 시 `sha`/`headSha` 필수화
+
+`§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
 
 ### 2026-12-25 · #3409 저절로 나가는 줄 선 말의 권한 (§7.4)
 

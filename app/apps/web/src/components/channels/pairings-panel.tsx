@@ -73,7 +73,7 @@ export function PairingsPanel({
 
   const handleRequest = async () => {
     if (!senderId.trim() || !displayName.trim() || selectedScopes.length === 0) {
-      setError("Provider, sender ID, display name, and at least one scope are required");
+      setError(t("channels.pairings.errorRequired"));
       return;
     }
     setError(null);
@@ -104,7 +104,7 @@ export function PairingsPanel({
       setDisplayName("");
       setProjectsCsv("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create pairing request");
+      setError(err instanceof Error ? err.message : t("channels.pairings.errorCreate"));
     } finally {
       setBusy(false);
     }
@@ -113,7 +113,7 @@ export function PairingsPanel({
   const handleConfirm = async (pairingId: string) => {
     const code = (confirmCodes[pairingId] ?? "").trim();
     if (!code) {
-      setError("Enter the 8-character out-of-band confirmation code");
+      setError(t("channels.pairings.errorCodeRequired"));
       return;
     }
     setError(null);
@@ -143,7 +143,7 @@ export function PairingsPanel({
         return next;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Pairing confirmation failed");
+      setError(err instanceof Error ? err.message : t("channels.pairings.errorConfirm"));
     } finally {
       setBusy(false);
     }
@@ -155,7 +155,7 @@ export function PairingsPanel({
     try {
       await onRevokePairing(id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to revoke pairing");
+      setError(err instanceof Error ? err.message : t("channels.pairings.errorRevoke"));
     } finally {
       setBusy(false);
     }
@@ -219,10 +219,10 @@ export function PairingsPanel({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-[var(--done)]">
-              Channel paired for {issuedToken.displayName} — copy this token now (shown once)
+              {t("channels.pairings.issuedBanner", { name: issuedToken.displayName })}
             </span>
             <Button type="button" size="xs" variant="ghost" onClick={() => setIssuedToken(null)}>
-              Dismiss
+              {t("update.dismiss")}
             </Button>
           </div>
           <code
@@ -237,12 +237,12 @@ export function PairingsPanel({
       <div className="card p-4">
         <div className="mb-3 flex items-center gap-2">
           <Plus className="size-4 text-fg4" />
-          <h2 className="t-ui font-semibold text-fg">Request Channel Pairing</h2>
+          <h2 className="t-ui font-semibold text-fg">{t("channels.pairings.requestTitle")}</h2>
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="flex flex-col gap-1">
             <Label htmlFor="pair-provider" className="text-xs">
-              Provider
+              {t("channels.pairings.provider")}
             </Label>
             <select
               id="pair-provider"
@@ -260,7 +260,7 @@ export function PairingsPanel({
           </div>
           <div className="flex flex-col gap-1">
             <Label htmlFor="pair-sender" className="text-xs">
-              Sender ID
+              {t("channels.pairings.senderId")}
             </Label>
             <Input
               id="pair-sender"
@@ -272,20 +272,20 @@ export function PairingsPanel({
           </div>
           <div className="flex flex-col gap-1">
             <Label htmlFor="pair-display-name" className="text-xs">
-              Display Name
+              {t("channels.pairings.displayName")}
             </Label>
             <Input
               id="pair-display-name"
               data-testid="pairing-display-name-input"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="Operator Phone"
+              placeholder={t("channels.pairings.displayNamePlaceholder")}
             />
           </div>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-xs text-fg3">Allowed scopes:</span>
+          <span className="text-xs text-fg3">{t("channels.pairings.allowedScopes")}</span>
           {CHANNEL_SCOPES.map((scope) => {
             const active = selectedScopes.includes(scope);
             return (
@@ -304,7 +304,7 @@ export function PairingsPanel({
         <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
           <div className="flex flex-1 flex-col gap-1">
             <Label htmlFor="pair-projects" className="text-xs">
-              Allowed Projects (optional, comma-separated)
+              {t("channels.pairings.allowedProjects")}
             </Label>
             <Input
               id="pair-projects"
@@ -322,7 +322,7 @@ export function PairingsPanel({
             disabled={busy}
             className="border-0 bg-action text-action-ink hover:opacity-90"
           >
-            Create Pairing Request
+            {t("channels.pairings.createRequest")}
           </Button>
         </div>
       </div>
@@ -332,7 +332,7 @@ export function PairingsPanel({
           <div className="mb-2.5 flex items-center gap-2">
             <KeyRound className="size-4 text-[var(--needs)]" />
             <h3 className="t-ui font-semibold text-fg">
-              Pending Local Confirmations ({pending.length})
+              {t("channels.pairings.pendingTitle", { count: pending.length })}
             </h3>
           </div>
           <div className="lst">
@@ -340,15 +340,17 @@ export function PairingsPanel({
               <div
                 key={item.pairingId}
                 data-testid={`pending-pairing-${item.pairingId}`}
-                style={{ gridTemplateColumns: "minmax(0, 1fr) auto" }}
-                className="lrow flex-wrap gap-3 text-xs"
+                className="lrow flex flex-col items-stretch gap-3 text-xs sm:flex-row sm:items-center sm:justify-between"
               >
-                <div className="flex flex-col gap-0.5">
+                <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="font-semibold text-fg">
                     {item.displayName} ({item.provider}:{item.senderId})
                   </span>
                   <span className="font-mono text-2xs text-fg3">
-                    Scopes: {item.requestedScopes.join(", ")} · Expires {item.expiresAt}
+                    {t("channels.pairings.pendingMeta", {
+                      scopes: item.requestedScopes.join(", "),
+                      expiresAt: item.expiresAt,
+                    })}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -358,7 +360,7 @@ export function PairingsPanel({
                     onChange={(e) =>
                       setConfirmCodes((prev) => ({ ...prev, [item.pairingId]: e.target.value }))
                     }
-                    placeholder="8-char code"
+                    placeholder={t("channels.pairings.codePlaceholder")}
                     className="w-32 font-mono text-xs"
                   />
                   <label className="flex cursor-pointer items-center gap-1.5 text-xs text-fg">
@@ -373,7 +375,7 @@ export function PairingsPanel({
                         }))
                       }
                     />
-                    <span>소유자 본인 계정으로 승인</span>
+                    <span>{t("channels.pairings.approveAsOwner")}</span>
                   </label>
                   <Button
                     type="button"
@@ -384,7 +386,7 @@ export function PairingsPanel({
                     className="border-0 bg-action text-action-ink hover:opacity-90"
                   >
                     <ShieldCheck className="mr-1 size-3.5" />
-                    Confirm Locally
+                    {t("channels.pairings.confirmLocally")}
                   </Button>
                 </div>
               </div>
@@ -394,10 +396,12 @@ export function PairingsPanel({
       ) : null}
 
       <div className="card p-4">
-        <h3 className="t-ui mb-3 font-semibold text-fg">Paired Channels ({pairings.length})</h3>
+        <h3 className="t-ui mb-3 font-semibold text-fg">
+          {t("channels.pairings.pairedTitle", { count: pairings.length })}
+        </h3>
         {pairings.length === 0 ? (
           <p className="text-xs text-fg3" data-testid="pairings-empty">
-            No paired channels yet. Create a pairing request above and confirm it locally.
+            {t("channels.pairings.empty")}
           </p>
         ) : (
           <div className="lst">
@@ -420,21 +424,29 @@ export function PairingsPanel({
                         tone={isRevoked ? "failed" : "done"}
                         icon={isRevoked ? "blocked" : "check"}
                       >
-                        {isRevoked ? "Revoked" : "Active"}
+                        {t(
+                          isRevoked
+                            ? "channels.pairings.statusRevoked"
+                            : "channels.pairings.statusActive",
+                        )}
                       </Badge>
                       {record.isOwner === true ? (
                         <Badge tone="done" icon="check">
-                          소유자
+                          {t("channels.pairings.ownerBadge")}
                         </Badge>
                       ) : null}
                     </div>
                     <span className="text-fg3">
-                      Scopes: {record.scopes.join(", ")}
+                      {t("channels.pairings.scopesLabel", { scopes: record.scopes.join(", ") })}
                       {record.allowedProjects
-                        ? ` · Projects: ${record.allowedProjects.join(", ")}`
-                        : " · All projects"}
+                        ? t("channels.pairings.projectsLabel", {
+                            projects: record.allowedProjects.join(", "),
+                          })
+                        : t("channels.pairings.allProjects")}
                     </span>
-                    <span className="font-mono text-3xs text-fg4">Expires {record.expiresAt}</span>
+                    <span className="font-mono text-3xs text-fg4">
+                      {t("channels.pairings.expires", { expiresAt: record.expiresAt })}
+                    </span>
                   </div>
                   {!isRevoked ? (
                     <Button
@@ -446,7 +458,7 @@ export function PairingsPanel({
                       disabled={busy}
                     >
                       <Trash2 className="mr-1 size-3.5 text-[var(--failed)]" />
-                      Revoke
+                      {t("channels.pairings.revoke")}
                     </Button>
                   ) : null}
                 </div>

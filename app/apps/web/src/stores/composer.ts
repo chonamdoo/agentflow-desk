@@ -57,6 +57,12 @@ export interface Draft {
   pmIssue?: StarterIssueDraftRef;
 }
 
+export interface FailedDraftSend {
+  readonly fingerprint: string;
+  readonly clientMessageId: string;
+  readonly epoch: number;
+}
+
 export interface TurnOptions {
   provider: string;
   model: string | null;
@@ -213,8 +219,10 @@ interface SuspendedDrafts extends DraftBundle {
 
 let suspended: SuspendedDrafts | null = null;
 let restoring = false;
+const failedDraftSends = new Map<string, FailedDraftSend>();
 
 function updateSuspendedDraft(state: SuspendedDrafts, key: string, draft: Draft) {
+  failedDraftSends.delete(key);
   state.drafts = { ...state.drafts, [key]: draft };
   writeScopedComposerDrafts(state.scope, state);
 }
@@ -236,6 +244,7 @@ function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDr
 
 export function purgePersistedComposerDrafts(): void {
   suspended = null;
+  failedDraftSends.clear();
   clearScopedComposerDraftStorage();
   replaceDrafts({ drafts: {}, newSessions: {} });
 }
@@ -352,6 +361,37 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
   }
 }
 
+export function getLiveDraft(key: string): Draft {
+  return getDraft(suspended ?? useComposerStore.getState(), key);
+}
+
+export function peekFailedDraftClientMessageId(
+  key: string,
+  fingerprint: string,
+  epoch: number,
+): string | undefined {
+  const failed = failedDraftSends.get(key);
+  if (!failed || failed.fingerprint !== fingerprint || failed.epoch !== epoch) {
+    return undefined;
+  }
+  return failed.clientMessageId;
+}
+
+export function recordFailedDraftSend(key: string, entry: FailedDraftSend): void {
+  if (entry.epoch !== getComposerDraftAuthEpoch()) return;
+  failedDraftSends.set(key, entry);
+}
+
+export function clearFailedDraftSend(key: string, clientMessageId?: string): void {
+  if (clientMessageId === undefined) {
+    failedDraftSends.delete(key);
+    return;
+  }
+  if (failedDraftSends.get(key)?.clientMessageId === clientMessageId) {
+    failedDraftSends.delete(key);
+  }
+}
+
 export function draftActionAllowed(epoch: number): boolean {
   const conn = useConnectionStore.getState();
   return epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode === "normal";
@@ -364,7 +404,27 @@ useNewSessionStore.subscribe((next, prev) => {
   useComposerStore.setState({ storageWarning: save(useComposerStore.getState().drafts) });
 });
 
+useComposerStore.subscribe((next, prev) => {
+  if (restoring || next.drafts === prev.drafts) return;
+  for (const key of failedDraftSends.keys()) {
+    const prevDraft = prev.drafts[key];
+    const nextDraft = next.drafts[key];
+    if (
+      !nextDraft ||
+      !prevDraft ||
+      prevDraft.text !== nextDraft.text ||
+      prevDraft.attachments !== nextDraft.attachments ||
+      prevDraft.recipient?.id !== nextDraft.recipient?.id ||
+      prevDraft.recipient?.createdAt !== nextDraft.recipient?.createdAt ||
+      prevDraft.pmIssue !== nextDraft.pmIssue
+    ) {
+      failedDraftSends.delete(key);
+    }
+  }
+});
+
 useComposerDraftAuthEpoch.subscribe(() => {
+  failedDraftSends.clear();
   if (useComposerStore.getState().pendingFocus !== null) {
     useComposerStore.setState({ pendingFocus: null });
   }

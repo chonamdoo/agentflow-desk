@@ -30,6 +30,7 @@ import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
+import { invalidateGithubQueries } from "@/lib/github-checks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import {
@@ -135,6 +136,32 @@ const CHANNEL_EVENTS = new Set<string>([
   "bot.channel_binding.deleted",
 ]);
 
+function hasSessionLimitResume(data: unknown): boolean {
+  if (!data || typeof data !== "object" || !("session" in data)) return false;
+  const session = data.session;
+  return Boolean(
+    session &&
+      typeof session === "object" &&
+      "limitResume" in session &&
+      session.limitResume != null,
+  );
+}
+
+export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
+  const transcripts = useTranscriptsStore.getState().byId;
+  void queryClient.invalidateQueries({
+    predicate: (query) => {
+      if (query.queryKey[0] !== "session") return false;
+      const sessionId = query.queryKey[1];
+      if (typeof sessionId !== "string") return false;
+      return (
+        (Object.hasOwn(transcripts, sessionId) && transcripts[sessionId]?.limitResume != null) ||
+        hasSessionLimitResume(query.state.data)
+      );
+    },
+  });
+}
+
 function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
@@ -181,9 +208,9 @@ export function onBotChatMessageEvent(listener: BotChatMessageListener): () => v
   return () => botChatMessageListeners.delete(listener);
 }
 
-export function dispatchBotEvent(event: BotRealtimeEvent): void {
+export function dispatchBotEvent(event: BotRealtimeEvent): BotRealtimeEvent | undefined {
   const parsed = BotRealtimeEventSchema.safeParse(event);
-  if (!parsed.success) return;
+  if (!parsed.success) return undefined;
   if (parsed.data.type === "bot.chat.done") {
     recordBotChatTerminal(
       parsed.data.payload.botId,
@@ -199,6 +226,7 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
       );
   }
   for (const listener of botListeners) listener(parsed.data);
+  return parsed.data;
 }
 
 function sessionUsageChanged(prev: Session | undefined, next: Session): boolean {
@@ -229,7 +257,7 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     env.type === "session.deleted"
   )
     void queryClient.invalidateQueries({ queryKey: ["project-status"] });
-  if (GITHUB_EVENTS.has(env.type)) void queryClient.invalidateQueries({ queryKey: ["github"] });
+  if (GITHUB_EVENTS.has(env.type)) void invalidateGithubQueries(queryClient);
   if (env.type === "qa.result") void queryClient.invalidateQueries({ queryKey: ["qa"] });
   if (env.type === "message.queued" || env.type === "message.dequeued") {
     const id =
@@ -706,6 +734,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
         void queryClient.invalidateQueries({ queryKey: usageKeys.sessions });
+        invalidateLimitResumeSessions(queryClient);
+      }
+      if (env.type === "bot.estop_changed") {
+        invalidateLimitResumeSessions(queryClient);
       }
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -715,6 +747,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });
+        void queryClient.invalidateQueries({ queryKey: ["session", env.payload.sessionId] });
       }
       if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
@@ -917,9 +950,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "inbox":
           applyLiveInbox(queryClient, msg);
           break;
-        case "bot_event":
-          dispatchBotEvent(msg.event);
+        case "bot_event": {
+          const event = dispatchBotEvent(msg.event);
+          if (event?.type === "bot.estop_changed") {
+            invalidateLimitResumeSessions(queryClient);
+          }
           break;
+        }
         case "events":
           for (const e of msg.events) {
             if (

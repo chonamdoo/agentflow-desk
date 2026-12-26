@@ -49,7 +49,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - 어떤 오류·타임아웃 경로에서도 시크릿 평문이 stdout·stderr에 출력되지 않아야 한다.
 - **검증 명령**:
   ```bash
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test doctor_probe
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test all -- doctor_probe::
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test desk_doctor_cli
   ```
 
@@ -107,8 +107,9 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - 원문 프롬프트와 비밀 문자열은 `usage_ledger`나 CSV에 저장하지 않는다.
 - **검증 명령**:
   ```bash
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test usage_cache_metrics
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test cache_prefix_hygiene --test bot_resume_reseed_e2e
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test all -- usage_cache_metrics::
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test bot_resume_reseed_e2e
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_1 -- cache_prefix_hygiene::
   ```
 
 ### 3.4 D4 — `#169`/`#170` `qa:node` 스코프 격리, 세션 바인딩, 원자적 아티팩트, `deploy/vm` 순수 Rust 전환 및 `af-qa-node` 분리

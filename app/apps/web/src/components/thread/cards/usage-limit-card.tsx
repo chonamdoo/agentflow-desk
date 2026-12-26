@@ -31,7 +31,13 @@ import {
   useSession,
   useSnapshotData,
 } from "@/lib/queries";
-import { limitOutlook, limitResetLabel, limitStreak, mayCallBot } from "@/lib/usage-limit";
+import {
+  limitOutlook,
+  limitResetLabel,
+  limitResumeReasonKey,
+  limitStreak,
+  mayCallBot,
+} from "@/lib/usage-limit";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -80,8 +86,17 @@ export function UsageLimitCard({
     const limit = s.byId[sessionId];
     return latestTurnId && limit?.turnId === latestTurnId ? limit : undefined;
   });
+  const transcriptResume = useTranscriptsStore((s) => s.byId[sessionId]?.limitResume);
+  const limitResume = transcriptResume !== undefined ? transcriptResume : session?.limitResume;
+  const matchedResume =
+    limitResume && latestTurnId && limitResume.failedTurnId === latestTurnId ? limitResume : null;
   const calledBot = useTranscriptsStore((s) => mayCallBot(s.byId[sessionId], latestTurnId));
-  const own = Boolean(live) || !calledBot;
+  const ownLimitKnown =
+    matchedResume?.state === "scheduled" ||
+    (matchedResume?.state === "not_scheduled" &&
+      matchedResume.reason !== "policy_denied" &&
+      matchedResume.reason !== "reset_unknown");
+  const own = Boolean(live) || ownLimitKnown || !calledBot;
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
   const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
   const unconfirmed = useAccountRecovery(sessionId).data === true;
@@ -150,11 +165,30 @@ export function UsageLimitCard({
         ? t("limit.windowTitle", { account, window: quotaWindowPeriod(windowId, lang) })
         : t("limit.title", { account });
 
-  const resetsAt = live ? live.resetsAt : quota?.isLimited ? quota.limitingResetsAt : null;
+  const isAccountChanged =
+    matchedResume?.state === "not_scheduled" && matchedResume.reason === "account_changed";
+  const resetsAt = isAccountChanged
+    ? null
+    : item.error.resetsAt !== undefined
+      ? item.error.resetsAt
+      : limitResume !== undefined
+        ? (live?.resetsAt ?? null)
+        : live
+          ? live.resetsAt
+          : quota?.isLimited
+            ? quota.limitingResetsAt
+            : null;
   const outlook = limitOutlook({
     resetsAt,
-    scheduled: live ? live.resumes && streak <= MAX_RESUMED_STREAK : null,
-    autoRetry,
+    scheduled:
+      limitResume !== undefined
+        ? matchedResume?.state === "scheduled"
+          ? true
+          : null
+        : live
+          ? live.resumes && streak <= MAX_RESUMED_STREAK
+          : null,
+    autoRetry: limitResume !== undefined ? true : autoRetry,
   });
   const targets =
     active && own && session && !switched && !unconfirmed && (!opensNew || session.role === "agent")
@@ -166,9 +200,33 @@ export function UsageLimitCard({
     if (unconfirmed) return t("limit.unconfirmed");
     if (!own) return t("limit.outlook.other");
     if (switched)
-      return t(outlook === "resumes" ? "limit.switchedResumes" : "limit.switchedOutlook", {
-        account: current ? nameOf(current) : providerName,
+      return t(
+        limitResume === undefined && outlook === "resumes"
+          ? "limit.switchedResumes"
+          : "limit.switchedOutlook",
+        {
+          account: current ? nameOf(current) : providerName,
+        },
+      );
+    if (matchedResume?.state === "scheduled") {
+      return t("limit.resume.scheduled", {
+        when: limitResetLabel(matchedResume.resumeAt, lang),
       });
+    }
+    if (matchedResume?.state === "not_scheduled") {
+      const reasonText = t(limitResumeReasonKey(matchedResume.reason));
+      const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+      if (
+        matchedResume.reason !== "reset_unknown" &&
+        resetsAt &&
+        !Number.isNaN(resetMs) &&
+        resetMs > Date.now()
+      ) {
+        const usableAt = t("limit.resume.usableAt", { when: limitResetLabel(resetsAt, lang) });
+        return `${usableAt} ${reasonText}`;
+      }
+      return reasonText;
+    }
     return t(`limit.outlook.${outlook}`, {
       when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
     });
@@ -235,16 +293,20 @@ export function UsageLimitCard({
                 {t(opensNew ? "limit.start" : "limit.switch")}
               </Button>
             )}
-            {own && !unconfirmed && (switched || outlook === "unknown" || outlook === "passed") && (
-              <Button
-                variant="outline"
-                className="pointer-coarse:min-h-11"
-                disabled={offline || busy}
-                onClick={retry.run}
-              >
-                <RotateCcw /> {t("limit.retry")}
-              </Button>
-            )}
+            {own &&
+              !unconfirmed &&
+              (switched ||
+                (matchedResume?.state !== "scheduled" &&
+                  (outlook === "unknown" || outlook === "passed"))) && (
+                <Button
+                  variant="outline"
+                  className="pointer-coarse:min-h-11"
+                  disabled={offline || busy}
+                  onClick={retry.run}
+                >
+                  <RotateCcw /> {t("limit.retry")}
+                </Button>
+              )}
             <Button asChild variant="outline" className="pointer-coarse:min-h-11">
               <Link to="/settings/$section" params={{ section: "general" }}>
                 {t("limit.settings")}

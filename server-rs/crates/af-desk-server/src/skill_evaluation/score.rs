@@ -265,7 +265,7 @@ fn climb(summary: &mut Summary, pairs: &[Pair<'_>], identified: bool) {
         }) {
             continue;
         }
-        if summary.rounds >= crate::hill_climb_runs::MAX_HILL_ROUNDS_CAP as usize {
+        if summary.rounds >= crate::hill_climb_value::MAX_HILL_ROUNDS_CAP as usize {
             break;
         }
         summary.rounds += 1;

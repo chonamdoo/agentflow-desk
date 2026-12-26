@@ -132,20 +132,26 @@ describe("BrowserPanel and useSessionBrowser guards", () => {
     view.unmount();
 
     const closedFake = createFakeChannel();
+    const initialLanguage = useLocaleStore.getState().language;
+    useLocaleStore.setState({ language: "en" });
     useConnectionStore.setState({ disconnected: true });
-    mountWithSnapshot(
-      <BrowserPanel sessionId="s-off" />,
-      makeBrowserClient(() => closedFake.channel),
-    );
-    act(() => {
-      closedFake.emit({ type: "state", viewerId: "v1", watching: false, open: false, tabs: [] });
-    });
-    expect(
-      (screen.getByRole("button", { name: /Open browser/ }) as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByRole("button", { name: /Dev servers/ }) as HTMLButtonElement).disabled,
-    ).toBe(true);
+    try {
+      mountWithSnapshot(
+        <BrowserPanel sessionId="s-off" />,
+        makeBrowserClient(() => closedFake.channel),
+      );
+      act(() => {
+        closedFake.emit({ type: "state", viewerId: "v1", watching: false, open: false, tabs: [] });
+      });
+      expect(
+        (screen.getByRole("button", { name: /Open browser/ }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByRole("button", { name: /Dev servers/ }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    } finally {
+      useLocaleStore.setState({ language: initialLanguage });
+    }
   });
 
   it("does not reconnect inside closeBrowser until the server broadcasts tabs: []", async () => {
@@ -291,7 +297,7 @@ describe("BrowserPanel and useSessionBrowser guards", () => {
         });
       });
       expect(screen.queryByTestId("browser-unavailable")).toBeNull();
-      expect(toastError).toHaveBeenCalledWith("Browser", { description: "Try again" });
+      expect(toastError).toHaveBeenCalledWith("브라우저", { description: "Try again" });
       transientView.unmount();
     } finally {
       useLocaleStore.setState({ language: initialLanguage });

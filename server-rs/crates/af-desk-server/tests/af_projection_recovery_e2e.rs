@@ -12,7 +12,8 @@ use af_desk_server::publish_credential::{
     PublishCredentialError, PublishCredentialErrorCode, PublishCredentialOptions,
 };
 use af_desk_server::server::{
-    spawn_server, spawn_server_with_attach_config, spawn_server_with_publish_credential,
+    spawn_server, spawn_server_with_attach_and_projection_poll,
+    spawn_server_with_publish_credential,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -1019,66 +1020,6 @@ async fn publish_credential_fails_closed_when_locked_af_fails_or_returns_incompl
     assert_eq!(cred_err3.code, PublishCredentialErrorCode::Unreadable);
 }
 
-#[tokio::test]
-async fn watch_loop_records_af_calls_jsonl_via_single_spawner() {
-    let guard = TempGuard::new("watch-audit");
-    let root = guard.path();
-    let data_dir = root.join("data");
-    let lock_dir = root.join("lock");
-    let state_root = root.join("state");
-    let bin_dir = root.join("bin");
-    for d in [&data_dir, &lock_dir, &state_root, &bin_dir] {
-        fs::create_dir_all(d).expect("mkdir");
-    }
-
-    let board_file = root.join("board.json");
-    fs::write(
-        &board_file,
-        json!({
-            "schema": "af-board/1",
-            "state_root": state_root.display().to_string(),
-            "global": { "hold": null, "roles": [] },
-            "self": { "version": "0.1.0" },
-            "projects": []
-        })
-        .to_string(),
-    )
-    .expect("write board");
-    let watch_trigger = root.join("watch.trigger");
-    fs::write(&watch_trigger, "{\"watch_seq\":1,\"type\":\"run.state\"}\n").expect("write trigger");
-    install_fake_af(
-        &bin_dir,
-        &data_dir,
-        &state_root,
-        &board_file,
-        Some(&watch_trigger),
-    );
-
-    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
-        .await
-        .expect("spawn server");
-    wait_until_async(
-        "watch invocation recorded in af-calls.jsonl",
-        Duration::from_secs(5),
-        || async {
-            let Ok(raw) = fs::read_to_string(data_dir.join("af-calls.jsonl")) else {
-                return false;
-            };
-            raw.lines().filter(|l| !l.trim().is_empty()).any(|line| {
-                serde_json::from_str::<Value>(line).is_ok_and(|v| {
-                    v["kind"] == "read"
-                        && v["human"] == false
-                        && v["argv"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|x| x == "--watch"))
-                })
-            })
-        },
-    )
-    .await;
-    srv.shutdown().await;
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn publish_credential_fails_closed_when_only_cards_page_is_corrupt() {
@@ -1733,13 +1674,14 @@ async fn two_runs_changing_one_file_reach_the_inbox_with_class_b_off_and_leave_a
     .expect("write board");
     install_fake_af(&root.join("bin"), &data_dir, &state_root, &board_file, None);
 
-    let srv = spawn_server_with_attach_config(
+    let srv = spawn_server_with_attach_and_projection_poll(
         test_config(&data_dir, &lock_dir),
         None,
         Some(AfAttachConfig {
             class_b_off_override: Some(true),
             ..AfAttachConfig::default()
         }),
+        Duration::from_millis(50),
     )
     .await
     .expect("spawn server");

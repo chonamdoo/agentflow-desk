@@ -3,6 +3,7 @@ name = "af-desk-db"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+autotests = false
 
 [lints]
 workspace = true
@@ -30,4 +31,3 @@ af-desk-db = { path = ".", features = ["test-support"] }
 [[test]]
 name = "all"
 path = "tests/suite/all.rs"
-test = false

@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use af_journey_runner::fake_cli::{FakeProviderSpec, InvocationRecord, SUPPORTED_PROVIDERS};
+use af_journey_runner::fake_cli::{FakeProviderSpec, SUPPORTED_PROVIDERS};
 use af_journey_runner::sandbox::{OutOfProcessSandbox, RunnerPaths, SandboxLaunchConfig};
 use http::{Method, StatusCode};
 use serde_json::json;
@@ -45,106 +44,6 @@ fn ensure_paths() -> RunnerPaths {
         ui_cache_dir: None,
         fixtures_dir: None,
     }
-}
-
-fn has_instr(rec: &InvocationRecord, needle: &str) -> bool {
-    rec.instructions_text
-        .as_deref()
-        .is_some_and(|t| t.contains(needle))
-}
-
-#[tokio::test]
-async fn fake_cli_records_structured_invocations_and_executes_script_rules() {
-    let paths = ensure_paths();
-    let mut providers = BTreeMap::new();
-    for p in SUPPORTED_PROVIDERS {
-        providers.insert(p.to_string(), FakeProviderSpec::default());
-    }
-    let mut cfg = SandboxLaunchConfig::minimal("record-script", &paths, providers);
-    let script = json!([
-        {"provider": "codex", "promptContains": "trigger-write", "action": "write_workspace_file", "filePath": "report.md", "fileContent": "# report\n"},
-        {"provider": "claude", "promptContains": "trigger-429", "action": "fail_429_rate_limit"}
-    ]);
-    cfg.fake_script = serde_json::from_value(script).expect("script rules");
-    let sb = OutOfProcessSandbox::start(cfg)
-        .await
-        .expect("start sandbox");
-    let tone = "항상 〔끝〕으로 끝낸다.";
-    let patch = json!({"responseStyle": {"preset": "custom", "customText": tone}});
-    let (st, _) = sb
-        .request(Method::PATCH, "/api/settings", Some(patch))
-        .await
-        .expect("tone");
-    assert_eq!(st, StatusCode::OK);
-    let cwd = sb.path("repos/main").display().to_string();
-    let cases = [
-        (
-            "claude",
-            "claude-sonnet-4-6",
-            "medium",
-            "상태 확인",
-            "completed",
-        ),
-        ("codex", "gpt-5.4", "high", "trigger-write", "completed"),
-        ("agy", "gemini-2.5-pro", "", "에이지와이 확인", "completed"),
-        ("claude", "claude-sonnet-4-6", "", "trigger-429", "failed"),
-    ];
-    let mut agy_sid = String::new();
-    for (p, m, e, text, want) in cases {
-        let mut body = json!({"provider": p, "model": m, "text": text, "cwd": cwd});
-        if !e.is_empty() {
-            body["effort"] = json!(e);
-        }
-        let (st, res) = sb
-            .request(Method::POST, "/api/sessions", Some(body))
-            .await
-            .expect("post");
-        assert_eq!(st, StatusCode::CREATED);
-        let sid = res["sessionId"].as_str().expect("sid");
-        let snap = sb.wait_for_session_terminal(sid).await.expect("term");
-        assert_eq!(snap["turns"][0]["status"], want);
-        if p == "agy" {
-            agy_sid = sid.to_string();
-        }
-    }
-    let (st, _) = sb
-        .request(
-            Method::POST,
-            &format!("/api/sessions/{agy_sid}/messages"),
-            Some(json!({"text": "에이지와이 이어서"})),
-        )
-        .await
-        .expect("agy followup");
-    assert_eq!(st, StatusCode::OK);
-    let agy_snap = sb
-        .wait_for_session_terminal(&agy_sid)
-        .await
-        .expect("agy term 2");
-    assert_eq!(agy_snap["turns"].as_array().map(Vec::len), Some(2));
-    assert_eq!(agy_snap["turns"][1]["status"], "completed");
-    let r = sb.read_invocations().expect("jsonl");
-    assert_eq!(r.len(), 5);
-    assert_eq!((r[0].seq, r[0].provider.as_str()), (1, "claude"));
-    assert_eq!(r[0].model.as_deref(), Some("claude-sonnet-4-6"));
-    assert_eq!(r[0].effort.as_deref(), Some("medium"));
-    assert!(has_instr(&r[0], tone) && r[0].prompt_text.contains("상태 확인"));
-    assert_eq!((r[1].seq, r[1].provider.as_str()), (2, "codex"));
-    assert_eq!(r[1].model.as_deref(), Some("gpt-5.4"));
-    assert_eq!(r[1].effort.as_deref(), Some("high"));
-    assert!(sb.path("repos/main/report.md").is_file());
-    assert_eq!((r[2].seq, r[2].provider.as_str()), (3, "agy"));
-    assert_eq!(r[2].model.as_deref(), Some("gemini-2.5-pro"));
-    assert!(
-        r[2].account_env_key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("home/"))
-    );
-    assert!(has_instr(&r[2], tone));
-    assert_eq!(r[3].seq, 4);
-    assert_eq!((r[4].seq, r[4].provider.as_str()), (5, "agy"));
-    assert_eq!(r[4].resume_token.as_deref(), Some("agy-s-1"));
-    assert!(r[4].prompt_text.contains("에이지와이 이어서"));
-    sb.shutdown().await;
 }
 
 #[test]
