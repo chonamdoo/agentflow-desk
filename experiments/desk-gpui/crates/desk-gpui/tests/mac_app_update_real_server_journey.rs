@@ -174,8 +174,7 @@ fn verify_mac_app_update_real_server_journey(
     *backend.client_slot.lock().expect("client_slot") = Some(client);
 
     let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
-    let mut args = Args::parse_from(["desk-gpui"]);
-    args.home = Some(fake_home.clone());
+    let args = Args::parse_from(["desk-gpui"]);
     let app = cx.new(|cx| {
         DeskApp::new(
             window,
@@ -477,132 +476,6 @@ fn verify_mac_app_update_real_server_journey(
             (hw, hn, hl, pw, pn)
         });
 
-    let repo_dir = root.join("nara-repo");
-    std::fs::create_dir_all(&repo_dir).expect("create nara repo dir");
-    let git_init = Command::new("git")
-        .args(["init", "-q"])
-        .arg(&repo_dir)
-        .status()
-        .expect("git init");
-    assert!(git_init.success(), "git init failed");
-    let curl_json = |path: &str, payload: &Value| -> Value {
-        let out = Command::new("curl")
-            .args(["--disable", "--noproxy", "*"])
-            .arg("-fsS")
-            .arg("-X")
-            .arg("POST")
-            .arg("-H")
-            .arg(format!("Authorization: Bearer {token}"))
-            .arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("-d")
-            .arg(payload.to_string())
-            .arg(format!("{base_url}{path}"))
-            .output()
-            .expect("curl POST");
-        assert!(
-            out.status.success(),
-            "POST {path} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).expect("parse JSON response")
-    };
-    let proj = curl_json(
-        "/api/projects",
-        &serde_json::json!({
-            "name": "nara-restart",
-            "path": repo_dir.display().to_string(),
-        }),
-    );
-    let project_id = proj
-        .get("projectId")
-        .or_else(|| proj.get("project").and_then(|p| p.get("id")))
-        .or_else(|| proj.get("id"))
-        .and_then(Value::as_str)
-        .expect("project id")
-        .to_string();
-    let create_sess = |title: &str| -> String {
-        let created = curl_json(
-            "/api/sessions",
-            &serde_json::json!({
-                "projectId": project_id,
-                "role": "worker",
-                "provider": "claude",
-                "title": title,
-                "purpose": title,
-                "createWorktree": false,
-            }),
-        );
-        created
-            .get("sessionId")
-            .or_else(|| created.get("session").and_then(|s| s.get("id")))
-            .or_else(|| created.get("id"))
-            .and_then(Value::as_str)
-            .expect("session id")
-            .to_string()
-    };
-    let session_a = create_sess("Session A");
-    let session_b = create_sess("Session B");
-    let last_file = fake_home.join("nara-last-session.txt");
-    let client_snap = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
-        .expect("DeskClient");
-    let snapshot = rt
-        .block_on(client_snap.get_snapshot())
-        .expect("fetch real snapshot");
-    let real_state = desk_protocol::DeskState {
-        snapshot: Some(snapshot),
-        connection: desk_protocol::ConnectionState::Open,
-        ..Default::default()
-    };
-    app.update(cx, |a, cx| {
-        a.apply_desk_state(real_state.clone(), &session_slot, cx);
-        a.select_session(session_a.clone(), cx);
-    });
-    let persisted = std::fs::read_to_string(&last_file).expect("read nara-last-session");
-    assert_eq!(persisted.trim(), session_a);
-
-    let (ui_tx2, ui_rx2) = async_channel::unbounded();
-    let backend2 = Arc::new(BackendController::new(rt.clone(), ui_tx2));
-    let client2 = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
-        .expect("DeskClient");
-    *backend2.client_slot.lock().expect("client_slot2") = Some(client2);
-    let bench2 = Arc::new(Mutex::new(BenchTracker::new(None, None)));
-    let mut args2 = Args::parse_from(["desk-gpui"]);
-    args2.home = Some(fake_home.clone());
-    let app2 = cx.new(|cx| {
-        DeskApp::new(
-            window,
-            cx,
-            &args2,
-            backend2.clone(),
-            bench2,
-            ui_rx2,
-            None,
-            ConnectionMode::Local {
-                is_standalone: false,
-                identity: None,
-            },
-            None,
-            None,
-        )
-    });
-    let slot2 = Arc::new(Mutex::new(None::<String>));
-    app2.update(cx, |a2, cx| {
-        a2.apply_desk_state(real_state.clone(), &slot2, cx);
-        assert_eq!(a2.active_session_id.as_deref(), Some(session_a.as_str()));
-        assert_eq!(a2.center_mode, crate::CenterMode::Project);
-        a2.orchestrator_session_id = Some(session_b.clone());
-        a2.apply_desk_state(real_state.clone(), &slot2, cx);
-        assert_eq!(a2.active_session_id.as_deref(), Some(session_a.as_str()));
-        assert_eq!(a2.center_mode, crate::CenterMode::Project);
-    });
-    assert_eq!(
-        std::fs::read_to_string(&last_file)
-            .expect("read persisted after tick 2")
-            .trim(),
-        session_a
-    );
-    drop(backend2);
     if home_wide != crate::theme::nara_layout::SIDEBAR_WIDE_PX
         || home_narrow != crate::theme::nara_layout::SIDEBAR_NARROW_PX
         || home_landscape != 0.0

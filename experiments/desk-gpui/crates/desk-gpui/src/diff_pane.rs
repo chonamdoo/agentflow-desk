@@ -2268,35 +2268,6 @@ impl Render for DiffPane {
         };
 
         if show_status_strip {
-            let (offset_y, content_height) = self.overview_scroll_metrics(1.0);
-            let fade_edges =
-                crate::theme::nara_layout::scroll_fade_edges(offset_y, content_height, 1.0);
-            if fade_edges.top || fade_edges.bottom {
-                let mut faded = div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(workspace_body);
-                for overlay in
-                    crate::ui_components::nara::render_scroll_fade_overlay(fade_edges, palette)
-                {
-                    faded = faded.child(overlay);
-                }
-                workspace_body = div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(faded);
-            }
             let strip = self.render_bottom_status_strip(palette, &git_summary, tree_count);
             workspace_body = workspace_body.child(strip);
         }
@@ -2357,33 +2328,30 @@ impl DiffPane {
 
     pub fn overview_scroll_metrics(&self, viewport_height: f32) -> (f32, f32) {
         let vp = viewport_height.max(0.0);
-        let read_handle = |handle: &ScrollHandle| -> (f32, f32) {
-            let offset_y = (-f32::from(handle.offset().y)).max(0.0);
-            let max_scroll = f32::from(handle.max_offset().height).max(0.0);
-            (offset_y, vp + max_scroll)
-        };
         match self.active_tab {
             InspectorTab::Files => {
                 if let Some(path) = self.selected_file_path.as_deref() {
                     if is_markdown_path(path) && self.md_preview {
-                        read_handle(&self.viewer_md_scroll)
+                        read_scroll_handle_metrics(&self.viewer_md_scroll, vp)
                     } else {
                         let base = self.viewer_lines_scroll.0.borrow().base_handle.clone();
-                        read_handle(&base)
+                        read_scroll_handle_metrics(&base, vp)
                     }
                 } else {
                     let base = self.tree_scroll.0.borrow().base_handle.clone();
-                    read_handle(&base)
+                    read_scroll_handle_metrics(&base, vp)
                 }
             }
             InspectorTab::Changes => {
                 let lines = self.lines_scroll.0.borrow().base_handle.clone();
-                let (offset_y, content_height) = read_handle(&lines);
+                let (offset_y, content_height) = read_scroll_handle_metrics(&lines, vp);
                 if content_height > vp {
                     (offset_y, content_height)
-                } else {
+                } else if self.file_picker_open {
                     let files = self.files_scroll.0.borrow().base_handle.clone();
-                    read_handle(&files)
+                    read_scroll_handle_metrics(&files, vp)
+                } else {
+                    (offset_y, content_height)
                 }
             }
             InspectorTab::Browser | InspectorTab::Workbench => (0.0, vp),
@@ -3021,28 +2989,28 @@ impl DiffPane {
         }
 
         let highlighted = self.highlighted_changed_paths.clone();
-        container.child(
-            div().flex_1().min_h_0().w_full().py(px(space::S1U)).child(
-                uniform_list(
-                    "workspace-file-tree",
-                    tree_count,
-                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                        let mut items = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(row) = tree_rows.get(ix) else {
-                                continue;
-                            };
-                            let is_highlighted = highlighted.contains(&row.path);
-                            items.push(render_tree_row(ix, row, is_highlighted, palette, cx));
-                        }
-                        items
-                    }),
-                )
-                .track_scroll(self.tree_scroll.clone())
-                .pb(px(space::S6U))
-                .size_full(),
-            ),
-        )
+        let tree_scroll_base = self.tree_scroll.0.borrow().base_handle.clone();
+        let tree_area = div().flex_1().min_h_0().w_full().py(px(space::S1U)).child(
+            uniform_list(
+                "workspace-file-tree",
+                tree_count,
+                cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(row) = tree_rows.get(ix) else {
+                            continue;
+                        };
+                        let is_highlighted = highlighted.contains(&row.path);
+                        items.push(render_tree_row(ix, row, is_highlighted, palette, cx));
+                    }
+                    items
+                }),
+            )
+            .track_scroll(self.tree_scroll.clone())
+            .pb(px(space::S6U))
+            .size_full(),
+        );
+        container.child(wrap_scroll_fade(tree_area, &tree_scroll_base, palette))
     }
 
     fn render_changed_summary_card(
@@ -3410,11 +3378,8 @@ impl DiffPane {
         }
 
         if is_md && self.md_preview {
-            return root.child(render_markdown_preview(
-                &file.content,
-                palette,
-                &self.viewer_md_scroll,
-            ));
+            let preview = render_markdown_preview(&file.content, palette, &self.viewer_md_scroll);
+            return root.child(wrap_scroll_fade(preview, &self.viewer_md_scroll, palette));
         }
 
         let analysis_enabled = self
@@ -3438,37 +3403,37 @@ impl DiffPane {
         }
         let lines: Vec<String> = file.content.lines().map(str::to_string).collect();
         let line_count = lines.len();
-        root.child(
-            div().flex_1().min_h_0().w_full().child(
-                uniform_list(
-                    "file-viewer-lines",
-                    line_count,
-                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                        let mut out = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(line) = lines.get(ix) else {
-                                continue;
-                            };
-                            out.push(render_code_line_row(ix, line, palette).when(
-                                analysis_enabled,
-                                |row| {
-                                    row.cursor_pointer()
-                                        .hover(|s| s.bg(rgb(palette.s2)))
-                                        .on_click(cx.listener(move |pane, _, window, cx| {
-                                            pane.select_analysis_row(ix);
-                                            pane.focus_filter(window, cx);
-                                        }))
-                                },
-                            ));
-                        }
-                        out
-                    }),
-                )
-                .track_scroll(self.viewer_lines_scroll.clone())
-                .pb(px(space::legacy::PX36))
-                .size_full(),
-            ),
-        )
+        let viewer_scroll_base = self.viewer_lines_scroll.0.borrow().base_handle.clone();
+        let lines_area = div().flex_1().min_h_0().w_full().child(
+            uniform_list(
+                "file-viewer-lines",
+                line_count,
+                cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(line) = lines.get(ix) else {
+                            continue;
+                        };
+                        out.push(render_code_line_row(ix, line, palette).when(
+                            analysis_enabled,
+                            |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .on_click(cx.listener(move |pane, _, window, cx| {
+                                        pane.select_analysis_row(ix);
+                                        pane.focus_filter(window, cx);
+                                    }))
+                            },
+                        ));
+                    }
+                    out
+                }),
+            )
+            .track_scroll(self.viewer_lines_scroll.clone())
+            .pb(px(space::legacy::PX36))
+            .size_full(),
+        );
+        root.child(wrap_scroll_fade(lines_area, &viewer_scroll_base, palette))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3968,15 +3933,45 @@ impl DiffPane {
             .size_full(),
         };
 
-        root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(viewport),
-        )
+        let lines_scroll_base = self.lines_scroll.0.borrow().base_handle.clone();
+        let viewport_area = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(viewport);
+        root.child(wrap_scroll_fade(viewport_area, &lines_scroll_base, palette))
     }
+}
+
+fn read_scroll_handle_metrics(handle: &ScrollHandle, viewport_height: f32) -> (f32, f32) {
+    let vp = viewport_height.max(0.0);
+    let offset_y = (-f32::from(handle.offset().y)).max(0.0);
+    let max_scroll = f32::from(handle.max_offset().height).max(0.0);
+    (offset_y, vp + max_scroll)
+}
+
+fn wrap_scroll_fade(
+    content: impl IntoElement,
+    handle: &ScrollHandle,
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let (offset_y, content_height) = read_scroll_handle_metrics(handle, 1.0);
+    let fade_edges = crate::theme::nara_layout::scroll_fade_edges(offset_y, content_height, 1.0);
+    let mut container = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(content);
+    for overlay in crate::ui_components::nara::render_scroll_fade_overlay(fade_edges, palette) {
+        container = container.child(overlay);
+    }
+    container
 }
 
 fn render_tree_row(

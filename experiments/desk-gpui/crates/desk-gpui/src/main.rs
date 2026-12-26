@@ -2698,7 +2698,6 @@ pub struct DeskApp {
     right_panel: RightPanelSlotState,
     last_viewport_height: f32,
     display_lang: ui_components::nara::NaraDisplayLang,
-    last_active_session_id: Option<String>,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
     theme_mode: ThemeMode,
@@ -5730,7 +5729,6 @@ impl DeskApp {
             right_panel: RightPanelSlotState::new(initial_show_diff),
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
-            last_active_session_id: load_last_active_session_id(args.home.as_deref()),
             diff_manual_override: None,
             diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
@@ -16694,53 +16692,18 @@ impl DeskApp {
             .is_some_and(|cli_sid| self.active_session_id.as_deref() == Some(cli_sid));
 
         if self.center_mode == CenterMode::Home
-            && self.active_session_id.is_none()
-            && !self.new_task_draft_mode
-            && !self.initial_session_loaded
-            && !preserve_cli_session
-            && let Some(snap) = state.snapshot.as_ref()
-            && let Some(sid) = select_last_active_session_id(
-                &snap.sessions,
-                self.last_active_session_id.as_deref(),
-                &self.pending_archiving_session_ids,
-            )
-        {
-            let restored_project_id = snap
-                .sessions
-                .iter()
-                .find(|s| s.id == sid)
-                .and_then(|s| s.project_id.clone());
-            self.active_session_id = Some(sid.clone());
-            self.remember_last_active_session(&sid);
-            *session_slot.lock().expect("sid") = Some(sid.clone());
-            self.initial_session_loaded = true;
-            if let Some(proj_id) = restored_project_id {
-                self.active_project_id = Some(proj_id.clone());
-                self.sync_swarm_active_project(Some(proj_id.clone()));
-                self.sync_self_improvement_project_scope();
-                self.center_mode = CenterMode::Project;
-                self.last_workspace_mode = CenterMode::Project;
-                self.project_tab = ProjectTab::Chat;
-                self.sync_swarm_submit_guard();
-                self.task_pane.update(cx, |pane, _| {
-                    pane.collapsed_projects.remove(&proj_id);
-                });
-            }
-            self.load_session_surfaces(&sid, cx);
-        } else if self.center_mode == CenterMode::Home
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
-            if self.active_session_id.is_none()
-                && let Some(orch_sid) = self.orchestrator_session_id.clone()
-            {
-                self.active_session_id = Some(orch_sid.clone());
-                if self.last_active_session_id.is_none() {
-                    self.remember_last_active_session(&orch_sid);
+            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
+                if let Some(orch_sid) = self.orchestrator_session_id.clone() {
+                    self.active_session_id = Some(orch_sid.clone());
+                    *session_slot.lock().expect("sid") = Some(orch_sid.clone());
+                    self.initial_session_loaded = true;
+                    self.load_session_surfaces(&orch_sid, cx);
+                } else if self.active_session_id.is_some() {
+                    self.clear_active_session_surfaces(session_slot, cx);
                 }
-                *session_slot.lock().expect("sid") = Some(orch_sid.clone());
-                self.initial_session_loaded = true;
-                self.load_session_surfaces(&orch_sid, cx);
             }
             if should_auto_ensure_orchestrator(
                 state.snapshot.is_some(),
@@ -17765,16 +17728,6 @@ impl DeskApp {
                 cx.notify();
             });
             cx.notify();
-        }
-    }
-
-    fn remember_last_active_session(&mut self, sid: &str) {
-        self.last_active_session_id = Some(sid.to_string());
-        if let Some(path) = resolve_last_session_path(self.args.home.as_deref()) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(path, sid);
         }
     }
 
@@ -19724,7 +19677,6 @@ impl DeskApp {
         *self.draft_model_slot.lock().expect("draft_model") = None;
         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
         self.active_session_id = Some(sid.clone());
-        self.remember_last_active_session(&sid);
         *self.session_slot.lock().expect("sid") = Some(sid.clone());
         if changed {
             self.load_session_surfaces(&sid, cx);
@@ -24708,54 +24660,6 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let bindings = base;
 
     bindings
-}
-
-fn resolve_last_session_path(
-    explicit_home: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    if let Some(home) = explicit_home {
-        return Some(home.join("nara-last-session.txt"));
-    }
-    let user_home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
-    Some(
-        user_home
-            .join(".agentflow-desk")
-            .join("nara-last-session.txt"),
-    )
-}
-
-fn load_last_active_session_id(explicit_home: Option<&std::path::Path>) -> Option<String> {
-    let path = resolve_last_session_path(explicit_home)?;
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn select_last_active_session_id(
-    sessions: &[desk_protocol::Session],
-    persisted_id: Option<&str>,
-    pending_archiving: &HashSet<String>,
-) -> Option<String> {
-    let eligible = |s: &&desk_protocol::Session| {
-        !is_session_hidden_from_workspace(s.archived_at.as_deref(), &s.id, pending_archiving)
-            && s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) != Some("side_chat")
-    };
-    if let Some(pid) = persisted_id
-        && sessions.iter().filter(eligible).any(|s| s.id == pid)
-    {
-        return Some(pid.to_string());
-    }
-    sessions
-        .iter()
-        .filter(eligible)
-        .max_by(|a, b| {
-            a.updated_at
-                .cmp(&b.updated_at)
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        })
-        .map(|s| s.id.clone())
 }
 
 fn platform_titlebar_options() -> TitlebarOptions {

@@ -1044,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn display_lang_and_pip_toggle_handler_are_wired() {
+    fn display_lang_and_rstack_pip_collapse_state() {
         let palette = &DARK_PALETTE;
         let _en_box = nara_host_notice_box(
             &HostResourceNotice {
@@ -1090,5 +1090,12 @@ mod tests {
             false,
         );
         assert!(collapsed.pip_collapsed);
+        let user_collapsed = resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX + space::S9U,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            true,
+        );
+        assert!(user_collapsed.pip_collapsed);
     }
 }

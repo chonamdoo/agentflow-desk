@@ -1478,15 +1478,63 @@ async fn assert_empty_project_layout(
             })
         })
         .expect("close project panel");
+    let wide = size(px(1280.), px(800.));
     window
-        .update(cx, |_, w, _| w.resize(size(px(1280.), px(800.))))
+        .update(cx, |_, w, _| w.resize(wide))
         .expect("restore wide window");
+    wait_for_ui(
+        cx,
+        app,
+        "wide window before sidebar filter nav check",
+        |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == wide)
+                .expect("read viewport")
+        },
+    )
+    .await;
+    for filter in [
+        crate::ui_components::nara::ConversationFilter::Running,
+        crate::ui_components::nara::ConversationFilter::Waiting,
+        crate::ui_components::nara::ConversationFilter::Unread,
+    ] {
+        app.update(cx, |app, cx| {
+            app.show_sidebar = true;
+            app.task_pane.update(cx, |pane, cx| {
+                pane.set_conversation_filter(filter, cx);
+            });
+            cx.notify();
+        })
+        .expect("set sidebar filter");
+        probe
+            .lock()
+            .expect("clear probe before filter draw")
+            .clear();
+        settle_and_draw(cx, window).await;
+        let geometry = probe.lock().expect("read geometry after filter draw");
+        let nav = geometry
+            .get("sidebar-primary-nav")
+            .copied()
+            .unwrap_or_else(|| panic!("sidebar-primary-nav missing under filter {filter:?}"));
+        assert!(
+            nav.size.width > px(0.)
+                && nav.size.height > px(0.)
+                && nav.left() >= px(0.)
+                && nav.right() <= wide.width
+                && nav.top() >= px(0.)
+                && nav.bottom() <= wide.height,
+            "sidebar-primary-nav invalid bounds under filter {filter:?}: {nav:?}"
+        );
+    }
     app.update(cx, |app, cx| {
-        app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
+        app.task_pane.update(cx, |pane, cx| {
+            pane.set_conversation_filter(crate::ui_components::nara::ConversationFilter::All, cx);
+            pane.layout_probe = None;
+        });
         app.thread_pane
             .update(cx, |pane, _| pane.layout_probe = None)
     })
-    .expect("remove layout probe");
+    .expect("reset sidebar filter and remove layout probe");
 }
 
 async fn assert_subscription_layout(

@@ -486,18 +486,6 @@ pub fn session_filter_flags_for(
     }
 }
 
-struct SidebarSectionLayout {
-    error_banner: bool,
-    primary_nav: bool,
-}
-
-fn sidebar_section_layout(has_error: bool) -> SidebarSectionLayout {
-    SidebarSectionLayout {
-        error_banner: has_error,
-        primary_nav: true,
-    }
-}
-
 pub fn sync_session_unread_state(
     sessions: &[TaskSessionItem],
     active_session_id: Option<&str>,
@@ -2210,9 +2198,6 @@ impl TaskListPane {
                     .into_any_element()
             };
 
-            let filtered_sections = sidebar_section_layout(self.error_message.is_some());
-            debug_assert!(filtered_sections.primary_nav);
-            debug_assert_eq!(filtered_sections.error_banner, self.error_message.is_some());
             return root
                 .child(
                     render_fill_column_clip()
@@ -4826,15 +4811,5 @@ mod tests {
 
         sync_session_unread_state(&updated, Some("s-idle"), &mut last_seen, &mut unread);
         assert!(!unread.contains("s-idle"));
-    }
-
-    #[test]
-    fn sidebar_filter_preserves_primary_nav_and_error_banner() {
-        let with_error = sidebar_section_layout(true);
-        assert!(with_error.primary_nav);
-        assert!(with_error.error_banner);
-        let without_error = sidebar_section_layout(false);
-        assert!(without_error.primary_nav);
-        assert!(!without_error.error_banner);
     }
 }
