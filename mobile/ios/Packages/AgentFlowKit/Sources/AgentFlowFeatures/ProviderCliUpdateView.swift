@@ -5,6 +5,7 @@ import SwiftUI
 
 public struct ProviderCliUpdateReadOnlySection: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let connection: ConnectionStore
     @State private var result: MobileCliUpdateSummaryResult?
     @State private var isLoading = false
@@ -40,6 +41,10 @@ public struct ProviderCliUpdateReadOnlySection: View {
             } else {
                 switch result {
                 case .available(let items):
+                    if items.isEmpty {
+                        EmptyStateCard(title: "컴퓨터에서 확인", detail: ProviderCliUpdateCopy.emptySummaryKo)
+                            .accessibilityIdentifier("ios-cli-update-empty")
+                    }
                     ForEach(items) { item in
                         ProviderCliUpdateReadOnlyCard(item: item)
                     }
@@ -60,7 +65,7 @@ public struct ProviderCliUpdateReadOnlySection: View {
                 }
             }
         }
-        .task(id: connection.state.activeProfile?.id) {
+        .task(id: SummaryRequest(hostId: connection.state.activeProfile?.id, providers: providers)) {
             await loadSummary()
         }
         .onChange(of: connection.state.activeProfile?.id) { _, nextId in
@@ -70,6 +75,11 @@ public struct ProviderCliUpdateReadOnlySection: View {
             }
         }
         .foregroundStyle(palette.fg)
+    }
+
+    private struct SummaryRequest: Equatable {
+        let hostId: String?
+        let providers: ProviderDirectory
     }
 
     @MainActor
@@ -82,7 +92,7 @@ public struct ProviderCliUpdateReadOnlySection: View {
             return
         }
         isLoading = true
-        let fetched = await client.cachedCliUpdateSummary()
+        let fetched = await client.cachedCliUpdateSummary(providers: providers)
         guard !Task.isCancelled, connection.state.activeProfile?.id == activeId else {
             return
         }
@@ -115,7 +125,14 @@ public struct ProviderCliUpdateReadOnlyCard: View {
                 }
             }
 
-            KeyValueCard(rows: statusRows)
+            if let reason = item.loadError {
+                Text(reason)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                KeyValueCard(rows: statusRows)
+            }
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)

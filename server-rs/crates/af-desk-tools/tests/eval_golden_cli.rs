@@ -111,3 +111,59 @@ fn cli_fixture_and_compare_modes() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_d22_pairs_stratified_report() {
+    let bin = env!("CARGO_BIN_EXE_af-eval-golden");
+    let gdir = golden_dir();
+    let tmp = temp_dir("af-eval-golden-d22");
+    let d22_out = tmp.join("d22.json");
+
+    let proc_out = Command::new(bin)
+        .args([
+            "--d22-pairs",
+            &gdir
+                .join("fixtures/d22_synthetic_pairs.json")
+                .display()
+                .to_string(),
+            "--output",
+            &d22_out.display().to_string(),
+        ])
+        .output()
+        .expect("run d22-pairs");
+    assert!(
+        proc_out.status.success(),
+        "d22-pairs failed: {}",
+        String::from_utf8_lossy(&proc_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&proc_out.stdout);
+    assert!(stdout.contains("hold_synthetic_only"));
+    assert!(stdout.contains("independent_research"));
+    assert!(stdout.contains("managed_coding"));
+
+    let saved = load_json_object(&d22_out).expect("load d22 json");
+    assert_eq!(
+        saved["summary"]["overall_verdict"],
+        json!("hold_synthetic_only")
+    );
+    assert_eq!(saved["summary"]["live_activation_unlocked"], json!(false));
+    assert_eq!(saved["summary"]["total_missing_cost_pairs"], json!(1));
+    assert_eq!(saved["summary"]["total_synthetic_pairs"], json!(12));
+
+    let conflict = Command::new(bin)
+        .args([
+            "--d22-pairs",
+            &gdir
+                .join("fixtures/d22_synthetic_pairs.json")
+                .display()
+                .to_string(),
+            "--compare",
+            &d22_out.display().to_string(),
+            &d22_out.display().to_string(),
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -13,6 +13,7 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+pub mod live_surface;
 mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
@@ -95,11 +96,14 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub imap_test_ca_files: Mutex<HashMap<String, std::path::PathBuf>>,
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
+    pub live_surfaces: Arc<crate::live_surface_sessions::LiveSurfaceSessionManager>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
     pub work_tasks: Arc<crate::orchestration::pm_work::WorkTasks>,
+    pub work_board_epoch: i64,
+    pub work_board_seq: std::sync::atomic::AtomicI64,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
@@ -168,11 +172,14 @@ impl Batch3State {
             #[cfg(any(test, feature = "test-support"))]
             imap_test_ca_files: Default::default(),
             live_browser: Default::default(),
+            live_surfaces: Default::default(),
             storage_gate: Default::default(),
             disk_guard: Default::default(),
             voice_state: Default::default(),
             mobile_parity: Default::default(),
             work_tasks,
+            work_board_epoch: 0,
+            work_board_seq: std::sync::atomic::AtomicI64::new(0),
             auth_checks: Default::default(),
             usage_cache: Default::default(),
             page_expiry_anchors: Default::default(),
@@ -1374,6 +1381,12 @@ pub async fn try_handle_batch3_with_headers(
         || (trimmed.starts_with("/sessions/") && trimmed.contains("/browser")))
         && let Some(resp) =
             crate::features::browser_live::workbench_routes::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if ((trimmed.starts_with("/sessions/") && trimmed.ends_with("/live-surfaces"))
+        || trimmed.starts_with("/live-surfaces/"))
+        && let Some(resp) = live_surface::handle(method, trimmed, headers, ctx).await
     {
         return Some(resp);
     }
