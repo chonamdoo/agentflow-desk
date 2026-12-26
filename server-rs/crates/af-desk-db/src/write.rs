@@ -2989,11 +2989,16 @@ fn upsert_github_pr_tx(
     conn.execute(
         "INSERT INTO github_prs (project_id, number, title, state, url, head_branch, base_branch, head_sha, checks, session_id, author, review_decision, reviews, mergeable, linked_issues, requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-         ON CONFLICT(project_id, number) DO UPDATE SET title=excluded.title, state=excluded.state, url=excluded.url, head_branch=excluded.head_branch, base_branch=excluded.base_branch,
-         head_sha=COALESCE(excluded.head_sha, github_prs.head_sha), checks=excluded.checks, session_id=COALESCE(excluded.session_id, github_prs.session_id),
+         ON CONFLICT(project_id, number) DO UPDATE SET title=excluded.title,
+         state=CASE WHEN (github_prs.state = 'merged' OR github_prs.merged_at IS NOT NULL) AND excluded.state != 'merged' AND excluded.merged_at IS NULL THEN 'merged' ELSE excluded.state END,
+         url=excluded.url, head_branch=excluded.head_branch, base_branch=excluded.base_branch,
+         head_sha=COALESCE(excluded.head_sha, github_prs.head_sha), checks=excluded.checks, session_id=COALESCE(NULLIF(excluded.session_id, ''), github_prs.session_id),
          author=excluded.author, review_decision=excluded.review_decision, reviews=excluded.reviews, mergeable=excluded.mergeable, linked_issues=excluded.linked_issues,
          requested_reviewers=COALESCE(excluded.requested_reviewers, github_prs.requested_reviewers), commits=excluded.commits, created_at=COALESCE(excluded.created_at, github_prs.created_at),
-         updated_at=excluded.updated_at, merged_at=excluded.merged_at, closed_at=excluded.closed_at, synced_at=excluded.synced_at",
+         updated_at=CASE WHEN (github_prs.state = 'merged' OR github_prs.merged_at IS NOT NULL) AND excluded.state != 'merged' AND excluded.merged_at IS NULL THEN github_prs.updated_at ELSE excluded.updated_at END,
+         merged_at=COALESCE(excluded.merged_at, github_prs.merged_at),
+         closed_at=CASE WHEN (github_prs.state = 'merged' OR github_prs.merged_at IS NOT NULL) AND excluded.state != 'merged' AND excluded.merged_at IS NULL THEN github_prs.closed_at ELSE excluded.closed_at END,
+         synced_at=excluded.synced_at",
         params![
             pid,
             n,
@@ -3025,37 +3030,37 @@ fn upsert_github_pr_tx(
 impl DeskDb {
     pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
-            let mut issue_sessions: BTreeMap<i64, Vec<String>> = BTreeMap::new();
             let mut sstmt = conn.prepare(
                 "SELECT id, issue FROM sessions \
                  WHERE project_id = ?1 AND archived_at IS NULL AND deleted_at IS NULL AND status != 'archived' AND issue IS NOT NULL \
                  ORDER BY created_at DESC, id DESC",
             )?;
-            let srows = sstmt.query_map([project_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in srows {
-                let (sid, raw_issue) = row?;
-                if let Some(num) = serde_json::from_str::<Value>(&raw_issue)
-                    .ok()
-                    .and_then(|v| v.get("number").and_then(Value::as_i64))
-                    .filter(|&n| n > 0)
-                {
-                    issue_sessions.entry(num).or_default().push(sid);
-                }
-            }
+            let sessions: Vec<(String, String)> = sstmt
+                .query_map([project_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
             let mut stmt = conn.prepare(
                 "SELECT project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at
                  FROM github_issues WHERE project_id = ?1 ORDER BY number DESC",
             )?;
             let rows = stmt.query_map([project_id], |r| {
                 let number = r.get::<_, i64>(1)?;
-                let session_ids = issue_sessions.get(&number).cloned().unwrap_or_default();
+                let url = r.get::<_, String>(4)?;
+                let session_ids: Vec<String> = sessions
+                    .iter()
+                    .filter(|(_, raw_issue)| {
+                        af_desk_db_delivery::starter_issues::session_issue_matches_cached_issue(
+                            raw_issue, number, &url,
+                        )
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
                 let raw_labels: Option<Value> = serde_json::from_str(&r.get::<_, String>(5)?).ok();
                 let state = if r.get::<_, String>(3)?.trim().eq_ignore_ascii_case("closed") { "closed" } else { "open" };
                 Ok(json!({
                     "projectId": r.get::<_, String>(0)?, "number": number, "title": r.get::<_, String>(2)?,
-                    "state": state, "url": r.get::<_, String>(4)?, "labels": normalize_github_labels(raw_labels.as_ref()),
+                    "state": state, "url": url, "labels": normalize_github_labels(raw_labels.as_ref()),
                     "author": r.get::<_, Option<String>>(6)?, "body": r.get::<_, Option<String>>(7)?,
                     "comments": r.get::<_, i64>(8)?.max(0), "createdAt": r.get::<_, Option<String>>(9)?,
                     "updatedAt": r.get::<_, String>(10)?, "closedAt": r.get::<_, Option<String>>(11)?,
@@ -5940,6 +5945,175 @@ mod automation_actor_tests {
             .expect("sync status after")
             .expect("present after");
         assert_eq!(after["lastSyncAt"].as_str(), Some(before_sync_at.as_str()));
+
+        let _ = fs::remove_dir_all(&p_path);
+    }
+
+    #[test]
+    fn list_github_issues_excludes_mismatched_repo_and_host_sessions() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let p_path = std::env::temp_dir().join(format!("af-gh-issue-repo-{}", new_uuid()));
+        fs::create_dir_all(&p_path).expect("p dir");
+        let p_str = p_path.to_string_lossy().into_owned();
+        let (proj, _) = db
+            .create_project(
+                &json!({ "id": "p-repo", "path": p_str, "kind": "github", "name": "p-repo" }),
+            )
+            .expect("create project");
+        db.upsert_github_issue(
+            &proj.id,
+            &json!({
+                "number": 42,
+                "title": "Acme issue",
+                "state": "open",
+                "url": "https://github.com/acme/demo/issues/42"
+            }),
+        )
+        .expect("insert issue");
+
+        let (s_match, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42, "url": "https://github.com/acme/demo/issues/42" }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("matching session");
+        let (s_legacy, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42 }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("legacy session");
+        let _s_other_url = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42, "url": "https://github.com/other/repo/issues/42" }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("other repo url session");
+        let _s_other_repo_field = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42, "repository": "other/repo" }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("other repository field session");
+        let _s_other_html_url = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42, "htmlUrl": "https://github.com/other/repo/issues/42" }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("other htmlUrl session");
+        let _s_other_host = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42, "url": "https://git.enterprise.example/acme/demo/issues/42" }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("other host session");
+        let _s_bad_repo = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "cwd": p_str,
+                    "issue": { "number": 42, "repository": "not-a-slug" }
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("bad repo session");
+
+        let listed = db.list_github_issues(&proj.id).expect("list issues");
+        assert_eq!(listed.len(), 1);
+        let ids: BTreeSet<String> = listed[0]["sessionIds"]
+            .as_array()
+            .expect("sessionIds array")
+            .iter()
+            .map(|v| v.as_str().expect("sid str").to_string())
+            .collect();
+        let expected: BTreeSet<String> = [s_match.id, s_legacy.id].into_iter().collect();
+        assert_eq!(ids, expected);
+
+        let _ = fs::remove_dir_all(&p_path);
+    }
+
+    #[test]
+    fn upsert_github_prs_does_not_regress_merged_pr_to_open() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let p_path = std::env::temp_dir().join(format!("af-gh-pr-merge-guard-{}", new_uuid()));
+        fs::create_dir_all(&p_path).expect("project dir");
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "p-merge",
+                "path": p_path.to_string_lossy().into_owned(),
+                "kind": "github",
+                "name": "p-merge"
+            }))
+            .expect("create project");
+        db.upsert_github_prs(
+            &proj.id,
+            &[json!({
+                "number": 55,
+                "title": "PR to merge",
+                "state": "open",
+                "url": "https://github.com/acme/demo/pull/55",
+                "headBranch": "feat/merge-me",
+                "baseBranch": "main"
+            })],
+        )
+        .expect("seed open pr");
+        let merged = db.mark_github_pr_merged(&proj.id, 55).expect("mark merged");
+        assert_eq!(merged["state"], json!("merged"));
+        let merged_at = merged["mergedAt"].as_str().expect("mergedAt").to_string();
+        let merged_updated_at = merged["updatedAt"].as_str().expect("updatedAt").to_string();
+
+        db.upsert_github_prs(
+            &proj.id,
+            &[json!({
+                "number": 55,
+                "title": "PR to merge",
+                "state": "open",
+                "url": "https://github.com/acme/demo/pull/55",
+                "headBranch": "feat/merge-me",
+                "baseBranch": "main",
+                "updatedAt": "2020-01-01T00:00:00Z",
+                "mergedAt": Value::Null,
+                "closedAt": Value::Null,
+                "sessionId": "sess-55"
+            })],
+        )
+        .expect("stale open upsert");
+
+        let prs = db.list_github_prs(&proj.id).expect("list prs");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0]["state"], json!("merged"));
+        assert_eq!(prs[0]["mergedAt"].as_str(), Some(merged_at.as_str()));
+        assert_eq!(
+            prs[0]["updatedAt"].as_str(),
+            Some(merged_updated_at.as_str())
+        );
+        assert_eq!(prs[0]["sessionId"], json!("sess-55"));
 
         let _ = fs::remove_dir_all(&p_path);
     }

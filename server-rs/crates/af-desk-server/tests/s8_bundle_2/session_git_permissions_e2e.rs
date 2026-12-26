@@ -937,4 +937,80 @@ async fn workbench_git_push_sets_upstream_only_for_named_non_delete_pushes() {
         .await;
     assert_eq!(push_delete.status, StatusCode::OK, "{}", push_delete.body);
     assert_eq!(desk.origin_branch("feat-track"), "");
+
+    let rel_remote = desk.work.join("rel-remote.git");
+    fs::create_dir_all(&rel_remote).expect("create relative bare remote");
+    git(&rel_remote, &["init", "-q", "--bare"]);
+    git(&desk.work, &["checkout", "-q", "-b", "feat-rel", "main"]);
+    let rel_head = commit_file(&desk.work, "feat-rel.txt");
+    let push_rel = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": "rel-remote.git", "branch": "feat-rel" }),
+        )
+        .await;
+    assert_eq!(push_rel.status, StatusCode::OK, "{}", push_rel.body);
+    assert_eq!(
+        git(
+            &rel_remote,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads/feat-rel"
+            ]
+        ),
+        rel_head
+    );
+    let unset_rel_remote = command_std_without_git_env("git")
+        .current_dir(&desk.work)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["config", "--get", "branch.feat-rel.remote"])
+        .output()
+        .expect("check unset relative tracking");
+    assert!(!unset_rel_remote.status.success());
+
+    git(
+        &desk.work,
+        &["checkout", "-q", "-b", "feat-force-del", "main"],
+    );
+    commit_file(&desk.work, "feat-force-del.txt");
+    let push_fd_seed = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": "origin", "branch": "feat-force-del" }),
+        )
+        .await;
+    assert_eq!(push_fd_seed.status, StatusCode::OK, "{}", push_fd_seed.body);
+    let push_fd = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": "origin", "branch": "+:feat-force-del" }),
+        )
+        .await;
+    assert_eq!(push_fd.status, StatusCode::OK, "{}", push_fd.body);
+    assert_eq!(desk.origin_branch("feat-force-del"), "");
+
+    git(&desk.work, &["checkout", "-q", "-b", "wild-a", "main"]);
+    let wild_head = commit_file(&desk.work, "wild-a.txt");
+    let push_wild = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": "origin", "branch": "refs/heads/wild-*:refs/heads/wild-*" }),
+        )
+        .await;
+    assert_eq!(push_wild.status, StatusCode::OK, "{}", push_wild.body);
+    assert_eq!(desk.origin_branch("wild-a"), wild_head);
+    let unset_wild_remote = command_std_without_git_env("git")
+        .current_dir(&desk.work)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["config", "--get", "branch.wild-a.remote"])
+        .output()
+        .expect("check unset wildcard tracking");
+    assert!(!unset_wild_remote.status.success());
 }
