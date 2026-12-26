@@ -86,6 +86,18 @@ describe("nara common components", () => {
       </NaraSheetGuardProvider>,
     );
     expect(document.activeElement).toBe(opener);
+
+    rerender(
+      <NaraSheetGuardProvider>
+        <NaraSheet open={false} title="바깥 시트" onClose={vi.fn()}>
+          <p>첫 번째</p>
+        </NaraSheet>
+        <NaraOverlayScreen open title="두 번째 시트" onClose={vi.fn()}>
+          <p>다시 열림</p>
+        </NaraOverlayScreen>
+      </NaraSheetGuardProvider>,
+    );
+    expect(screen.getByText("두 번째 시트")).toBeTruthy();
     opener.remove();
   });
 

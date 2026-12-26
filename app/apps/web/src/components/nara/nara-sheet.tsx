@@ -56,13 +56,16 @@ export function useNaraSheetGuard(open: boolean, id: string, bypass = false) {
   return { blocked, activeSheetId, bindRef };
 }
 
-function useDialogBehavior(onClose: () => void, bindRef?: (node: HTMLElement | null) => void) {
+function useDialogBehavior(
+  onClose: () => void,
+  bindRef?: (node: HTMLElement | null) => (() => void) | undefined,
+) {
   return useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
       const previous =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      bindRef?.(node);
+      const releaseGuard = bindRef?.(node);
       const firstFocusable = node.querySelector<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       );
@@ -77,7 +80,7 @@ function useDialogBehavior(onClose: () => void, bindRef?: (node: HTMLElement | n
       window.addEventListener("keydown", onKeyDown);
       return () => {
         window.removeEventListener("keydown", onKeyDown);
-        bindRef?.(null);
+        releaseGuard?.();
         if (previous?.isConnected) previous.focus();
       };
     },
