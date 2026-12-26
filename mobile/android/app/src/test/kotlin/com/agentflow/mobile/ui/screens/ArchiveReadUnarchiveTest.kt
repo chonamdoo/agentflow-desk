@@ -1,5 +1,12 @@
 package com.agentflow.mobile.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -14,20 +21,42 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class ArchiveReadUnarchiveTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    private fun savePng(hostView: View, fileName: String) {
+        val dir = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val outDir = File(dir).apply { mkdirs() }
+        val width = hostView.width.takeIf { it > 0 } ?: hostView.measuredWidth
+        val height = hostView.height.takeIf { it > 0 } ?: hostView.measuredHeight
+        if (width <= 0 || height <= 0) return
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            hostView.draw(Canvas(bitmap))
+            FileOutputStream(File(outDir, fileName)).use { stream ->
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
 
     private val archivedSessionOne = ProjectSessionSummary(
         sessionId = "s-1",
@@ -233,5 +262,107 @@ class ArchiveReadUnarchiveTest {
                 isArchived = false,
             ),
         )
+        assertEquals(
+            ProjectSessionComposerLockReason.SYNCING,
+            resolveProjectSessionComposerLockReason(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+                sessionLoaded = false,
+            ),
+        )
+    }
+
+    @Test
+    fun unloadedSessionHidesComposerWhileLoadingOrAfterError() {
+        composeRule.setContent {
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(
+                        sessionId = "s-missing",
+                        projectName = "샘플 프로젝트",
+                        session = null,
+                        errorMessage = "불러오기 실패",
+                    ),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        composeRule.onNodeWithText("대화 상태를 확인하고 있습니다…").assertIsDisplayed()
+        composeRule.onNodeWithText("프로젝트 대화에 메시지 보내기").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    fun archiveListAndReadOnlySessionCaptureLightAndDarkAt320dp() {
+        var darkMode by mutableStateOf(false)
+        var showDetail by mutableStateOf(false)
+        var hostView: View? = null
+        composeRule.setContent {
+            hostView = LocalView.current
+            AgentFlowTheme(darkTheme = darkMode) {
+                if (!showDetail) {
+                    ArchiveListContent(
+                        rows = listOf(archivedSessionOne, archivedSessionTwo),
+                        loading = false,
+                        error = null,
+                        hasMore = false,
+                        writable = true,
+                        restoringId = null,
+                        unarchiveNotice = null,
+                        unarchiveError = "s-2" to "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.",
+                        onOpen = {},
+                        onUnarchive = {},
+                        onRetry = {},
+                        onLoadMore = {},
+                    )
+                } else {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(
+                            sessionId = "s-1",
+                            projectName = "샘플 프로젝트",
+                            session = archivedSessionOne,
+                            messages = persistentListOf(
+                                ProjectSessionMessage("m-1", BotChatRole.USER, "보관된 질문"),
+                                ProjectSessionMessage("m-2", BotChatRole.ASSISTANT, "보관된 답변"),
+                            ),
+                        ),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("archive-row-s-1").assertIsDisplayed()
+        composeRule.runOnIdle { hostView?.let { savePng(it, "archive-list-light-320.png") } }
+        composeRule.runOnIdle { darkMode = true }
+        composeRule.waitForIdle()
+        composeRule.runOnIdle { hostView?.let { savePng(it, "archive-list-dark-320.png") } }
+
+        composeRule.runOnIdle {
+            showDetail = true
+            darkMode = false
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("project-session-archived-notice").assertIsDisplayed()
+        composeRule.runOnIdle { hostView?.let { savePng(it, "archived-session-light-320.png") } }
+        composeRule.runOnIdle { darkMode = true }
+        composeRule.waitForIdle()
+        composeRule.runOnIdle { hostView?.let { savePng(it, "archived-session-dark-320.png") } }
     }
 }

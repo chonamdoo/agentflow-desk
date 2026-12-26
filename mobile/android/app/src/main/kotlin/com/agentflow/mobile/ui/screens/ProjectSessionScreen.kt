@@ -110,6 +110,7 @@ internal fun resolveProjectSessionComposerLockReason(
     isInaccessible: Boolean = false,
     sessionSynced: Boolean = true,
     isArchived: Boolean = false,
+    sessionLoaded: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
@@ -117,7 +118,7 @@ internal fun resolveProjectSessionComposerLockReason(
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
     isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
-    !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
+    !sessionSynced || !sessionLoaded -> ProjectSessionComposerLockReason.SYNCING
     isArchived -> ProjectSessionComposerLockReason.ARCHIVED
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
     else -> null
@@ -190,6 +191,7 @@ fun ProjectSessionScreen(
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
         isArchived = session?.isArchived == true,
+        sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&

@@ -92,7 +92,7 @@ internal fun ProjectEditor(
                     )
                 }
                 ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
-                ProjectForm.ARCHIVE, ProjectForm.RESTORE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, form == ProjectForm.RESTORE)
+                ProjectForm.ARCHIVE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, restore = false)
                 ProjectForm.DISCONNECT -> WorkspaceEdit.Git(id, true)
                 ProjectForm.VISION -> WorkspaceEdit.Vision(id, input)
                 ProjectForm.ENV -> WorkspaceEdit.Defaults(id, input, model, changed)
@@ -104,19 +104,17 @@ internal fun ProjectEditor(
     } else {
         when (form) {
             ProjectForm.ARCHIVE -> "보관"
-            ProjectForm.RESTORE -> "복원"
             ProjectForm.DISCONNECT -> "연결 해제"
             ProjectForm.ADD -> "추가"
             ProjectForm.START -> "대화 열기"
             else -> "저장"
         }
     }
-    val isAlertForm = form == ProjectForm.ARCHIVE || form == ProjectForm.RESTORE || form == ProjectForm.DISCONNECT
+    val isAlertForm = form == ProjectForm.ARCHIVE || form == ProjectForm.DISCONNECT
     if (isAlertForm) {
         val bodyText = buildString {
             when (form) {
                 ProjectForm.ARCHIVE -> append("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
-                ProjectForm.RESTORE -> append("${session?.title} 대화를 활성 목록으로 옮깁니다.")
                 ProjectForm.DISCONNECT -> append("이 프로젝트의 GitHub 연결을 끊습니다.")
                 else -> Unit
             }

@@ -953,6 +953,14 @@ fun AgentFlowAppShell(
                                 selectTab(TopLevelTab.HOME)
                             },
                             onSession = openSession,
+                            onOpenArchivedSession = { archived, projectName ->
+                                projectSessionViewModel.openSession(
+                                    sessionId = archived.sessionId,
+                                    projectName = projectName,
+                                    cachedSession = archived,
+                                )
+                                push(AppDestination.ProjectSession(archived.sessionId, projectName))
+                            },
                             onEvidence = { push(AppDestination.EvidenceDetail(it)) },
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
@@ -974,10 +982,12 @@ fun AgentFlowAppShell(
                         }
                     }
                     LaunchedEffect(key.sessionId) {
+                        val existingSession = projectSessionViewModel.state.value.session
+                            ?.takeIf { projectSessionViewModel.state.value.sessionId == key.sessionId }
                         projectSessionViewModel.openSession(
                             sessionId = key.sessionId,
                             projectName = cachedMatch?.first?.name ?: key.projectName,
-                            cachedSession = cachedMatch?.second,
+                            cachedSession = cachedMatch?.second ?: existingSession,
                         )
                     }
                     FollowSessionToolApprovals(
@@ -1048,7 +1058,9 @@ fun AgentFlowAppShell(
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&
-                                    snapshot?.estop?.active != true,
+                                    snapshot?.estop?.active != true &&
+                                    projectSessionState.session != null &&
+                                    projectSessionState.session?.isArchived != true,
                                 isCompacting = sessionParityState.isCompacting,
                                 noticeMessage = sessionParityState.noticeMessage,
                                 errorMessage = sessionParityState.compactError,

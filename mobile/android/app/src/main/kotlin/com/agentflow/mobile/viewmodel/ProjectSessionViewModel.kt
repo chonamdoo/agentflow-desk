@@ -1761,7 +1761,8 @@ class ProjectSessionViewModel internal constructor(
         val sentText = current.inputText.trim()
         val sentAttachments = current.attachments
         if (current.sessionId.isBlank() ||
-            current.session?.isArchived == true ||
+            current.session == null ||
+            current.session.isArchived ||
             (sentText.isEmpty() && sentAttachments.isEmpty()) ||
             current.isSending ||
             current.starter.isRevalidatingForSend ||

@@ -73,7 +73,7 @@ private val projectTabs = listOf(ProjectTab.OVERVIEW, ProjectTab.TASKS, ProjectT
 private val projectTools = ProjectTab.entries.filterNot { it in projectTabs }
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
-    ARCHIVE("대화 보관"), RESTORE("대화 복원"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
+    ARCHIVE("대화 보관"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
 }
 
 @Composable
@@ -90,6 +90,9 @@ internal fun WorkspaceScreen(
     onSearch: () -> Unit,
     onRequest: (String) -> Unit,
     onSession: (String, String) -> Unit,
+    onOpenArchivedSession: (ProjectSessionSummary, String) -> Unit = { session, projectName ->
+        onSession(session.sessionId, projectName)
+    },
     onEvidence: (String) -> Unit,
     onModels: suspend (String) -> Result<List<ChatModelOption>>,
     modifier: Modifier = Modifier,
@@ -535,7 +538,7 @@ internal fun WorkspaceScreen(
                                         project = project.projectId,
                                         workspace = workspace,
                                         writable = writable && !busy,
-                                        onOpen = { onSession(it.sessionId, project.name) },
+                                        onOpen = { onOpenArchivedSession(it, project.name) },
                                         onUnarchived = onRefresh,
                                     )
                                 }
