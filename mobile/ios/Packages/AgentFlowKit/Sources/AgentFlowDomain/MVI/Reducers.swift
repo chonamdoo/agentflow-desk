@@ -2990,6 +2990,8 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var reportedTodoLists: [SessionReportedTodoList]
     public var activeTodoPlan: ActiveTodoPlan? = nil
     public var observedSubagents: [SessionObservedSubagent]
+    public var completionChecks: [CompletionCheck]
+    public var automaticReturns: [AutomaticReturn]
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
     public var userQuestions: [SessionUserQuestion]
@@ -3039,6 +3041,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         reportedTodoLists: [SessionReportedTodoList] = [],
         activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
+        completionChecks: [CompletionCheck] = [],
+        automaticReturns: [AutomaticReturn] = [],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         expiredSubagentControlIds: Set<String> = [],
         userQuestions: [SessionUserQuestion] = [],
@@ -3080,6 +3084,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.reportedTodoLists = reportedTodoLists
         self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
+        self.completionChecks = completionChecks
+        self.automaticReturns = automaticReturns
         self.subagentStopPhases = subagentStopPhases
         self.expiredSubagentControlIds = expiredSubagentControlIds
         self.userQuestions = userQuestions
@@ -3315,6 +3321,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.reportedTodoLists = []
                 next.activeTodoPlan = nil
                 next.observedSubagents = []
+                next.completionChecks = []
+                next.automaticReturns = []
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
                 next.userQuestions = []
@@ -3425,6 +3433,8 @@ public struct ProjectSessionReducer: MviReducer {
             next.reportedTodoLists = detail.reportedTodoLists
             next.activeTodoPlan = detail.activeTodoPlan
             next.replaceQuestions(with: detail.userQuestions)
+            next.completionChecks = detail.completionChecks
+            next.automaticReturns = detail.automaticReturns
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
             if next.session?.isActiveTurn == true {
                 next.isAwaitingReply = false

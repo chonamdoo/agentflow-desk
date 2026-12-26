@@ -12,8 +12,10 @@ import AppKit
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.composerUsageSource) private var usageSource
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -186,6 +188,17 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private var checkUsageRequest: CompletionCheckUsageRequest {
+        let isOpen = store.state.sessionId == sessionId
+            && projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        return CompletionCheckUsageRequest(
+            source: usageSource,
+            sessionId: sessionId,
+            checks: isOpen ? store.state.completionChecks : [],
+            attempt: checkUsage.attempt
+        )
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && !estopActive
@@ -342,6 +355,7 @@ public struct ProjectSessionView: View {
         }
         .refreshable {
             store.send(.forceRefresh)
+            checkUsage.retryIfFailed()
             workItemsRefreshToken &+= 1
             await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
@@ -455,6 +469,7 @@ public struct ProjectSessionView: View {
         .onChange(of: scenePhase) { oldPhase, newPhase in
             liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
+                checkUsage.retryIfFailed()
                 workItemsRefreshToken &+= 1
             }
         }
@@ -501,6 +516,7 @@ public struct ProjectSessionView: View {
                 onRefresh: refresh
             )
         }
+        .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
@@ -604,7 +620,15 @@ public struct ProjectSessionView: View {
             || state.isSending
             || state.isAwaitingReply
         let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+        let usageRequest = checkUsageRequest
+        let completionChecks = CompletionCheckPlacement(
+            checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
+            returns: state.automaticReturns,
+            messageIds: state.messages.map(\.id),
+            isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        )
         questionCards(after: nil, state: state, isConnected: !disconnected)
+        CompletionCheckList(entries: completionChecks.leading)
         ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
             let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
             let isLatest = offset == lastAssistantOffset && !trailingHasUser
@@ -613,8 +637,10 @@ public struct ProjectSessionView: View {
                 palette: palette,
                 canChoose: isLatest && canCompose && !choiceBlocked
             )
+            CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
+        CompletionCheckList(entries: completionChecks.trailing)
         if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
