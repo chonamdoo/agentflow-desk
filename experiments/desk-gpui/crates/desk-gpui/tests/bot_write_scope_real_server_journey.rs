@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    BotSummary, ConnectionState, CreateBotRequest, DeskClient, DeskConfig, DiffScope,
-    EffectiveWriteScopeView, HostMode, InboxItem, InboxItemStatus, Snapshot,
+    BotDirectWriteScope, BotSummary, BotWriteScopeReason, ConnectionState, CreateBotRequest,
+    DeskClient, DeskConfig, DiffScope, HostMode, InboxItem, Snapshot, StartSessionOutcome,
+    StartSessionRequest,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, IntoElement,
@@ -245,15 +246,21 @@ fn verify_pane_crate_snapshots_from_server(
     snapshot: &Snapshot,
     bots: &[BotSummary],
     inbox: &[InboxItem],
-    active_bot: &BotSummary,
+    bots_estop: bool,
+    created_session_id: &str,
+    claude_ro_id: &str,
+    agy_ro_id: &str,
+    claude_repo_id: &str,
+    agy_repo_id: &str,
 ) {
-    let chat = desk_pane_chat::ChatSnapshot {
-        connection: ConnectionState::Open,
-        active_session_id: snapshot.sessions.first().map(|s| s.id.clone()),
-        message_count: snapshot.sessions.len(),
-        streaming: false,
-        can_interrupt: false,
-    };
+    let chat = desk_pane_chat::ChatSnapshot::from_protocol(
+        ConnectionState::Open,
+        snapshot,
+        Some(created_session_id),
+    );
+    assert_eq!(chat.connection, ConnectionState::Open);
+    assert_eq!(chat.session_count, 1);
+    assert_eq!(chat.active_session_id.as_deref(), Some(created_session_id));
     assert_eq!(
         desk_pane_chat::chat_status_tone(&chat),
         desk_ui_kit::theme::StatusTone::Idle
@@ -264,32 +271,49 @@ fn verify_pane_crate_snapshots_from_server(
         ThemeMode::Dark
     );
 
-    let write_scope = active_bot
-        .effective_write_scope
-        .as_ref()
-        .and_then(|view| match view {
-            EffectiveWriteScopeView::Known(scope) => Some(scope.direct.clone()),
-            EffectiveWriteScopeView::Unrecognized(_) => None,
-        });
-    let bot_snap = desk_pane_bots::BotsSnapshot {
-        active_bot_id: bots
-            .iter()
-            .find(|b| b.bot_id == active_bot.bot_id)
-            .map(|b| b.bot_id.clone()),
-        bot_count: bots.len(),
-        running_count: 0,
-        pending_approval_count: 0,
-        write_scope,
-    };
+    let claude_ro_snap = desk_pane_bots::BotsSnapshot::from_protocol(bots, &[], Some(claude_ro_id));
+    assert_eq!(claude_ro_snap.bot_count, 4);
+    assert_eq!(claude_ro_snap.active_bot_id.as_deref(), Some(claude_ro_id));
+    assert_eq!(claude_ro_snap.running_count, 0);
+    assert_eq!(claude_ro_snap.pending_approval_count, 0);
     assert_eq!(
-        bot_snap.active_bot_id.as_deref(),
-        Some(active_bot.bot_id.as_str())
+        claude_ro_snap.write_scope,
+        Some(BotDirectWriteScope::ReadOnly {
+            reason: BotWriteScopeReason::AsConfigured,
+        })
     );
-    assert!(bot_snap.bot_count >= 4);
     assert_eq!(
-        desk_pane_bots::bots_status_tone(&bot_snap),
+        desk_pane_bots::bots_status_tone(&claude_ro_snap),
         desk_ui_kit::theme::StatusTone::Idle
     );
+
+    let claude_repo_snap =
+        desk_pane_bots::BotsSnapshot::from_protocol(bots, &[], Some(claude_repo_id));
+    assert_eq!(
+        claude_repo_snap.write_scope,
+        Some(BotDirectWriteScope::ReadOnly {
+            reason: BotWriteScopeReason::RepoTree,
+        })
+    );
+
+    let agy_ro_snap = desk_pane_bots::BotsSnapshot::from_protocol(bots, &[], Some(agy_ro_id));
+    assert!(matches!(
+        agy_ro_snap.write_scope,
+        Some(BotDirectWriteScope::Unavailable {
+            reason: BotWriteScopeReason::AsConfigured,
+            ..
+        })
+    ));
+
+    let agy_repo_snap = desk_pane_bots::BotsSnapshot::from_protocol(bots, &[], Some(agy_repo_id));
+    assert!(matches!(
+        agy_repo_snap.write_scope,
+        Some(BotDirectWriteScope::Unavailable {
+            reason: BotWriteScopeReason::RepoTree,
+            ..
+        })
+    ));
+
     let bots_metrics = desk_pane_bots::bots_surface_metrics();
     assert!(bots_metrics.avatar_md >= bots_metrics.avatar_sm);
     assert_eq!(
@@ -297,22 +321,14 @@ fn verify_pane_crate_snapshots_from_server(
         ThemeMode::Light
     );
 
-    let open_inbox_count = inbox
-        .iter()
-        .filter(|item| item.status == InboxItemStatus::Open)
-        .count();
-    let ops = desk_pane_ops::OpsSnapshot {
-        active_diff_scope: DiffScope::Uncommitted,
-        open_inbox_count,
-        incident_count: 0,
-        healthy: true,
-    };
-    let expected_ops_tone = if open_inbox_count > 0 {
-        desk_ui_kit::theme::StatusTone::Needs
-    } else {
+    let ops = desk_pane_ops::OpsSnapshot::from_protocol(DiffScope::Uncommitted, inbox, bots_estop);
+    assert_eq!(ops.open_inbox_count, 0);
+    assert_eq!(ops.incident_count, 0);
+    assert!(ops.healthy);
+    assert_eq!(
+        desk_pane_ops::ops_status_tone(&ops),
         desk_ui_kit::theme::StatusTone::Done
-    };
-    assert_eq!(desk_pane_ops::ops_status_tone(&ops), expected_ops_tone);
+    );
     assert!(desk_pane_ops::ops_surface_metrics().hairline > px(0.0));
     assert_eq!(
         desk_pane_ops::ops_palette(ThemeMode::Dark).mode,
@@ -376,7 +392,23 @@ pub fn run() {
             .create_bot(&create_request("scope-agy-ro", "agy"))
             .await
             .expect("create agy bot");
+        let created_session_id = match client
+            .start_session(&StartSessionRequest {
+                project_id: Some("proj-scope-repo".to_string()),
+                provider: Some("claude".to_string()),
+                title: Some("6-crate boundary session".to_string()),
+                text: None,
+                ..Default::default()
+            })
+            .await
+            .expect("start_session")
+        {
+            StartSessionOutcome::Started { session_id, .. }
+            | StartSessionOutcome::Queued { session_id, .. } => session_id,
+            other => panic!("expected created session, got {other:?}"),
+        };
         let listed = client.list_bots().await.expect("list_bots");
+        let bots_status = client.get_bots_status().await.expect("get_bots_status");
         let snapshot = client.get_snapshot().await.expect("get_snapshot");
         let inbox = client.list_inbox().await.expect("list_inbox");
         let pick = |id: &str| {
@@ -387,13 +419,21 @@ pub fn run() {
                 .unwrap_or_else(|| panic!("{id} missing from list"))
         };
         let claude_ro = pick(&claude.bot_id);
-        verify_pane_crate_snapshots_from_server(&snapshot, &listed, &inbox, &claude_ro);
-        (
-            claude_ro,
-            pick(&agy.bot_id),
-            pick("scope-claude-repo"),
-            pick("scope-agy-repo"),
-        )
+        let agy_ro = pick(&agy.bot_id);
+        let claude_repo = pick("scope-claude-repo");
+        let agy_repo = pick("scope-agy-repo");
+        verify_pane_crate_snapshots_from_server(
+            &snapshot,
+            &listed,
+            &inbox,
+            bots_status.estop,
+            &created_session_id,
+            &claude_ro.bot_id,
+            &agy_ro.bot_id,
+            &claude_repo.bot_id,
+            &agy_repo.bot_id,
+        );
+        (claude_ro, agy_ro, claude_repo, agy_repo)
     });
     assert_eq!(claude_ro.write_mode, agy_ro.write_mode);
 

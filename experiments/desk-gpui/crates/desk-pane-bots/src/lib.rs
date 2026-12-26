@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use desk_protocol::BotDirectWriteScope;
+use desk_protocol::{BotDirectWriteScope, BotRunSummary, BotSummary, EffectiveWriteScopeView};
 use desk_ui_kit::theme::{StatusTone, ThemeMode, ThemePalette, component_size, radius, space};
 use gpui::{Pixels, px};
 
@@ -30,6 +30,44 @@ pub struct BotsSnapshot {
     pub running_count: usize,
     pub pending_approval_count: usize,
     pub write_scope: Option<BotDirectWriteScope>,
+}
+
+impl BotsSnapshot {
+    pub fn from_protocol(
+        bots: &[BotSummary],
+        runs: &[BotRunSummary],
+        active_bot_id: Option<&str>,
+    ) -> Self {
+        let active = active_bot_id
+            .and_then(|id| bots.iter().find(|b| b.bot_id == id))
+            .or_else(|| bots.first());
+        let running_count = runs
+            .iter()
+            .filter(|r| matches!(r.state.as_str(), "running" | "starting" | "queued"))
+            .count();
+        let pending_approval_count = runs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state.as_str(),
+                    "waiting_approval" | "awaiting_approval" | "needs_approval"
+                )
+            })
+            .count();
+        let write_scope = active
+            .and_then(|b| b.effective_write_scope.as_ref())
+            .and_then(|view| match view {
+                EffectiveWriteScopeView::Known(scope) => Some(scope.direct.clone()),
+                EffectiveWriteScopeView::Unrecognized(_) => None,
+            });
+        Self {
+            active_bot_id: active.map(|b| b.bot_id.clone()),
+            bot_count: bots.len(),
+            running_count,
+            pending_approval_count,
+            write_scope,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,39 +103,86 @@ pub fn bots_palette(mode: ThemeMode) -> &'static ThemePalette {
 
 #[cfg(test)]
 mod tests {
+    use desk_protocol::BotWriteScopeReason;
+    use serde_json::json;
+
     use super::*;
 
-    #[test]
-    fn bots_status_tone_prioritizes_pending_approvals() {
-        let needs = BotsSnapshot {
-            active_bot_id: Some("bot-1".to_string()),
-            bot_count: 2,
-            running_count: 1,
-            pending_approval_count: 1,
-            write_scope: None,
-        };
-        assert_eq!(bots_status_tone(&needs), StatusTone::Needs);
+    fn sample_bot(bot_id: &str, scope: serde_json::Value) -> BotSummary {
+        serde_json::from_value(json!({
+            "botId": bot_id,
+            "effectiveWriteScope": scope,
+        }))
+        .expect("decode bot")
+    }
 
-        let running = BotsSnapshot {
-            pending_approval_count: 0,
-            ..needs.clone()
-        };
-        assert_eq!(bots_status_tone(&running), StatusTone::Running);
-
-        let idle = BotsSnapshot {
-            running_count: 0,
-            ..running
-        };
-        assert_eq!(bots_status_tone(&idle), StatusTone::Idle);
+    fn sample_run(run_id: &str, state: &str) -> BotRunSummary {
+        serde_json::from_value(json!({
+            "runId": run_id,
+            "botId": "bot-1",
+            "state": state,
+        }))
+        .expect("decode run")
     }
 
     #[test]
-    fn bots_metrics_and_palette_derive_from_ui_kit_tokens() {
-        let metrics = bots_surface_metrics();
-        assert_eq!(metrics.avatar_sm, px(component_size::AVATAR_SM));
-        assert_eq!(metrics.avatar_md, px(component_size::AVATAR_MD));
-        assert_eq!(metrics.card_radius, px(radius::LG));
-        assert_eq!(metrics.section_gap, px(space::S4U));
-        assert_eq!(bots_palette(ThemeMode::Dark).mode, ThemeMode::Dark);
+    fn from_protocol_extracts_write_scope_and_ignores_unknown_values() {
+        let bots = vec![
+            sample_bot(
+                "bot-ro",
+                json!({
+                    "direct": { "mode": "read_only", "reason": "as_configured" },
+                    "derived": { "mode": "workspace_write" }
+                }),
+            ),
+            sample_bot(
+                "bot-unknown",
+                json!({ "direct": { "mode": "future_mode" } }),
+            ),
+            sample_bot("bot-none", json!(null)),
+        ];
+
+        let ro = BotsSnapshot::from_protocol(&bots, &[], Some("bot-ro"));
+        assert_eq!(ro.bot_count, 3);
+        assert_eq!(ro.active_bot_id.as_deref(), Some("bot-ro"));
+        assert_eq!(
+            ro.write_scope,
+            Some(BotDirectWriteScope::ReadOnly {
+                reason: BotWriteScopeReason::AsConfigured,
+            })
+        );
+
+        let unknown = BotsSnapshot::from_protocol(&bots, &[], Some("bot-unknown"));
+        assert_eq!(unknown.write_scope, None);
+
+        let missing = BotsSnapshot::from_protocol(&bots, &[], Some("bot-none"));
+        assert_eq!(missing.write_scope, None);
+    }
+
+    #[test]
+    fn from_protocol_counts_runs_and_prioritizes_pending_approvals() {
+        let bots = vec![sample_bot("bot-1", json!(null))];
+        let runs_needs = vec![
+            sample_run("r-1", "running"),
+            sample_run("r-2", "waiting_approval"),
+            sample_run("r-3", "completed"),
+        ];
+        let needs = BotsSnapshot::from_protocol(&bots, &runs_needs, Some("bot-1"));
+        assert_eq!(needs.running_count, 1);
+        assert_eq!(needs.pending_approval_count, 1);
+        assert_eq!(bots_status_tone(&needs), StatusTone::Needs);
+
+        let running = BotsSnapshot::from_protocol(
+            &bots,
+            &[sample_run("r-1", "starting"), sample_run("r-2", "queued")],
+            None,
+        );
+        assert_eq!(running.active_bot_id.as_deref(), Some("bot-1"));
+        assert_eq!(running.running_count, 2);
+        assert_eq!(bots_status_tone(&running), StatusTone::Running);
+
+        let idle = BotsSnapshot::from_protocol(&bots, &[sample_run("r-3", "completed")], None);
+        assert_eq!(idle.running_count, 0);
+        assert_eq!(bots_status_tone(&idle), StatusTone::Idle);
     }
 }

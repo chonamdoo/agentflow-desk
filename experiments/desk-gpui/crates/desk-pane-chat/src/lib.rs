@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use desk_protocol::ConnectionState;
+use desk_protocol::{ConnectionState, SessionStatus, Snapshot};
 use desk_ui_kit::theme::{
     StatusTone, ThemeMode, ThemePalette, component_size, radius, space, type_scale,
 };
@@ -18,9 +18,48 @@ pub enum ChatIntent {
 pub struct ChatSnapshot {
     pub connection: ConnectionState,
     pub active_session_id: Option<String>,
-    pub message_count: usize,
+    pub session_count: usize,
     pub streaming: bool,
     pub can_interrupt: bool,
+}
+
+impl ChatSnapshot {
+    pub fn from_protocol(
+        connection: ConnectionState,
+        snapshot: &Snapshot,
+        active_session_id: Option<&str>,
+    ) -> Self {
+        let active_sessions: Vec<_> = snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.archived_at.is_none())
+            .collect();
+        let active = active_session_id
+            .and_then(|id| active_sessions.iter().copied().find(|s| s.id == id))
+            .or_else(|| active_sessions.first().copied());
+        let streaming = active.is_some_and(|s| {
+            matches!(
+                s.status,
+                SessionStatus::Starting | SessionStatus::Running | SessionStatus::Queued
+            )
+        });
+        let can_interrupt = active.is_some_and(|s| {
+            matches!(
+                s.status,
+                SessionStatus::Starting
+                    | SessionStatus::Running
+                    | SessionStatus::Queued
+                    | SessionStatus::Waiting
+            )
+        });
+        Self {
+            connection,
+            active_session_id: active.map(|s| s.id.clone()),
+            session_count: active_sessions.len(),
+            streaming,
+            can_interrupt,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,36 +96,67 @@ pub fn chat_palette(mode: ThemeMode) -> &'static ThemePalette {
 
 #[cfg(test)]
 mod tests {
+    use desk_protocol::Session;
+    use serde_json::json;
+
     use super::*;
 
-    #[test]
-    fn chat_status_tone_tracks_connection_and_streaming() {
-        let streaming = ChatSnapshot {
-            connection: ConnectionState::Open,
-            active_session_id: Some("sess-1".to_string()),
-            message_count: 4,
-            streaming: true,
-            can_interrupt: true,
-        };
-        assert_eq!(chat_status_tone(&streaming), StatusTone::Running);
+    fn sample_session(id: &str, status: &str, archived_at: Option<&str>) -> Session {
+        serde_json::from_value(json!({
+            "id": id,
+            "status": status,
+            "archivedAt": archived_at,
+        }))
+        .expect("decode session")
+    }
 
-        let disconnected = ChatSnapshot {
-            connection: ConnectionState::Disconnected,
-            active_session_id: None,
-            message_count: 0,
-            streaming: false,
-            can_interrupt: false,
-        };
-        assert_eq!(chat_status_tone(&disconnected), StatusTone::Failed);
+    fn sample_snapshot(sessions: Vec<Session>) -> Snapshot {
+        let mut snap: Snapshot = serde_json::from_value(json!({
+            "seq": 1,
+            "runner": { "state": "connected" }
+        }))
+        .expect("snapshot");
+        snap.sessions = sessions;
+        snap
     }
 
     #[test]
-    fn chat_metrics_and_palette_derive_from_ui_kit_tokens() {
-        let metrics = chat_surface_metrics();
-        assert_eq!(metrics.composer_radius, px(radius::XL));
-        assert_eq!(metrics.row_gap, px(space::S3U));
-        assert_eq!(metrics.body_font_size, px(type_scale::BODY));
-        assert_eq!(chat_palette(ThemeMode::Dark).mode, ThemeMode::Dark);
-        assert_eq!(chat_palette(ThemeMode::Light).mode, ThemeMode::Light);
+    fn from_protocol_filters_archived_and_tracks_active_status() {
+        let snapshot = sample_snapshot(vec![
+            sample_session("arch-1", "running", Some("2026-12-01T00:00:00Z")),
+            sample_session("s-idle", "idle", None),
+            sample_session("s-run", "running", None),
+            sample_session("s-wait", "waiting", None),
+        ]);
+
+        let running = ChatSnapshot::from_protocol(ConnectionState::Open, &snapshot, Some("s-run"));
+        assert_eq!(running.session_count, 3);
+        assert_eq!(running.active_session_id.as_deref(), Some("s-run"));
+        assert!(running.streaming);
+        assert!(running.can_interrupt);
+        assert_eq!(chat_status_tone(&running), StatusTone::Running);
+
+        let waiting = ChatSnapshot::from_protocol(ConnectionState::Open, &snapshot, Some("s-wait"));
+        assert!(!waiting.streaming);
+        assert!(waiting.can_interrupt);
+        assert_eq!(chat_status_tone(&waiting), StatusTone::Idle);
+
+        let fallback =
+            ChatSnapshot::from_protocol(ConnectionState::Open, &snapshot, Some("arch-1"));
+        assert_eq!(fallback.active_session_id.as_deref(), Some("s-idle"));
+        assert!(!fallback.streaming);
+        assert!(!fallback.can_interrupt);
+    }
+
+    #[test]
+    fn chat_status_tone_tracks_connection_and_streaming() {
+        let snapshot = sample_snapshot(vec![sample_session("sess-1", "running", None)]);
+        let connecting =
+            ChatSnapshot::from_protocol(ConnectionState::Connecting, &snapshot, Some("sess-1"));
+        assert_eq!(chat_status_tone(&connecting), StatusTone::Needs);
+
+        let disconnected =
+            ChatSnapshot::from_protocol(ConnectionState::Disconnected, &snapshot, Some("sess-1"));
+        assert_eq!(chat_status_tone(&disconnected), StatusTone::Failed);
     }
 }

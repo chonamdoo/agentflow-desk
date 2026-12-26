@@ -1498,6 +1498,7 @@ dependencies = [
  "desk-protocol",
  "desk-ui-kit",
  "gpui",
+ "serde_json",
 ]
 
 [[package]]
@@ -1507,6 +1508,7 @@ dependencies = [
  "desk-protocol",
  "desk-ui-kit",
  "gpui",
+ "serde_json",
 ]
 
 [[package]]
@@ -1516,6 +1518,7 @@ dependencies = [
  "desk-protocol",
  "desk-ui-kit",
  "gpui",
+ "serde_json",
 ]
 
 [[package]]

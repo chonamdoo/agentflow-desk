@@ -14,7 +14,7 @@
 |---|---|
 | 포맷 검사 (`edition = "2024"`) | `rustfmt --edition 2024 --check <변경된_.rs_파일>` |
 | `desk-protocol` 린트 | `cargo clippy --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings` |
-| `desk-protocol` · `desk-gpui` 시험 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol` · `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui` |
+| 워크스페이스 전체 시험 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol -p desk-ui-kit -p desk-pane-chat -p desk-pane-bots -p desk-pane-ops -p desk-gpui` |
 | 화면 갤러리·레이아웃 게이트 | `sh tools/gallery-gate.sh` |
 | 커밋 전 diff 린트 | `sh tools/lint-diff.sh --staged` |
 
