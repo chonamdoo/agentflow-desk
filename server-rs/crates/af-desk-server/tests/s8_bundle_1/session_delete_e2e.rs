@@ -15,7 +15,7 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::disk_guard::{DiskGuard, StorageGate};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_without_af_projector};
 use af_desk_server::storage_maintenance_task::spawn_storage_maintenance;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -33,6 +33,7 @@ fn temp_root(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("af-session-delete-{label}-{nanos}"));
     fs::create_dir_all(dir.join("home")).expect("create home");
     fs::create_dir_all(dir.join("data")).expect("create data");
+    fs::create_dir_all(dir.join("xdg-state")).expect("create xdg state");
     dir
 }
 
@@ -55,7 +56,9 @@ async fn start(root: &Path) -> RunningServer {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
-    spawn_server(config, None).await.expect("spawn server")
+    spawn_server_without_af_projector(config, None)
+        .await
+        .expect("spawn server")
 }
 
 async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -1288,7 +1291,7 @@ fn install_fake_af(root: &Path) {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncase \"${{1:-}}\" in\n  state-root) exit 1 ;;\n  status) cat \"{}/board.json\" ;;\nesac\n",
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  state-root) printf '{{\"resolved\":\"{0}/state-root\",\"source\":\"env\"}}\\n' ;;\n  status) cat \"{0}/board.json\" ;;\nesac\n",
             root.display()
         ),
     )
@@ -1419,6 +1422,9 @@ async fn start_with_delete_off(root: &Path) -> SwitchedOffServer {
             )
             .env("AFDESK_SESSION_DELETE_OFF", "1")
             .env("HOME", root.join("home"))
+            .env("XDG_STATE_HOME", root.join("xdg-state"))
+            .env_remove("AGENT_FLOW_STATE_ROOT")
+            .env_remove("AF_BIN")
             .env_remove("AFDESK_TEST_PROVIDER_BIN")
             .args(["--host", "127.0.0.1", "--port", "0"])
             .arg("--token-file")
@@ -1452,7 +1458,7 @@ async fn start_with_delete_off(root: &Path) -> SwitchedOffServer {
 #[tokio::test]
 async fn switching_delete_off_refuses_new_deletes_and_still_finishes_accepted_ones() {
     let root = temp_root("delete-off");
-    let server = start(&root).await;
+    let server = start_after_first_purge_round(&root).await;
     seed_conversation(&root, "s-accepted");
     seed_conversation(&root, "s-kept");
     let (status, body) = http(
@@ -1464,6 +1470,7 @@ async fn switching_delete_off_refuses_new_deletes_and_still_finishes_accepted_on
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     server.shutdown().await;
+    wait_until_server_releases_database(&root).await;
     let unfinished =
         "SELECT COUNT(*) FROM history_purge WHERE owner_id = 's-accepted' AND done = 0";
     assert_eq!(count(&root, unfinished), 1);

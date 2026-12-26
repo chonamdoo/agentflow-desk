@@ -436,7 +436,7 @@ pub(crate) fn parse_iana_timezone(tz_name: &str) -> Result<chrono_tz::Tz, String
         .map_err(|_| format!("Invalid IANA timezone: {tz_name}"))
 }
 
-pub(crate) fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
+pub fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
     if quiet.is_null() {
         return Ok(());
     }
@@ -479,7 +479,7 @@ fn local_hour_minute_for_tz(
     Ok((local.hour(), local.minute(), "local".to_string()))
 }
 
-pub(crate) fn is_in_quiet_hours_tz(
+pub fn is_in_quiet_hours_tz(
     now_ms: i64,
     quiet: &Value,
     default_tz: Option<&str>,

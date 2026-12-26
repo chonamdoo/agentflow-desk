@@ -1916,6 +1916,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
+                followups: detail.followups,
                 queuedMessages: detail.queuedMessages,
                 completionChecks: detail.completionChecks,
                 automaticReturns: detail.automaticReturns
@@ -1936,6 +1937,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
+                followups: detail.followups,
                 queuedMessages: detail.queuedMessages,
                 completionChecks: detail.completionChecks,
                 automaticReturns: detail.automaticReturns
@@ -1951,6 +1953,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
+                followups: detail.followups,
                 queuedMessages: detail.queuedMessages,
                 completionChecks: detail.completionChecks,
                 automaticReturns: detail.automaticReturns

@@ -49,13 +49,14 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
             &session.id,
             &json!({ "text": "hello" }),
             Some("human"),
+            &[],
             None,
         )
         .expect("enqueue");
     assert_eq!(queue.len(), 1);
     let qid = queue[0].id.clone();
     let queue_after_edit = db
-        .update_queued_message(&session.id, &qid, &json!({ "text": "edited" }))
+        .update_queued_message(&session.id, &qid, &json!({ "text": "edited" }), &[])
         .expect("edit queue");
     assert_eq!(queue_after_edit[0].input["text"], "edited");
     let (popped, remaining) = db
@@ -2066,4 +2067,181 @@ fn bot_rename_overlapping_estop_release_does_not_write_estopped_back() {
     );
     assert_eq!(bot["displayName"], "After");
     assert_eq!(bot["state"], "active");
+}
+
+#[test]
+fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
+    use af_desk_db::write_sessions::{RegisterArtifactParams, attachment_artifact_id};
+
+    assert_eq!(
+        attachment_artifact_id(&json!({
+            "source": { "type": "artifact", "artifactId": " art-1 " }
+        })),
+        Some("art-1")
+    );
+    assert_eq!(
+        attachment_artifact_id(&json!({ "id": " art-2 " })),
+        Some("art-2")
+    );
+    assert_eq!(
+        attachment_artifact_id(&json!({
+            "id": "should-not-fallback",
+            "source": { "type": "base64", "artifactId": "spoof" }
+        })),
+        None
+    );
+    assert_eq!(
+        attachment_artifact_id(&json!({
+            "id": "should-not-fallback",
+            "source": { "type": "artifact", "artifactId": "   " }
+        })),
+        None
+    );
+
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "role": "agent",
+                "title": "Artifact Retry",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let sid = session.id.clone();
+
+    for id in [
+        "art-kept",
+        "art-removed",
+        "art-patched",
+        "art-absent",
+        "art-legacy",
+    ] {
+        db.register_artifact(&RegisterArtifactParams {
+            id,
+            kind: "image",
+            name: "a.png",
+            media_type: "image/png",
+            rel_path: "artifacts/a.png",
+            size_bytes: 16,
+            sha256: None,
+            project_id: session.project_id.as_deref(),
+            session_id: Some(&sid),
+            thread_id: None,
+            item_id: None,
+        })
+        .expect("register artifact");
+    }
+
+    let (created, _) = db
+        .enqueue_session_message(
+            &sid,
+            &json!({
+                "text": "initial queued",
+                "clientMessageId": "cmid-retry-1",
+                "attachments": [
+                    { "source": { "type": "artifact", "artifactId": "art-kept" } },
+                    { "source": { "type": "artifact", "artifactId": "art-removed" } },
+                    { "source": { "type": "artifact", "artifactId": "art-legacy" } }
+                ]
+            }),
+            None,
+            &[
+                "art-kept".to_string(),
+                "art-removed".to_string(),
+                "art-absent".to_string(),
+            ],
+            None,
+        )
+        .expect("enqueue");
+    let qid = created.id;
+
+    db.update_queued_message(
+        &sid,
+        &qid,
+        &json!({
+            "text": "patched queued",
+            "attachments": [
+                { "source": { "type": "artifact", "artifactId": "art-kept" } },
+                { "source": { "type": "artifact", "artifactId": "art-legacy" } },
+                { "source": { "type": "artifact", "artifactId": "art-patched" } }
+            ]
+        }),
+        &["art-patched".to_string()],
+    )
+    .expect("patch queued");
+
+    let flag_after_patch: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT value FROM desk_flags WHERE key = ?1",
+                [format!("queued_msg_artifacts:{sid}:{qid}")],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read tracked flag");
+    let tracked: Vec<String> = serde_json::from_str(&flag_after_patch).expect("parse flag");
+    assert_eq!(tracked, vec!["art-kept", "art-patched"]);
+
+    let tid = "thread-retry-1";
+    let iid = "item-retry-1";
+    let item_data = json!({
+        "id": iid,
+        "kind": "user_message",
+        "input": {
+            "text": "patched queued",
+            "attachments": [
+                { "source": { "type": "artifact", "artifactId": "art-kept" } },
+                { "source": { "type": "artifact", "artifactId": "art-patched" } },
+                { "source": { "type": "artifact", "artifactId": "art-removed" } },
+                { "source": { "type": "artifact", "artifactId": "art-legacy" } }
+            ]
+        }
+    });
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, '2026-12-01T00:00:00Z')",
+            [sid.as_str(), tid],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, thread_id, id, kind, status, started_at)
+             VALUES (?1, ?2, 'turn-retry-1', 'steer', 'completed', '2026-12-01T00:00:00Z')",
+            [sid.as_str(), tid],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, thread_id, turn_id, id, kind, position, data, status, created_at, updated_at)
+             VALUES (?1, ?2, 'turn-retry-1', ?3, 'user_message', 0, ?4, 'completed', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            af_desk_db::rusqlite::params![sid, tid, iid, item_data.to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("seed committed turn item");
+
+    db.finish_send_now_queued_message(&sid, &qid, Some((tid, iid)))
+        .expect("finish send-now retry");
+
+    let kept = db.get_artifact("art-kept").expect("kept");
+    assert_eq!(kept.thread_id.as_deref(), Some(tid));
+    assert_eq!(kept.item_id.as_deref(), Some(iid));
+    let patched = db.get_artifact("art-patched").expect("patched");
+    assert_eq!(patched.thread_id.as_deref(), Some(tid));
+    assert_eq!(patched.item_id.as_deref(), Some(iid));
+    for untouched in ["art-removed", "art-absent", "art-legacy"] {
+        let art = db.get_artifact(untouched).expect("untouched");
+        assert!(art.thread_id.is_none(), "{untouched}");
+        assert!(art.item_id.is_none(), "{untouched}");
+    }
+    let remaining_flags: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                [format!("queued_msg_artifacts:{sid}:{qid}")],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count flags");
+    assert_eq!(remaining_flags, 0);
 }

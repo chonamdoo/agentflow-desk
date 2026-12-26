@@ -1,6 +1,6 @@
 use af_desk_db_base::BaseDb;
 pub use af_desk_db_base::mobile_push::{
-    ApprovalPushSummary, MAX_MOBILE_PUSH_TOKEN_LEN, MobilePushTokenRecord,
+    ApprovalPushSummary, MAX_MOBILE_PUSH_TOKEN_LEN, MobilePushQuietHours, MobilePushTokenRecord,
 };
 
 use crate::migrate::{DbError, DeskDb};
@@ -13,6 +13,21 @@ impl DeskDb {
         token: &str,
     ) -> Result<MobilePushTokenRecord, DbError> {
         BaseDb(&self.handle).upsert_mobile_push_token(device_id, platform, token)
+    }
+
+    pub fn upsert_mobile_push_token_with_quiet_hours(
+        &self,
+        device_id: &str,
+        platform: &str,
+        token: &str,
+        quiet_hours: Option<MobilePushQuietHours>,
+    ) -> Result<MobilePushTokenRecord, DbError> {
+        BaseDb(&self.handle).upsert_mobile_push_token_with_quiet_hours(
+            device_id,
+            platform,
+            token,
+            quiet_hours,
+        )
     }
 
     pub fn delete_mobile_push_token(&self, device_id: &str) -> Result<bool, DbError> {

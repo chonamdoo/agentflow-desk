@@ -65,6 +65,7 @@ while True:
 
 const FAKE_AF: &str = r#"#!/bin/sh
 case "${1:-}" in
+  state-root) echo '{"resolved":"@ROOT@/state-root","source":"env"}' ;;
   host) echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d ;;
   start)
     echo start >> '@ROOT@/af-start.log'

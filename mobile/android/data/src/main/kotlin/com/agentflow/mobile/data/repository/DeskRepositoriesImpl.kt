@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.data.mapper.CompletionCheckMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
@@ -258,6 +259,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sideChatAvailable = sideChatAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    completionChecksAvailable = CompletionCheckMapper.isAvailable(snapBody.capabilities),
                     liveSurfaceAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get(com.agentflow.mobile.core.model.LiveSurfaceConstants.CAPABILITY_SURFACE)
                         ?.state == "available",

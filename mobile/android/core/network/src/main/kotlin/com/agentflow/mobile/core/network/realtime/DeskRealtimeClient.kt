@@ -173,7 +173,7 @@ object DeskRealtimeEventParser {
                 val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
                 if (itemObj == null || sessionId.isEmpty()) {
                     null
-                } else if (kind == "user_question") {
+                } else if (kind == "user_question" || kind == "completion_check") {
                     DeskRealtimeEvent.SessionUpdated(
                         sessionId = sessionId,
                         status = null,
@@ -228,7 +228,7 @@ object DeskRealtimeEventParser {
                             timestampEpochMs = timestampMs,
                         )
                     }
-                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "user_question")) {
+                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "user_question", "completion_check")) {
                     null
                 } else {
                     DeskRealtimeEvent.SessionUpdated(

@@ -1837,3 +1837,483 @@ async fn low_risk_approval_cannot_run_a_destructive_action() {
     assert_eq!(rig.row(&asked)["status"], "pending");
     rig.h.stop().await;
 }
+
+#[tokio::test]
+async fn mobile_push_token_quiet_hours_validation_and_legacy_reregister() {
+    let h = TestHarness::start("push-quiet-hours").await;
+    let (sid, tok) = pair_mobile(h.port(), "dev-quiet-hours", None).await;
+    let saved = || {
+        DeskDb::open(
+            &h.root().join("data/agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+        .list_mobile_push_tokens()
+        .expect("list push tokens")
+        .into_iter()
+        .find(|row| row.device_id == sid.as_str())
+        .expect("saved push token row")
+    };
+
+    let valid_quiet = af_desk_db::mobile_push::MobilePushQuietHours {
+        enabled: true,
+        start: "22:00".to_string(),
+        end: "07:00".to_string(),
+        timezone: "Asia/Seoul".to_string(),
+    };
+    let (st, reg_ok) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok),
+        Some(&json!({
+            "platform": "apns",
+            "token": "apns-quiet-1",
+            "quietHours": {
+                "enabled": true,
+                "start": "22:00",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_ok}");
+    assert_eq!(reg_ok["ok"], true);
+    assert_eq!(reg_ok["registered"], true);
+    assert_eq!(reg_ok["platform"], "apns");
+    let before = saved();
+    assert_eq!(before.platform, "apns");
+    assert_eq!(before.token, "apns-quiet-1");
+    assert_eq!(before.quiet_hours, Some(valid_quiet.clone()));
+
+    for (label, bad_quiet) in [
+        (
+            "invalid timezone",
+            json!({
+                "enabled": true,
+                "start": "22:00",
+                "end": "07:00",
+                "timezone": "No/Such_Zone",
+            }),
+        ),
+        (
+            "empty timezone",
+            json!({
+                "enabled": true,
+                "start": "22:00",
+                "end": "07:00",
+                "timezone": "   ",
+            }),
+        ),
+        (
+            "invalid start",
+            json!({
+                "enabled": true,
+                "start": "24:00",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+        (
+            "single digit time",
+            json!({
+                "enabled": true,
+                "start": "7:5",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+        (
+            "spaced time",
+            json!({
+                "enabled": true,
+                "start": "07 : 05",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+        (
+            "extra leading zero",
+            json!({
+                "enabled": true,
+                "start": "007:005",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+        (
+            "signed time",
+            json!({
+                "enabled": true,
+                "start": "+09:+05",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+        (
+            "invalid end",
+            json!({
+                "enabled": true,
+                "start": "22:00",
+                "end": "07:60",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+        (
+            "malformed time",
+            json!({
+                "enabled": true,
+                "start": "night",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }),
+        ),
+    ] {
+        let (st, err) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(&tok),
+            Some(&json!({
+                "platform": "fcm",
+                "token": "fcm-should-not-save",
+                "quietHours": bad_quiet,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {err}");
+        assert_eq!(
+            err["error"]["code"], "invalid_quiet_hours",
+            "{label}: {err}"
+        );
+        assert_eq!(saved(), before, "{label}");
+    }
+
+    let (st, reg_legacy) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok),
+        Some(&json!({
+            "platform": "apns",
+            "token": "apns-quiet-legacy",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_legacy}");
+    assert_eq!(reg_legacy["registered"], true);
+    let after_legacy = saved();
+    assert_eq!(after_legacy.platform, "apns");
+    assert_eq!(after_legacy.token, "apns-quiet-legacy");
+    assert!(after_legacy.quiet_hours.is_none());
+
+    let (st, reg_again) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok),
+        Some(&json!({
+            "platform": "fcm",
+            "token": "fcm-quiet-2",
+            "quietHours": {
+                "enabled": true,
+                "start": "22:00",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_again}");
+    assert_eq!(saved().quiet_hours, Some(valid_quiet));
+
+    let (st, clear_null) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok),
+        Some(&json!({
+            "platform": "fcm",
+            "token": "fcm-quiet-2",
+            "quietHours": null,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{clear_null}");
+    assert_eq!(clear_null["registered"], true);
+    let after_null = saved();
+    assert_eq!(after_null.platform, "fcm");
+    assert_eq!(after_null.token, "fcm-quiet-2");
+    assert!(after_null.quiet_hours.is_none());
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn mobile_push_quiet_hours_delivery_and_clear() {
+    let h = TestHarness::start("push-quiet-hours-delivery").await;
+    let captured = capture_pushes(&h).await;
+    let (_sid_apns_in, tok_apns_in) = pair_mobile(h.port(), "dev-quiet-apns-in", None).await;
+    let (_sid_fcm_in, tok_fcm_in) = pair_mobile(h.port(), "dev-quiet-fcm-in", None).await;
+    let (_sid_apns_out, tok_apns_out) = pair_mobile(h.port(), "dev-quiet-apns-out", None).await;
+    let (_sid_apns_off, tok_apns_off) = pair_mobile(h.port(), "dev-quiet-apns-off", None).await;
+    let (_sid_fcm_out, tok_fcm_out) = pair_mobile(h.port(), "dev-quiet-fcm-out", None).await;
+
+    let now_utc = chrono::Utc::now();
+    let in_start = (now_utc - chrono::Duration::hours(6))
+        .format("%H:%M")
+        .to_string();
+    let in_end = (now_utc + chrono::Duration::hours(6))
+        .format("%H:%M")
+        .to_string();
+    let out_start = (now_utc + chrono::Duration::hours(2))
+        .format("%H:%M")
+        .to_string();
+    let out_end = (now_utc + chrono::Duration::hours(4))
+        .format("%H:%M")
+        .to_string();
+    let quiet_in = json!({
+        "enabled": true,
+        "start": in_start,
+        "end": in_end,
+        "timezone": "UTC",
+    });
+    let quiet_out = json!({
+        "enabled": true,
+        "start": out_start,
+        "end": out_end,
+        "timezone": "UTC",
+    });
+    let quiet_off = json!({
+        "enabled": false,
+        "start": in_start,
+        "end": in_end,
+        "timezone": "UTC",
+    });
+
+    for (bearer, platform, token, quiet_hours) in [
+        (tok_apns_in.as_str(), "apns", "apns-quiet-in", &quiet_in),
+        (tok_fcm_in.as_str(), "fcm", "fcm-quiet-in", &quiet_in),
+        (tok_apns_out.as_str(), "apns", "apns-quiet-out", &quiet_out),
+        (tok_apns_off.as_str(), "apns", "apns-quiet-off", &quiet_off),
+        (tok_fcm_out.as_str(), "fcm", "fcm-quiet-out", &quiet_out),
+    ] {
+        let (st, reg) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(bearer),
+            Some(&json!({
+                "platform": platform,
+                "token": token,
+                "quietHours": quiet_hours,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{token}: {reg}");
+        assert_eq!(reg["registered"], true, "{token}: {reg}");
+    }
+
+    let (st, created_bot) = send_http(
+        h.port(),
+        "POST",
+        "/api/bots",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "Push Bot",
+            "role": "ops",
+            "provider": "claude",
+            "permissionTier": "T1",
+            "domains": ["inbox"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let bot_id = created_bot["bot"]["botId"].as_str().expect("botId");
+
+    let (st, eval_resp1) = send_http(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/tools/evaluate"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "tool": "computer_click",
+            "turnKey": "tk-quiet-1",
+            "slot": 0,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": { "bundleId": "com.apple.Safari", "x": 1, "y": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eval_resp1}");
+    let approval_id1 = eval_resp1["approvalId"].as_str().expect("approvalId");
+    let expected_card1 = format!("apr:{approval_id1}");
+
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if captured.lock().expect("cap").len() >= 5 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline1,
+            "timed out waiting for round 1 quiet hours pushes: {:?}",
+            captured.lock().expect("cap")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let round1 = std::mem::take(&mut *captured.lock().expect("cap"));
+    assert_eq!(round1.len(), 5, "{round1:?}");
+
+    let apns_in = round1
+        .iter()
+        .find(|(p, _)| p == "/3/device/apns-quiet-in")
+        .expect("apns-quiet-in");
+    assert_eq!(apns_in.1["cardId"], expected_card1);
+    assert_eq!(
+        apns_in.1["aps"]["alert"]["body"],
+        "Push Bot: 되돌릴 수 없게 지우기 승인 필요"
+    );
+    assert!(apns_in.1["aps"].get("sound").is_none(), "{apns_in:?}");
+
+    let fcm_in = round1
+        .iter()
+        .find(|(p, body)| p == "/fcm/send" && body["message"]["token"] == "fcm-quiet-in")
+        .expect("fcm-quiet-in");
+    assert_eq!(fcm_in.1["message"]["data"]["cardId"], expected_card1);
+    assert_eq!(
+        fcm_in.1["message"]["notification"]["body"],
+        "Push Bot: 되돌릴 수 없게 지우기 승인 필요"
+    );
+    assert_eq!(fcm_in.1["message"]["android"]["priority"], "HIGH");
+    assert_eq!(
+        fcm_in.1["message"]["android"]["notification"]["channel_id"],
+        "agentflow_approvals_silent"
+    );
+
+    for apns_loud_path in ["/3/device/apns-quiet-out", "/3/device/apns-quiet-off"] {
+        let hit = round1
+            .iter()
+            .find(|(p, _)| p == apns_loud_path)
+            .expect(apns_loud_path);
+        assert_eq!(hit.1["cardId"], expected_card1);
+        assert_eq!(
+            hit.1["aps"]["alert"]["body"],
+            "Push Bot: 되돌릴 수 없게 지우기 승인 필요"
+        );
+        assert_eq!(
+            hit.1["aps"]["sound"], "default",
+            "{apns_loud_path}: {hit:?}"
+        );
+    }
+
+    let fcm_out = round1
+        .iter()
+        .find(|(p, body)| p == "/fcm/send" && body["message"]["token"] == "fcm-quiet-out")
+        .expect("fcm-quiet-out");
+    assert_eq!(fcm_out.1["message"]["data"]["cardId"], expected_card1);
+    assert_eq!(
+        fcm_out.1["message"]["notification"]["body"],
+        "Push Bot: 되돌릴 수 없게 지우기 승인 필요"
+    );
+    assert_eq!(fcm_out.1["message"]["android"]["priority"], "HIGH");
+    assert!(
+        fcm_out.1["message"]["android"]
+            .get("notification")
+            .is_none(),
+        "{fcm_out:?}"
+    );
+
+    let (st, clear_apns) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_apns_in),
+        Some(&json!({
+            "platform": "apns",
+            "token": "apns-quiet-in",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{clear_apns}");
+    assert_eq!(clear_apns["registered"], true);
+
+    let (st, clear_fcm) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_fcm_in),
+        Some(&json!({
+            "platform": "fcm",
+            "token": "fcm-quiet-in",
+            "quietHours": null,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{clear_fcm}");
+    assert_eq!(clear_fcm["registered"], true);
+
+    let (st, eval_resp2) = send_http(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/tools/evaluate"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "tool": "computer_click",
+            "turnKey": "tk-quiet-2",
+            "slot": 0,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": { "bundleId": "com.apple.Safari", "x": 3, "y": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eval_resp2}");
+    let approval_id2 = eval_resp2["approvalId"].as_str().expect("approvalId2");
+    let expected_card2 = format!("apr:{approval_id2}");
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if captured.lock().expect("cap").len() >= 5 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for round 2 quiet hours pushes: {:?}",
+            captured.lock().expect("cap")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let round2 = std::mem::take(&mut *captured.lock().expect("cap"));
+    assert_eq!(round2.len(), 5, "{round2:?}");
+
+    let apns_cleared = round2
+        .iter()
+        .find(|(p, _)| p == "/3/device/apns-quiet-in")
+        .expect("apns-quiet-in after clear");
+    assert_eq!(apns_cleared.1["cardId"], expected_card2);
+    assert_eq!(
+        apns_cleared.1["aps"]["sound"], "default",
+        "{apns_cleared:?}"
+    );
+
+    let fcm_cleared = round2
+        .iter()
+        .find(|(p, body)| p == "/fcm/send" && body["message"]["token"] == "fcm-quiet-in")
+        .expect("fcm-quiet-in after clear");
+    assert_eq!(fcm_cleared.1["message"]["data"]["cardId"], expected_card2);
+    assert_eq!(fcm_cleared.1["message"]["android"]["priority"], "HIGH");
+    assert!(
+        fcm_cleared.1["message"]["android"]
+            .get("notification")
+            .is_none(),
+        "{fcm_cleared:?}"
+    );
+
+    h.stop().await;
+}

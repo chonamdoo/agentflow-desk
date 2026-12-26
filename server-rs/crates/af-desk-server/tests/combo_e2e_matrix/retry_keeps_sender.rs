@@ -586,7 +586,7 @@ async fn a_message_added_to_the_queue_runs_with_the_narrower_rights() {
                 }
                 None => {
                     chat.db
-                        .enqueue_session_message(&chat.sid, &body, None, None)
+                        .enqueue_session_message(&chat.sid, &body, None, &[], None)
                         .expect("a message with no kept sender");
                 }
             }

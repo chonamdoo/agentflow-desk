@@ -237,6 +237,17 @@ struct ComposerCandidateList: View {
     }
 }
 
+struct ComposerFollowupSuggestionConfig {
+    let suggestion: FollowupSuggestion
+    let index: Int
+    let total: Int
+    let sendOnClick: Bool
+    let busy: Bool
+    let onCycle: (Int) -> Void
+    let onApply: (Bool) -> Void
+    let onDismiss: () -> Void
+}
+
 struct UnifiedChatComposer: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
@@ -266,7 +277,15 @@ struct UnifiedChatComposer: View {
     let voiceContext: [String?]
     let placeholder: String
     let compactPlaceholder: String?
-    private var prompt: String { dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder }
+    private var isDictating: Bool {
+        voiceController.state.isListening || voiceController.pendingSend != nil
+    }
+    private var displayedPlaceholder: String {
+        placeholder
+    }
+    private var prompt: String {
+        dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder
+    }
     let isSending: Bool
     let canSend: Bool
     let isInputDisabled: Bool
@@ -291,6 +310,7 @@ struct UnifiedChatComposer: View {
     let footerLabel: String?
     let footerStyle: ComposerFooterStyle
     let cursorEndRequestToken: Int
+    let followupSuggestion: ComposerFollowupSuggestionConfig?
     let textFieldIdentifier: String
     let sendButtonIdentifier: String
     let voiceButtonIdentifier: String
@@ -325,6 +345,7 @@ struct UnifiedChatComposer: View {
         footerLabel: String? = nil,
         footerStyle: ComposerFooterStyle = .workspace,
         cursorEndRequestToken: Int = 0,
+        followupSuggestion: ComposerFollowupSuggestionConfig? = nil,
         textFieldIdentifier: String = "composer-field",
         sendButtonIdentifier: String = "composer-send",
         voiceButtonIdentifier: String = "composer-voice-mic",
@@ -358,6 +379,7 @@ struct UnifiedChatComposer: View {
         self.footerLabel = footerLabel
         self.footerStyle = footerStyle
         self.cursorEndRequestToken = cursorEndRequestToken
+        self.followupSuggestion = followupSuggestion
         self.textFieldIdentifier = textFieldIdentifier
         self.sendButtonIdentifier = sendButtonIdentifier
         self.voiceButtonIdentifier = voiceButtonIdentifier
@@ -544,9 +566,44 @@ struct UnifiedChatComposer: View {
                     .padding(.top, hasFiles ? AgentFlowSpace.u0_5 : 0)
                 }
 
+                if let followupSuggestion, text.isEmpty, !isDictating {
+                    Button {
+                        followupSuggestion.onApply(false)
+                        if !followupSuggestion.sendOnClick {
+                            suggestionCursorToken += 1
+                        }
+                    } label: {
+                        Text(followupSuggestion.suggestion.prompt)
+                            .lineLimit(textMetrics.lineCount)
+                            .modifier(ComposerTypography(metrics: textMetrics))
+                            .foregroundStyle(palette.fg3)
+                            .multilineTextAlignment(.leading)
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: AgentFlowComponentSize.controlMd,
+                                alignment: .leading
+                            )
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .padding(.vertical, AgentFlowSpace.u2)
+                            .background(
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    .fill(palette.s2)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(followupSuggestion.sendOnClick && followupSuggestion.busy)
+                    .padding(.horizontal, hasFiles ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
+                    .padding(.top, AgentFlowSpace.u1_5)
+                    .accessibilityLabel("\(followupSuggestion.sendOnClick ? "보내기" : "넣기"): \(followupSuggestion.suggestion.prompt)")
+                    .accessibilityIdentifier("composer-followup-apply")
+                }
+
                 HStack(spacing: AgentFlowSpace.u1) {
                     composerInputField(palette: palette, hasFiles: hasFiles, ink: colors?.fg ?? palette.fg)
-                        .padding(.horizontal, hasFiles ? AgentFlowSpace.u1_5 : 0)
+                        .padding(.horizontal, hasFiles ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
+                        .padding(.top, (followupSuggestion != nil && text.isEmpty && !isDictating) ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5)
+                        .padding(.bottom, AgentFlowSpace.u1)
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
                 }
 
@@ -730,60 +787,94 @@ struct UnifiedChatComposer: View {
 
     @ViewBuilder
     private func composerTextField(palette: AgentFlowPalette, ink: Color) -> some View {
-        if #available(iOS 18.0, macOS 15.0, *) {
-            SelectableComposerTextField(
-                textMetrics: textMetrics,
-                placeholder: placeholder,
-                prompt: prompt,
-                text: $text,
-                isFocused: isFocused,
-                isInputDisabled: isInputDisabled,
-                cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
-                textFieldIdentifier: textFieldIdentifier,
-                foregroundColor: ink,
-                placeholderColor: palette.fg3,
-                onTextEdited: { updated in
-                    voiceController.handleManualEdit(updatedText: updated)
-                },
-                onSubmit: submitWithVoiceStop
-            )
-        } else {
-            TextField(
-                placeholder,
-                text: SafeTextInput.binding($text, isLocked: isInputDisabled),
-                prompt: Text(prompt).foregroundColor(palette.fg3),
-                axis: .vertical
-            )
-                .textFieldStyle(.plain)
-                .focusEffectDisabled(true)
-                .focused(isFocused)
-                .lineLimit(nil)
-                .submitLabel(.send)
-                .onSubmit {
-                    submitWithVoiceStop()
-                }
-                .onChange(of: text) { _, updated in
-                    voiceController.handleManualEdit(updatedText: updated)
-                }
-                .safeTextInputLocked(isInputDisabled, isFocused: isFocused.wrappedValue) {
-                    isFocused.wrappedValue = false
-                }
-                .modifier(ComposerTypography(metrics: textMetrics))
-                .foregroundStyle(ink)
-                .frame(
-                    maxWidth: .infinity,
-                    maxHeight: .infinity,
-                    alignment: .topLeading
+        let placeholderTint = palette.fg3
+        let baseField: AnyView = {
+            if #available(iOS 18.0, macOS 15.0, *) {
+                return AnyView(
+                    SelectableComposerTextField(
+                        textMetrics: textMetrics,
+                        placeholder: displayedPlaceholder,
+                        prompt: prompt,
+                        text: $text,
+                        isFocused: isFocused,
+                        isInputDisabled: isInputDisabled,
+                        cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
+                        textFieldIdentifier: textFieldIdentifier,
+                        foregroundColor: ink,
+                        placeholderColor: placeholderTint,
+                        onTextEdited: { updated in
+                            voiceController.handleManualEdit(updatedText: updated)
+                        },
+                        onSubmit: submitWithVoiceStop
+                    )
                 )
-                .clipped()
-                .accessibilityLabel(Text(placeholder))
-                .accessibilityIdentifier(textFieldIdentifier)
+            } else {
+                return AnyView(
+                    TextField(
+                        displayedPlaceholder,
+                        text: SafeTextInput.binding($text, isLocked: isInputDisabled),
+                        prompt: Text(prompt).foregroundColor(placeholderTint),
+                        axis: .vertical
+                    )
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled(true)
+                        .focused(isFocused)
+                        .lineLimit(nil)
+                        .submitLabel(.send)
+                        .onSubmit {
+                            submitWithVoiceStop()
+                        }
+                        .onChange(of: text) { _, updated in
+                            voiceController.handleManualEdit(updatedText: updated)
+                        }
+                        .safeTextInputLocked(isInputDisabled, isFocused: isFocused.wrappedValue) {
+                            isFocused.wrappedValue = false
+                        }
+                        .modifier(ComposerTypography(metrics: textMetrics))
+                        .foregroundStyle(ink)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity,
+                            alignment: .topLeading
+                        )
+                        .clipped()
+                        .accessibilityLabel(Text(displayedPlaceholder))
+                        .accessibilityIdentifier(textFieldIdentifier)
+                )
+            }
+        }()
+        if #available(iOS 17.0, macOS 14.0, *) {
+            baseField
+                .onKeyPress(keys: [.tab], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty else { return .ignored }
+                    followupSuggestion.onApply(true)
+                    suggestionCursorToken += 1
+                    return .handled
+                }
+                .onKeyPress(keys: [.upArrow], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
+                    followupSuggestion.onCycle(-1)
+                    return .handled
+                }
+                .onKeyPress(keys: [.downArrow], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
+                    followupSuggestion.onCycle(1)
+                    return .handled
+                }
+                .onKeyPress(keys: [.escape], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty else { return .ignored }
+                    followupSuggestion.onDismiss()
+                    return .handled
+                }
+        } else {
+            baseField
         }
     }
 
     @ViewBuilder
     private func composerInputField(palette: AgentFlowPalette, hasFiles: Bool, ink: Color) -> some View {
-        Text(text.isEmpty ? " " : text)
+        let sizingText = text.isEmpty ? " " : text
+        Text(sizingText)
             .lineLimit(textMetrics.lineCount)
             .modifier(ComposerTypography(metrics: textMetrics))
             .frame(
