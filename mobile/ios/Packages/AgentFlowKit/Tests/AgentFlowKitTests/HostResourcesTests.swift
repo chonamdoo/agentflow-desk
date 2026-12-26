@@ -266,14 +266,115 @@ final class HostResourcesTests: XCTestCase {
         XCTAssertFalse(state.serversLoaded)
     }
 
-    @MainActor
-    func testSheetCoordinatorProtectsSingleSlotForHostResourcesSheet() {
-        let coordinator = NaraSheetCoordinator()
-        XCTAssertTrue(coordinator.presentSheet(id: "pairing"))
-        XCTAssertFalse(coordinator.presentSheet(id: HostResourcesBannerHostView.sheetId))
-        XCTAssertEqual(coordinator.activeSheetId, "pairing")
-        coordinator.dismissSheet(id: "pairing")
-        XCTAssertTrue(coordinator.presentSheet(id: HostResourcesBannerHostView.sheetId))
-        XCTAssertEqual(coordinator.activeSheetId, HostResourcesBannerHostView.sheetId)
+    func testStatusLoadedOmittedServersPreservesPreviousListAndEmptyArrayClears() {
+        let reducer = HostResourcesReducer()
+        let p1Server = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        let s1 = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", sampledAt: "2026-12-26T09:00:00Z")
+        var state = reducer.reduce(
+            state: HostResourcesState(hostId: "host-a"),
+            intent: .statusLoaded(hostId: "host-a", resources: s1, servers: [p1Server])
+        ).state
+        XCTAssertEqual(state.servers, [p1Server])
+        XCTAssertTrue(state.serversLoaded)
+
+        let s2 = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: false, pressureKind: nil, sampledAt: "2026-12-26T09:00:10Z")
+        state = reducer.reduce(
+            state: state,
+            intent: .statusLoaded(hostId: "host-a", resources: s2, servers: nil)
+        ).state
+        XCTAssertEqual(state.servers, [p1Server])
+        XCTAssertTrue(state.serversLoaded)
+        XCTAssertNil(state.activePressureKind)
+
+        let s3 = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: false, pressureKind: nil, sampledAt: "2026-12-26T09:00:20Z")
+        state = reducer.reduce(
+            state: state,
+            intent: .statusLoaded(hostId: "host-a", resources: s3, servers: [])
+        ).state
+        XCTAssertEqual(state.servers, [])
+        XCTAssertTrue(state.serversLoaded)
+    }
+
+    func testCurrentHostProjectIdFollowsSelectedTabPath() {
+        let homeSession = AppRoute.projectSession(projectId: "proj-home", sessionId: "s-home", projectName: "Home", initialTitle: "Home")
+        let oldProjectsSession = AppRoute.projectSession(projectId: "proj-old", sessionId: "s-old", projectName: "Old", initialTitle: "Old")
+        let confirmWork = AppRoute.projectWork(projectId: "proj-confirm")
+        let botNewSession = AppRoute.newProjectSession(projectId: "proj-bot", projectName: "Bot")
+
+        XCTAssertEqual(
+            HostResourcesScopeResolver.currentProjectId(
+                selectedTab: .home,
+                homePath: [homeSession],
+                confirmationsPath: [confirmWork],
+                projectsPath: [oldProjectsSession],
+                botsPath: [botNewSession],
+                projectDetailId: "proj-detail"
+            ),
+            "proj-home"
+        )
+        XCTAssertEqual(
+            HostResourcesScopeResolver.currentProjectId(
+                selectedTab: .home,
+                homePath: [],
+                confirmationsPath: [confirmWork],
+                projectsPath: [oldProjectsSession],
+                botsPath: [],
+                projectDetailId: "proj-detail"
+            ),
+            nil
+        )
+        XCTAssertEqual(
+            HostResourcesScopeResolver.currentProjectId(
+                selectedTab: .confirmations,
+                homePath: [homeSession],
+                confirmationsPath: [confirmWork],
+                projectsPath: [oldProjectsSession],
+                botsPath: [],
+                projectDetailId: "proj-detail"
+            ),
+            "proj-confirm"
+        )
+        XCTAssertEqual(
+            HostResourcesScopeResolver.currentProjectId(
+                selectedTab: .bots,
+                homePath: [homeSession],
+                confirmationsPath: [],
+                projectsPath: [oldProjectsSession],
+                botsPath: [botNewSession],
+                projectDetailId: "proj-detail"
+            ),
+            "proj-bot"
+        )
+        XCTAssertEqual(
+            HostResourcesScopeResolver.currentProjectId(
+                selectedTab: .projects,
+                homePath: [homeSession],
+                confirmationsPath: [],
+                projectsPath: [],
+                botsPath: [],
+                projectDetailId: "proj-detail"
+            ),
+            "proj-detail"
+        )
+    }
+
+    func testUnauthorizedClearsResourcesServersAndClosesSheet() {
+        let reducer = HostResourcesReducer()
+        let p1Server = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        let snapshot = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", sampledAt: "2026-12-26T09:00:00Z")
+        let populated = HostResourcesState(
+            hostId: "host-a",
+            hostResources: snapshot,
+            servers: [p1Server],
+            serversLoaded: true,
+            isOffline: false,
+            isSheetOpen: true
+        )
+        let cleared = reducer.reduce(state: populated, intent: .unauthorized).state
+        XCTAssertNil(cleared.hostId)
+        XCTAssertNil(cleared.hostResources)
+        XCTAssertEqual(cleared.servers, [])
+        XCTAssertFalse(cleared.serversLoaded)
+        XCTAssertFalse(cleared.isSheetOpen)
     }
 }

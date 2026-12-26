@@ -621,41 +621,34 @@ public struct RootView: View {
                     onResume: { stores.hostMode.send(.resume) },
                     onOpenDetail: { router.push(.hostModeResume) }
                 )
-                HostResourcesBannerHostView(
-                    store: stores.hostResources,
-                    currentProjectId: currentHostProjectId
-                )
             }
         }
         AccountFailoverToastHost(store: stores.accountFailover) {
             router.push(.settings)
         }
+        HostResourcesSheetHostView(
+            store: stores.hostResources,
+            currentProjectId: currentHostProjectId
+        )
     }
 
     private var currentHostProjectId: String? {
-        for route in router.projectsPath.reversed() {
-            switch route {
-            case .projectSession(let projectId, _, _, _),
-                 .projectWork(let projectId),
-                 .newProjectSession(let projectId, _):
-                return projectId
-            default:
-                continue
-            }
-        }
-        return router.projectDetailId
+        HostResourcesScopeResolver.currentProjectId(
+            selectedTab: router.selectedTab,
+            homePath: router.homePath,
+            confirmationsPath: router.confirmationsPath,
+            projectsPath: router.projectsPath,
+            botsPath: router.botsPath,
+            projectDetailId: router.projectDetailId
+        )
     }
 
     private var hasTopShellBanner: Bool {
-        let hostResourcesVisible = !stores.hostResources.state.isOffline
-            && (stores.hostResources.state.showPressureCard
-                || stores.hostResources.state.showServerEntry(currentProjectId: currentHostProjectId))
-        return stores.connection.state.requiresRepair
+        stores.connection.state.requiresRepair
             || (!stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil)
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
-            || hostResourcesVisible
     }
 
     private func open(_ card: BoardCard) {
@@ -719,7 +712,8 @@ public struct RootView: View {
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
-                recallClient: stores.connection.state.workspace?.conversationRecallClient()
+                recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                hostResourcesStore: stores.hostResources
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(

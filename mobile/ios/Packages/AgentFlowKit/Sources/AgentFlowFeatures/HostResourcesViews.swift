@@ -1,11 +1,43 @@
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
+
+enum HostResourcesScopeResolver {
+    static func currentProjectId(
+        selectedTab: AppTab,
+        homePath: [AppRoute],
+        confirmationsPath: [AppRoute],
+        projectsPath: [AppRoute],
+        botsPath: [AppRoute],
+        projectDetailId: String?
+    ) -> String? {
+        let activePath: [AppRoute]
+        switch selectedTab {
+        case .home:
+            activePath = homePath
+        case .confirmations:
+            activePath = confirmationsPath
+        case .projects:
+            activePath = projectsPath
+        case .bots:
+            activePath = botsPath
+        }
+        for route in activePath.reversed() {
+            switch route {
+            case .projectSession(let projectId, _, _, _),
+                 .projectWork(let projectId),
+                 .newProjectSession(let projectId, _):
+                return projectId.isEmpty ? nil : projectId
+            default:
+                continue
+            }
+        }
+        if selectedTab == .projects, let projectDetailId, !projectDetailId.isEmpty {
+            return projectDetailId
+        }
+        return nil
+    }
+}
 
 public struct HostResourcesDeckCardView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -70,6 +102,34 @@ public struct HostResourcesDeckCardView: View {
     }
 }
 
+public struct HostResourcesComposerCardSlot: View {
+    private let store: HostResourcesStore
+    private let currentProjectId: String?
+
+    public init(
+        store: HostResourcesStore,
+        currentProjectId: String?
+    ) {
+        self.store = store
+        self.currentProjectId = currentProjectId
+    }
+
+    public var body: some View {
+        let state = store.state
+        let entries = state.deckEntries()
+        let visibleServers = state.visibleProjectServers(currentProjectId: currentProjectId)
+        if !state.isOffline && (!entries.isEmpty || state.showServerEntry(currentProjectId: currentProjectId)) {
+            HostResourcesDeckCardView(
+                entry: entries.first,
+                serverCount: visibleServers.count,
+                onTap: { store.send(.openSheet) }
+            )
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u1_5)
+        }
+    }
+}
+
 public struct HostResourcesSheetView: View {
     private let state: HostResourcesState
     private let currentProjectId: String?
@@ -121,7 +181,6 @@ public struct HostServersSectionView: View {
     private let currentProjectId: String?
     @State private var userExpanded: Bool?
     @State private var showAll = false
-    @State private var copiedServerId: String?
 
     public init(
         servers: [HostLocalServer],
@@ -203,56 +262,24 @@ public struct HostServersSectionView: View {
     private func serverRow(_ server: HostLocalServer, palette: AgentFlowPalette) -> some View {
         let hasCurrentProjectContext = !(currentProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let isCurrent = HostResourcesFormatter.isCurrentProjectServer(server, currentProjectId: currentProjectId)
-        let copyable = isCurrent && HostResourcesFormatter.isCopyableHttpUrl(server.url)
-        let isCopied = copiedServerId == server.id
         let otherProjectTrailing = hasCurrentProjectContext && !isCurrent ? "다른 프로젝트" : nil
 
-        HStack(spacing: AgentFlowSpace.u2) {
-            NaraRow(
-                title: HostResourcesFormatter.formatServerAddress(server),
-                subtitle: HostResourcesFormatter.formatServerSubtitle(server),
-                trailingText: otherProjectTrailing
-            ) {
-                Image(systemName: "folder")
-                    .font(.system(size: AgentFlowComponentSize.iconMd))
-                    .foregroundStyle(palette.fg3)
-                    .accessibilityHidden(true)
-            }
-
-            if copyable {
-                Button {
-                    copyToPasteboard(server.url)
-                    copiedServerId = server.id
-                } label: {
-                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: AgentFlowComponentSize.iconMd))
-                        .foregroundStyle(isCopied ? palette.fg : palette.fg3)
-                        .frame(
-                            minWidth: AgentFlowComponentSize.controlMd,
-                            minHeight: AgentFlowComponentSize.controlMd
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isCopied ? "주소 복사됨" : "서버 주소 복사")
-                .accessibilityIdentifier("host-server-copy-\(server.port)")
-            }
+        NaraRow(
+            title: HostResourcesFormatter.formatServerAddress(server),
+            subtitle: HostResourcesFormatter.formatServerSubtitle(server),
+            trailingText: otherProjectTrailing
+        ) {
+            Image(systemName: "folder")
+                .font(.system(size: AgentFlowComponentSize.iconMd))
+                .foregroundStyle(palette.fg3)
+                .accessibilityHidden(true)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("host-server-row-\(server.port)")
     }
-
-    private func copyToPasteboard(_ value: String) {
-        #if canImport(UIKit)
-        UIPasteboard.general.string = value
-        #elseif canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        #endif
-    }
 }
 
-public struct HostResourcesBannerHostView: View {
+public struct HostResourcesSheetHostView: View {
     public static let sheetId = "host-resources-sheet"
 
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
@@ -269,59 +296,46 @@ public struct HostResourcesBannerHostView: View {
     }
 
     public var body: some View {
-        let state = store.state
-        let entries = state.deckEntries()
-        let visibleServers = state.visibleProjectServers(currentProjectId: currentProjectId)
-        let shouldShow = !state.isOffline && (!entries.isEmpty || state.showServerEntry(currentProjectId: currentProjectId))
-
-        Group {
-            if shouldShow {
-                HostResourcesDeckCardView(
-                    entry: entries.first,
-                    serverCount: visibleServers.count,
-                    onTap: { store.send(.openSheet) }
-                )
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u1_5)
-            }
-        }
-        .onChange(of: state.isSheetOpen, initial: true) { _, isOpen in
-            if isOpen {
-                if let sheetCoordinator {
-                    if sheetCoordinator.activeSheetId == Self.sheetId || sheetCoordinator.presentSheet(id: Self.sheetId) {
-                        presentsSheet = true
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onChange(of: store.state.isSheetOpen, initial: true) { _, isOpen in
+                if isOpen {
+                    if let sheetCoordinator {
+                        if sheetCoordinator.activeSheetId == Self.sheetId || sheetCoordinator.presentSheet(id: Self.sheetId) {
+                            presentsSheet = true
+                        } else {
+                            presentsSheet = false
+                        }
                     } else {
-                        presentsSheet = false
+                        presentsSheet = true
                     }
                 } else {
-                    presentsSheet = true
-                }
-            } else {
-                presentsSheet = false
-                sheetCoordinator?.dismissSheet(id: Self.sheetId)
-            }
-        }
-        .onChange(of: sheetCoordinator?.activeSheetId) { _, activeId in
-            guard state.isSheetOpen, !presentsSheet, activeId == nil else { return }
-            if let sheetCoordinator, sheetCoordinator.presentSheet(id: Self.sheetId) {
-                presentsSheet = true
-            }
-        }
-        .sheet(isPresented: $presentsSheet, onDismiss: {
-            sheetCoordinator?.dismissSheet(id: Self.sheetId)
-            if store.state.isSheetOpen {
-                store.send(.closeSheet)
-            }
-        }) {
-            HostResourcesSheetView(
-                state: store.state,
-                currentProjectId: currentProjectId,
-                onClose: {
                     presentsSheet = false
                     sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                }
+            }
+            .onChange(of: sheetCoordinator?.activeSheetId) { _, activeId in
+                guard store.state.isSheetOpen, !presentsSheet, activeId == nil else { return }
+                if let sheetCoordinator, sheetCoordinator.presentSheet(id: Self.sheetId) {
+                    presentsSheet = true
+                }
+            }
+            .sheet(isPresented: $presentsSheet, onDismiss: {
+                sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                if store.state.isSheetOpen {
                     store.send(.closeSheet)
                 }
-            )
-        }
+            }) {
+                HostResourcesSheetView(
+                    state: store.state,
+                    currentProjectId: currentProjectId,
+                    onClose: {
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        store.send(.closeSheet)
+                    }
+                )
+            }
     }
 }

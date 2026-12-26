@@ -550,16 +550,6 @@ public enum HostResourcesFormatter {
         return server.projectId == projectId
     }
 
-    public static func isCopyableHttpUrl(_ raw: String) -> Bool {
-        guard let components = URLComponents(string: raw),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host,
-              !host.isEmpty else {
-            return false
-        }
-        return scheme == "http" || scheme == "https"
-    }
-
     public static func koreanSubjectParticle(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let lastScalar = trimmed.unicodeScalars.last else { return "가" }
