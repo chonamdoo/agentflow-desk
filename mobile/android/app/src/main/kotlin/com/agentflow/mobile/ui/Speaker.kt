@@ -13,6 +13,7 @@ import java.util.Locale
 internal class Speaker {
     private var engine: TextToSpeech? = null
     private var ready = false
+    private var failed = false
     private var listening = false
     private val pending = ArrayDeque<String>()
     private var utteranceSeq = 0L
@@ -26,6 +27,7 @@ internal class Speaker {
             ready = false
         }
         engine = next
+        failed = false
     }
 
     @Synchronized
@@ -40,11 +42,14 @@ internal class Speaker {
     }
 
     @Synchronized
-    fun fail(failed: TextToSpeech? = engine) {
+    fun fail(failedEngine: TextToSpeech? = engine) {
         val current = engine ?: return
-        if (failed !== current) return
+        if (failedEngine !== current) return
         pending.clear()
+        current.shutdown()
+        engine = null
         ready = false
+        failed = true
     }
 
     @Synchronized
@@ -54,11 +59,12 @@ internal class Speaker {
         engine?.shutdown()
         engine = null
         ready = false
+        failed = false
     }
 
     @Synchronized
     fun speak(text: String) {
-        if (listening || text.isBlank()) return
+        if (listening || failed || text.isBlank()) return
         if (!ready) {
             if (engine != null) pending.addLast(text)
             return

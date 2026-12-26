@@ -178,6 +178,14 @@ class ReadAloudTest {
             "앞이에요. 뒤예요.",
             speechText("앞이에요.\n~~~~~\n~~~\n</thinking>\n~~~\n~~~~~\n뒤예요."),
         )
+        assertEquals(
+            "앞이에요. 뒤예요.",
+            speechText("앞이에요.\n````markdown\n```xml\n    ````\n</think>\nsecret\n```\n````\n뒤예요."),
+        )
+        assertEquals(
+            "앞이에요. 뒤예요.",
+            speechText("앞이에요.\n~~~~~\n    ~~~~~\n</thinking>\nsecret\n~~~~~\n뒤예요."),
+        )
     }
 
     private fun project(id: String, role: BotChatRole, error: Boolean = false) =
@@ -279,6 +287,9 @@ class ReadAloudTest {
 
         val inlineCodePreTag = "앞 `<pre>` 뒤"
         assertEquals("앞 뒤", speechText(inlineCodePreTag))
+
+        val preClosedAndReopenedOnSameLine = "앞\n<pre>\none</pre> 사이 <pre>two\nsecret\n</pre>\n뒤"
+        assertEquals("앞 사이 뒤", speechText(preClosedAndReopenedOnSameLine))
     }
 
     @Test
@@ -390,6 +401,31 @@ class ReadAloudTest {
         speaker.ready(engine)
         speaker.speak("닫힌 뒤에는 읽지 않아요")
         assertNull(shadow.lastSpokenText)
+    }
+
+    @Test
+    fun failingTtsReleasesEngineAndDoesNotQueueLaterSpeech() {
+        val failedEngine = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val failedShadow = shadowOf(failedEngine)
+        val speaker = Speaker()
+        speaker.attach(failedEngine)
+        speaker.speak("실패 전 대기")
+        speaker.fail(failedEngine)
+        assertTrue(failedShadow.isShutdown)
+
+        speaker.speak("실패 뒤 첫 답")
+        speaker.speak("실패 뒤 둘째 답")
+        speaker.ready(failedEngine)
+        assertEquals(emptyList<String>(), failedShadow.spokenTextList)
+
+        val replacementEngine = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val replacementShadow = shadowOf(replacementEngine)
+        speaker.attach(replacementEngine)
+        speaker.ready(replacementEngine)
+        assertEquals(emptyList<String>(), replacementShadow.spokenTextList)
+
+        speaker.speak("새 엔진 뒤 답")
+        assertEquals(listOf("새 엔진 뒤 답"), replacementShadow.spokenTextList)
     }
 
     private fun readySpeaker(): Pair<Speaker, ShadowTextToSpeech> {

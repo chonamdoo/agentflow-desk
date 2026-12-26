@@ -127,18 +127,14 @@ private fun removeCodeBlocks(markdown: String): String {
                 var openedFence: OpenFence? = null
                 val afterFences = consumeInlineFences(afterPre, depth) { openedFence = it }
                 fence = openedFence
-                if (afterFences != null) {
-                    val (rest, reenteredPre) = stripPreOnLine(afterFences, currentlyInPre = false)
-                    inPre = reenteredPre
-                    if (rest.isNotBlank()) {
-                        if (UNINDENTED_LIST_ITEM.containsMatchIn(rest)) {
-                            inListContext = true
-                            listBlockquoteDepth = depth
-                        } else if (leadingIndentWidth(rest).first < 4) {
-                            inListContext = false
-                        }
-                        kept += rest
+                if (afterFences != null && afterFences.isNotBlank()) {
+                    if (UNINDENTED_LIST_ITEM.containsMatchIn(afterFences)) {
+                        inListContext = true
+                        listBlockquoteDepth = depth
+                    } else if (leadingIndentWidth(afterFences).first < 4) {
+                        inListContext = false
                     }
+                    kept += afterFences
                 }
             }
             continue

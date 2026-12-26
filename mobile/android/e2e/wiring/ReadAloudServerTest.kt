@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -21,6 +22,7 @@ import com.agentflow.mobile.data.repository.BotOperationsRepositoryImpl
 import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.prefs.DevicePrefsState
@@ -31,6 +33,11 @@ import com.agentflow.mobile.ui.rememberSpeaker
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -153,12 +160,34 @@ class ReadAloudServerTest : WiringServerCase() {
             ownerRegistry,
             ownerExpiry,
         )
-        val botRealtime = DeskRealtimeRepositoryImpl(
+        val connectedCount = AtomicInteger(0)
+        val disconnectedCount = AtomicInteger(0)
+        val reconnectedCount = AtomicInteger(0)
+        val reconnectGate = AtomicReference<CompletableDeferred<Unit>?>(null)
+        val rawBotRealtime = DeskRealtimeRepositoryImpl(
             ownerHosts,
             DeskRealtimeClient(ownerHttp, initialReconnectDelayMs = 500L, maxReconnectDelayMs = 1_000L),
             ownerRegistry,
             ownerExpiry,
         )
+        val botRealtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = rawBotRealtime.observeEvents()
+            override fun observePersonalEvents(): Flow<DeskRealtimeEvent> =
+                rawBotRealtime.observePersonalEvents().onEach { event ->
+                    when (event) {
+                        is DeskRealtimeEvent.Disconnected -> disconnectedCount.incrementAndGet()
+                        is DeskRealtimeEvent.Reconnected -> if (!event.sameConnection) {
+                            if (event.reason == "ws_connected") {
+                                connectedCount.incrementAndGet()
+                            } else {
+                                reconnectGate.get()?.await()
+                                reconnectedCount.incrementAndGet()
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+        }
         val botVm = BotLiveViewModel(
             observeBotLiveRun = ObserveBotLiveRunUseCase(botStream),
             genUi = GenUiRepositoryImpl(ownerHosts, ownerApi, ownerRegistry),
@@ -220,13 +249,29 @@ class ReadAloudServerTest : WiringServerCase() {
         compose.runOnIdle { botVm.sendChatMessage(botId) }
         await { spokenList() == listOf("봇이 보고서를 마쳤어요.") }
 
+        await { connectedCount.get() >= 1 && !botVm.state.value.isLoadingHistory }
         val activeConvId = botVm.state.value.conversationId
         val epochBeforeRestart = botVm.state.value.historyEpoch
+        val disconnectsBefore = disconnectedCount.get()
+        val reconnectsBefore = reconnectedCount.get()
+        val allowReconnect = CompletableDeferred<Unit>()
+        reconnectGate.set(allowReconnect)
         answerBotWith("재연결 중에 도착한 봇 답이에요.")
-        restartDesk()
-        runBlocking { ownerBotChat.sendMessage(botId, "끊긴 사이 봇 지시", activeConvId, null) }.getOrThrow()
-        await { "재연결 중에 도착한 봇 답이에요." in storedBotMessages(activeConvId) }
-        await { showsBot("재연결 중에 도착한 봇 답이에요.") && botVm.state.value.historyEpoch > epochBeforeRestart }
+        try {
+            restartDesk()
+            await { disconnectedCount.get() > disconnectsBefore }
+            runBlocking { ownerBotChat.sendMessage(botId, "끊긴 사이 봇 지시", activeConvId, null) }.getOrThrow()
+            await { "재연결 중에 도착한 봇 답이에요." in storedBotMessages(activeConvId) }
+        } finally {
+            reconnectGate.set(null)
+            allowReconnect.complete(Unit)
+        }
+        await {
+            reconnectedCount.get() > reconnectsBefore &&
+                !botVm.state.value.isLoadingHistory &&
+                botVm.state.value.historyEpoch >= epochBeforeRestart + 2 &&
+                showsBot("재연결 중에 도착한 봇 답이에요.")
+        }
         compose.waitForIdle()
         assertEquals(listOf("봇이 보고서를 마쳤어요."), spokenList())
 
