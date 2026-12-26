@@ -73,7 +73,7 @@ const BotDashboardDecisionSchema = z.object({
   itemId: S,
   title: S,
   reason: S,
-  status: z.union([z.enum(["open", "resolved", "dismissed"]), S]),
+  status: S,
   evidenceLinks: z.array(BotDashboardEvidenceSchema),
   updatedAt: I,
 });
@@ -211,7 +211,7 @@ const BotDashboardDecisionInputSchema = z.strictObject({
   itemId: S.optional(),
   title: S.min(1),
   reason: S.optional(),
-  status: z.union([z.enum(["open", "resolved", "dismissed"]), S]).optional(),
+  status: S.optional(),
   evidenceLinks: z.array(BotDashboardEvidenceSchema).optional(),
 });
 
