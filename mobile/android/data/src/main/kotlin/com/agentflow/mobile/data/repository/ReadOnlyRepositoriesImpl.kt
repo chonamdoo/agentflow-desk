@@ -435,8 +435,10 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             hostRepository.activeProfile.value != host
         ) return@runSuspendCatching null
         if (!response.isSuccessful) {
-            if (response.code() in setOf(401, 403, 404)) return@runSuspendCatching null
-            throw IllegalStateException("최근 자료를 불러오지 못했습니다 (HTTP ${response.code()})")
+            if (response.code() in 500..599) {
+                throw IllegalStateException("최근 자료를 불러오지 못했습니다 (HTTP ${response.code()})")
+            }
+            return@runSuspendCatching null
         }
         response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()
             ?.takeIf { it.projectId == projectId }

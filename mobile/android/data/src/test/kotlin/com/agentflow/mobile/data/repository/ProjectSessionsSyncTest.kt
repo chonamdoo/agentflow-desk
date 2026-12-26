@@ -420,7 +420,7 @@ class ProjectSessionsSyncTest {
         assertTrue(empty.isSuccess)
         assertNull(empty.getOrNull())
 
-        for (status in listOf(401, 403, 404)) {
+        for (status in listOf(401, 403, 404, 410)) {
             nextResponse = { Response.error(status, "".toResponseBody()) }
             val result = repo.recentProjectMaterial(host, "project")
             assertTrue("HTTP $status must clear cache", result.isSuccess)
