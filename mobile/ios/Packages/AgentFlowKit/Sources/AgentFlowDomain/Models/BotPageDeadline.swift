@@ -2,7 +2,6 @@ import Foundation
 
 public struct BotPageDeadline: Sendable, Equatable, Hashable {
     public static let recheckInterval: Duration = .seconds(15)
-    private static let serverDatePrecisionMillis: Int64 = 999
 
     public let lifetime: Duration
     public let requestedAt: Date
@@ -10,7 +9,7 @@ public struct BotPageDeadline: Sendable, Equatable, Hashable {
 
     public init?(expiresAt: Int64?, serverDate: Date?, requestedAt: Date, requestedInstant: ContinuousClock.Instant) {
         guard let expiresAt else { return nil }
-        let basis = serverDate.map { Int64($0.timeIntervalSince1970 * 1000) + Self.serverDatePrecisionMillis }
+        let basis = serverDate.map { Int64($0.timeIntervalSince1970 * 1000) }
             ?? Int64(requestedAt.timeIntervalSince1970 * 1000)
         self.lifetime = .milliseconds(expiresAt - basis)
         self.requestedAt = requestedAt

@@ -918,6 +918,10 @@ public final class BotDashboardMemoryViewModel {
         check.opening == pageBundleGeneration
     }
 
+    func isLatestCheck(_ check: PageCheck) -> Bool {
+        isSameOpening(check) && check.sequence == pageCheckSequence
+    }
+
     func refreshPageBundle(_ bundle: BotPageBundleResponse, for check: PageCheck) {
         guard isSameOpening(check), check.sequence == pageCheckSequence,
               selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
@@ -2655,14 +2659,15 @@ public struct BotPageBundleViewerSheet: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let displayPage = viewModel.selectedPageBundle?.page ?? pageSummary
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                        KindTag(pageSummary.sourceKindLabelKo)
-                        KindTag("v\(pageSummary.currentVersion)")
-                        if !pageSummary.compiledSha256.isEmpty {
-                            KindTag("sha \(String(pageSummary.compiledSha256.prefix(10)))")
+                        KindTag(displayPage.sourceKindLabelKo)
+                        KindTag("v\(displayPage.currentVersion)")
+                        if !displayPage.compiledSha256.isEmpty {
+                            KindTag("sha \(String(displayPage.compiledSha256.prefix(10)))")
                         }
                     }
 
@@ -2737,7 +2742,7 @@ public struct BotPageBundleViewerSheet: View {
             .modifier(BotPageWatch(
                 pageId: pageSummary.pageId, viewModel: viewModel, client: client, onUnauthorized: onUnauthorized
             ))
-            .navigationTitle(pageSummary.title)
+            .navigationTitle(displayPage.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

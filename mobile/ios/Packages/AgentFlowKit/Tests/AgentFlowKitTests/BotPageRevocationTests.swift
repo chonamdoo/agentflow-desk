@@ -134,6 +134,10 @@ final class BotPageRevocationTests: XCTestCase {
     private func load(_ reply: String, socket: PageSocket = PageSocket()) async throws -> Loaded {
         let desk = try await ScreenActionDesk()
         desk.server.reply(route, reply)
+        desk.server.reply("GET /api/bots/b/pages", #"{"pages":[{"pageId":"pg","botId":"b","title":"주간 소식","sourceKind":"markdown","currentVersion":1}]}"#)
+        desk.server.reply("GET /api/bots/b/dashboard", #"{"dashboard":null}"#)
+        desk.server.reply("GET /api/bots/b/memory", #"{"items":[]}"#)
+        desk.server.reply("GET /api/bots/b/memory/proposals", #"{"proposals":[]}"#)
         let client = LiveBotDashboardMemoryClient(
             api: desk.api, profileStore: desk.profiles, boundHost: desk.profile,
             realtime: LiveDeskRoomRealtimeClient(profileStore: desk.profiles, webSocketFactory: { request in
@@ -384,7 +388,7 @@ final class BotPageRevocationTests: XCTestCase {
         let deadline = try XCTUnwrap(BotPageDeadline(
             expiresAt: expiresAt, serverDate: serverDate, requestedAt: phone, requestedInstant: start
         ))
-        XCTAssertEqual(deadline.remaining(at: phone.addingTimeInterval(10), instant: start + .seconds(10)), .milliseconds(49_001))
+        XCTAssertEqual(deadline.remaining(at: phone.addingTimeInterval(10), instant: start + .seconds(10)), .milliseconds(50_000))
         XCTAssertLessThanOrEqual(deadline.remaining(at: phone.addingTimeInterval(120), instant: start + .seconds(1)), .zero)
         XCTAssertLessThanOrEqual(deadline.remaining(at: phone.addingTimeInterval(-3_600), instant: start + .seconds(120)), .zero)
         XCTAssertNil(BotPageDeadline(expiresAt: nil, serverDate: serverDate, requestedAt: phone, requestedInstant: start))
@@ -411,12 +415,12 @@ final class BotPageRevocationTests: XCTestCase {
     }
 
     func testRevokedAndOpenPageRenderAt320InLightAndDark() async throws {
-        guard let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_PAGE_REVOKED_DIR"],
-              !outDir.isEmpty else {
-            return
+        let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_PAGE_REVOKED_DIR"]
+        if let outDir, !outDir.isEmpty {
+            try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         }
-        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let loaded = try await load(bundle("봄 모집 명단\\n\\n확인용 본문입니다."))
+        XCTAssertNil(loaded.viewModel.pagesError)
         let summary = BotPageSummary(pageId: "pg", botId: "b", title: "주간 소식")
 
         func capture(name: String, scheme: ColorScheme) throws {
@@ -453,9 +457,11 @@ final class BotPageRevocationTests: XCTestCase {
             hosting.cacheDisplay(in: hosting.bounds, to: rep)
             window.orderOut(nil)
             let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            let url = URL(fileURLWithPath: outDir).appendingPathComponent(name)
-            try png.write(to: url)
             XCTAssertGreaterThan(png.count, 1000)
+            if let outDir, !outDir.isEmpty {
+                let url = URL(fileURLWithPath: outDir).appendingPathComponent(name)
+                try png.write(to: url)
+            }
         }
 
         try capture(name: "page-open-light-320.png", scheme: .light)
@@ -463,6 +469,41 @@ final class BotPageRevocationTests: XCTestCase {
         loaded.viewModel.hidePageBundle(pageId: "pg", reason: "철회된 문서입니다. 재접근이 거절되었습니다.")
         try capture(name: "page-revoked-light-320.png", scheme: .light)
         try capture(name: "page-revoked-dark-320.png", scheme: .dark)
+    }
+
+    func testResyncFrameAndShortTtlAndStalePageExpiredAreHandledSafely() async throws {
+        XCTAssertTrue(DeskRealtimeFrameParser.isResyncRequired(from: Data(#"{"type":"resync"}"#.utf8)))
+        XCTAssertTrue(DeskRealtimeFrameParser.isResyncRequired(from: Data(#"{"type":"resync_required"}"#.utf8)))
+
+        let serverNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let expiresAt: Int64 = 1_700_000_001_000
+        let startInstant = ContinuousClock.now
+        let deadline = try XCTUnwrap(
+            BotPageDeadline(expiresAt: expiresAt, serverDate: serverNow, requestedAt: serverNow, requestedInstant: startInstant)
+        )
+        XCTAssertGreaterThanOrEqual(deadline.remaining(at: serverNow, instant: startInstant), .milliseconds(900))
+
+        let loaded = try await load(bundle("초기 본문"))
+        let slowExpired = HeldAnswer()
+        let firstTask = Task {
+            await loaded.viewModel.recheckPageBundle(pageId: "pg", onUnauthorized: nil) { _ in
+                try await slowExpired.value()
+            }
+        }
+        while !slowExpired.isWaiting { try await Task.sleep(for: .milliseconds(5)) }
+
+        let renewedJson = """
+        {"page":{"pageId":"pg","botId":"b","title":"갱신된 소식","sourceKind":"markdown","currentVersion":2,"compiledSha256":"abcdef1234567890","expiresAt":null},
+         "bundle":{"pageId":"pg","title":"갱신된 소식","sourceKind":"markdown","markdown":"새 본문"}}
+        """
+        let renewed = try JSONDecoder().decode(BotPageBundleResponse.self, from: Data(renewedJson.utf8))
+        await loaded.viewModel.recheckPageBundle(pageId: "pg", onUnauthorized: nil) { _ in renewed }
+        XCTAssertEqual(loaded.viewModel.selectedPageBundle?.page.currentVersion, 2)
+
+        slowExpired.fail(DomainError.serverRefused(code: "page_expired", message: "만료됨"))
+        await firstTask.value
+        XCTAssertEqual(loaded.viewModel.selectedPageBundle?.page.currentVersion, 2)
+        XCTAssertNil(loaded.viewModel.pageBundleError)
     }
 }
 #endif

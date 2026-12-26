@@ -26,6 +26,13 @@ struct BotPageWatch: ViewModifier {
         viewModel.selectedPageBundle?.page.pageId == pageId ? viewModel.selectedPageBundle : nil
     }
 
+    static func requiresLatestCheck(_ error: Error) -> Bool {
+        if case DomainError.serverRefused(let code, _) = error {
+            return code.lowercased() == "page_expired"
+        }
+        return false
+    }
+
     static func closesOpenPage(_ error: Error) -> Bool {
         switch error {
         case DomainError.unauthorized: true
@@ -107,7 +114,8 @@ extension BotDashboardMemoryViewModel {
             guard !Task.isCancelled else { return }
             refreshPageBundle(latest, for: check)
         } catch {
-            guard !Task.isCancelled, BotPageWatch.closesOpenPage(error), isSameOpening(check),
+            let validCheck = BotPageWatch.requiresLatestCheck(error) ? isLatestCheck(check) : isSameOpening(check)
+            guard !Task.isCancelled, BotPageWatch.closesOpenPage(error), validCheck,
                   selectedPageBundle?.page.pageId == pageId else { return }
             if case DomainError.unauthorized = error { onUnauthorized?() }
             hidePageBundle(pageId: pageId, reason: BotDashboardMemoryPolicy.userFacingError(error))

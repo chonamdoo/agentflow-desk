@@ -105,7 +105,7 @@ public enum DeskRealtimeFrameParser {
         guard let frame = try? JSONDecoder().decode(WsEventsFrame.self, from: data) else {
             return false
         }
-        return frame.type == "resync_required"
+        return frame.type == "resync_required" || frame.type == "resync"
     }
 
     public static func maxEventSequence(from data: Data) -> Int64? {
