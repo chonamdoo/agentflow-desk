@@ -829,7 +829,6 @@ enum DtoMapper {
             createdAt: createdAt,
             expiresAt: expiresAt,
             summary: mapSummary(dto.summary ?? card?.summary),
-<<<<<<< HEAD
             sendPreview: (dto.sendPreview ?? card?.sendPreview).map { mapSendPreview($0, wireJson: previewWire) },
             skillScript: skillScript,
             awaitingSend: awaitingSend
