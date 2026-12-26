@@ -56,6 +56,7 @@ import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { ago } from "@/lib/format";
+import { invalidateGithubQueries } from "@/lib/github-checks";
 import { useI18n } from "@/lib/i18n";
 import {
   buildStartRequest,
@@ -806,7 +807,7 @@ function ProjectGithubWorkspace({
   });
   const sync = useMutation({
     mutationFn: () => client.github.sync(project.id),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["github"] }),
+    onSuccess: () => void invalidateGithubQueries(queryClient),
     onError: (e) => toast.error("Sync failed", { description: e.message }),
   });
 

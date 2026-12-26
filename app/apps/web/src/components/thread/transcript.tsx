@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
@@ -66,17 +67,22 @@ export function Transcript({
   contentClassName?: string;
 }) {
   const { t } = useI18n();
+  const completionChecksAvailable = isCapabilityAvailable(
+    useCapabilities(),
+    "sessions.completion_checks",
+  );
   const rows = useMemo(
     () =>
       buildTimeline(transcript, threadId).filter(
         (row) =>
           row.type !== "hook" &&
+          !(row.key.startsWith("cc:") && !completionChecksAvailable) &&
           !(
             row.type === "work" &&
             row.entries.every((e) => e.kind === "hook_run" || isInternalOrchestrationTool(e))
           ),
       ),
-    [transcript, threadId],
+    [transcript, threadId, completionChecksAvailable],
   );
   const currentAssistantKey = useMemo(() => {
     const last = rows.findLastIndex((row) => row.type === "assistant");
@@ -265,8 +271,8 @@ export function Transcript({
                   <div
                     data-focused={focused || undefined}
                     className={cn(
-                      "rounded-xl transition-[background-color,box-shadow] duration-700",
-                      focused && "bg-primary/[0.06] ring-1 ring-primary/30",
+                      "rounded-[var(--r-lg)] transition-[background-color,box-shadow] duration-700",
+                      focused && "bg-[var(--sel)]",
                     )}
                   >
                     <TimelineRowView
@@ -295,7 +301,7 @@ export function Transcript({
             size="xs"
             variant="secondary"
             data-testid="transcript-latest-btn"
-            className="rounded-full border border-[var(--line,var(--border))] shadow-[var(--lift-1)]"
+            className="nara-focus-inset rounded-full bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] hover:bg-[var(--hov)]"
             onClick={() => {
               stick.current = true;
               scrollToEnd(true);

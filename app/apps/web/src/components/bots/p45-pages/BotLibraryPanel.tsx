@@ -7,8 +7,6 @@ import {
 import { useMemo, useState } from "react";
 import {
   AF_INPUT_CLASS,
-  AF_SURFACE_CARD,
-  AF_SURFACE_LIST,
   type StatusGlyphKind,
   TONE_VARS,
   type ToneKey,
@@ -52,18 +50,15 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
   }, [entries, category, integrity, search]);
 
   return (
-    <section
-      data-testid="bot-library-panel"
-      className={`flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
-    >
-      <header className="flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto text-[15px] font-semibold tracking-tight text-foreground">
-          Bot Library
+    <section data-testid="bot-library-panel" className="flex flex-col gap-[var(--s2_5u)]">
+      <header className="flex flex-wrap items-center gap-[var(--s2u)] px-[var(--s2u)]">
+        <h2 className="mr-auto text-[length:var(--t-body)] font-semibold text-fg">
+          봇이 만든 자료
         </h2>
         <div
           role="tablist"
           aria-label="Library categories"
-          className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-0.5"
+          className="inline-flex items-center rounded-[var(--r-pill)] border border-line bg-sunk p-[var(--s0_5u)]"
         >
           {(["all", "pages", "files", "apps"] as const).map((tab) => {
             const active = category === tab;
@@ -74,10 +69,10 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
                 role="tab"
                 aria-selected={active}
                 onClick={() => setCategory(tab)}
-                className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                className={`rounded-[var(--r-pill)] px-[var(--s3u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-semibold transition-colors focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] max-md:min-h-[var(--sz-control-lg)] ${
                   active
-                    ? "bg-[var(--s2)] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
-                    : "text-muted-foreground hover:text-foreground"
+                    ? "bg-[var(--sel)] text-fg"
+                    : "text-fg3 hover:bg-[var(--hov)] hover:text-fg"
                 }`}
               >
                 {tab === "all"
@@ -95,7 +90,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
           aria-label="Integrity filter"
           value={integrity}
           onChange={(e) => setIntegrity(e.target.value as "all" | LibraryIntegrityStatus)}
-          className={`${AF_INPUT_CLASS} py-1`}
+          className={`${AF_INPUT_CLASS} py-[var(--s1u)] max-md:min-h-[var(--sz-control-lg)]`}
         >
           <option value="all">All Integrity</option>
           <option value="SEALED">SEALED</option>
@@ -107,15 +102,12 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search library..."
-          className={`${AF_INPUT_CLASS} py-1`}
+          placeholder="자료 찾기..."
+          className={`${AF_INPUT_CLASS} py-[var(--s1u)] max-md:min-h-[var(--sz-control-lg)]`}
         />
       </header>
 
-      <ul
-        data-testid="bot-library-list"
-        className={`${AF_SURFACE_LIST} divide-y divide-[var(--line,var(--border))]`}
-      >
+      <ul data-testid="bot-library-list" className="flex flex-col divide-y divide-line">
         {visibleEntries.map((entry) => {
           const meta = INTEGRITY_META[entry.integrity];
           return (
@@ -123,20 +115,22 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
               <button
                 type="button"
                 onClick={() => onSelectEntry?.(entry)}
-                className="flex w-full flex-wrap items-center gap-2.5 px-3.5 py-2.5 text-left text-xs transition-colors hover:bg-[var(--s2,var(--secondary))]"
+                className="flex min-h-[var(--sz-control-lg)] w-full flex-wrap items-center gap-[var(--s2_5u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] text-left text-[length:var(--t-2xs)] transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px]"
               >
-                <span className="font-semibold text-foreground">{entry.title}</span>
+                <span className="font-medium text-fg">{entry.title}</span>
                 <span
                   data-integrity={entry.integrity}
                   style={tonePillStyle(meta.tone)}
-                  className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  className="rounded-[var(--r-pill)] px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-semibold"
                 >
                   {entry.integrity}
                 </span>
-                <span className="font-mono text-[11px] text-muted-foreground">{entry.subtype}</span>
+                <span className="font-mono text-[length:var(--t-2xs)] text-fg3">
+                  {entry.subtype}
+                </span>
                 {entry.tamperReason ? (
                   <span
-                    className="ml-auto font-mono text-[11px] font-medium"
+                    className="ml-auto font-mono text-[length:var(--t-2xs)] font-medium"
                     style={{ color: TONE_VARS.failed }}
                   >
                     {entry.tamperReason}
@@ -150,7 +144,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
       {totalFiltered > MAX_RENDERED_LIBRARY_ROWS ? (
         <p
           data-testid="library-row-cap-notice"
-          className="font-mono text-[11px] text-muted-foreground"
+          className="px-[var(--s2u)] font-mono text-[length:var(--t-2xs)] text-fg3"
         >
           Displaying top {MAX_RENDERED_LIBRARY_ROWS} rows
         </p>

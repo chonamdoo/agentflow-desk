@@ -266,6 +266,7 @@ fn mixed_named_and_pointer_substitution_and_dynamic_revalidation_enforce_display
         "$/s = \"승인\"\nroot = Card(Button(Text(?trim(?formatString(\"  ${/s}  \"))), action=Event(\"choice.submit\")))",
         "$/n = 5\nroot = Card(Button(Text(?pluralize($/n, one=\"Approve\", other=\"Continue {count}\")), action=Event(\"choice.submit\")))",
         "$/a = \"AgentFlow \"\nroot = Card(Text(?formatString(\"${/a}${tail}\", tail=\"검증 요약\")))",
+        "$/a = \"Nara \"\nroot = Card(Text(?formatString(\"${/a}${tail}\", tail=\"검증 요약\")))",
         "$/k = \"Key\"\nroot = Card(TextField(?formatString(\"${p} ${/k}\", p=\"API\"), $/val))",
     ] {
         let err = compile_a2ui_express(attack_src, &opts).expect_err(attack_src);

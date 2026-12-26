@@ -36,7 +36,7 @@ targets:
         CFBundleDevelopmentRegion: ko
         CFBundleLocalizations:
           - ko
-        CFBundleDisplayName: AgentFlow
+        CFBundleDisplayName: Nara
         CFBundleShortVersionString: "1.0.0"
         CFBundleVersion: "20"
         UISupportedInterfaceOrientations~ipad:
@@ -49,7 +49,7 @@ targets:
         NSFaceIDUsageDescription: "결제·영구 삭제 승인과 전체 정지 해제를 Face ID로 확인합니다."
         NSCameraUsageDescription: "기기 연결 QR 스캔 및 채팅 사진 첨부를 위해 카메라 권한이 필요합니다."
         NSPhotoLibraryUsageDescription: "채팅에 스크린샷이나 사진을 첨부하기 위해 사진 보관함 접근 권한이 필요합니다."
-        NSLocalNetworkUsageDescription: "같은 네트워크나 Tailnet의 AgentFlow Desk 서버에 연결합니다."
+        NSLocalNetworkUsageDescription: "같은 네트워크나 Tailnet의 Nara 서버에 연결합니다."
         NSMicrophoneUsageDescription: "음성으로 메시지를 입력하기 위해 마이크 권한이 필요합니다."
         NSSpeechRecognitionUsageDescription: "말한 내용을 텍스트로 변환해 입력창에 채우기 위해 음성 인식 권한이 필요합니다."
         NSAppTransportSecurity:

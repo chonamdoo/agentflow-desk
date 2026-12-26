@@ -1,9 +1,4 @@
-import type {
-  ApprovalDecision,
-  InboxItem,
-  InboxItemKind,
-  SessionToolApprovalRecord,
-} from "@codeden/contracts";
+import type { ApprovalDecision, InboxItem, InboxItemKind } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
@@ -25,6 +20,7 @@ import {
   inboxEntryId,
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
+import { NaraNote } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
 import {
   countWaiting,
@@ -51,12 +47,11 @@ import {
   recentInboxItems,
   splitForDismiss,
 } from "@/lib/inbox";
-import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
+import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
-  decideSessionToolApproval,
   fetchSessionToolApprovals,
-  invalidatePendingToolApprovals,
   sessionToolApprovalsKey,
+  submitSessionToolApprovalDecision,
   toApprovalRequestItem,
 } from "@/lib/tool-approvals";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -170,33 +165,8 @@ function InboxApprovalInspectorDetail({
 
   const handleDecide =
     matchedToolApproval && targetSessionId
-      ? async (decision: ApprovalDecision) => {
-          const mapped = decision === "deny" ? "deny" : "approve";
-          try {
-            const updated = await decideSessionToolApproval(
-              targetSessionId,
-              matchedToolApproval.approvalId,
-              {
-                decision: mapped,
-                actionHash: matchedToolApproval.actionHash,
-              },
-            );
-            queryClient.setQueryData<SessionToolApprovalRecord[]>(
-              sessionToolApprovalsKey(targetSessionId),
-              (prev) =>
-                prev
-                  ? prev.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry))
-                  : [updated],
-            );
-            return updated;
-          } finally {
-            void queryClient.invalidateQueries({
-              queryKey: sessionToolApprovalsKey(targetSessionId),
-            });
-            invalidatePendingToolApprovals(queryClient);
-            void queryClient.invalidateQueries({ queryKey: snapshotKey });
-          }
-        }
+      ? (decision: ApprovalDecision) =>
+          submitSessionToolApprovalDecision(queryClient, matchedToolApproval, decision)
       : undefined;
 
   return (
@@ -314,13 +284,14 @@ function InboxInspector({
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === "Escape" && mobileDetailOpen && e.target === e.currentTarget) {
           onCloseMobileDetail();
         }
       }}
       className={cn(
-        "ds-drawer-enter space-y-4 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] p-4 xl:sticky xl:top-5",
-        isNeedsAttention ? "ds-amber-rim" : "ds-lift-2",
+        "ds-drawer-enter space-y-4 rounded-[var(--r-xl)] bg-[var(--card)] p-4 xl:sticky xl:top-5",
+        isNeedsAttention ? "shadow-[var(--lift-2)]" : "shadow-[var(--lift-1)]",
         mobileDetailOpen ? "block" : "hidden xl:block",
       )}
     >
@@ -333,10 +304,10 @@ function InboxInspector({
               variant="outline"
               data-testid="inbox-detail-back-btn"
               onClick={onCloseMobileDetail}
-              className="min-h-11 min-w-11 shrink-0 xl:hidden"
+              className="nara-focus-inset min-h-11 min-w-11 shrink-0 xl:hidden"
             >
               <ArrowLeft className="size-4" />
-              <span>목록으로</span>
+              <span>{lang === "ko" ? "목록으로" : "Back to list"}</span>
             </Button>
           )}
           <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
@@ -446,7 +417,8 @@ function InboxInspector({
 
 export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { data: snapshot } = useSnapshot();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const disconnected = useConnectionStore((s) => s.disconnected);
   const loaded = snapshot !== undefined;
   const sessions = snapshot?.sessions ?? [];
   const approvalsQuery = usePendingToolApprovals();
@@ -591,8 +563,23 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           actions={<DismissView items={viewItems} alsoStaying={alsoStaying} />}
         />
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+      <div
+        data-testid="inbox-scroll"
+        className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
+      >
         <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-5 pb-8 sm:px-[calc(var(--s6u)+2*var(--border-hairline))] sm:pt-[calc(var(--s5u)-var(--border-hairline))]">
+          {disconnected && (
+            <NaraNote
+              tone="offline"
+              title={lang === "ko" ? "오프라인 상태예요" : "You're offline"}
+              reason={
+                lang === "ko"
+                  ? "연결이 복구될 때까지 결정을 보낼 수 없어요."
+                  : "Decisions are locked until the connection returns."
+              }
+              className="mb-4"
+            />
+          )}
           <div
             className={cn(
               "grid flex-1 gap-6",
@@ -601,7 +588,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           >
             <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
               <div
-                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-line sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
+                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-[var(--line)] sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
                 data-testid="inbox-filter-bar"
               >
                 {FILTERS.map((f) => {
@@ -616,10 +603,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                         setMobileDetailOpen(false);
                       }}
                       className={cn(
-                        "ds-press min-h-[calc(var(--sz-control-lg)-2*var(--border-hairline))] min-w-[var(--sz-control-md)] px-[calc(var(--s1u)-var(--border-hairline))] text-[length:var(--t-body)] whitespace-nowrap pointer-coarse:min-h-11 pointer-coarse:min-w-11",
+                        "nara-focus-inset ds-press min-h-[calc(var(--sz-control-lg)-2*var(--border-hairline))] min-w-[var(--sz-control-md)] rounded-[var(--r-sm)] px-[calc(var(--s1u)-var(--border-hairline))] text-[length:var(--t-body)] whitespace-nowrap pointer-coarse:min-h-11 pointer-coarse:min-w-11",
                         active
-                          ? "font-[number:var(--interface-active-weight)] text-[var(--tile-fg)] shadow-[inset_0_-2px_0_var(--action)]"
-                          : "font-[number:var(--interface-action-weight)] text-fg3 hover:text-fg",
+                          ? "bg-[var(--sel)] font-[number:var(--interface-active-weight)] text-[var(--fg)]"
+                          : "font-[number:var(--interface-action-weight)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
                       )}
                     >
                       <span>{t(f.labelKey)}</span>
@@ -670,7 +657,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 <EmptyState
                   icon={<AlertTriangle />}
                   title={t("inbox.conflictsError")}
-                  className="py-24"
+                  className="py-[var(--s9u)]"
                   action={
                     <Button
                       size="sm"
@@ -687,7 +674,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               ) : body === "approvals-error" ? null : body === "empty" ? (
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
-                <div className="space-y-9">
+                <div className="space-y-[var(--s7u)]">
                   {showBotApprovals && (
                     <InboxBotApprovals
                       cards={botCards}

@@ -510,9 +510,24 @@ public struct SessionItemDTO: Decodable, Sendable {
     }
 }
 
+public struct QueuedMessageDTO: Decodable, Sendable {
+    public let id: String
+    public let sessionId: String?
+    public let input: JsonValue?
+    public let sender: String?
+    public let createdAt: FlexibleTimestamp?
+    public let editable: Bool?
+}
+
+public struct QueueMutationResponseDTO: Decodable, Sendable {
+    public let ok: Bool?
+    public let messages: [QueuedMessageDTO]?
+}
+
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+    public let queuedMessages: [QueuedMessageDTO]?
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -525,7 +540,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items)
+        return SessionDetailResponseDTO(session: session, items: items, queuedMessages: queuedMessages)
     }
 }
 
@@ -790,7 +805,7 @@ enum DtoMapper {
             cardId: nil,
             source: .decisionInbox,
             botId: dto.projectId ?? "desk",
-            botName: "Desk Inbox",
+            botName: "Nara Inbox",
             runId: dto.sessionId ?? dto.id,
             actionId: dto.requestId ?? dto.id,
             actionClass: .writeLocal,
@@ -2014,12 +2029,43 @@ extension DtoMapper {
             sortedItems.compactMap(mapSessionSubagent),
             sessionId: session.id
         )
+        let queuedMessages = (dto.queuedMessages ?? []).map {
+            mapQueuedMessage($0, fallbackSessionId: session.id)
+        }
         return ProjectSessionDetail(
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id }
+            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
+            queuedMessages: queuedMessages
+        )
+    }
+
+    static func mapQueuedMessage(_ dto: QueuedMessageDTO, fallbackSessionId: String) -> QueuedSessionMessage {
+        let text: String
+        let attachmentCount: Int
+        if let raw = dto.input?.stringValue {
+            text = raw
+            attachmentCount = 0
+        } else if let obj = dto.input?.objectValue {
+            text = obj["text"]?.stringValue
+                ?? obj["prompt"]?.stringValue
+                ?? obj["content"]?.stringValue
+                ?? ""
+            attachmentCount = obj["attachments"]?.arrayValue?.count ?? 0
+        } else {
+            text = ""
+            attachmentCount = 0
+        }
+        return QueuedSessionMessage(
+            id: dto.id,
+            sessionId: dto.sessionId ?? fallbackSessionId,
+            text: text,
+            sender: dto.sender,
+            createdAt: dto.createdAt?.date,
+            editable: dto.editable,
+            attachmentCount: attachmentCount
         )
     }
 
@@ -2454,9 +2500,54 @@ public struct MobileSettingsDTO: Codable, Sendable {
     public let allowConversationAccountSwitch: Bool?
 }
 
+public struct CompactionSettingsDTO: Codable, Sendable, Equatable {
+    public let autoCompactThresholdPercent: Int?
+    public let idleCompactEnabled: Bool?
+    public let idleCompactMinUsedPercent: Int?
+
+    public init(
+        autoCompactThresholdPercent: Int? = nil,
+        idleCompactEnabled: Bool? = nil,
+        idleCompactMinUsedPercent: Int? = nil
+    ) {
+        self.autoCompactThresholdPercent = autoCompactThresholdPercent
+        self.idleCompactEnabled = idleCompactEnabled
+        self.idleCompactMinUsedPercent = idleCompactMinUsedPercent
+    }
+}
+
+public struct IdleCompactionPatchRequestDTO: Encodable, Sendable, Equatable {
+    public struct Body: Encodable, Sendable, Equatable {
+        public let idleCompactEnabled: Bool
+        public let idleCompactMinUsedPercent: Int
+
+        public init(idleCompactEnabled: Bool, idleCompactMinUsedPercent: Int) {
+            self.idleCompactEnabled = idleCompactEnabled
+            self.idleCompactMinUsedPercent = idleCompactMinUsedPercent
+        }
+    }
+
+    public let compaction: Body
+
+    public init(enabled: Bool, minUsedPercent: Int) {
+        self.compaction = Body(idleCompactEnabled: enabled, idleCompactMinUsedPercent: minUsedPercent)
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
+    public let compaction: CompactionSettingsDTO?
+
+    public init(
+        providers: ProvidersSettingsDTO? = nil,
+        mobile: MobileSettingsDTO? = nil,
+        compaction: CompactionSettingsDTO? = nil
+    ) {
+        self.providers = providers
+        self.mobile = mobile
+        self.compaction = compaction
+    }
 }
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {

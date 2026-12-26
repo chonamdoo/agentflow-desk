@@ -1,8 +1,8 @@
 import type { ProjectSource } from "@codeden/contracts";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Copy, FolderOpen, GitBranch, Info, TriangleAlert } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,14 +14,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { throwIfAfResultFailed } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
-import { platform } from "@/lib/platform";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { snapshotQuery } from "@/lib/snapshot-query";
+import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
-import { NativeFolderField } from "./native-folder-field";
 
 interface ProjectAddRemediation {
   code: string;
@@ -77,8 +79,8 @@ function classifyProjectAddRemediation(
       return {
         code,
         title: isKo
-          ? "AgentFlow 실행 설정(tools.lock.json)이 없습니다"
-          : "AgentFlow tools.lock.json is missing",
+          ? "Nara 실행 설정(tools.lock.json)이 없습니다"
+          : "Nara tools.lock.json is missing",
         description: isKo
           ? "터미널에서 아래 명령으로 tools.lock.json을 생성하거나 AF_BIN 환경 변수를 설정한 뒤 다시 시도해 주세요."
           : "Run the command below to generate tools.lock.json, or set AF_BIN and try again.",
@@ -119,7 +121,7 @@ function classifyProjectAddRemediation(
       return {
         code,
         title: isKo
-          ? "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다"
+          ? "Nara 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다"
           : "Failed to resolve AGENT_FLOW_STATE_ROOT",
         description: isKo
           ? "AGENT_FLOW_STATE_ROOT 환경 변수에 올바른 절대 경로를 지정하거나 비운 뒤 다시 시도해 주세요."
@@ -144,7 +146,7 @@ function classifyProjectAddRemediation(
         code,
         title: isKo
           ? "이 저장소는 다른 상태 경로에 등록되어 있습니다"
-          : "Repository belongs to a different AgentFlow state root",
+          : "Repository belongs to a different Nara state root",
         description: isKo
           ? "AGENT_FLOW_STATE_ROOT 환경을 맞추거나 아래 명령으로 저장소 연결을 다시 지정해 주세요."
           : "Match AGENT_FLOW_STATE_ROOT or rebind this repository using the command below.",
@@ -154,6 +156,107 @@ function classifyProjectAddRemediation(
       };
     default:
       return null;
+  }
+}
+
+type ProjectAddAttempt = ProjectSource | { type: "empty"; name: string };
+
+interface EmptyProjectErrorState {
+  code: string;
+  title: string;
+  description: string;
+  rawMessage?: string;
+  existingProject?: { id: string; path: string };
+}
+
+function normalizeFolderPath(value: string): string {
+  return value.replace(/[\\/]+$/, "");
+}
+
+function extractExistingFolderPath(message: string): string | null {
+  return message.match(/: ((?:\/|[A-Za-z]:[\\/]).*)$/s)?.[1]?.trim() ?? null;
+}
+
+function classifyEmptyProjectError(
+  error: unknown,
+  t: ReturnType<typeof useI18n>["t"],
+  lang: "en" | "ko",
+): EmptyProjectErrorState {
+  if (!(error instanceof ApiRequestError)) {
+    return {
+      code: "unknown",
+      title: t("addProject.error.unknownTitle"),
+      description: t("addProject.error.unknownDesc"),
+      rawMessage: error instanceof Error ? error.message : undefined,
+    };
+  }
+  if (error.code === "offline") {
+    return {
+      code: error.code,
+      title: t("addProject.error.unknownTitle"),
+      description: offlineActionErrorMessage(lang),
+      rawMessage: error.message,
+    };
+  }
+  switch (error.code) {
+    case "invalid_project_name":
+      return {
+        code: error.code,
+        title: t("addProject.error.invalidNameTitle"),
+        description: t("addProject.error.invalidNameDesc"),
+        rawMessage: error.message,
+      };
+    case "project_folder_unavailable":
+      return {
+        code: error.code,
+        title: t("addProject.error.folderUnavailableTitle"),
+        description: t("addProject.error.folderUnavailableDesc"),
+        rawMessage: error.message,
+      };
+    case "project_folder_exists":
+      return {
+        code: error.code,
+        title: t("addProject.error.folderExistsTitle"),
+        description: t("addProject.error.folderExistsDesc"),
+        rawMessage: error.message,
+      };
+    case "git_not_found":
+      return {
+        code: error.code,
+        title: t("addProject.error.gitNotFoundTitle"),
+        description: t("addProject.error.gitNotFoundDesc"),
+        rawMessage: error.message,
+      };
+    case "git_init_failed":
+      return {
+        code: error.code,
+        title: t("addProject.error.gitInitFailedTitle"),
+        description: t("addProject.error.gitInitFailedDesc"),
+        rawMessage: error.message,
+      };
+    case "project_add_restricted":
+      return {
+        code: error.code,
+        title: t("addProject.error.restrictedTitle"),
+        description: t("addProject.error.restrictedDesc"),
+        rawMessage: error.message,
+      };
+    case "forbidden":
+    case "readonly_forbidden":
+    case "owner_approval_required":
+      return {
+        code: error.code,
+        title: t("addProject.error.forbiddenTitle"),
+        description: t("addProject.error.forbiddenDesc"),
+        rawMessage: error.message,
+      };
+    default:
+      return {
+        code: error.code,
+        title: t("addProject.error.unknownTitle"),
+        description: t("addProject.error.unknownDesc"),
+        rawMessage: error.message,
+      };
   }
 }
 
@@ -170,27 +273,26 @@ export function ProjectSourcePicker({
   submitLabel?: string;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
+  const offline = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const blocked = disabled || offline || viewOnly;
   const { lang, t } = useI18n();
   const resolvedSubmitLabel = submitLabel ?? t("addProject.submit");
+  const emptyNameId = useId();
+  const [emptyName, setEmptyName] = useState("");
+  const [emptyError, setEmptyError] = useState<EmptyProjectErrorState | null>(null);
+  const [createdPath, setCreatedPath] = useState<string | null>(null);
+  const [activeAction, setActiveAction] = useState<"empty" | "folder" | "clone" | null>(null);
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  const [isRemoteAttach, setIsRemoteAttach] = useState<boolean | null>(() =>
-    platform.capabilities.folderPicker ? null : false,
-  );
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
   const [remediation, setRemediation] = useState<ProjectAddRemediation | null>(null);
+  const submitLockRef = useRef(false);
+  const attemptSeqRef = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!platform.capabilities.folderPicker) return;
-    let active = true;
-    void platform.remoteAttach().then((remote) => {
-      if (active) setIsRemoteAttach(remote);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
   const refreshWaitMs = 5000;
   const [refreshDeadline, setRefreshDeadline] = useState<number | null>(null);
   const refreshPaused = pendingProjectId !== null && refreshDeadline === null;
@@ -207,11 +309,25 @@ export function ProjectSourcePicker({
         : null,
   });
   const create = useMutation({
-    mutationFn: async (input: ProjectSource) => {
+    mutationFn: async (input: ProjectAddAttempt) => {
+      if (input.type === "empty") {
+        const result = await client.createEmptyProject({ name: input.name });
+        throwIfAfResultFailed("project-add", result);
+        const { registration } = result;
+        if (!registration) throw new Error("Nara did not return project registration");
+        if (registration.kit.action === "blocked") {
+          throw new ApiRequestError(
+            409,
+            "kit_upgrade_blocked",
+            "Kit upgrade is blocked: unresolved runs exist",
+          );
+        }
+        return { registration, kind: "empty" as const };
+      }
       const path =
         input.type === "local" ? input.path : (await client.cloneProject({ url: input.url })).path;
       const { registration } = await client.afOp("project-add", { path });
-      if (!registration) throw new Error("AgentFlow did not return project registration");
+      if (!registration) throw new Error("Nara did not return project registration");
       if (registration.kit.action === "blocked") {
         throw new ApiRequestError(
           409,
@@ -219,13 +335,25 @@ export function ProjectSourcePicker({
           "Kit upgrade is blocked: unresolved runs exist",
         );
       }
-      return registration;
+      return { registration, kind: input.type };
     },
-    onMutate: () => setRemediation(null),
-    onSuccess: ({ project, kit }) => {
+    onMutate: () => {
       setRemediation(null);
+      setEmptyError(null);
+      setCreatedPath(null);
+    },
+    onSuccess: ({ registration: { project, kit }, kind }) => {
+      setRemediation(null);
+      setEmptyError(null);
       const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
-      toast.success(t("addProject.addedToast", { name }));
+      if (kind === "empty") {
+        setCreatedPath(project.path);
+        toast.success(t("addProject.emptyCreatedToast", { name }), {
+          description: project.path,
+        });
+      } else {
+        toast.success(t("addProject.addedToast", { name }));
+      }
       toast.info(`Kit: ${kit.action}`);
       setRefreshDeadline(Date.now() + refreshWaitMs);
       setPendingProjectId(project.id);
@@ -237,20 +365,60 @@ export function ProjectSourcePicker({
         console.warn("Failed to ensure PM for added project", project.id, error);
       }
     },
-    onError: (e) => {
+    onError: (e, input) => {
+      submitLockRef.current = false;
+      setActiveAction(null);
       onCreatingChange?.(false);
       const classified = classifyProjectAddRemediation(e, lang);
+      if (!rootRef.current) {
+        const reason =
+          classified ?? (input.type === "empty" ? classifyEmptyProjectError(e, t, lang) : null);
+        const known = reason !== null && reason.title !== t("addProject.error.unknownTitle");
+        const description = known
+          ? [reason.title, reason.description, classified?.command].filter(Boolean).join(" — ")
+          : e.message;
+        toast.error(t("addProject.addError"), { description });
+        return;
+      }
       if (classified) {
         setRemediation(classified);
         return;
       }
       setRemediation(null);
+      if (input.type === "empty") {
+        const parsed = classifyEmptyProjectError(e, t, lang);
+        setEmptyError(parsed);
+        if (parsed.code === "project_folder_exists") {
+          const attemptSeq = attemptSeqRef.current;
+          const existingPath = extractExistingFolderPath(parsed.rawMessage ?? "");
+          void queryClient
+            .fetchQuery({ ...snapshotQuery(client), staleTime: 0 })
+            .then((snapshot) => {
+              if (attemptSeqRef.current !== attemptSeq) return;
+              if (!existingPath) return;
+              const target = normalizeFolderPath(existingPath);
+              const found = snapshot.projects.find(
+                (project) => !project.archivedAt && normalizeFolderPath(project.path) === target,
+              );
+              if (!found) return;
+              setEmptyError((prev) =>
+                prev && prev.code === "project_folder_exists"
+                  ? { ...prev, existingProject: { id: found.id, path: found.path } }
+                  : prev,
+              );
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
       toast.error(t("addProject.addError"), { description: e.message });
     },
   });
   useEffect(() => {
     if (!pendingProjectId || refreshDeadline === null) return;
     if (projectedProjectId === pendingProjectId) {
+      submitLockRef.current = false;
+      setActiveAction(null);
       setPendingProjectId(null);
       onCreatingChange?.(false);
       onCreated(projectedProjectId);
@@ -267,77 +435,152 @@ export function ProjectSourcePicker({
     return () => window.clearTimeout(timer);
   }, [refreshDeadline, pendingProjectId, projectedProjectId, onCreated, onCreatingChange]);
   const creating = create.isPending || pendingProjectId !== null;
+  const emptyValid = emptyName.trim().length > 0;
   const valid =
     source === "folder"
       ? Boolean(folder)
       : /^((https:\/\/|git@)github\.com[:/].+\/.+|[\w.-]+\/[\w.-]+)$/.test(url.trim());
+  const startAttempt = (input: ProjectAddAttempt) => {
+    if (blocked || creating || submitLockRef.current) return;
+    if (input.type === "empty" && !input.name.trim()) return;
+    submitLockRef.current = true;
+    attemptSeqRef.current += 1;
+    setActiveAction(input.type === "empty" ? "empty" : input.type === "local" ? "folder" : "clone");
+    onCreatingChange?.(true);
+    create.mutate(input);
+  };
 
   return (
-    <div className="min-w-0 space-y-4">
-      <div className="grid grid-cols-2 gap-3.5">
-        {(
-          [
-            [
-              "folder",
-              FolderOpen,
-              isRemoteAttach ? t("addProject.remoteFolderTitle") : t("addProject.folderTitle"),
-              isRemoteAttach ? t("addProject.remoteFolderDesc") : t("addProject.folderDesc"),
-            ],
-            ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
-          ] as const
-        ).map(([id, Icon, title, desc]) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={source === id}
-            onClick={() => {
-              setSource(id);
+    <div ref={rootRef} className="min-w-0 space-y-4">
+      {offline ? (
+        <p data-testid="add-project-offline" className="t-2xs ink3 leading-snug">
+          {offlineActionErrorMessage(lang)}
+        </p>
+      ) : viewOnly ? (
+        <p data-testid="add-project-view-only" className="t-2xs ink3 leading-snug">
+          {t("addProject.viewOnly")}
+        </p>
+      ) : null}
+      <form
+        className="min-w-0 space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          startAttempt({ type: "empty", name: emptyName.trim() });
+        }}
+      >
+        <div className="space-y-1.5">
+          <Label htmlFor={emptyNameId}>{t("addProject.emptyNameLabel")}</Label>
+          <Input
+            id={emptyNameId}
+            data-testid="empty-project-name-input"
+            value={emptyName}
+            disabled={creating}
+            onChange={(e) => {
+              attemptSeqRef.current += 1;
+              setEmptyName(e.target.value);
+              setEmptyError(null);
               setRemediation(null);
             }}
-            className="pick transition-colors hover:bg-[var(--s2)]"
+            placeholder={t("addProject.emptyNamePlaceholder")}
+          />
+        </div>
+        {emptyError ? (
+          <div
+            role="alert"
+            data-testid="empty-project-error"
+            data-error-code={emptyError.code}
+            className="card min-w-0 space-y-2 overflow-hidden p-3.5 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_28%,transparent)]"
           >
-            <Icon className="ic size-5" aria-hidden="true" />
-            <div className="t-ui mt-3 font-semibold text-foreground">{title}</div>
-            <div className="t-2xs ink3 mt-1 leading-snug">{desc}</div>
-          </button>
-        ))}
+            <div className="flex min-w-0 items-start gap-2.5">
+              <TriangleAlert
+                className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="t-ui break-words font-semibold text-foreground">
+                  {emptyError.title}
+                </div>
+                <p className="t-2xs ink3 break-words leading-relaxed">{emptyError.description}</p>
+                {emptyError.existingProject ? (
+                  <div className="space-y-2 pt-1">
+                    <p className="t-2xs break-all font-mono text-foreground">
+                      {t("addProject.existingInList", { path: emptyError.existingProject.path })}
+                    </p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="empty-project-open-existing"
+                      onClick={() => {
+                        if (emptyError.existingProject) {
+                          onCreated(emptyError.existingProject.id);
+                        }
+                      }}
+                    >
+                      {t("addProject.openExisting")}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+            {emptyError.rawMessage ? (
+              <details className="min-w-0 t-2xs text-muted-foreground">
+                <summary className="cursor-pointer select-none">
+                  {t("addProject.error.details")}
+                </summary>
+                <pre className="mt-1 max-h-24 max-w-full overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono">
+                  {emptyError.rawMessage}
+                </pre>
+              </details>
+            ) : null}
+          </div>
+        ) : null}
+        <Button
+          type="submit"
+          className="w-full"
+          disabled={blocked || !emptyValid || creating}
+          data-testid="create-empty-project-submit"
+        >
+          {create.isPending && activeAction === "empty"
+            ? t("addProject.emptyCreating")
+            : t("addProject.emptySubmit")}
+        </Button>
+      </form>
+      <div className="min-w-0 space-y-3 border-t border-border pt-4">
+        <h3 className="t-2xs ink3 font-medium">{t("addProject.existingSourcesHeading")}</h3>
+        <div className="grid grid-cols-2 gap-3.5">
+          {(
+            [
+              ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
+              ["folder", FolderOpen, t("addProject.folderTitle"), t("addProject.folderDesc")],
+            ] as const
+          ).map(([id, Icon, title, desc]) => (
+            <button
+              key={id}
+              type="button"
+              disabled={creating}
+              aria-pressed={source === id}
+              onClick={() => {
+                setSource(id);
+                setRemediation(null);
+              }}
+              className="pick transition-colors hover:bg-[var(--s2)] disabled:pointer-events-none disabled:opacity-[var(--op-disabled)]"
+            >
+              <Icon className="ic size-5" aria-hidden="true" />
+              <div className="t-ui mt-3 font-semibold text-foreground">{title}</div>
+              <div className="t-2xs ink3 mt-1 leading-snug">{desc}</div>
+            </button>
+          ))}
+        </div>
       </div>
       {source === "folder" ? (
-        isRemoteAttach ? (
-          <div className="space-y-2" data-testid="remote-folder-field">
-            <Input
-              value={folder ?? ""}
-              onChange={(e) => {
-                setFolder(e.target.value.trim() || null);
-                setRemediation(null);
-              }}
-              placeholder={t("addProject.remoteFolderPlaceholder")}
-              aria-label="Remote folder path"
-              data-testid="remote-folder-path-input"
-              className="font-mono text-[13px]"
-              autoFocus
-            />
-            <p className="t-2xs ink3 leading-snug">{t("addProject.remoteFolderHint")}</p>
-          </div>
-        ) : platform.capabilities.folderPicker ? (
-          isRemoteAttach === false ? (
-            <NativeFolderField
-              value={folder}
-              onChange={(next) => {
-                setFolder(next);
-                setRemediation(null);
-              }}
-            />
-          ) : null
-        ) : (
-          <FolderBrowser
-            value={folder}
-            onChange={(next) => {
-              setFolder(next);
-              setRemediation(null);
-            }}
-          />
-        )
+        <FolderBrowser
+          value={folder}
+          onChange={(next) => {
+            setFolder(next);
+            setRemediation(null);
+          }}
+        />
       ) : (
         <Input
           value={url}
@@ -429,9 +672,17 @@ export function ProjectSourcePicker({
       <div className="flex items-center justify-end gap-3 pb-1">
         {refreshPaused ? (
           <>
-            <p role="status" className="min-w-0 text-sm text-muted-foreground">
-              {t("addProject.refreshDelayed")}
-            </p>
+            <div role="status" className="min-w-0 space-y-1 text-sm text-muted-foreground">
+              <p>{t("addProject.refreshDelayed")}</p>
+              {createdPath ? (
+                <p
+                  data-testid="empty-project-created-path"
+                  className="t-2xs ink3 break-all font-mono"
+                >
+                  {t("addProject.emptyCreatedPath", { path: createdPath })}
+                </p>
+              ) : null}
+            </div>
             <Button
               variant="outline"
               disabled={disabled}
@@ -446,23 +697,30 @@ export function ProjectSourcePicker({
         ) : (
           <>
             {pendingProjectId ? (
-              <p role="status" className="text-sm text-muted-foreground">
-                {t("addProject.waitingRefresh")}
-              </p>
+              <div role="status" className="min-w-0 space-y-1 text-sm text-muted-foreground">
+                <p>{t("addProject.waitingRefresh")}</p>
+                {createdPath ? (
+                  <p
+                    data-testid="empty-project-created-path"
+                    className="t-2xs ink3 break-all font-mono"
+                  >
+                    {t("addProject.emptyCreatedPath", { path: createdPath })}
+                  </p>
+                ) : null}
+              </div>
             ) : null}
             <Button
-              disabled={disabled || !valid || creating}
+              disabled={blocked || !valid || creating}
               data-testid="add-project-submit"
               onClick={() => {
-                onCreatingChange?.(true);
-                create.mutate(
+                startAttempt(
                   source === "folder"
                     ? { type: "local", path: folder ?? "" }
                     : { type: "clone", url: url.trim() },
                 );
               }}
             >
-              {create.isPending
+              {create.isPending && activeAction !== "empty"
                 ? source === "clone"
                   ? t("addProject.cloning")
                   : t("addProject.adding")

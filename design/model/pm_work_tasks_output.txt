@@ -70,4 +70,25 @@ PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
   UnattendedIgnoresProvider -> W24_unattended_start_needs_provider_support
   OldCoreGetsAuthority -> W24_unattended_start_needs_provider_support
 변이 검출: 9 / 9
+
+== D22: 모드 전환·Class B 격리 하의 PM 작업 세션 안전성 모델 ==
+D22 작업 세션 모델  상태 1541  전이 3711  반례 0  순환 0
+  도달 both_tasks_completed_via_run_done
+  도달 native_research_owner_reached
+  도달 mode_transition_host_to_native
+  도달 mode_transition_native_to_host
+  도달 mode_transition_to_unknown_withdrawn
+  도달 class_b_off_withdraws_approved_and_blocks_desk
+D22 작업 세션 도달 가능성: 6 / 6
+  ClaimWriteWithoutApproval -> D22W1
+  ClaimWriteStaleSha -> D22W1
+  DoubleClaimOnModeChange -> D22W2
+  OrphanTaskOnModeChange -> D22W3
+  CompleteWithoutRunDone -> D22W4
+  StartBeforeDependencyDone -> D22W5
+  NativeOwnsCodingWriteTask -> D22W6
+  ClaimOnUnknownWithoutApproval -> D22W7
+  DeskClaimWhenClassBOff -> D22W8
+  DeskClaimsNativeResearchTask -> D22W9
+D22 작업 세션 변이 검출: 10 / 10
 결과: 기대대로

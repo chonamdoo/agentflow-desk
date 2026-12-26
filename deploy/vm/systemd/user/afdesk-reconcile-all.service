@@ -1,5 +1,5 @@
 [Unit]
-Description=AgentFlow Desk Periodic Reconcile (reconcile --all --timeout 5)
+Description=Nara Periodic Reconcile (reconcile --all --timeout 5)
 ConditionUser=afdesk
 ConditionPathExists=/run/afdesk/start-ok
 After=afdesk-root.service

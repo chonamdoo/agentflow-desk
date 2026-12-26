@@ -1,0 +1,283 @@
+{
+  "schema": 1,
+  "toolName": "consult_read_only",
+  "mcpServer": "afdesk_pm",
+  "maxDepth": 1,
+  "maxChildren": 2,
+  "maxResponseBytes": 4096,
+  "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+  },
+  "valid": [
+    {
+      "name": "single_question_completed",
+      "request": {
+        "questions": [
+          {
+            "ref": "q-1",
+            "question": "Check whether the capability descriptor omits unknown fields.",
+            "scopeRefs": [
+              "file:design/SPEC/CONTRACTS.md"
+            ]
+          }
+        ],
+        "expectedBenefit": "Confirm fail-closed parsing before answering the owner."
+      },
+      "response": {
+        "outcome": "completed",
+        "summary": "Unknown orchestration fields default to unknown and disable spawning.",
+        "unverifiedMarker": "[에이전트 보고(미검증)]",
+        "childCount": 1,
+        "truncated": false,
+        "persistentCardCreated": false,
+        "worktreeCreated": false,
+        "codingRunStarted": false
+      }
+    },
+    {
+      "name": "two_questions_cancelled",
+      "request": {
+        "questions": [
+          {
+            "ref": "q:arch.1",
+            "question": "Trace where turn cancellation reaches the child handle.",
+            "scopeRefs": [
+              "file:server-rs/crates/af-protocol/src/pm_delegation.rs"
+            ]
+          },
+          {
+            "ref": "q_policy_2",
+            "question": "Verify that Class B off keeps Class A denials intact.",
+            "scopeRefs": [
+              "file:design/model/src/bin/policy_model/d22_policy.rs",
+              "doc:ADR-0041"
+            ]
+          }
+        ],
+        "expectedBenefit": "Parallelize two independent read-only checks within cap 2."
+      },
+      "response": {
+        "outcome": "cancelled",
+        "summary": "Parent turn ended; all ephemeral read-only children were stopped.",
+        "unverifiedMarker": "[에이전트 보고(미검증)]",
+        "childCount": 2,
+        "truncated": false,
+        "persistentCardCreated": false,
+        "worktreeCreated": false,
+        "codingRunStarted": false
+      }
+    }
+  ],
+  "rejected": [
+    {
+      "name": "empty_questions",
+      "expectedError": "empty_questions",
+      "request": {
+        "questions": [],
+        "expectedBenefit": "Need investigation."
+      }
+    },
+    {
+      "name": "exceeds_question_cap",
+      "expectedError": "too_many_questions",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "First?",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          },
+          {
+            "ref": "q2",
+            "question": "Second?",
+            "scopeRefs": [
+              "file:b.rs"
+            ]
+          },
+          {
+            "ref": "q3",
+            "question": "Third?",
+            "scopeRefs": [
+              "file:c.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Three exceeds initial cap 2."
+      }
+    },
+    {
+      "name": "duplicate_ref",
+      "expectedError": "duplicate_question_ref",
+      "request": {
+        "questions": [
+          {
+            "ref": "dup",
+            "question": "First?",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          },
+          {
+            "ref": "dup",
+            "question": "Second?",
+            "scopeRefs": [
+              "file:b.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Refs must be unique."
+      }
+    },
+    {
+      "name": "empty_ref",
+      "expectedError": "invalid_question_ref",
+      "request": {
+        "questions": [
+          {
+            "ref": "   ",
+            "question": "Question?",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Ref cannot be blank."
+      }
+    },
+    {
+      "name": "invalid_ref_chars",
+      "expectedError": "invalid_question_ref",
+      "request": {
+        "questions": [
+          {
+            "ref": "q 1/bad",
+            "question": "Question?",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Ref must be ASCII identifier chars."
+      }
+    },
+    {
+      "name": "empty_question",
+      "expectedError": "empty_question_text",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "  \t  ",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Question text required."
+      }
+    },
+    {
+      "name": "nul_byte_question",
+      "expectedError": "question_contains_nul",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "bad\u0000text",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Reject NUL bytes."
+      }
+    },
+    {
+      "name": "question_exceeds_byte_limit",
+      "expectedError": "question_too_long",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Reject oversized question."
+      }
+    },
+    {
+      "name": "empty_scope_refs",
+      "expectedError": "empty_scope_refs",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "Valid question?",
+            "scopeRefs": []
+          }
+        ],
+        "expectedBenefit": "Scope refs required."
+      }
+    },
+    {
+      "name": "empty_scope_ref_item",
+      "expectedError": "invalid_scope_ref",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "Valid question?",
+            "scopeRefs": [
+              "   "
+            ]
+          }
+        ],
+        "expectedBenefit": "Blank scope ref rejected."
+      }
+    },
+    {
+      "name": "empty_expected_benefit",
+      "expectedError": "empty_expected_benefit",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "Valid question?",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "   "
+      }
+    },
+    {
+      "name": "unexpected_field_worktree",
+      "expectedError": "unknown_field",
+      "request": {
+        "questions": [
+          {
+            "ref": "q1",
+            "question": "Valid question?",
+            "scopeRefs": [
+              "file:a.rs"
+            ]
+          }
+        ],
+        "expectedBenefit": "Reject unknown extra fields.",
+        "worktree": "/tmp/should-be-rejected"
+      }
+    }
+  ],
+  "outcomeForwardCompat": {
+    "unknownOutcome": "future_outcome_v2"
+  }
+}

@@ -3,7 +3,7 @@ import {
   SessionToolApprovalRecordSchema,
   type Snapshot,
 } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionToolApprovalsList } from "@/components/thread/session-tool-approvals";
 import { createMockClient } from "@/lib/api/mock";
@@ -119,6 +119,143 @@ describe("pending tool approvals in the inbox (#1042 D4)", () => {
     });
     expect(await screen.findByTestId("inbox-approvals-error")).toBeTruthy();
     expect(approvalEntry()).toBeTruthy();
+  });
+
+  it("renders inline approve and deny controls inside the inbox list entry for tool-approval items", async () => {
+    const { client } = await emptyInboxClient();
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === PENDING_PATH) return listed([approval]);
+      if (
+        url ===
+          `/api/sessions/${approval.sessionId}/tool-approvals/${approval.approvalId}/decision` &&
+        init?.method === "POST"
+      ) {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        sent.push({ url, body });
+        return new Response(
+          JSON.stringify({
+            approval: {
+              ...approval,
+              status: "denied",
+              decision: "deny",
+              decidedAt: "2026-12-14T10:00:05Z",
+              decidedBy: "user",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return listed([]);
+    });
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    await waitFor(() => expect(approvalEntry()).toBeTruthy());
+    const entry = approvalEntry();
+    if (!entry) throw new Error("expected tool-approval inbox entry");
+    expect(within(entry).getByTestId("approval-allow-once-btn")).toBeTruthy();
+    fireEvent.click(within(entry).getByTestId("approval-deny-btn"));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      url: `/api/sessions/${approval.sessionId}/tool-approvals/${approval.approvalId}/decision`,
+      body: { decision: "deny", actionHash: approval.actionHash },
+    });
+  });
+
+  it("shows unknown MCP tool arguments and cwd in list card and confirm dialog, blocks unreadable args while allowing deny, and allows empty {}", async () => {
+    const { client } = await emptyInboxClient();
+    const mcpRecord = SessionToolApprovalRecordSchema.parse({
+      ...approval,
+      approvalId: "tapp-mcp",
+      requestId: "req-mcp-1",
+      toolName: "mcp__acme_tracker__merge_change",
+      executionCwd: "/work/acme/core",
+      toolInput: {
+        repository: "acme/core",
+        number: 42,
+        url: "https://example.test/pr/42",
+        notes: "a".repeat(260),
+      },
+    });
+    const nullArgsRecord = SessionToolApprovalRecordSchema.parse({
+      ...approval,
+      approvalId: "tapp-null",
+      requestId: "req-null-1",
+      toolName: "mcp__acme_tracker__mystery",
+      toolInput: null,
+    });
+    const emptyArgsRecord = SessionToolApprovalRecordSchema.parse({
+      ...approval,
+      approvalId: "tapp-empty",
+      requestId: "req-empty-1",
+      toolName: "mcp__acme_tracker__ping",
+      toolInput: {},
+    });
+
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === PENDING_PATH) return listed([mcpRecord, nullArgsRecord, emptyArgsRecord]);
+      if (url.endsWith("/decision") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        sent.push({ url, body });
+        return new Response(
+          JSON.stringify({
+            approval: {
+              ...nullArgsRecord,
+              status: "denied",
+              decision: "deny",
+              decidedAt: "2026-12-14T10:00:05Z",
+              decidedBy: "user",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return listed([]);
+    });
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    await waitFor(() =>
+      expect(document.getElementById("inbox-item-tool-approval:tapp-mcp")).toBeTruthy(),
+    );
+
+    const mcpEntry = document.getElementById("inbox-item-tool-approval:tapp-mcp");
+    if (!mcpEntry) throw new Error("expected mcp tool approval entry");
+    expect(within(mcpEntry).getByTestId("approval-cwd").textContent).toContain("/work/acme/core");
+    const mcpSummary = within(mcpEntry).getByTestId("approval-args-summary");
+    expect(mcpSummary.textContent).toContain("acme/core");
+    expect(mcpSummary.textContent).toContain("42");
+    expect(mcpSummary.textContent).toContain("https://example.test/pr/42");
+    fireEvent.click(within(mcpEntry).getByTestId("approval-allow-once-btn"));
+    const dialog = await screen.findByTestId("approval-confirm-dialog");
+    expect(within(dialog).getByTestId("approval-confirm-tool-name").textContent).toBe(
+      "mcp__acme_tracker__merge_change",
+    );
+    expect(within(dialog).getByTestId("approval-args-summary").textContent).toContain("acme/core");
+    fireEvent.click(within(dialog).getByTestId("approval-confirm-cancel-btn"));
+
+    const nullEntry = document.getElementById("inbox-item-tool-approval:tapp-null");
+    if (!nullEntry) throw new Error("expected null-args tool approval entry");
+    expect(within(nullEntry).getByTestId("approval-args-unavailable")).toBeTruthy();
+    expect(within(nullEntry).getByTestId("approval-open-conversation-link")).toBeTruthy();
+    expect(within(nullEntry).getByTestId("approval-open-detail-btn")).toBeTruthy();
+    expect(
+      (within(nullEntry).getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    const nullDeny = within(nullEntry).getByTestId("approval-deny-btn") as HTMLButtonElement;
+    expect(nullDeny.disabled).toBe(false);
+    fireEvent.click(nullDeny);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.body).toMatchObject({ decision: "deny" });
+
+    const emptyEntry = document.getElementById("inbox-item-tool-approval:tapp-empty");
+    if (!emptyEntry) throw new Error("expected empty-args tool approval entry");
+    expect(within(emptyEntry).getByTestId("approval-args-empty")).toBeTruthy();
+    expect(
+      (within(emptyEntry).getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled,
+    ).toBe(false);
   });
 });
 

@@ -44,6 +44,7 @@ public struct BriefingView: View {
         case openConnections
     }
 
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @FocusState private var composerFocused: Bool
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
@@ -121,6 +122,15 @@ public struct BriefingView: View {
         self.onPair = onPair
     }
 
+    private func openHomeSheet(_ id: String) -> Bool {
+        guard let coordinator = sheetCoordinator else { return false }
+        return coordinator.presentSheet(id: id)
+    }
+
+    private func closeHomeSheet(_ id: String) {
+        sheetCoordinator?.dismissSheet(id: id)
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let boardState = board.state
@@ -174,7 +184,7 @@ public struct BriefingView: View {
         .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "AgentFlow",
+                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "Nara",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -186,7 +196,7 @@ public struct BriefingView: View {
                 onChooseProject: isConnected && projects != nil ? {
                     composerFocused = false
                     focusComposerAfterTargetDismiss = false
-                    choosingTarget = true
+                    if openHomeSheet("home-choose-target") { choosingTarget = true }
                 } : nil,
                 projectFocus: $targetButtonFocused,
                 targetDisabled: state.isSending
@@ -210,11 +220,11 @@ public struct BriefingView: View {
                         material: attachedMaterial,
                         refusal: state.materialSendRefusal,
                         onRefreshMaterial: projects?.state.serverCapabilities.supportsProjectsMaterials == true ? {
-                            browsingMaterials = true
+                            if openHomeSheet("home-materials") { browsingMaterials = true }
                         } : nil,
                         onSwitchTarget: {
                             composerFocused = false
-                            choosingTarget = true
+                            if openHomeSheet("home-choose-target") { choosingTarget = true }
                         },
                         onUnlink: {
                             orchestrator.send(.clearAttachedMaterial)
@@ -234,13 +244,18 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    Button("전체 검색") { searching = true }
+                    Button("전체 검색") {
+                        if openHomeSheet("drawer-search") {
+                            searching = true
+                        }
+                    }
                     .keyboardShortcut("k")
                     .frame(width: .zero, height: .zero)
                     .clipped()
                     .opacity(0)
                     .accessibilityHidden(true)
                     .sheet(isPresented: $choosingTarget, onDismiss: {
+                        closeHomeSheet("home-choose-target")
                         if TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: focusComposerAfterTargetDismiss) {
                             focusComposerAfterTargetDismiss = false
                             composerFocused = true
@@ -322,6 +337,7 @@ public struct BriefingView: View {
             }
             .background(palette.homeCanvas)
             .sheet(isPresented: $browsingMaterials, onDismiss: {
+                closeHomeSheet("home-materials")
                 if let id = orchestrator.state.selectedProjectId,
                    connection.state.activeProfile != nil,
                    projects?.state.serverCapabilities.supportsProjectsMaterials == true,
@@ -393,12 +409,18 @@ public struct BriefingView: View {
         }
         .onChange(of: DirectoryScope(connection.state)) { _, _ in
             quickAccessPresented = false
+            if deviceUpdateMenuPresented { closeHomeSheet("home-device-menu") }
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
+            if choosingTarget { closeHomeSheet("home-choose-target") }
             choosingTarget = false
+            if browsingMaterials { closeHomeSheet("home-materials") }
             browsingMaterials = false
             focusComposerAfterTargetDismiss = false
             focusComposerAfterDraftSheetDismiss = false
+            if searching {
+                closeHomeSheet("drawer-search")
+            }
             searching = false
         }
         .onChange(of: scenePhase) { _, phase in
@@ -446,7 +468,10 @@ public struct BriefingView: View {
             onOpenAppUpdates: onOpenAppUpdates,
             onPair: onPair
         ))
-        .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: executePendingDeviceUpdateAction) {
+        .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: {
+            closeHomeSheet("home-device-menu")
+            executePendingDeviceUpdateAction()
+        }) {
             DeviceUpdateMenuSheet(
                 installed: appUpdates?.state.installed ?? InstalledAppIdentity.current(),
                 availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
@@ -506,7 +531,7 @@ public struct BriefingView: View {
                     showSuggestions: suggestions && !orchestratorState.isSending,
                     onBrowseMaterials: {
                         composerFocused = false
-                        browsingMaterials = true
+                        if openHomeSheet("home-materials") { browsingMaterials = true }
                     },
                     onSuggest: applyStarterDraft
                 )
@@ -730,7 +755,7 @@ public struct BriefingView: View {
             composerFocused = false
             if connection.state.activeProfile != nil, projects != nil {
                 focusComposerAfterTargetDismiss = false
-                choosingTarget = true
+                if openHomeSheet("home-choose-target") { choosingTarget = true }
             } else if connection.state.activeProfile == nil {
                 onPair()
             } else {
@@ -758,12 +783,12 @@ public struct BriefingView: View {
             guard projects != nil, connection.state.activeProfile != nil, !orchestrator.state.isSending else { return }
             composerFocused = false
             focusComposerAfterTargetDismiss = false
-            choosingTarget = true
+            if openHomeSheet("home-choose-target") { choosingTarget = true }
         case .openMaterials:
             guard connection.state.activeProfile != nil, !orchestrator.state.isSending,
                   orchestrator.state.selectedProjectId != nil,
                   projects?.state.serverCapabilities.supportsProjectsMaterials == true else { return }
-            browsingMaterials = true
+            if openHomeSheet("home-materials") { browsingMaterials = true }
         case .fillPrompt(let prompt):
             applyStarterDraft(prompt)
         case .openConfirmations:
@@ -786,7 +811,7 @@ public struct BriefingView: View {
         case .openConfirmations:
             onOpenConfirmations()
         case .openSettings:
-            deviceUpdateMenuPresented = true
+            if openHomeSheet("home-device-menu") { deviceUpdateMenuPresented = true }
         }
     }
 

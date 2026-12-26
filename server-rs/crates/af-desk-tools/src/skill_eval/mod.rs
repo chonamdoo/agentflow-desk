@@ -3,6 +3,7 @@ pub mod blind;
 pub mod cli;
 pub mod constants;
 pub mod evaluator;
+pub mod gates;
 pub mod mini_regex;
 mod review_ablation;
 pub mod runner;

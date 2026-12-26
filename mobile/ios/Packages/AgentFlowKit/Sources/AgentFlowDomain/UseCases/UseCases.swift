@@ -105,7 +105,7 @@ public struct PairRemoteHostUseCase: Sendable {
         if let token = payload.bearerToken, payload.pairingCode == nil {
             let profile = RemoteHostProfile(
                 id: payload.canonicalProfileId,
-                label: payload.primaryURL.host ?? "AgentFlow Desk",
+                label: payload.primaryURL.host ?? "Nara",
                 baseURL: payload.primaryURL,
                 tailscaleHost: payload.tailscaleHost,
                 lanHost: payload.lanHost,

@@ -296,7 +296,7 @@ class UpdatesSettingsViewModelAndUiTest {
                         splitProjects = split, workspace = workspace,
                         onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
                         onEvidence = {}, onModels = { Result.success(emptyList()) },
-                        onBack = { error("프로젝트 목록을 벗어났습니다") }, onAllWork = {},
+                        onBack = { error("프로젝트 목록을 벗어났습니다") }, onAllWork = {}, lastReadEpochMs = 0L,
                     )
                 }
             }

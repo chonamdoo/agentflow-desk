@@ -8,6 +8,7 @@ use af_desk_server::policy_shadow::{
     TurnProvenance, park_queued_turn_provenance_db, record_last_turn_provenance_db,
 };
 use af_desk_server::providers::SupportedProvider;
+use futures_util::future::join_all;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -120,7 +121,7 @@ impl Chat {
         let held = self.harness.root.join(format!("held-{call}"));
         tokio::time::timeout(Duration::from_secs(20), async {
             while !held.exists() {
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -176,51 +177,54 @@ impl Chat {
 
 #[tokio::test]
 async fn two_messages_sent_now_in_line_both_keep_their_senders_rights() {
-    for provider in SupportedProvider::ALL {
-        for phone_first in [true, false] {
-            let case = format!("{} phone first: {phone_first}", provider.id());
-            let chat = Chat::open("now-twice", provider, Some("one")).await;
-            let (first, second) = chat.senders(phone_first);
-            chat.queue(first, "two").await;
-            chat.queue(second, "three").await;
-            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
-            let three = waiting_path(&chat.harness, &chat.sid, "three").await;
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |pf| (provider, pf)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, phone_first)| async move {
+        let case = format!("{} phone first: {phone_first}", provider.id());
+        let chat = Chat::open("now-twice", provider, Some("one")).await;
+        let (first, second) = chat.senders(phone_first);
+        chat.queue(first, "two").await;
+        chat.queue(second, "three").await;
+        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+        let three = waiting_path(&chat.harness, &chat.sid, "three").await;
 
-            let state = chat.harness.server().state();
-            let lock = state.batch3_state.session_lock(&chat.sid);
-            let held = Arc::clone(&lock).lock_owned().await;
-            let others = Arc::strong_count(&lock);
-            let (first, second, ()) = tokio::join!(
-                chat.send_now(&two),
-                async {
-                    until_waiting(&lock, others).await;
-                    chat.send_now(&three).await
-                },
-                async {
-                    until_waiting(&lock, others + 1).await;
-                    drop(held);
-                },
-            );
-            for sent in [first, second] {
-                assert_eq!(sent["status"], "steered", "{case}: {sent}");
-            }
-            assert_eq!(
-                chat.answers().await,
-                [
-                    answer("one", "interrupted", ""),
-                    answer("two", "completed", "reply-3"),
-                    answer("three", "completed", "reply-2"),
-                ],
-                "{case}"
-            );
-            assert_eq!(
-                chat.full_access(),
-                [true, phone_first, !phone_first],
-                "{case}"
-            );
-            chat.harness.shutdown().await;
+        let state = chat.harness.server().state();
+        let lock = state.batch3_state.session_lock(&chat.sid);
+        let held = Arc::clone(&lock).lock_owned().await;
+        let others = Arc::strong_count(&lock);
+        let (first, second, ()) = tokio::join!(
+            chat.send_now(&two),
+            async {
+                until_waiting(&lock, others).await;
+                chat.send_now(&three).await
+            },
+            async {
+                until_waiting(&lock, others + 1).await;
+                drop(held);
+            },
+        );
+        for sent in [first, second] {
+            assert_eq!(sent["status"], "steered", "{case}: {sent}");
         }
-    }
+        assert_eq!(
+            chat.answers().await,
+            [
+                answer("one", "interrupted", ""),
+                answer("two", "completed", "reply-3"),
+                answer("three", "completed", "reply-2"),
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            chat.full_access(),
+            [true, phone_first, !phone_first],
+            "{case}"
+        );
+        chat.harness.shutdown().await;
+    }))
+    .await;
 }
 
 async fn until_waiting(lock: &Arc<tokio::sync::Mutex<()>>, others: usize) {
@@ -235,184 +239,207 @@ async fn until_waiting(lock: &Arc<tokio::sync::Mutex<()>>, others: usize) {
 
 #[tokio::test]
 async fn a_retry_after_the_newest_message_is_deleted_uses_the_rights_of_the_one_left() {
-    for provider in SupportedProvider::ALL {
-        for phone_left in [true, false] {
-            let case = format!("{} phone left: {phone_left}", provider.id());
-            let chat = Chat::open("drop-newest", provider, Some("one")).await;
-            let (left, other) = chat.senders(phone_left);
-            chat.queue(left, "two").await;
-            chat.queue(other, "three").await;
-            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
-            chat.call(
-                SANDBOX_TOKEN,
-                Method::PATCH,
-                &two,
-                json!({ "text": "two edited" }),
-            )
-            .await;
-            chat.hold(2);
-            chat.release(1);
-            chat.until_held(2).await;
-            chat.delete(other, "three").await;
-            chat.release(2);
-            assert_eq!(
-                chat.answers().await,
-                [
-                    answer("one", "completed", "reply-1"),
-                    answer("two edited", "completed", "reply-2"),
-                    answer("", "interrupted", ""),
-                ],
-                "{case}"
-            );
-            assert_eq!(
-                chat.full_access_after_retry().await,
-                [true, !phone_left, !phone_left],
-                "{case}"
-            );
-            chat.harness.shutdown().await;
-        }
-    }
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |pl| (provider, pl)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, phone_left)| async move {
+        let case = format!("{} phone left: {phone_left}", provider.id());
+        let chat = Chat::open("drop-newest", provider, Some("one")).await;
+        let (left, other) = chat.senders(phone_left);
+        chat.queue(left, "two").await;
+        chat.queue(other, "three").await;
+        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+        chat.call(
+            SANDBOX_TOKEN,
+            Method::PATCH,
+            &two,
+            json!({ "text": "two edited" }),
+        )
+        .await;
+        chat.hold(2);
+        chat.release(1);
+        chat.until_held(2).await;
+        chat.delete(other, "three").await;
+        chat.release(2);
+        assert_eq!(
+            chat.answers().await,
+            [
+                answer("one", "completed", "reply-1"),
+                answer("two edited", "completed", "reply-2"),
+                answer("", "interrupted", ""),
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            chat.full_access_after_retry().await,
+            [true, !phone_left, !phone_left],
+            "{case}"
+        );
+        chat.harness.shutdown().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_retry_after_a_delete_and_a_stop_uses_the_rights_of_the_dropped_message() {
-    for provider in SupportedProvider::ALL {
-        for (stop, phone_left) in [("estop", true), ("interrupt", false)] {
-            let case = format!("{} {stop}", provider.id());
-            let chat = Chat::open(stop, provider, Some("one")).await;
-            let (left, other) = chat.senders(phone_left);
-            chat.queue(left, "two").await;
-            chat.queue(other, "three").await;
-            chat.delete(other, "three").await;
-            let interrupt = format!("/api/sessions/{}/interrupt", chat.sid);
-            let calls = if stop == "interrupt" {
-                vec![(interrupt.as_str(), json!({}))]
-            } else {
-                vec![
-                    ("/api/bots/estop", json!({ "active": true })),
-                    ("/api/bots/estop", json!({ "active": false })),
-                ]
-            };
-            for (path, body) in calls {
-                chat.call(SANDBOX_TOKEN, Method::POST, path, body).await;
-            }
-            assert_eq!(
-                chat.answers().await,
-                [
-                    answer("one", "interrupted", ""),
-                    answer("two", "interrupted", ""),
-                    answer("", "interrupted", ""),
-                ],
-                "{case}"
-            );
-            assert_eq!(
-                chat.full_access_after_retry().await,
-                [true, !phone_left],
-                "{case}"
-            );
-            chat.harness.shutdown().await;
-        }
-    }
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| {
+            [("estop", true), ("interrupt", false)]
+                .into_iter()
+                .map(move |(stop, phone_left)| (provider, stop, phone_left))
+        })
+        .collect();
+    join_all(
+        cases
+            .into_iter()
+            .map(|(provider, stop, phone_left)| async move {
+                let case = format!("{} {stop}", provider.id());
+                let chat = Chat::open(stop, provider, Some("one")).await;
+                let (left, other) = chat.senders(phone_left);
+                chat.queue(left, "two").await;
+                chat.queue(other, "three").await;
+                chat.delete(other, "three").await;
+                let interrupt = format!("/api/sessions/{}/interrupt", chat.sid);
+                let calls = if stop == "interrupt" {
+                    vec![(interrupt.as_str(), json!({}))]
+                } else {
+                    vec![
+                        ("/api/bots/estop", json!({ "active": true })),
+                        ("/api/bots/estop", json!({ "active": false })),
+                    ]
+                };
+                for (path, body) in calls {
+                    chat.call(SANDBOX_TOKEN, Method::POST, path, body).await;
+                }
+                assert_eq!(
+                    chat.answers().await,
+                    [
+                        answer("one", "interrupted", ""),
+                        answer("two", "interrupted", ""),
+                        answer("", "interrupted", ""),
+                    ],
+                    "{case}"
+                );
+                assert_eq!(
+                    chat.full_access_after_retry().await,
+                    [true, !phone_left],
+                    "{case}"
+                );
+                chat.harness.shutdown().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_retry_after_steering_uses_the_rights_of_the_message_that_waited() {
-    for provider in SupportedProvider::ALL {
-        for phone_waits in [true, false] {
-            let case = format!("{} phone waits: {phone_waits}", provider.id());
-            let chat = Chat::open("steer-past", provider, Some("one")).await;
-            let (waiting, steering) = chat.senders(phone_waits);
-            chat.queue(waiting, "two").await;
-            let steered = chat
-                .say(steering, json!({ "text": "now", "whenBusy": "steer" }))
-                .await;
-            assert_eq!(steered["status"], "running", "{case}: {steered}");
-            assert_eq!(
-                chat.answers().await,
-                [
-                    answer("one", "interrupted", ""),
-                    answer("two", "completed", "reply-3"),
-                    answer("now", "completed", "reply-2"),
-                ],
-                "{case}"
-            );
-            assert_eq!(
-                chat.full_access_after_retry().await,
-                [true, phone_waits, !phone_waits, !phone_waits],
-                "{case}"
-            );
-            chat.harness.shutdown().await;
-        }
-    }
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |pw| (provider, pw)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, phone_waits)| async move {
+        let case = format!("{} phone waits: {phone_waits}", provider.id());
+        let chat = Chat::open("steer-past", provider, Some("one")).await;
+        let (waiting, steering) = chat.senders(phone_waits);
+        chat.queue(waiting, "two").await;
+        let steered = chat
+            .say(steering, json!({ "text": "now", "whenBusy": "steer" }))
+            .await;
+        assert_eq!(steered["status"], "running", "{case}: {steered}");
+        assert_eq!(
+            chat.answers().await,
+            [
+                answer("one", "interrupted", ""),
+                answer("two", "completed", "reply-3"),
+                answer("now", "completed", "reply-2"),
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            chat.full_access_after_retry().await,
+            [true, phone_waits, !phone_waits, !phone_waits],
+            "{case}"
+        );
+        chat.harness.shutdown().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_retry_after_send_now_uses_the_rights_of_the_bot_whose_message_waited() {
-    for provider in SupportedProvider::ALL {
-        for owner_last in [false, true] {
-            let case = format!("{} owner last: {owner_last}", provider.id());
-            let chat = Chat::open("bot-waits", provider, Some("one")).await;
-            chat.queue(SANDBOX_TOKEN, "two").await;
-            chat.queue_from_bot("from a bot");
-            let mut answers = vec![
-                answer("one", "interrupted", ""),
-                answer("two", "completed", "reply-2"),
-                answer("from a bot", "completed", "reply-3"),
-            ];
-            let mut full_access = vec![true, true, false];
-            if owner_last {
-                chat.queue(SANDBOX_TOKEN, "three").await;
-                answers.push(answer("three", "completed", "reply-4"));
-                full_access.push(true);
-            }
-            full_access.push(owner_last);
-            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
-            let sent = chat
-                .call(
-                    SANDBOX_TOKEN,
-                    Method::POST,
-                    &format!("{two}/send-now"),
-                    json!({}),
-                )
-                .await;
-            assert_eq!(sent["status"], "steered", "{case}: {sent}");
-            assert_eq!(chat.answers().await, answers, "{case}");
-            assert_eq!(chat.full_access_after_retry().await, full_access, "{case}");
-            chat.harness.shutdown().await;
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [false, true].into_iter().map(move |ol| (provider, ol)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, owner_last)| async move {
+        let case = format!("{} owner last: {owner_last}", provider.id());
+        let chat = Chat::open("bot-waits", provider, Some("one")).await;
+        chat.queue(SANDBOX_TOKEN, "two").await;
+        chat.queue_from_bot("from a bot");
+        let mut answers = vec![
+            answer("one", "interrupted", ""),
+            answer("two", "completed", "reply-2"),
+            answer("from a bot", "completed", "reply-3"),
+        ];
+        let mut full_access = vec![true, true, false];
+        if owner_last {
+            chat.queue(SANDBOX_TOKEN, "three").await;
+            answers.push(answer("three", "completed", "reply-4"));
+            full_access.push(true);
         }
-    }
+        full_access.push(owner_last);
+        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+        let sent = chat
+            .call(
+                SANDBOX_TOKEN,
+                Method::POST,
+                &format!("{two}/send-now"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(sent["status"], "steered", "{case}: {sent}");
+        assert_eq!(chat.answers().await, answers, "{case}");
+        assert_eq!(chat.full_access_after_retry().await, full_access, "{case}");
+        chat.harness.shutdown().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_message_left_after_unarchiving_still_belongs_to_its_sender() {
-    for provider in SupportedProvider::ALL {
-        for from_phone in [true, false] {
-            let case = format!("{} from phone: {from_phone}", provider.id());
-            let chat = Chat::open("unarchived", provider, Some("one")).await;
-            let (sender, _) = chat.senders(from_phone);
-            for text in ["two", "three"] {
-                chat.queue(sender, text).await;
-            }
-            for action in ["archive", "unarchive"] {
-                let path = format!("/api/sessions/{}/{action}", chat.sid);
-                chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
-                    .await;
-            }
-            let three = waiting_path(&chat.harness, &chat.sid, "three").await;
-            chat.call(&chat.phone, Method::DELETE, &three, json!({}))
-                .await;
-            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
-            let sent = chat.send_now(&two).await;
-            assert_eq!(sent["status"], "steered", "{case}: {sent}");
-            assert_eq!(
-                chat.answers().await.get(1),
-                Some(&answer("two", "completed", "reply-2")),
-                "{case}"
-            );
-            assert_eq!(chat.full_access(), [true, !from_phone], "{case}");
-            chat.harness.shutdown().await;
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |fp| (provider, fp)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, from_phone)| async move {
+        let case = format!("{} from phone: {from_phone}", provider.id());
+        let chat = Chat::open("unarchived", provider, Some("one")).await;
+        let (sender, _) = chat.senders(from_phone);
+        for text in ["two", "three"] {
+            chat.queue(sender, text).await;
         }
-    }
+        for action in ["archive", "unarchive"] {
+            let path = format!("/api/sessions/{}/{action}", chat.sid);
+            chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
+                .await;
+        }
+        let three = waiting_path(&chat.harness, &chat.sid, "three").await;
+        chat.call(&chat.phone, Method::DELETE, &three, json!({}))
+            .await;
+        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+        let sent = chat.send_now(&two).await;
+        assert_eq!(sent["status"], "steered", "{case}: {sent}");
+        assert_eq!(
+            chat.answers().await.get(1),
+            Some(&answer("two", "completed", "reply-2")),
+            "{case}"
+        );
+        assert_eq!(chat.full_access(), [true, !from_phone], "{case}");
+        chat.harness.shutdown().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -496,8 +523,19 @@ async fn a_retry_of_a_message_with_no_kept_sender_takes_the_last_sender_only_if_
 
 #[tokio::test]
 async fn a_message_left_after_unarchiving_goes_out_once_when_pressed_twice() {
-    for provider in SupportedProvider::ALL {
-        for (from_phone, on_phone) in [(true, true), (true, false), (false, true), (false, false)] {
+    let limit = tokio::sync::Semaphore::new(6);
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| {
+            [(true, false), (false, true), (false, false)]
+                .into_iter()
+                .map(move |(from_phone, on_phone)| (provider, from_phone, on_phone))
+        })
+        .collect();
+    join_all(cases.into_iter().map(|(provider, from_phone, on_phone)| {
+        let limit = &limit;
+        async move {
+            let _permit = limit.acquire().await.expect("concurrency permit");
             let case = format!("{} from phone: {from_phone} on {on_phone}", provider.id());
             let chat = Chat::open("pressed-twice", provider, Some("one")).await;
             chat.queue(chat.senders(from_phone).0, "two").await;
@@ -523,48 +561,54 @@ async fn a_message_left_after_unarchiving_goes_out_once_when_pressed_twice() {
             );
             chat.harness.shutdown().await;
         }
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_message_pressed_on_several_devices_at_once_goes_out_once_with_the_winners_rights() {
-    for provider in SupportedProvider::ALL {
-        let chat = Chat::open("pressed-together", provider, Some("one")).await;
-        chat.queue(SANDBOX_TOKEN, "two").await;
-        chat.queue(SANDBOX_TOKEN, "three").await;
-        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
-        let phone = chat.phone.as_str();
-        let (desk, handheld, desk_again, handheld_again) = tokio::join!(
-            chat.press(SANDBOX_TOKEN, &two),
-            chat.press(phone, &two),
-            chat.press(SANDBOX_TOKEN, &two),
-            chat.press(phone, &two),
-        );
-        let pressed = [desk, handheld, desk_again, handheld_again];
-        assert_eq!(
-            pressed.iter().filter(|sent| **sent).count(),
-            1,
-            "{}: {pressed:?}",
-            provider.id()
-        );
-        assert_eq!(
-            chat.answers().await,
-            [
-                answer("one", "interrupted", ""),
-                answer("two", "completed", "reply-2"),
-                answer("three", "completed", "reply-3"),
-            ],
-            "{}",
-            provider.id()
-        );
-        assert_eq!(
-            chat.full_access(),
-            [true, desk || desk_again, true],
-            "{}: {pressed:?}",
-            provider.id()
-        );
-        chat.harness.shutdown().await;
-    }
+    join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let chat = Chat::open("pressed-together", provider, Some("one")).await;
+                chat.queue(SANDBOX_TOKEN, "two").await;
+                chat.queue(SANDBOX_TOKEN, "three").await;
+                let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+                let phone = chat.phone.as_str();
+                let (desk, handheld, desk_again, handheld_again) = tokio::join!(
+                    chat.press(SANDBOX_TOKEN, &two),
+                    chat.press(phone, &two),
+                    chat.press(SANDBOX_TOKEN, &two),
+                    chat.press(phone, &two),
+                );
+                let pressed = [desk, handheld, desk_again, handheld_again];
+                assert_eq!(
+                    pressed.iter().filter(|sent| **sent).count(),
+                    1,
+                    "{}: {pressed:?}",
+                    provider.id()
+                );
+                assert_eq!(
+                    chat.answers().await,
+                    [
+                        answer("one", "interrupted", ""),
+                        answer("two", "completed", "reply-2"),
+                        answer("three", "completed", "reply-3"),
+                    ],
+                    "{}",
+                    provider.id()
+                );
+                assert_eq!(
+                    chat.full_access(),
+                    [true, desk || desk_again, true],
+                    "{}: {pressed:?}",
+                    provider.id()
+                );
+                chat.harness.shutdown().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]

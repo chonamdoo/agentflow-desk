@@ -460,7 +460,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
   test.setTimeout(90_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await openInbox(page, server);
-    const icon = page.locator('link[rel~="icon"]');
+    const icon = page.locator('link[rel~="icon"]').first();
     const toast = page.getByTestId("attention-toast");
     await expect(icon).toHaveAttribute("href", "/favicon.svg");
     await page.keyboard.press("Shift");
@@ -496,13 +496,13 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           document.hasFocus = () => false;
           window.dispatchEvent(new Event("blur"));
         });
-        await expect(page).toHaveTitle(/^\(\d+\) ⏳ (Waiting on you|확인 대기 중) · AgentFlow$/);
-        await expect(page).toHaveTitle(/^\(\d+\) AgentFlow$/);
+        await expect(page).toHaveTitle(/^\(\d+\) ⏳ (Waiting on you|확인 대기 중) · Nara$/);
+        await expect(page).toHaveTitle(/^\(\d+\) Nara$/);
         await page.evaluate(() => {
           document.hasFocus = () => true;
           window.dispatchEvent(new Event("focus"));
         });
-        await expect(page).toHaveTitle(/^\(\d+\) AgentFlow$/);
+        await expect(page).toHaveTitle(/^\(\d+\) Nara$/);
       });
 
       await test.step("resolving it elsewhere dismisses the toast and restores the favicon", async () => {
@@ -511,7 +511,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
         await expect(toast).toHaveCount(0);
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         const pending = await listPendingToolApprovals(request, server);
         expect(pending.some((row) => row.approvalId === toolApproval.approvalId)).toBe(false);
       });
@@ -532,7 +532,7 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
   request,
 }) => {
   test.setTimeout(120_000);
-  await withIsolatedServer(page, request, async ({ server, projectId }) => {
+  await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/projects/${projectId}`);
     const sidebar = page.getByTestId("app-sidebar");
@@ -596,8 +596,11 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
       });
 
       await test.step("deciding each one lowers every count", async () => {
-        await approveTool(request, server, sessionId, toolApproval);
+        const card = page.getByTestId(`approval-card-${toolApproval.requestId}`);
+        await card.getByTestId("approval-allow-once-btn").first().click();
+        await page.getByTestId("approval-confirm-once-btn").click();
         await expect(tab).toHaveText("1");
+        await expect.poll(() => existsSync(join(markerDir, "count.marker"))).toBe(true);
         await expect(heading(1)).toBeAttached();
         await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
         await expect(tab).toHaveCount(0);
@@ -678,7 +681,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
       try {
         await openInbox(page, server, proxy.url);
         await expect.poll(() => hasReadySocket(0), { timeout: 15_000 }).toBe(true);
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");
@@ -752,7 +755,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
         await expect(toast).toHaveCount(0, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         expect(await chimeNotes(page)).toBe(2);
 
         const remainingDebounceMs = 3_100 - (Date.now() - firstChimeAt);
@@ -789,7 +792,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
         await expect(toast).toHaveCount(0);
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         const pending = await listPendingToolApprovals(request, server);
         expect(
           pending.some(
@@ -923,7 +926,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         const isolatedProjectId = isolatedProject.project?.id ?? isolatedProject.id ?? "";
         expect(isolatedProjectId).not.toBe("");
 
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");
@@ -947,7 +950,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         );
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
         await expect.poll(() => chimeNotes(page)).toBe(2);
         await expect
           .poll(
@@ -989,7 +992,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect(toast).toHaveCount(0, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         expect(await chimeNotes(page)).toBe(2);
 
         await hide();
@@ -1028,7 +1031,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         );
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
 
         const chimeAfterFreshReturn = await chimeNotes(page);
         expect([2, 4]).toContain(chimeAfterFreshReturn);
@@ -1039,7 +1042,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect(toast).toHaveCount(1);
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
         expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
 
         const unauthApiRes = await request.get(`${server.url}/api/tool-approvals?status=pending`);
@@ -1051,7 +1054,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
           try {
             await unauthPage.goto(`${server.url}/inbox`, { waitUntil: "domcontentloaded" });
             await expect(
-              unauthPage.getByRole("heading", { name: "AgentFlow is locked", exact: true }),
+              unauthPage.getByRole("heading", { name: "Nara is locked", exact: true }),
             ).toBeVisible({ timeout: 15_000 });
             expect(unauthPendingFetches.responses()).toBe(0);
             await expect(unauthPage.getByTestId("attention-toast")).toHaveCount(0);
@@ -1069,7 +1072,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect.poll(() => pendingFetches.inFlight(), { timeout: 15_000 }).toBe(0);
         await expect(toast).toHaveCount(1);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
         expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
 
         const hiddenForSlowAt = await hide();
@@ -1104,7 +1107,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect(toast).toHaveCount(0, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         const pending = await listPendingToolApprovals(request, server);
         expect(
           pending.some(

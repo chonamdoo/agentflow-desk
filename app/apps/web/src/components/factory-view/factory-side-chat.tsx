@@ -3,7 +3,12 @@ import { useRoleSession } from "@/components/orchestration/role-chat";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel } from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
-import { keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
+import {
+  focusParentAfterSheet,
+  keepOpenOnToast,
+  rememberSheetOpener,
+  useToggleRightPanel,
+} from "@/lib/side-chat";
 import { RIGHT, useLayoutStore } from "@/stores/layout";
 import { useChatColumn, useWide } from "./hooks";
 
@@ -41,6 +46,10 @@ export function FactorySideChat({ projectId }: { projectId: string }) {
           <SheetContent
             side={wide ? "right" : "bottom"}
             showCloseButton={false}
+            onOpenAutoFocus={rememberSheetOpener}
+            onCloseAutoFocus={(event) =>
+              focusParentAfterSheet(event, hasSideChat ? (asked ?? undefined) : undefined)
+            }
             onInteractOutside={keepOpenOnToast}
             className="gap-0 p-0 data-[side=bottom]:h-[85dvh] data-[side=bottom]:rounded-t-2xl data-[side=right]:w-[min(26rem,90vw)] data-[side=right]:sm:max-w-none"
           >

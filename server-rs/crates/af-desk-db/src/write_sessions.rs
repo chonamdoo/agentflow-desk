@@ -12,7 +12,9 @@ use crate::limit_resume::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
-    InboxItemRecord, QueuedMessageRecord, SessionRecord, serialize_session_record_value,
+    InboxItemRecord, QueuedMessageRecord, SessionRecord, TURN_STOP_REASON_POLICY_STOP,
+    TURN_STOP_REASON_SERVER_RESTART, TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+    TURN_STOP_REASON_USER_STOP, serialize_session_record_value,
 };
 use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
@@ -82,14 +84,9 @@ pub(crate) fn bot_routine_compact_counts_key(bot_id: &str, conversation_id: &str
     )
 }
 
-pub(crate) fn table_exists_on_conn(conn: &Connection, table: &str) -> Result<bool, DbError> {
-    let hit: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |r| r.get(0),
-    )?;
-    Ok(hit)
-}
+pub use af_desk_db_core::{
+    BOT_TURN_LOGIN_PREFIX, normalize_started_by_value, table_exists_on_conn,
+};
 
 pub(crate) fn canonical_bot_id_on_conn(conn: &Connection, bot_id: &str) -> Result<String, DbError> {
     let trimmed = bot_id.trim();
@@ -168,80 +165,7 @@ fn push_recorded_provider_turn_id(counts: &mut SessionCompactionCounts, turn_id:
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionModeKind {
-    Code,
-    General,
-    Ideation,
-    Doc,
-}
-
-impl SessionModeKind {
-    pub const ALL: [Self; 4] = [Self::Code, Self::General, Self::Ideation, Self::Doc];
-
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "code" => Some(Self::Code),
-            "general" => Some(Self::General),
-            "ideation" => Some(Self::Ideation),
-            "doc" => Some(Self::Doc),
-            _ => None,
-        }
-    }
-
-    pub const fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::Code => "code",
-            Self::General => "general",
-            Self::Ideation => "ideation",
-            Self::Doc => "doc",
-        }
-    }
-
-    pub const fn is_everyday(self) -> bool {
-        matches!(self, Self::General | Self::Ideation | Self::Doc)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EverydayLens {
-    FreeBrainstorm,
-    DevilsAdvocate,
-    Decision2x2,
-    WritingPlanning,
-    LifeCareerOps,
-}
-
-impl EverydayLens {
-    pub const ALL: [Self; 5] = [
-        Self::FreeBrainstorm,
-        Self::DevilsAdvocate,
-        Self::Decision2x2,
-        Self::WritingPlanning,
-        Self::LifeCareerOps,
-    ];
-
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "free_brainstorm" => Some(Self::FreeBrainstorm),
-            "devils_advocate" => Some(Self::DevilsAdvocate),
-            "decision_2x2" => Some(Self::Decision2x2),
-            "writing_planning" => Some(Self::WritingPlanning),
-            "life_career_ops" => Some(Self::LifeCareerOps),
-            _ => None,
-        }
-    }
-
-    pub const fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::FreeBrainstorm => "free_brainstorm",
-            Self::DevilsAdvocate => "devils_advocate",
-            Self::Decision2x2 => "decision_2x2",
-            Self::WritingPlanning => "writing_planning",
-            Self::LifeCareerOps => "life_career_ops",
-        }
-    }
-}
+pub use af_desk_db_sessions::session_read::{EverydayLens, SessionModeKind};
 
 fn raw_session_mode_value<'a>(
     input: &'a Value,
@@ -529,18 +453,12 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
     )
 }
 
-pub(crate) fn normalize_worktree_path_key(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let stripped = trimmed.trim_end_matches(['/', '\\']);
-    if stripped.is_empty() {
-        Some("/".to_string())
-    } else {
-        Some(stripped.to_string())
-    }
-}
+pub(crate) use af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn;
+pub use af_desk_db_sessions::worktree_claims::worktree_path_covers_cwd;
+pub(crate) use af_desk_db_sessions::worktree_claims::{
+    has_open_pull_request, has_parent_dir_component, normalize_worktree_path_key,
+    project_path_covers_cwd,
+};
 
 fn worktree_path_matches_with_symlink_aliases(
     candidate: &str,
@@ -569,90 +487,6 @@ fn worktree_path_matches_with_symlink_aliases(
     std::fs::canonicalize(candidate_path).is_ok_and(|cc| cc == canon_target)
 }
 
-fn worktree_path_matches_precomputed(
-    candidate: &str,
-    norm_target: &str,
-    target_canon: Option<&std::path::Path>,
-    target_basename: Option<&std::ffi::OsStr>,
-) -> bool {
-    let Some(kc) = normalize_worktree_path_key(candidate) else {
-        return false;
-    };
-    if kc == norm_target {
-        return true;
-    }
-    let Some(canon_target) = target_canon else {
-        return false;
-    };
-    if target_basename.is_some() && std::path::Path::new(&kc).file_name() != target_basename {
-        return false;
-    }
-    std::fs::canonicalize(&kc).is_ok_and(|cc| cc == canon_target)
-}
-
-fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
-            std::path::Component::RootDir => out.push(comp.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() && !out.is_absolute() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            std::path::Component::Normal(seg) => out.push(seg),
-        }
-    }
-    (!out.as_os_str().is_empty()).then_some(out)
-}
-
-pub(crate) fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut out = canon;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return Some(out);
-        }
-        let name = cur.file_name()?;
-        tail.push(name.to_os_string());
-        cur = cur.parent()?;
-    }
-}
-
-pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
-    let (Some(lex_base), Some(lex_candidate)) = (
-        normalize_lexical_path(base),
-        normalize_lexical_path(candidate),
-    ) else {
-        return false;
-    };
-    if lex_candidate == lex_base || lex_candidate.starts_with(&lex_base) {
-        return true;
-    }
-    match (
-        resolve_existing_prefix_canonical(&lex_base),
-        resolve_existing_prefix_canonical(&lex_candidate),
-    ) {
-        (Some(canon_base), Some(canon_candidate)) => {
-            canon_candidate == canon_base || canon_candidate.starts_with(&canon_base)
-        }
-        _ => false,
-    }
-}
-
 impl DeskDb {
     pub fn project_id_covering_path(&self, candidate: &str) -> Result<Option<String>, DbError> {
         let folders = self.with_conn(|conn| {
@@ -672,27 +506,6 @@ impl DeskDb {
             .max_by_key(|(_, folder)| Path::new(folder).components().count())
             .map(|(project_id, _)| project_id))
     }
-}
-
-pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
-    let (Some(ka), Some(kb)) = (
-        normalize_worktree_path_key(a),
-        normalize_worktree_path_key(b),
-    ) else {
-        return false;
-    };
-    if ka == kb {
-        return true;
-    }
-    match (std::fs::canonicalize(&ka), std::fs::canonicalize(&kb)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn has_parent_dir_component(path: &std::path::Path) -> bool {
-    path.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 fn resolve_subdir_within_worktree(wt: &str, candidate_cwd: &str) -> Option<String> {
@@ -745,26 +558,6 @@ fn resolve_subdir_within_worktree(wt: &str, candidate_cwd: &str) -> Option<Strin
             .to_string_lossy()
             .to_string(),
     )
-}
-
-pub fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
-    if worktree_paths_match(worktree, cwd) {
-        return true;
-    }
-    let (Some(kwt), Some(kc)) = (
-        normalize_worktree_path_key(worktree),
-        normalize_worktree_path_key(cwd),
-    ) else {
-        return false;
-    };
-    let cwd_path = std::path::Path::new(&kc);
-    if !has_parent_dir_component(cwd_path) && cwd_path.starts_with(std::path::Path::new(&kwt)) {
-        return true;
-    }
-    match (std::fs::canonicalize(&kwt), std::fs::canonicalize(&kc)) {
-        (Ok(canon_wt), Ok(canon_cwd)) => canon_cwd.starts_with(&canon_wt),
-        _ => false,
-    }
 }
 
 /// Returns `true` when a stored session `cwd` is blank or the relative `"."` placeholder that should defer to the session's project path.
@@ -1085,8 +878,6 @@ fn session_login_key(session_id: &str, provider: &str) -> String {
 }
 
 const UNKNOWN_SESSION_LOGIN: &str = "null";
-
-pub(crate) const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
 
 fn write_bot_turn_login_on_conn(
     conn: &Connection,
@@ -1465,6 +1256,7 @@ fn interrupt_running_turn_on_tx(
     tx: &Connection,
     sid: &str,
     now: &str,
+    stop_reason: &str,
 ) -> Result<Option<(String, String)>, DbError> {
     let running: Option<(String, String)> = tx
         .query_row(
@@ -1476,9 +1268,9 @@ fn interrupt_running_turn_on_tx(
         )
         .optional()?;
     tx.execute(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
          WHERE session_id = ?1 AND status IN ('running', 'starting')",
-        params![sid, now],
+        params![sid, now, stop_reason],
     )?;
     finalize_aborted_subagents_on_conn(tx, Some(sid), now)?;
     if let Some((turn_id, thread_id)) = &running {
@@ -1491,11 +1283,13 @@ fn interrupt_running_turn_on_tx(
                 "sessionId": sid,
                 "threadId": thread_id,
                 "turnId": turn_id,
+                "stopReason": stop_reason,
                 "turn": {
                     "id": turn_id,
                     "sessionId": sid,
                     "threadId": thread_id,
                     "status": "interrupted",
+                    "stopReason": stop_reason,
                     "completedAt": now
                 },
                 "interrupted": true
@@ -1521,7 +1315,8 @@ impl DeskDb {
         self.with_write_tx(|tx| {
             queued_owner_item_on_tx(tx, sid, turn_id)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
-            interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
+            crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
+            interrupt_running_turn_on_tx(tx, sid, &now_iso(), TURN_STOP_REASON_SYSTEM_INTERRUPTED)?;
             Ok(())
         })?;
         self.queued_session_turn_with_attachments(sid, Some(turn_id))?
@@ -1567,9 +1362,9 @@ impl DeskDb {
                     &json!({"sessionId":sid,"messageId":queued_owner_message_id(turn_id),"text":text,"at":now}))?;
             } else {
                 tx.execute(
-                    "UPDATE turns SET status = 'interrupted', completed_at = ?3
+                    "UPDATE turns SET status = 'interrupted', completed_at = ?3, stop_reason = ?4
                      WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
-                    params![sid, turn_id, now],
+                    params![sid, turn_id, now, TURN_STOP_REASON_USER_STOP],
                 )?;
                 tx.execute(
                     "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1
@@ -1633,62 +1428,36 @@ pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize,
     conn.execute(&sql, [])
 }
 
-pub(crate) fn finalize_aborted_subagents_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    now: &str,
-) -> Result<(), DbError> {
-    let scope = if session_id.is_some() {
-        "AND items.session_id = ?2"
-    } else {
-        ""
-    };
-    let mut statement = conn.prepare(&format!(
-        "UPDATE items
-         SET status = parent.child_status, data = json_set(data, '$.status', parent.child_status), updated_at = ?1
-         FROM (
-             SELECT session_id AS sid, id AS tid,
-                    CASE status WHEN 'failed' THEN 'failed' ELSE 'cancelled' END AS child_status
-             FROM turns WHERE status IN ('failed', 'interrupted')
-         ) AS parent
-         WHERE items.session_id = parent.sid AND items.turn_id = parent.tid
-           AND items.kind = 'subagent' AND items.status = 'in_progress' AND json_valid(items.data)
-           {scope}
-         RETURNING session_id, thread_id, turn_id, data"
-    ))?;
-    let mut rows = statement.query(rusqlite::params_from_iter(
-        std::iter::once(now).chain(session_id),
-    ))?;
-    while let Some(row) = rows.next()? {
-        let sid: String = row.get(0)?;
-        let thread_id: String = row.get(1)?;
-        let turn_id: String = row.get(2)?;
-        let item: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        append_event_on_conn(
-            conn,
-            Some(&sid),
-            "agent.item.completed",
-            &json!({
-                "type": "item.completed",
-                "sessionId": sid,
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "item": item
-            }),
-        )?;
-    }
-    cancel_open_tool_calls_on_conn(conn, session_id, now)
-}
+const SERVER_RESTARTED_ERROR: &str =
+    r#"{"code":"server_restarted","message":"The server stopped before this turn finished."}"#;
 
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
 pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    let has_stop_reason = {
+        let mut stmt = conn.prepare("PRAGMA table_info(turns)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|col| col == "stop_reason")
+    };
     let tx = conn.unchecked_transaction()?;
     let now = now_iso();
-    let turns_changed = tx.execute(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
-         WHERE status IN ('running', 'starting')",
-        [&now],
-    )?;
+    let turns_changed =
+        if has_stop_reason {
+            tx.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
+             error = COALESCE(error, ?2), stop_reason = ?3 \
+             WHERE status IN ('running', 'starting')",
+            params![&now, SERVER_RESTARTED_ERROR, TURN_STOP_REASON_SERVER_RESTART],
+        )?
+        } else {
+            tx.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
+             error = COALESCE(error, ?2) \
+             WHERE status IN ('running', 'starting')",
+            params![&now, SERVER_RESTARTED_ERROR],
+        )?
+        };
     let sessions_changed = tx.execute(
         "UPDATE sessions SET \
          status = CASE \
@@ -1876,85 +1645,7 @@ fn find_turn_by_client_message_id_on_conn(
     .map_err(DbError::from)
 }
 
-fn canonical_started_by_kind(raw: &str) -> &'static str {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("human")
-        || trimmed.eq_ignore_ascii_case("user")
-    {
-        "user"
-    } else if trimmed.eq_ignore_ascii_case("orchestrator") {
-        "orchestrator"
-    } else if trimmed.eq_ignore_ascii_case("pm") {
-        "pm"
-    } else {
-        "automation"
-    }
-}
-
-pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
-    match raw {
-        Value::Object(obj) => {
-            let mut normalized = obj.clone();
-            let raw_kind = obj
-                .get("kind")
-                .or_else(|| obj.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let kind = canonical_started_by_kind(raw_kind);
-            if !obj.contains_key("kind") {
-                normalized.remove("type");
-            }
-            normalized.insert("kind".to_string(), Value::String(kind.to_string()));
-            Value::Object(normalized)
-        }
-        Value::String(s) => json!({ "kind": canonical_started_by_kind(s) }),
-        _ => json!({ "kind": "user" }),
-    }
-}
-
-pub fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
-    match raw {
-        Value::Null => None,
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| {
-                json!({
-                    "sessionId": trimmed,
-                    "checkpoint": Value::Null,
-                    "kind": "fork",
-                })
-            })
-        }
-        Value::Object(obj) => {
-            let session_id = obj
-                .get("sessionId")
-                .or_else(|| obj.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let mut normalized = obj.clone();
-            normalized.insert("sessionId".to_string(), Value::String(session_id));
-            normalized.remove("session_id");
-            if !normalized.contains_key("checkpoint") {
-                normalized.insert("checkpoint".to_string(), Value::Null);
-            }
-            if let Some(started_by) = normalized.get("startedBy").cloned() {
-                if started_by.is_null() {
-                    normalized.remove("startedBy");
-                } else {
-                    normalized.insert(
-                        "startedBy".to_string(),
-                        normalize_started_by_value(&started_by),
-                    );
-                }
-            }
-            Some(Value::Object(normalized))
-        }
-        _ => None,
-    }
-}
+pub use af_desk_db_sessions::session_read::normalize_forked_from_value;
 
 fn apply_session_compaction_fields(
     map: &mut serde_json::Map<String, Value>,
@@ -2594,17 +2285,6 @@ pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, 
        AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
      ORDER BY s.updated_at ASC, s.id ASC \
      LIMIT 200";
-
-pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
-    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|pr| {
-            pr.get("state")
-                .or_else(|| pr.get("prState"))
-                .and_then(Value::as_str)
-                .unwrap_or("open")
-                .eq_ignore_ascii_case("open")
-        })
-}
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn mark_session_worktree_removed_on_conn(
@@ -3325,100 +3005,6 @@ impl DeskDb {
         })
     }
 
-    /// Marks `worktree_removed_at` on `session_id`, any pre-resolved peer session IDs, and any other sessions lexically referencing `worktree_path`.
-    pub fn mark_worktree_removed_for_path(
-        &self,
-        session_id: &str,
-        worktree_path: &str,
-        pre_resolved_peer_ids: &[String],
-    ) -> Result<SessionRecord, DbError> {
-        let sid = session_id.to_string();
-        let target = normalize_worktree_path_key(worktree_path);
-        let target_canon = target
-            .as_deref()
-            .and_then(|t| std::fs::canonicalize(t).ok());
-        let target_basename = target
-            .as_deref()
-            .and_then(|t| std::path::Path::new(t).file_name().map(ToOwned::to_owned));
-        let pre_resolved = pre_resolved_peer_ids.to_vec();
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
-                tx.execute(
-                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                     updated_at = ?2 WHERE id = ?1",
-                    params![sid, now],
-                )?;
-                let mut peer_ids: Vec<String> = Vec::new();
-                for pid in &pre_resolved {
-                    if pid != &sid && !peer_ids.contains(pid) {
-                        peer_ids.push(pid.clone());
-                    }
-                }
-                if let Some(ref norm_target) = target {
-                    let mut stmt = tx.prepare(
-                        "SELECT id, worktree_path, cwd FROM sessions \
-                         WHERE id != ?1 \
-                           AND worktree_removed_at IS NULL \
-                           AND (TRIM(COALESCE(worktree_path, '')) != '' OR TRIM(COALESCE(cwd, '')) != '')",
-                    )?;
-                    let mut rows = stmt.query([&sid])?;
-                    while let Some(row) = rows.next()? {
-                        let peer_id: String = row.get(0)?;
-                        let wt_col: Option<String> = row.get(1)?;
-                        let cwd_col: String = row.get(2)?;
-                        let matched = wt_col.as_deref().is_some_and(|p| {
-                            worktree_path_matches_precomputed(
-                                p,
-                                norm_target,
-                                target_canon.as_deref(),
-                                target_basename.as_deref(),
-                            )
-                        }) || worktree_path_matches_precomputed(
-                            &cwd_col,
-                            norm_target,
-                            target_canon.as_deref(),
-                            target_basename.as_deref(),
-                        );
-                        if matched && !peer_ids.contains(&peer_id) {
-                            peer_ids.push(peer_id);
-                        }
-                    }
-                }
-                for peer_id in peer_ids {
-                    let updated_peer = tx.execute(
-                        "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                         updated_at = ?2 WHERE id = ?1 AND worktree_removed_at IS NULL",
-                        params![peer_id, now],
-                    )?;
-                    if updated_peer > 0 {
-                        let peer_updated = get_session_on_conn(tx, &peer_id)?;
-                        if peer_updated.validate_wire_role().is_ok() {
-                            let peer_updated_val = serialize_session_record_value(&peer_updated)?;
-                            append_event_on_conn(
-                                tx,
-                                Some(&peer_id),
-                                "session.updated",
-                                &json!({ "session": peer_updated_val }),
-                            )?;
-                        }
-                    }
-                }
-                let updated = get_session_on_conn(tx, &sid)?;
-                let updated_val = serialize_session_record_value(&updated)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.updated",
-                    &json!({ "session": updated_val }),
-                )?;
-                Ok(updated)
-            })
-        })
-    }
-
     /// Returns `true` when another live (`archived_at IS NULL`) session with `worktree_removed_at IS NULL` still references `worktree_path` via `worktree_path` or `cwd`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_other_live_session_in_worktree(
@@ -3657,6 +3243,9 @@ impl DeskDb {
                 }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     ensure_session_worktree_available_on_conn(tx, &sid)?;
+                    crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(
+                        tx, &sid,
+                    )?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
                 let thread_id = payload
@@ -3706,11 +3295,18 @@ impl DeskDb {
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()?;
+                    let stop_reason = if origin == TurnOrigin::Host && interrupt_reason.is_some() {
+                        TURN_STOP_REASON_POLICY_STOP
+                    } else if origin == TurnOrigin::Owner {
+                        TURN_STOP_REASON_USER_STOP
+                    } else {
+                        TURN_STOP_REASON_SYSTEM_INTERRUPTED
+                    };
                     tx.execute(
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), \
-                         error = COALESCE(?3, error) \
+                         error = COALESCE(?3, error), stop_reason = ?4 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
-                        params![sid, now, interrupt_error_json],
+                        params![sid, now, interrupt_error_json, stop_reason],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     crate::completion_checks::record_stop_for_session_on_conn(
@@ -3741,6 +3337,7 @@ impl DeskDb {
                             "sessionId": sid,
                             "threadId": th_id,
                             "status": "interrupted",
+                            "stopReason": stop_reason,
                             "completedAt": now
                         });
                         if let Some(err) = &interrupt_error {
@@ -3756,6 +3353,7 @@ impl DeskDb {
                         "sessionId": sid,
                         "threadId": eff_thread_id,
                         "turnId": turn_id_val,
+                        "stopReason": stop_reason,
                         "turn": turn_payload,
                         "interrupted": true
                     });
@@ -3790,7 +3388,12 @@ impl DeskDb {
                 }
 
                 if act == "compact" {
-                    let last_open_turn = interrupt_running_turn_on_tx(tx, &sid, &now)?;
+                    let last_open_turn = interrupt_running_turn_on_tx(
+                        tx,
+                        &sid,
+                        &now,
+                        TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+                    )?;
                     crate::completion_checks::record_stop_for_session_on_conn(
                         tx,
                         &sid,
@@ -3962,13 +3565,17 @@ impl DeskDb {
                 if !should_queue {
                     let interrupt_sql = if interrupt_queued {
                         record_dropped_turns(tx, &sid, &now)?;
-                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')"
                     } else {
-                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting')"
                     };
-                    if tx.execute(interrupt_sql, params![sid, now])? > 0 {
+                    if tx.execute(
+                        interrupt_sql,
+                        params![sid, now, TURN_STOP_REASON_SYSTEM_INTERRUPTED],
+                    )? > 0
+                    {
                         finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     }
                 }
@@ -4372,6 +3979,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
                 let changed = tx.execute(
                     "UPDATE turns SET status = 'running' \
                      WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
@@ -4645,7 +4253,8 @@ impl DeskDb {
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
-                        "item": item_json
+                        "itemId": item_id,
+                        "bodyOmitted": true
                     }),
                 )?;
                 append_event_on_conn(
@@ -4714,9 +4323,19 @@ impl DeskDb {
             )?;
             if inserted != 0 {
                 upsert_item_search_on_conn(tx, session_id, &id, "assistant_message", &item)?;
-                append_event_on_conn(tx, Some(session_id), "agent.item.completed", &json!({
-                    "type": "item.completed", "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
-                }))?;
+                append_event_on_conn(
+                    tx,
+                    Some(session_id),
+                    "agent.item.completed",
+                    &json!({
+                        "type": "item.completed",
+                        "sessionId": session_id,
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": id,
+                        "bodyOmitted": true,
+                    }),
+                )?;
             }
             Ok(())
         }))
@@ -5334,6 +4953,22 @@ impl DeskDb {
     }
 
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, None)
+    }
+
+    pub fn resume_session_recovery_for_turn(
+        &self,
+        session_id: &str,
+        source_turn_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, Some(source_turn_id))
+    }
+
+    fn resume_session_recovery_inner(
+        &self,
+        session_id: &str,
+        source_turn: Option<Option<&str>>,
+    ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -5346,6 +4981,7 @@ impl DeskDb {
                         message: format!("Session {sid} is archived"),
                     });
                 }
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
                 let active_turn_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM turns
@@ -5377,6 +5013,14 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, 'queued', ?4, 'resume_recovery')",
                     params![sid, turn_id, thread_id, now],
                 )?;
+                if let Some(source_turn_id) = source_turn {
+                    crate::material_refs::save_recovery_source_tx(
+                        tx,
+                        &sid,
+                        &turn_id,
+                        source_turn_id,
+                    )?;
+                }
                 tx.execute(
                     "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
@@ -6243,7 +5887,7 @@ impl DeskDb {
         let now = now_iso();
         let err_json = serde_json::to_string(&json!({
             "code": "estop_active",
-            "message": "Desk emergency stop is active"
+            "message": "Nara emergency stop is active"
         }))?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -6293,1045 +5937,13 @@ impl DeskDb {
 mod tests {
     use std::path::PathBuf;
 
-    use af_protocol::providers::ProviderId;
-    use rusqlite::params;
     use serde_json::json;
 
     use crate::DeskDb;
-    use crate::migrate::DbError;
     use crate::write_sessions::TurnOrigin;
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
-    }
-
-    #[test]
-    fn sending_a_waiting_message_now_tells_that_the_running_turn_ended() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({"provider":"codex","cwd":"/tmp"}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let add = |text: &str| {
-            db.append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": text }),
-                TurnOrigin::Owner,
-            )
-            .unwrap()
-        };
-        let running = add("one");
-        let first = add("two");
-        let second = add("three");
-        let ended = |after: i64| -> Vec<serde_json::Value> {
-            db.list_events_after(after, 100)
-                .unwrap()
-                .into_iter()
-                .filter(|event| event.event_type == "agent.turn.completed")
-                .map(|event| event.payload)
-                .collect()
-        };
-        let before = db.head_seq().unwrap();
-        let send_now = |sent: &serde_json::Value| {
-            db.put_queued_owner_turn_first(&session.id, sent["turnId"].as_str().unwrap())
-                .unwrap()
-        };
-
-        send_now(&second);
-        let told = ended(before);
-        assert_eq!(told.len(), 1, "{told:#?}");
-        assert_eq!(told[0]["turnId"], running["turnId"]);
-        assert_eq!(told[0]["threadId"], running["threadId"]);
-        assert_eq!(told[0]["turn"]["status"], "interrupted");
-        assert_eq!(told[0]["interrupted"], true);
-
-        send_now(&first);
-        assert_eq!(ended(before).len(), 1);
-    }
-
-    #[test]
-    fn subscription_model_follows_its_queued_message() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({"provider":"codex","cwd":"/tmp","effort":"high"}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        db.append_session_turn_message(
-            &session.id,
-            "messages",
-            &json!({"text":"first"}),
-            TurnOrigin::Host,
-        )
-        .unwrap();
-        let selected = super::ChatTurnModel {
-            provider: "claude".into(),
-            model: "alpha".into(),
-            account_id: Some("qa".into()),
-            effort: None,
-            clear_effort: false,
-            subscription_only: true,
-            preserve_account_if_same_provider: false,
-        };
-        let queued = db
-            .append_session_turn_with_model(
-                &session.id,
-                "messages",
-                &json!({"text":"second"}),
-                Some(&selected),
-                &super::TurnEffortPatch::Unchanged,
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        assert_eq!(queued["status"], "queued");
-        assert_eq!(db.get_session(&session.id).unwrap().provider, "codex");
-        db.start_queued_session_turn(
-            &session.id,
-            queued["threadId"].as_str().unwrap(),
-            queued["turnId"].as_str().unwrap(),
-        )
-        .unwrap();
-        let updated = db.get_session(&session.id).unwrap();
-        assert_eq!(updated.provider, "claude");
-        assert_eq!(updated.model.as_deref(), Some("alpha"));
-        assert_eq!(updated.account_id.as_deref(), Some("qa"));
-        assert!(updated.effort.is_none());
-
-        let with_effort = super::ChatTurnModel {
-            provider: "codex".into(),
-            model: "gpt-5.4".into(),
-            account_id: None,
-            effort: Some("xhigh".into()),
-            clear_effort: false,
-            subscription_only: true,
-            preserve_account_if_same_provider: false,
-        };
-        let queued_effort = db
-            .append_session_turn_with_model(
-                &session.id,
-                "messages",
-                &json!({"text":"third"}),
-                Some(&with_effort),
-                &super::TurnEffortPatch::Unchanged,
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        assert_eq!(queued_effort["status"], "queued");
-        db.start_queued_session_turn(
-            &session.id,
-            queued_effort["threadId"].as_str().unwrap(),
-            queued_effort["turnId"].as_str().unwrap(),
-        )
-        .unwrap();
-        let after_effort = db.get_session(&session.id).unwrap();
-        assert_eq!(after_effort.provider, "codex");
-        assert_eq!(after_effort.model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(after_effort.effort.as_deref(), Some("xhigh"));
-
-        let same_model_unchanged = super::ChatTurnModel {
-            provider: "codex".into(),
-            model: "gpt-5.4".into(),
-            account_id: None,
-            effort: None,
-            clear_effort: false,
-            subscription_only: true,
-            preserve_account_if_same_provider: false,
-        };
-        let queued_unchanged = db
-            .append_session_turn_with_model(
-                &session.id,
-                "messages",
-                &json!({"text":"keep effort"}),
-                Some(&same_model_unchanged),
-                &super::TurnEffortPatch::Unchanged,
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        db.start_queued_session_turn(
-            &session.id,
-            queued_unchanged["threadId"].as_str().unwrap(),
-            queued_unchanged["turnId"].as_str().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            db.get_session(&session.id).unwrap().effort.as_deref(),
-            Some("xhigh")
-        );
-
-        let same_model_clear = super::ChatTurnModel {
-            provider: "codex".into(),
-            model: "gpt-5.4".into(),
-            account_id: None,
-            effort: None,
-            clear_effort: true,
-            subscription_only: true,
-            preserve_account_if_same_provider: false,
-        };
-        let queued_clear = db
-            .append_session_turn_with_model(
-                &session.id,
-                "messages",
-                &json!({"text":"reset effort"}),
-                Some(&same_model_clear),
-                &super::TurnEffortPatch::Unchanged,
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        db.start_queued_session_turn(
-            &session.id,
-            queued_clear["threadId"].as_str().unwrap(),
-            queued_clear["turnId"].as_str().unwrap(),
-        )
-        .unwrap();
-        assert!(db.get_session(&session.id).unwrap().effort.is_none());
-
-        let queued_default_effort = db
-            .append_session_turn_with_model(
-                &session.id,
-                "messages",
-                &json!({"text":"fourth"}),
-                None,
-                &super::TurnEffortPatch::Set("low".into()),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        assert_eq!(queued_default_effort["status"], "queued");
-        db.start_queued_session_turn(
-            &session.id,
-            queued_default_effort["threadId"].as_str().unwrap(),
-            queued_default_effort["turnId"].as_str().unwrap(),
-        )
-        .unwrap();
-        let after_default_effort = db.get_session(&session.id).unwrap();
-        assert_eq!(after_default_effort.effort.as_deref(), Some("low"));
-
-        let queued_default_clear = db
-            .append_session_turn_with_model(
-                &session.id,
-                "messages",
-                &json!({"text":"fifth"}),
-                None,
-                &super::TurnEffortPatch::Clear,
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        db.start_queued_session_turn(
-            &session.id,
-            queued_default_clear["threadId"].as_str().unwrap(),
-            queued_default_clear["turnId"].as_str().unwrap(),
-        )
-        .unwrap();
-        assert!(db.get_session(&session.id).unwrap().effort.is_none());
-    }
-
-    #[test]
-    fn create_session_persists_provider_model_effort_and_account_id() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-
-        for (raw_provider, expected_provider, model, effort, account_id) in [
-            ("claude", "claude", "opus", "high", "acc-claude-1"),
-            ("codex", "codex", "gpt-5.4", "xhigh", "acc-codex-1"),
-            ("agy", "agy", "gemini-4-neon-high", "high", "acc-agy-1"),
-            (
-                "antigravity",
-                "agy",
-                "claude-opus-5-5-medium",
-                "medium",
-                "acc-agy-2",
-            ),
-        ] {
-            let (created, _) = db
-                .create_session(
-                    &json!({
-                        "provider": raw_provider,
-                        "model": model,
-                        "effort": effort,
-                        "accountId": account_id,
-                        "cwd": "/tmp"
-                    }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .expect("create session");
-            assert_eq!(created.provider, expected_provider);
-            assert_eq!(created.model.as_deref(), Some(model));
-            assert_eq!(created.effort.as_deref(), Some(effort));
-            assert_eq!(created.account_id.as_deref(), Some(account_id));
-
-            let loaded = db.get_session(&created.id).expect("get session");
-            assert_eq!(loaded.provider, expected_provider);
-            assert_eq!(loaded.model.as_deref(), Some(model));
-            assert_eq!(loaded.effort.as_deref(), Some(effort));
-            assert_eq!(loaded.account_id.as_deref(), Some(account_id));
-        }
-    }
-
-    #[test]
-    fn a_new_session_needs_a_registered_provider_and_a_stored_retired_one_stays_readable() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let create = |provider: &str| {
-            db.create_session(
-                &json!({ "provider": provider, "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-        };
-        let is_unknown = |err: &DbError| {
-            matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "unknown_provider",
-                    ..
-                }
-            )
-        };
-
-        for provider in ProviderId::ALL {
-            let (created, _) = create(provider.id()).expect("registered provider");
-            assert_eq!(created.provider, provider.id());
-        }
-        for name in ["cursor", "gemini", "never-registered"] {
-            let refused = create(name).expect_err(name);
-            assert!(is_unknown(&refused), "{name}: {refused:?}");
-        }
-
-        for retired in ["cursor", "gemini"] {
-            let (session, _) = create("claude").expect("create session");
-            let refused = db
-                .update_session(&session.id, &json!({ "provider": retired }))
-                .expect_err(retired);
-            assert!(is_unknown(&refused), "{retired}: {refused:?}");
-            db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
-                    rusqlite::params![session.id, retired],
-                )
-                .map_err(DbError::from)
-            })
-            .expect("store retired provider");
-
-            let (kept, _) = db
-                .update_session(
-                    &session.id,
-                    &json!({ "provider": retired, "title": "kept" }),
-                )
-                .expect("patch a stored retired session");
-            assert_eq!(
-                (kept.provider.as_str(), kept.title.as_deref()),
-                (retired, Some("kept"))
-            );
-            assert_eq!(db.get_session(&session.id).expect("read").provider, retired);
-            let (moved, _) = db
-                .update_session(&session.id, &json!({ "provider": "codex" }))
-                .expect("move to a registered provider");
-            assert_eq!(moved.provider, "codex");
-        }
-    }
-
-    #[test]
-    fn turn_diff_interrupted_evidence_is_idempotent_and_does_not_change_the_next_turn() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({"provider":"codex","cwd":"/tmp"}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let first = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({"text":"one"}),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let second = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({"text":"two","whenBusy":"steer"}),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let tid = first["threadId"].as_str().unwrap();
-        let files =
-            json!({"files":[{"path":"one","action":"edit","state":"applied"}],"truncated":false});
-        for turn in [&first, &first, &second] {
-            db.record_interrupted_turn_files(
-                &session.id,
-                tid,
-                turn["turnId"].as_str().unwrap(),
-                files.clone(),
-            )
-            .unwrap();
-        }
-        let snap = db.session_snapshot(&session.id, None).unwrap();
-        assert_eq!(snap.turns[0].status, "interrupted");
-        assert_eq!(snap.turns[1].status, "running");
-        let snapshot = serde_json::to_value(snap).unwrap();
-        let evidence: Vec<_> = snapshot["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["item"]["fileEvidence"].is_object())
-            .collect();
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0]["turnId"], first["turnId"]);
-        assert_eq!(evidence[0]["item"]["fileEvidence"], files);
-    }
-
-    #[test]
-    fn append_session_turn_message_respects_when_busy_queue_without_interrupting_active_turn() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let (sess, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let t1 = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "input": { "text": "first" }, "whenBusy": "queue" }),
-                TurnOrigin::Host,
-            )
-            .expect("first turn");
-        assert_eq!(t1["status"], "running");
-        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
-        let tid = t1["threadId"].as_str().expect("tid").to_string();
-
-        let t2 = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "input": { "text": "second" }, "whenBusy": "queue" }),
-                TurnOrigin::Host,
-            )
-            .expect("queued turn");
-        assert_eq!(t2["status"], "queued");
-        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
-        assert!(
-            db.is_session_turn_queued(&sess.id, &t2_id)
-                .expect("queued flag")
-        );
-
-        let snap_mid = db.session_snapshot(&sess.id, None).expect("snapshot");
-        assert_eq!(snap_mid.turns[0].status, "running");
-        assert_eq!(snap_mid.turns[1].status, "queued");
-
-        let done1 = db
-            .complete_session_turn(&sess.id, &tid, &t1_id, "first reply", Some("tok-1"), None)
-            .expect("complete t1");
-        assert_eq!(done1["status"], "queued");
-        assert!(
-            db.start_queued_session_turn(&sess.id, &tid, &t2_id)
-                .expect("start t2")
-        );
-        let done2 = db
-            .complete_session_turn(&sess.id, &tid, &t2_id, "second reply", Some("tok-2"), None)
-            .expect("complete t2");
-        assert_eq!(done2["status"], "idle");
-
-        let snap_final = db.session_snapshot(&sess.id, None).expect("final snapshot");
-        assert_eq!(snap_final.turns[0].status, "completed");
-        assert_eq!(snap_final.turns[1].status, "completed");
-        let item_order: Vec<(&str, &str)> = snap_final
-            .items
-            .iter()
-            .map(|rec| {
-                (
-                    rec.turn_id.as_str(),
-                    rec.item["kind"].as_str().unwrap_or(""),
-                )
-            })
-            .collect();
-        assert_eq!(
-            item_order,
-            vec![
-                (t1_id.as_str(), "user_message"),
-                (t1_id.as_str(), "assistant_message"),
-                (t2_id.as_str(), "user_message"),
-                (t2_id.as_str(), "assistant_message"),
-            ]
-        );
-
-        let t3 = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "active" }),
-                TurnOrigin::Host,
-            )
-            .expect("t3");
-        assert_eq!(t3["status"], "running");
-
-        let t_omitted = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "omitted-queues" }),
-                TurnOrigin::Host,
-            )
-            .expect("t_omitted");
-        assert_eq!(t_omitted["status"], "queued");
-        let t_omitted_id = t_omitted["turnId"]
-            .as_str()
-            .expect("t_omitted id")
-            .to_string();
-
-        let next_q = db
-            .next_queued_session_turn(&sess.id)
-            .expect("next_queued_session_turn")
-            .expect("queued turn present");
-        assert_eq!(next_q.0, tid);
-        assert_eq!(next_q.1, t_omitted_id);
-        assert_eq!(next_q.2, "omitted-queues");
-
-        let reject_err = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "reject-me", "whenBusy": "reject" }),
-                TurnOrigin::Host,
-            )
-            .expect_err("reject when busy must return Conflict");
-        assert!(matches!(
-            reject_err,
-            crate::DbError::Conflict {
-                code: "turn_running",
-                ..
-            }
-        ));
-
-        let t4 = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "steer-active", "whenBusy": "steer" }),
-                TurnOrigin::Host,
-            )
-            .expect("t4");
-        assert_eq!(t4["status"], "running");
-        let snap_steer = db.session_snapshot(&sess.id, None).expect("steer snapshot");
-        assert_eq!(snap_steer.turns[2].status, "interrupted");
-        assert_eq!(snap_steer.turns[3].status, "queued");
-        assert_eq!(snap_steer.turns[4].status, "running");
-
-        let t5 = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "interrupt-all", "whenBusy": "interrupt" }),
-                TurnOrigin::Host,
-            )
-            .expect("t5");
-        assert_eq!(t5["status"], "running");
-        let snap_int = db.session_snapshot(&sess.id, None).expect("int snapshot");
-        assert_eq!(snap_int.turns[3].status, "interrupted");
-        assert_eq!(snap_int.turns[4].status, "interrupted");
-        assert_eq!(snap_int.turns[5].status, "running");
-
-        let invalid_err = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "bad-mode", "whenBusy": "bogus" }),
-                TurnOrigin::Host,
-            )
-            .expect_err("unknown whenBusy must return InvalidInput");
-        assert!(matches!(
-            invalid_err,
-            crate::DbError::InvalidInput {
-                code: "invalid_when_busy",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn when_busy_mode_wire_str_roundtrips_all_variants() {
-        use super::WhenBusyMode;
-
-        for mode in WhenBusyMode::ALL {
-            assert_eq!(WhenBusyMode::from_wire_str(mode.as_wire_str()), Some(mode));
-            assert_eq!(
-                WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str())),
-                None
-            );
-            assert_eq!(
-                WhenBusyMode::from_wire_str(&mode.as_wire_str().to_uppercase()),
-                None
-            );
-            assert_eq!(
-                WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str().to_uppercase())),
-                None
-            );
-        }
-        assert_eq!(WhenBusyMode::from_wire_str("Queue"), None);
-        assert_eq!(WhenBusyMode::from_wire_str(""), None);
-        assert_eq!(WhenBusyMode::from_wire_str("unknown"), None);
-    }
-
-    #[test]
-    fn queued_owner_turn_drops_cancel_only_undelivered_inputs() {
-        for action in ["interrupt", "stop", "messages"] {
-            let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-            let (session, _) = db
-                .create_session(
-                    &json!({"provider":"claude", "cwd":"/tmp"}),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .unwrap();
-            let sid = &session.id;
-            let send = |text: &str, origin| {
-                db.append_session_turn_message(sid, "messages", &json!({"text":text}), origin)
-                    .unwrap()
-            };
-            let started = send("delivered", TurnOrigin::Owner);
-            let pending = send("dropped", TurnOrigin::Owner);
-            let host = send("host", TurnOrigin::Host);
-            assert_eq!(started["status"], "running");
-            assert_eq!(pending["status"], "queued");
-            assert_eq!(host["status"], "queued");
-            let body = if action == "messages" {
-                json!({"text":"replacement", "whenBusy":"interrupt"})
-            } else {
-                json!({})
-            };
-            db.append_session_turn_message(sid, action, &body, TurnOrigin::Owner)
-                .unwrap();
-            let snapshot = db.session_snapshot(sid, None).unwrap();
-            for (turn, status, text) in [
-                (&started, "completed", "delivered"),
-                (&pending, "cancelled", "dropped"),
-                (&host, "completed", "host"),
-            ] {
-                let id = turn["turnId"].as_str().unwrap();
-                assert!(
-                    snapshot
-                        .turns
-                        .iter()
-                        .any(|t| t.id == id && t.status == "interrupted")
-                );
-                let item = &snapshot
-                    .items
-                    .iter()
-                    .find(|i| i.turn_id == id)
-                    .unwrap()
-                    .item;
-                assert_eq!(item["status"], status, "{action} {text}");
-                assert_eq!(item["input"]["text"], text);
-            }
-            let events = db.list_events_after(0, 100).unwrap();
-            let dropped: Vec<_> = events
-                .iter()
-                .filter(|e| e.event_type == "message.dequeued")
-                .collect();
-            assert_eq!(dropped.len(), 1);
-            assert_eq!(dropped[0].payload["reason"], "dropped");
-            assert_eq!(
-                dropped[0].payload["messageId"],
-                super::queued_owner_message_id(pending["turnId"].as_str().unwrap())
-            );
-        }
-    }
-
-    #[test]
-    fn home_bound_queued_owner_turn_rejects_edit_and_allows_delete() {
-        use super::TurnEffortPatch;
-        use crate::DbError;
-        use rusqlite::OptionalExtension;
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (project, _) = db
-            .create_project(&json!({"name": "Bound Proj", "path": "/tmp/bound-proj"}))
-            .unwrap();
-        let (pm, _, _) = db
-            .ensure_role_session_with_archived(
-                "pm",
-                Some(&project.id),
-                false,
-                &json!({"provider": "claude"}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let epoch = db.project_target_epoch(&project.id).unwrap().unwrap();
-        let direct_guard = crate::pm_swarm::RoleTurnGuard {
-            estop_epoch: 0,
-            binding: None,
-            home_relay: None,
-        };
-        let running = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "hold pm"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&direct_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert_eq!(running["status"], "running");
-
-        let raw_text = "original bound instruction";
-        let raw_sha256 = crate::write::sha256_lower_hex(raw_text.as_bytes());
-        let binding = db
-            .create_home_target_binding(crate::pm_swarm::NewHomeTargetBinding {
-                home_message_id: "hm-1".to_string(),
-                request_id: "req-1".to_string(),
-                raw_sha256: raw_sha256.clone(),
-                target: Some((project.id.clone(), epoch)),
-                candidates: vec![project.id.clone()],
-            })
-            .unwrap();
-        let bound_guard = crate::pm_swarm::RoleTurnGuard {
-            estop_epoch: 0,
-            binding: Some((binding.binding_id, raw_sha256)),
-            home_relay: None,
-        };
-        let queued = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": raw_text}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&bound_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert_eq!(queued["status"], "queued");
-        let queued_turn_id = queued["turnId"].as_str().unwrap();
-
-        let err = db
-            .change_queued_owner_turn(&pm.id, queued_turn_id, Some("rewritten text"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "bound_turn_immutable",
-                ..
-            }
-        ));
-        let listed = db.list_queued_messages(&pm.id).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].input["text"], raw_text);
-        assert_eq!(listed[0].editable, Some(false));
-
-        let after_delete = db
-            .change_queued_owner_turn(&pm.id, queued_turn_id, None)
-            .unwrap();
-        assert!(after_delete.is_empty());
-        let remaining_flag: Option<String> = db
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT value FROM desk_flags WHERE key = ?1",
-                        [super::home_bound_turn_flag_key(&pm.id, queued_turn_id)],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })
-            .unwrap();
-        assert!(remaining_flag.is_none());
-    }
-
-    #[test]
-    fn home_bound_turn_flag_skips_running_turns_and_clears_on_delivery_fail_drop_and_prune() {
-        use super::TurnEffortPatch;
-        use rusqlite::OptionalExtension;
-
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (project, _) = db
-            .create_project(&json!({"name": "Alpha", "path": "/tmp/alpha-flag-test"}))
-            .unwrap();
-        let (pm, _, _) = db
-            .ensure_role_session_with_archived(
-                "pm",
-                Some(&project.id),
-                false,
-                &json!({"provider": "claude"}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let epoch = db.project_target_epoch(&project.id).unwrap().unwrap();
-        let flag_exists = |turn_id: &str| -> bool {
-            db.with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT 1 FROM desk_flags WHERE key = ?1",
-                        [super::home_bound_turn_flag_key(&pm.id, turn_id)],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    .is_some())
-            })
-            .unwrap()
-        };
-        let make_guard = |tag: &str, text: &str| {
-            let raw_sha256 = crate::write::sha256_lower_hex(text.as_bytes());
-            let binding = db
-                .create_home_target_binding(crate::pm_swarm::NewHomeTargetBinding {
-                    home_message_id: format!("hm-{tag}"),
-                    request_id: format!("req-{tag}"),
-                    raw_sha256: raw_sha256.clone(),
-                    target: Some((project.id.clone(), epoch.clone())),
-                    candidates: vec![project.id.clone()],
-                })
-                .unwrap();
-            crate::pm_swarm::RoleTurnGuard {
-                estop_epoch: 0,
-                binding: Some((binding.binding_id, raw_sha256)),
-                home_relay: None,
-            }
-        };
-
-        let running_guard = make_guard("run", "immediate running bound turn");
-        let running = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "immediate running bound turn"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&running_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert_eq!(running["status"], "running");
-        let running_turn_id = running["turnId"].as_str().unwrap().to_string();
-        assert!(!flag_exists(&running_turn_id));
-
-        let q_deliver_guard = make_guard("deliver", "queued then delivered");
-        let q_deliver = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "queued then delivered"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&q_deliver_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert_eq!(q_deliver["status"], "queued");
-        let q_deliver_id = q_deliver["turnId"].as_str().unwrap().to_string();
-        let q_deliver_thread = q_deliver["threadId"].as_str().unwrap().to_string();
-        assert!(flag_exists(&q_deliver_id));
-
-        let q_fail_guard = make_guard("fail", "queued then directly failed");
-        let q_fail = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "queued then directly failed"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&q_fail_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        let q_fail_id = q_fail["turnId"].as_str().unwrap().to_string();
-        let q_fail_thread = q_fail["threadId"].as_str().unwrap().to_string();
-        assert!(flag_exists(&q_fail_id));
-
-        let q_drop_guard = make_guard("drop", "queued then dropped on interrupt");
-        let q_drop = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "queued then dropped on interrupt"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&q_drop_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        let q_drop_id = q_drop["turnId"].as_str().unwrap().to_string();
-        assert!(flag_exists(&q_drop_id));
-
-        let q_host_drop_guard = make_guard("host-drop", "non-owner queued then dropped");
-        let q_host_drop = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "non-owner queued then dropped"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&q_host_drop_guard),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let q_host_drop_id = q_host_drop["turnId"].as_str().unwrap().to_string();
-        assert!(flag_exists(&q_host_drop_id));
-
-        let failed = db
-            .fail_session_turn(
-                &pm.id,
-                &q_fail_thread,
-                &q_fail_id,
-                "provider_contract_denied",
-                "denied on recovery",
-                None,
-            )
-            .unwrap();
-        assert_eq!(failed["ok"], true);
-        assert!(!flag_exists(&q_fail_id));
-
-        let started = db
-            .start_queued_session_turn(&pm.id, &q_deliver_thread, &q_deliver_id)
-            .unwrap();
-        assert!(started);
-        assert!(!flag_exists(&q_deliver_id));
-
-        let _ = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "interrupt queued turns", "whenBusy": "interrupt"}),
-                (None, &TurnEffortPatch::Unchanged),
-                None,
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert!(!flag_exists(&q_drop_id));
-        assert!(!flag_exists(&q_host_drop_id));
-
-        let q_archived_guard = make_guard("archived", "queued on archived session");
-        let q_archived = db
-            .append_session_turn_guarded(
-                &pm.id,
-                "messages",
-                &json!({"text": "queued on archived session"}),
-                (None, &TurnEffortPatch::Unchanged),
-                Some(&q_archived_guard),
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        let q_archived_id = q_archived["turnId"].as_str().unwrap().to_string();
-        assert!(flag_exists(&q_archived_id));
-        db.set_session_archived(&pm.id, true).unwrap();
-
-        db.with_conn(|conn| {
-            crate::write::set_policy_flag_on_tx(
-                conn,
-                &super::home_bound_turn_flag_key(&pm.id, &running_turn_id),
-                "stale-hash",
-                1,
-            )?;
-            crate::write::set_policy_flag_on_tx(
-                conn,
-                &super::home_bound_turn_flag_key(&pm.id, "missing-turn"),
-                "stale-hash",
-                1,
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        assert!(flag_exists(&running_turn_id));
-        assert!(flag_exists("missing-turn"));
-
-        let pruned = db.prune_orphaned_home_bound_turns().unwrap();
-        assert_eq!(pruned, 2);
-        assert!(!flag_exists(&running_turn_id));
-        assert!(!flag_exists("missing-turn"));
-        assert!(flag_exists(&q_archived_id));
-    }
-
-    #[test]
-    fn home_bound_turn_survives_archive_restart_unarchive_with_colon_session_id() {
-        use super::TurnEffortPatch;
-        use crate::DbError;
-
-        let db_path =
-            std::env::temp_dir().join(format!("af-colon-restart-{}.db", crate::write::new_uuid()));
-        let (sid, bound_turn_id, raw_text) = {
-            let db = DeskDb::open(&db_path, Some(&migrations_dir())).unwrap();
-            let (project, _) = db
-                .create_project(&json!({"name": "ColonProj", "path": "/tmp/colon-proj"}))
-                .unwrap();
-            let (pm, _) = db
-                .create_session(
-                    &json!({
-                        "id": "pm:alpha",
-                        "provider": "claude",
-                        "cwd": "/tmp/colon-proj",
-                        "role": "pm",
-                        "projectId": project.id
-                    }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .unwrap();
-            assert_eq!(pm.id, "pm:alpha");
-            let epoch = db.project_target_epoch(&project.id).unwrap().unwrap();
-            let direct_guard = crate::pm_swarm::RoleTurnGuard {
-                estop_epoch: 0,
-                binding: None,
-                home_relay: None,
-            };
-            let running = db
-                .append_session_turn_guarded(
-                    &pm.id,
-                    "messages",
-                    &json!({"text": "hold colon pm"}),
-                    (None, &TurnEffortPatch::Unchanged),
-                    Some(&direct_guard),
-                    TurnOrigin::Owner,
-                )
-                .unwrap();
-            assert_eq!(running["status"], "running");
-
-            let raw_text = "COLON_SESSION_BOUND_PROMPT";
-            let raw_sha256 = crate::write::sha256_lower_hex(raw_text.as_bytes());
-            let binding = db
-                .create_home_target_binding(crate::pm_swarm::NewHomeTargetBinding {
-                    home_message_id: "hm-colon".to_string(),
-                    request_id: "req-colon".to_string(),
-                    raw_sha256: raw_sha256.clone(),
-                    target: Some((project.id.clone(), epoch)),
-                    candidates: vec![project.id.clone()],
-                })
-                .unwrap();
-            let bound_guard = crate::pm_swarm::RoleTurnGuard {
-                estop_epoch: 0,
-                binding: Some((binding.binding_id, raw_sha256)),
-                home_relay: None,
-            };
-            let queued = db
-                .append_session_turn_guarded(
-                    &pm.id,
-                    "messages",
-                    &json!({"text": raw_text}),
-                    (None, &TurnEffortPatch::Unchanged),
-                    Some(&bound_guard),
-                    TurnOrigin::Owner,
-                )
-                .unwrap();
-            assert_eq!(queued["status"], "queued");
-            let bound_turn_id = queued["turnId"].as_str().unwrap().to_string();
-            db.set_session_archived(&pm.id, true).unwrap();
-            (pm.id, bound_turn_id, raw_text.to_string())
-        };
-
-        let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).unwrap();
-        reopened.set_session_archived(&sid, false).unwrap();
-
-        let listed = reopened.list_queued_messages(&sid).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].input["text"], raw_text);
-        assert_eq!(listed[0].editable, Some(false));
-
-        let err = reopened
-            .change_queued_owner_turn(&sid, &bound_turn_id, Some("tampered after restart"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "bound_turn_immutable",
-                ..
-            }
-        ));
-        drop(reopened);
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     #[test]
@@ -7354,1721 +5966,6 @@ mod tests {
         assert_eq!(remaining, 2);
     }
 
-    #[test]
-    fn material_ref_queued_owner_turn_rejects_edit_and_allows_delete() {
-        use super::TurnEffortPatch;
-        use crate::DbError;
-        use rusqlite::OptionalExtension;
-
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (project, _) = db
-            .create_project(&json!({"name": "MatProj", "path": "/tmp/mat-proj"}))
-            .unwrap();
-        let (sess, _) = db
-            .create_session(
-                &json!({"provider": "claude", "cwd": "/tmp/mat-proj", "projectId": project.id}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let mat_ref = json!({
-            "id": "ZG9jcy9kcmFmdC5tZA",
-            "projectId": project.id,
-            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "kind": "document"
-        });
-
-        let running = db
-            .append_session_turn_guarded(
-                &sess.id,
-                "messages",
-                &json!({"text": "Summarize draft.md", "materialRef": mat_ref}),
-                (None, &TurnEffortPatch::Unchanged),
-                None,
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert_eq!(running["status"], "running");
-        let running_id = running["turnId"].as_str().unwrap();
-        let running_flag: Option<String> = db
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT value FROM desk_flags WHERE key = ?1",
-                        [super::home_bound_turn_flag_key(&sess.id, running_id)],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })
-            .unwrap();
-        assert!(running_flag.is_none());
-
-        let queued = db
-            .append_session_turn_guarded(
-                &sess.id,
-                "messages",
-                &json!({"text": "Summarize draft.md", "materialRef": mat_ref}),
-                (None, &TurnEffortPatch::Unchanged),
-                None,
-                TurnOrigin::Owner,
-            )
-            .unwrap();
-        assert_eq!(queued["status"], "queued");
-        let queued_id = queued["turnId"].as_str().unwrap();
-
-        let listed = db.list_queued_messages(&sess.id).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].editable, Some(false));
-
-        let err = db
-            .change_queued_owner_turn(&sess.id, queued_id, Some("Review PR using draft.md"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "bound_turn_immutable",
-                ..
-            }
-        ));
-
-        let after_delete = db
-            .change_queued_owner_turn(&sess.id, queued_id, None)
-            .unwrap();
-        assert!(after_delete.is_empty());
-        let remaining_flag: Option<String> = db
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT value FROM desk_flags WHERE key = ?1",
-                        [super::home_bound_turn_flag_key(&sess.id, queued_id)],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })
-            .unwrap();
-        assert!(remaining_flag.is_none());
-    }
-
-    #[test]
-    fn queued_owner_turn_edits_preserve_identity_attachments_and_host_order() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let create = || {
-            db.create_session(
-                &json!({"provider":"claude","cwd":"/tmp"}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap()
-            .0
-        };
-        let sid = create().id;
-        let other = create().id;
-        let append = |payload: serde_json::Value, origin| {
-            db.append_session_turn_message(&sid, "messages", &payload, origin)
-                .unwrap()
-        };
-        let running = append(json!({"text":"first"}), TurnOrigin::Owner);
-        let file = json!({"id":"queued-artifact","name":"photo.png"});
-        let payload = json!({"input":{"text":"second","attachments":[file]},"clientMessageId":"owner-second"});
-        let held = append(payload.clone(), TurnOrigin::Owner);
-        assert_eq!(append(payload, TurnOrigin::Owner)["duplicate"], true);
-        let third = append(json!({"text":"host-only"}), TurnOrigin::Host);
-        let fourth = append(
-            json!({"text":"fourth", "clientMessageId":"owner-fourth"}),
-            TurnOrigin::Owner,
-        );
-        let tid = held["turnId"].as_str().unwrap();
-        let queued = db.list_queued_messages(&sid).unwrap();
-        assert_eq!(queued.len(), 2);
-        assert_eq!(super::queued_owner_turn_id(&queued[0].id), Some(tid));
-        assert_eq!(queued[1].input["text"], "fourth");
-        assert!(db.change_queued_owner_turn(&other, tid, None).is_err());
-        assert!(
-            db.change_queued_owner_turn(&sid, third["turnId"].as_str().unwrap(), Some("forged"))
-                .is_err()
-        );
-        assert!(db.peek_queued_message(&sid, &queued[0].id).is_err());
-        assert!(
-            db.delete_or_send_queued_message(&sid, &queued[0].id, true)
-                .is_err()
-        );
-        db.change_queued_owner_turn(&sid, tid, Some("edited"))
-            .unwrap();
-        let dropped = fourth["turnId"].as_str().unwrap();
-        db.change_queued_owner_turn(&sid, dropped, None).unwrap();
-        assert!(
-            db.change_queued_owner_turn(&sid, dropped, Some("restore"))
-                .is_err()
-        );
-        assert!(
-            db.append_session_turn_message(
-                &sid,
-                "messages",
-                &json!({"text":"fourth","clientMessageId":"owner-fourth"}),
-                TurnOrigin::Owner
-            )
-            .is_err()
-        );
-        let (thread, next, prompt, attachments) = db
-            .next_queued_session_turn_with_attachments(&sid)
-            .unwrap()
-            .unwrap();
-        assert_eq!(next, tid);
-        assert_eq!(prompt, "edited");
-        assert_eq!(attachments, vec![file]);
-        db.complete_session_turn(
-            &sid,
-            &thread,
-            running["turnId"].as_str().unwrap(),
-            "ok",
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(db.start_queued_session_turn(&sid, &thread, tid).unwrap());
-        assert!(
-            db.change_queued_owner_turn(&sid, tid, Some("late"))
-                .is_err()
-        );
-        assert!(db.change_queued_owner_turn(&sid, tid, None).is_err());
-        assert!(db.list_queued_messages(&sid).unwrap().is_empty());
-        assert_eq!(
-            db.next_queued_session_turn(&sid).unwrap().unwrap().2,
-            "host-only"
-        );
-        let events = db.list_events_after(0, 100).unwrap();
-        let delivered: Vec<_> = events
-            .iter()
-            .filter(|e| e.event_type == "agent.item.completed")
-            .filter(|e| e.payload["turnId"] == tid || e.payload["turnId"] == dropped)
-            .collect();
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].payload["item"]["input"]["text"], "edited");
-        assert_eq!(delivered[0].payload["item"]["id"], held["itemId"]);
-        let changes: Vec<_> = events
-            .iter()
-            .filter(|e| e.event_type.starts_with("message."))
-            .collect();
-        assert_eq!(changes.len(), 5);
-        assert_eq!(changes[0].payload["message"]["id"], queued[0].id);
-        assert_eq!(changes[2].payload["text"], "edited");
-        assert_eq!(changes[3].payload["reason"], "deleted");
-        assert_eq!(changes[4].payload["reason"], "sent");
-    }
-
-    #[test]
-    fn multi_queued_turns_preserve_timeline_order_when_first_queued_starts() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let (sess, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let ta = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "msg A" }),
-                TurnOrigin::Host,
-            )
-            .expect("ta");
-        let ta_id = ta["turnId"].as_str().expect("ta id").to_string();
-        let tid = ta["threadId"].as_str().expect("tid").to_string();
-
-        let tb = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "msg B" }),
-                TurnOrigin::Host,
-            )
-            .expect("tb queued");
-        assert_eq!(tb["status"], "queued");
-        let tb_id = tb["turnId"].as_str().expect("tb id").to_string();
-
-        let tc = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "msg C" }),
-                TurnOrigin::Host,
-            )
-            .expect("tc queued");
-        assert_eq!(tc["status"], "queued");
-        let tc_id = tc["turnId"].as_str().expect("tc id").to_string();
-
-        db.complete_session_turn(&sess.id, &tid, &ta_id, "reply A", None, None)
-            .expect("complete ta");
-        assert!(
-            db.start_queued_session_turn(&sess.id, &tid, &tb_id)
-                .expect("start tb")
-        );
-
-        let snap = db.session_snapshot(&sess.id, None).expect("snapshot");
-        let order: Vec<(&str, &str)> = snap
-            .items
-            .iter()
-            .map(|rec| {
-                (
-                    rec.turn_id.as_str(),
-                    rec.item["kind"].as_str().unwrap_or(""),
-                )
-            })
-            .collect();
-        assert_eq!(
-            order,
-            vec![
-                (ta_id.as_str(), "user_message"),
-                (ta_id.as_str(), "assistant_message"),
-                (tb_id.as_str(), "user_message"),
-                (tc_id.as_str(), "user_message"),
-            ]
-        );
-    }
-
-    #[test]
-    fn session_turn_and_queue_enforce_client_message_id_idempotency() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let (sess, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let first = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "deploy check", "clientMessageId": "retry-1" }),
-                TurnOrigin::Host,
-            )
-            .expect("first send");
-        assert_eq!(first["status"], "running");
-        assert_eq!(first["clientMessageId"], "retry-1");
-        assert!(first.get("duplicate").is_none());
-
-        let dup_reject = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({
-                    "text": "deploy check",
-                    "clientMessageId": "retry-1",
-                    "whenBusy": "reject"
-                }),
-                TurnOrigin::Host,
-            )
-            .expect("duplicate retry must not fail with turn_running");
-        assert_eq!(dup_reject["duplicate"], true);
-        assert_eq!(dup_reject["turnId"], first["turnId"]);
-        assert_eq!(dup_reject["itemId"], first["itemId"]);
-        assert_eq!(dup_reject["status"], "running");
-
-        let queued = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "input": { "text": "follow up", "clientMessageId": "retry-2" } }),
-                TurnOrigin::Host,
-            )
-            .expect("queued send");
-        assert_eq!(queued["status"], "queued");
-        assert_eq!(queued["clientMessageId"], "retry-2");
-
-        let queued_dup = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({
-                    "text": "follow up",
-                    "clientMessageId": "retry-2",
-                    "whenBusy": "interrupt"
-                }),
-                TurnOrigin::Host,
-            )
-            .expect("duplicate queued retry must not interrupt active turn");
-        assert_eq!(queued_dup["duplicate"], true);
-        assert_eq!(queued_dup["turnId"], queued["turnId"]);
-        assert_eq!(queued_dup["status"], "queued");
-
-        let snap = db.session_snapshot(&sess.id, None).expect("snapshot");
-        assert_eq!(snap.turns.len(), 2);
-        assert_eq!(snap.turns[0].status, "running");
-        assert_eq!(snap.turns[1].status, "queued");
-        assert_eq!(snap.items.len(), 2);
-
-        let invalid = db
-            .append_session_turn_message(
-                &sess.id,
-                "messages",
-                &json!({ "text": "bad", "clientMessageId": 12345 }),
-                TurnOrigin::Host,
-            )
-            .expect_err("non-string clientMessageId must fail fast");
-        assert!(matches!(
-            invalid,
-            crate::DbError::InvalidInput {
-                code: "invalid_client_message_id",
-                ..
-            }
-        ));
-
-        let (q1, all1) = db
-            .enqueue_session_message(
-                &sess.id,
-                &json!({ "text": "queued payload", "clientMessageId": "q-retry-1" }),
-                Some("human"),
-                None,
-            )
-            .expect("enqueue first");
-        assert_eq!(all1.len(), 1);
-        let (q2, all2) = db
-            .enqueue_session_message(
-                &sess.id,
-                &json!({ "text": "queued payload", "clientMessageId": "q-retry-1" }),
-                Some("human"),
-                None,
-            )
-            .expect("enqueue duplicate");
-        assert_eq!(q1.id, q2.id);
-        assert_eq!(all2.len(), 1);
-
-        let bad_patch = db
-            .update_queued_message(
-                &sess.id,
-                &q1.id,
-                &json!({ "text": "edited", "clientMessageId": "x".repeat(257) }),
-            )
-            .expect_err("oversized clientMessageId on queue patch must fail fast");
-        assert!(matches!(
-            bad_patch,
-            crate::DbError::InvalidInput {
-                code: "invalid_client_message_id",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn shared_worktree_check_detects_other_live_sessions_only() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let (s1, _) = db
-            .create_session(
-                &json!({
-                    "provider": "codex",
-                    "cwd": "/tmp/wt-shared"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create s1");
-        let (s2, _) = db
-            .create_session(
-                &json!({
-                    "provider": "codex",
-                    "cwd": "/tmp/wt-shared"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create s2");
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE sessions SET worktree_path = '/tmp/wt-shared' WHERE id IN (?1, ?2)",
-                rusqlite::params![s1.id, s2.id],
-            )?;
-            Ok(())
-        })
-        .expect("set worktree_path");
-
-        assert!(
-            db.has_other_live_session_in_worktree(&s1.id, "/tmp/wt-shared")
-                .expect("shared check")
-        );
-        db.set_session_archived(&s2.id, true).expect("archive s2");
-        assert!(
-            !db.has_other_live_session_in_worktree(&s1.id, "/tmp/wt-shared")
-                .expect("archived peer should not block removal by last live session")
-        );
-        db.mark_worktree_removed_for_path(&s1.id, "/tmp/wt-shared", &[])
-            .expect("mark worktree removed across co-owners");
-        assert!(
-            db.get_session(&s1.id)
-                .expect("s1")
-                .worktree_removed_at
-                .is_some()
-        );
-        assert!(
-            db.get_session(&s2.id)
-                .expect("s2")
-                .worktree_removed_at
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn repair_orphaned_running_turns_preserves_queued_session_status_on_restart() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let (sess_with_queue, _) = db
-            .create_session(
-                &json!({ "provider": "codex", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("session with queue");
-        let (sess_without_queue, _) = db
-            .create_session(
-                &json!({ "provider": "codex", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("session without queue");
-
-        db.append_session_turn_message(
-            &sess_with_queue.id,
-            "messages",
-            &json!({ "text": "t1" }),
-            TurnOrigin::Host,
-        )
-        .expect("t1");
-        db.append_session_turn_message(
-            &sess_with_queue.id,
-            "messages",
-            &json!({ "text": "t2" }),
-            TurnOrigin::Host,
-        )
-        .expect("t2 queued");
-        db.append_session_turn_message(
-            &sess_without_queue.id,
-            "messages",
-            &json!({ "text": "s1" }),
-            TurnOrigin::Host,
-        )
-        .expect("s1");
-
-        db.with_conn(|conn| {
-            super::repair_orphaned_running_turns_on_conn(conn)?;
-            Ok(())
-        })
-        .expect("repair orphaned running turns");
-
-        let after_with_queue = db.get_session(&sess_with_queue.id).expect("load queued");
-        assert_eq!(after_with_queue.status, "queued");
-        let next_q = db
-            .next_queued_session_turn(&sess_with_queue.id)
-            .expect("next queued")
-            .expect("queued turn survives restart");
-        assert_eq!(next_q.2, "t2");
-
-        let after_without_queue = db.get_session(&sess_without_queue.id).expect("load idle");
-        assert_eq!(after_without_queue.status, "idle");
-    }
-
-    #[test]
-    fn fork_session_preserves_inheritance_unless_source_or_request_is_explicit() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "ForkProj", "path": "/tmp/fork-proj" }))
-            .expect("create project");
-
-        let (inherited_src, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "autonomy": "auto",
-                    "startMeta": { "autonomyExplicit": false },
-                    "cwd": "/tmp/fork-proj"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create inherited source");
-        let (forked_inherited, _) = db
-            .fork_session(
-                &inherited_src.id,
-                &json!({}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("fork inherited source");
-        assert_eq!(forked_inherited.autonomy, "auto");
-        assert_eq!(
-            forked_inherited
-                .start_meta
-                .as_ref()
-                .and_then(|m| m.get("autonomyExplicit"))
-                .and_then(serde_json::Value::as_bool),
-            Some(false)
-        );
-
-        let (forked_resolved_override, _) = db
-            .fork_session(
-                &inherited_src.id,
-                &json!({ "autonomy": "read_only", "startMeta": { "autonomyExplicit": false } }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("fork inherited source with resolved read_only");
-        assert_eq!(forked_resolved_override.autonomy, "read_only");
-        assert_eq!(
-            forked_resolved_override
-                .start_meta
-                .as_ref()
-                .and_then(|m| m.get("autonomyExplicit"))
-                .and_then(serde_json::Value::as_bool),
-            Some(false)
-        );
-
-        let (forked_explicit_req, _) = db
-            .fork_session(
-                &inherited_src.id,
-                &json!({ "autonomy": "supervised" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("fork with explicit request autonomy");
-        assert_eq!(forked_explicit_req.autonomy, "supervised");
-        assert_eq!(
-            forked_explicit_req
-                .start_meta
-                .as_ref()
-                .and_then(|m| m.get("autonomyExplicit"))
-                .and_then(serde_json::Value::as_bool),
-            Some(true)
-        );
-
-        let (explicit_src, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "codex",
-                    "autonomy": "read_only",
-                    "cwd": "/tmp/fork-proj"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create explicit source");
-        let (forked_from_explicit, _) = db
-            .fork_session(
-                &explicit_src.id,
-                &json!({ "autonomy": "full", "startMeta": { "autonomyExplicit": false } }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("fork explicit source preserves source autonomy");
-        assert_eq!(forked_from_explicit.autonomy, "read_only");
-        assert_eq!(
-            forked_from_explicit
-                .start_meta
-                .as_ref()
-                .and_then(|m| m.get("autonomyExplicit"))
-                .and_then(serde_json::Value::as_bool),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn a_patch_saves_only_a_permission_it_can_read() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let providers = crate::settings::KNOWN_PROVIDER_IDS
-            .iter()
-            .copied()
-            .chain(["acme-local"]);
-        for provider in providers {
-            let (chat, _) = db
-                .create_session(
-                    &json!({ "provider": crate::settings::KNOWN_PROVIDER_IDS[0], "autonomy": "full", "cwd": "/tmp" }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .expect("create chat");
-            db.with_conn(|conn| {
-                Ok(conn.execute(
-                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
-                    [chat.id.as_str(), provider],
-                )?)
-            })
-            .expect("store provider");
-            assert_eq!(
-                db.get_session(&chat.id).expect("read chat").provider,
-                provider
-            );
-            for (written, saved) in [
-                (json!("not-a-level"), "full"),
-                (json!(""), "full"),
-                (json!(null), "full"),
-                (json!(7), "full"),
-                (json!("workspace_auto"), "auto"),
-                (json!("read_only"), "read_only"),
-                (json!("not-a-level"), "read_only"),
-                (json!("supervised"), "supervised"),
-                (json!("full"), "full"),
-            ] {
-                let (patched, _) = db
-                    .update_session(&chat.id, &json!({ "autonomy": written }))
-                    .expect("patch chat");
-                assert_eq!(patched.autonomy, saved, "{provider} {written}");
-            }
-        }
-    }
-
-    #[test]
-    fn forking_a_review_or_side_chat_starts_read_only_unless_a_permission_is_written() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let providers = crate::settings::KNOWN_PROVIDER_IDS
-            .iter()
-            .copied()
-            .chain(["acme-local"]);
-        for provider in providers {
-            let is_registered = af_protocol::providers::ProviderId::ALL
-                .iter()
-                .any(|registered| registered.id() == provider);
-            let stand_in = if is_registered { provider } else { "claude" };
-            for kind in ["review", "side_chat", "fork", "handoff"] {
-                for is_explicit in [true, false] {
-                    let (source, _) = db
-                        .create_session(
-                            &json!({
-                                "provider": stand_in,
-                                "autonomy": "auto",
-                                "startMeta": { "autonomyExplicit": is_explicit },
-                                "forkedFrom": { "sessionId": "source", "kind": kind },
-                                "cwd": "/tmp",
-                            }),
-                            crate::write_usage::UsageInitiatorKind::Unknown,
-                        )
-                        .expect("create source");
-                    db.with_conn(|conn| {
-                        Ok(conn.execute(
-                            "UPDATE sessions SET provider = ?2 WHERE id = ?1",
-                            rusqlite::params![source.id, provider],
-                        )?)
-                    })
-                    .expect("store provider");
-                    let fork = |mut body: serde_json::Value| {
-                        if !is_registered {
-                            body["provider"] = json!(stand_in);
-                        }
-                        db.fork_session(
-                            &source.id,
-                            &body,
-                            crate::write_usage::UsageInitiatorKind::Unknown,
-                        )
-                        .expect("fork")
-                        .0
-                        .autonomy
-                    };
-                    let is_read_only = matches!(kind, "review" | "side_chat");
-                    let label = format!("{provider} {kind} {is_explicit}");
-                    let inherited = if is_read_only { "read_only" } else { "auto" };
-                    assert_eq!(fork(json!({})), inherited, "{label}");
-                    let from_settings =
-                        json!({ "autonomy": "full", "startMeta": { "autonomyExplicit": false } });
-                    let expected = match (is_read_only, is_explicit) {
-                        (true, _) => "read_only",
-                        (false, true) => "auto",
-                        (false, false) => "full",
-                    };
-                    assert_eq!(fork(from_settings), expected, "{label}");
-                    assert_eq!(fork(json!({ "autonomy": "full" })), "full", "{label}");
-                    let unknown = json!({ "autonomy": "not-a-level" });
-                    assert_eq!(fork(unknown), inherited, "{label}");
-                    let alias = json!({ "autonomy": "workspace_auto" });
-                    assert_eq!(fork(alias), "auto", "{label}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn session_cwd_defaults_to_project_path_when_placeholder_and_preserves_explicit() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (proj, _) = db
-            .create_project(&json!({
-                "name": "cwd-proj",
-                "path": "/tmp/cwd-proj-root"
-            }))
-            .expect("create project");
-
-        let (omitted_worker, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "role": "worker"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("omitted worker cwd");
-        assert_eq!(omitted_worker.cwd, "/tmp/cwd-proj-root");
-        assert_eq!(omitted_worker.autonomy, "auto");
-
-        let (dot_worker, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "role": "worker",
-                    "cwd": "."
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("dot worker cwd");
-        assert_eq!(dot_worker.cwd, "/tmp/cwd-proj-root");
-
-        let (omitted_pm, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "role": "pm"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("omitted pm cwd");
-        assert_eq!(omitted_pm.cwd, ".");
-        assert_eq!(omitted_pm.autonomy, "read_only");
-
-        let (dot_pm, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "role": "pm",
-                    "cwd": "."
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("dot pm cwd");
-        assert_eq!(dot_pm.cwd, ".");
-        assert_eq!(dot_pm.autonomy, "read_only");
-
-        let (explicit, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "role": "pm",
-                    "cwd": "/tmp/custom-workdir"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("explicit cwd");
-        assert_eq!(explicit.cwd, "/tmp/custom-workdir");
-
-        let (no_project, _) = db
-            .create_session(
-                &json!({
-                    "provider": "claude",
-                    "role": "orchestrator"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("no project");
-        assert_eq!(no_project.cwd, ".");
-
-        let tmp_dir =
-            std::env::temp_dir().join(format!("af-pm-leader-db-{}", crate::write::new_uuid()));
-        let data_dir = tmp_dir.join("data");
-        std::fs::create_dir_all(&data_dir).expect("mkdir data");
-        let file_db =
-            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("file db");
-        let (f_proj, _) = file_db
-            .create_project(&json!({
-                "name": "file-proj",
-                "path": "/tmp/file-proj-root"
-            }))
-            .expect("create file project");
-        let expected_leader = super::resolve_leader_project_workspace_path(&data_dir, &f_proj.id);
-        let (pm_file, _) = file_db
-            .create_session(
-                &json!({
-                    "projectId": f_proj.id,
-                    "provider": "claude",
-                    "role": "pm"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create pm on file db");
-        assert_eq!(pm_file.autonomy, "read_only");
-        assert_eq!(pm_file.cwd, expected_leader.display().to_string());
-        let (pm_file_repo_cwd, _) = file_db
-            .create_session(
-                &json!({
-                    "projectId": f_proj.id,
-                    "provider": "codex",
-                    "role": "pm",
-                    "cwd": "/tmp/file-proj-root"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("pm with repo cwd resolves to leader dir");
-        assert_eq!(pm_file_repo_cwd.autonomy, "read_only");
-        assert_eq!(pm_file_repo_cwd.cwd, expected_leader.display().to_string());
-        let (pm_file_wt_and_subdir, _) = file_db
-            .create_session(
-                &json!({
-                    "projectId": f_proj.id,
-                    "provider": "claude",
-                    "worktreePath": "/tmp/file-proj-root",
-                    "cwd": "/tmp/file-proj-root/nested/subdir"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("pm ignoring worktreePath and redirecting project subdir");
-        assert_eq!(pm_file_wt_and_subdir.role, "pm");
-        assert_eq!(pm_file_wt_and_subdir.autonomy, "read_only");
-        assert_eq!(pm_file_wt_and_subdir.worktree_path, None);
-        assert_eq!(
-            pm_file_wt_and_subdir.cwd,
-            expected_leader.display().to_string()
-        );
-        let (pm_file_wt_only, _) = file_db
-            .create_session(
-                &json!({
-                    "projectId": f_proj.id,
-                    "provider": "claude",
-                    "role": "pm",
-                    "worktreePath": "/tmp/some-worktree"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("pm with worktreePath resolves to leader dir");
-        assert_eq!(pm_file_wt_only.worktree_path, None);
-        assert_eq!(pm_file_wt_only.cwd, expected_leader.display().to_string());
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-
-        assert_eq!(
-            super::resolve_session_cwd_from_project(
-                Some("/tmp/wt-path"),
-                ".",
-                Some("/tmp/cwd-proj-root"),
-            ),
-            "/tmp/wt-path"
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(None, ".", Some("/tmp/cwd-proj-root")),
-            "/tmp/cwd-proj-root"
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(
-                None,
-                "/tmp/explicit",
-                Some("/tmp/cwd-proj-root"),
-            ),
-            "/tmp/explicit"
-        );
-    }
-
-    #[test]
-    fn compact_interrupts_the_running_turn_and_keeps_completed_and_queued_turns() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        db.with_conn(|conn| {
-            Ok(conn.execute(
-                "UPDATE sessions SET provider = 'first-seen-provider' WHERE id = ?1",
-                [&session.id],
-            )?)
-        })
-        .expect("store unregistered provider");
-        assert_eq!(
-            db.get_session(&session.id).expect("session").provider,
-            "first-seen-provider"
-        );
-
-        let finished = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "done turn" }),
-                TurnOrigin::Host,
-            )
-            .expect("append finished turn");
-        let finished_id = finished["turnId"].as_str().expect("finished turnId");
-        let thread_id = finished["threadId"].as_str().expect("threadId");
-        db.complete_session_turn(&session.id, thread_id, finished_id, "all set", None, None)
-            .expect("complete first turn");
-
-        let running = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "active turn" }),
-                TurnOrigin::Host,
-            )
-            .expect("append running turn");
-        let running_id = running["turnId"].as_str().expect("running turnId");
-        let queued = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "queued turn" }),
-                TurnOrigin::Host,
-            )
-            .expect("append queued turn");
-        let queued_id = queued["turnId"].as_str().expect("queued turnId");
-        assert_eq!(queued["status"], "queued");
-
-        let compact = db
-            .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
-            .expect("compact session");
-        assert_eq!(compact["status"], "queued");
-        assert_eq!(compact["turnId"], running["turnId"]);
-        assert_eq!(
-            db.get_session(&session.id).expect("session").status,
-            "queued"
-        );
-
-        let turns = db.list_turns(&session.id).expect("list turns");
-        let status_for = |id: &str| {
-            turns
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| (t.status.as_str(), t.completed_at.is_some()))
-        };
-        assert_eq!(status_for(finished_id), Some(("completed", true)));
-        assert_eq!(status_for(running_id), Some(("interrupted", true)));
-        assert_eq!(status_for(queued_id), Some(("queued", false)));
-
-        let again = db
-            .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
-            .expect("compact a resting session");
-        assert!(again["turnId"].is_null(), "{again}");
-        let next = db
-            .next_queued_session_turn(&session.id)
-            .expect("next queued")
-            .expect("still queued");
-        assert_eq!(next.1, queued_id);
-    }
-
-    #[test]
-    fn unsupported_derived_session_actions_fail_closed_without_interrupting_turns() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let running = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "active turn" }),
-                TurnOrigin::Host,
-            )
-            .expect("append running turn");
-        let running_id = running["turnId"].as_str().expect("running turnId");
-        let queued = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "queued turn" }),
-                TurnOrigin::Host,
-            )
-            .expect("append queued turn");
-        let queued_id = queued["turnId"].as_str().expect("queued turnId");
-
-        for action in ["side-chat", "review", "handoff", "promote"] {
-            let err = db
-                .append_session_turn_message(
-                    &session.id,
-                    action,
-                    &json!({ "text": "probe" }),
-                    TurnOrigin::Host,
-                )
-                .expect_err("derived action must fail closed");
-            assert!(
-                matches!(
-                    err,
-                    crate::DbError::InvalidInput {
-                        code: "unsupported_turn_action",
-                        ..
-                    }
-                ),
-                "unexpected error for {action}: {err:?}"
-            );
-        }
-
-        assert_eq!(
-            db.get_session(&session.id).expect("session").status,
-            "running"
-        );
-        let turns = db.list_turns(&session.id).expect("list turns");
-        assert_eq!(turns.len(), 2);
-        assert_eq!(
-            turns
-                .iter()
-                .find(|t| t.id == running_id)
-                .map(|t| t.status.as_str()),
-            Some("running")
-        );
-        assert_eq!(
-            turns
-                .iter()
-                .find(|t| t.id == queued_id)
-                .map(|t| t.status.as_str()),
-            Some("queued")
-        );
-    }
-
-    #[test]
-    fn next_queued_session_turn_with_attachments_and_register_artifact_roundtrip() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let _running = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "first turn" }),
-                TurnOrigin::Host,
-            )
-            .expect("first turn");
-
-        let queued_att = json!({
-            "id": "art-queued-1",
-            "type": "image",
-            "kind": "image",
-            "name": "shot.png",
-            "mimeType": "image/png",
-            "mediaType": "image/png",
-            "sizeBytes": 12,
-            "path": "/tmp/data/chat-attachments/sessions/s1/art-queued-1-shot.png",
-            "source": { "type": "artifact", "artifactId": "art-queued-1" }
-        });
-        db.register_artifact(&super::RegisterArtifactParams {
-            id: "art-queued-1",
-            kind: "image",
-            name: "shot.png",
-            media_type: "image/png",
-            rel_path: "chat-attachments/sessions/s1/art-queued-1-shot.png",
-            size_bytes: 12,
-            sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
-            project_id: None,
-            session_id: Some(&session.id),
-        })
-        .expect("register artifact");
-        let art = db.get_artifact("art-queued-1").expect("get artifact");
-        assert_eq!(art.kind, "image");
-        assert_eq!(art.media_type, "image/png");
-        assert_eq!(
-            art.path,
-            "chat-attachments/sessions/s1/art-queued-1-shot.png"
-        );
-
-        let queued = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({
-                    "input": {
-                        "text": "check queued image",
-                        "attachments": [queued_att]
-                    }
-                }),
-                TurnOrigin::Host,
-            )
-            .expect("queued turn");
-        let queued_id = queued["turnId"].as_str().expect("queued turnId");
-
-        let (_tid, next_turn_id, prompt, attachments) = db
-            .next_queued_session_turn_with_attachments(&session.id)
-            .expect("next queued")
-            .expect("some queued");
-        assert_eq!(next_turn_id, queued_id);
-        assert_eq!(prompt, "check queued image");
-        assert_eq!(attachments.len(), 1);
-        assert_eq!(attachments[0]["id"], "art-queued-1");
-        assert_eq!(
-            attachments[0]["path"],
-            "/tmp/data/chat-attachments/sessions/s1/art-queued-1-shot.png"
-        );
-        assert_eq!(attachments[0]["source"]["type"], "artifact");
-        assert_eq!(attachments[0]["source"]["artifactId"], "art-queued-1");
-    }
-
-    #[test]
-    fn login_in_use_works_for_a_provider_without_login_or_usage_and_clears_on_account_change() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let unseen = "unseen-local-llm";
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let sid = session.id.as_str();
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
-                params![sid, unseen],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), None);
-
-        db.set_session_login_in_use(sid, unseen, None).unwrap();
-        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), Some(None));
-        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
-        db.release_unproven_session_login(sid, unseen).unwrap();
-        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), None);
-
-        db.set_session_login_in_use(sid, unseen, Some("acc-one"))
-            .unwrap();
-        db.confirm_session_login(sid, unseen).unwrap();
-        db.set_session_login_in_use(sid, unseen, Some("acc-one"))
-            .unwrap();
-        db.release_unproven_session_login(sid, unseen).unwrap();
-        assert_eq!(
-            db.session_login_in_use(sid, unseen).unwrap(),
-            Some(Some("acc-one".to_string()))
-        );
-        db.update_session(sid, &json!({ "title": "only title" }))
-            .unwrap();
-        assert!(db.session_login_in_use(sid, unseen).unwrap().is_some());
-        db.update_session(sid, &json!({ "accountId": "acc-two" }))
-            .unwrap();
-        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), None);
-    }
-
-    #[test]
-    fn older_records_do_not_bring_back_a_login_after_an_account_change_or_a_failed_login() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        for account_change in [true, false] {
-            let (session, _) = db
-                .create_session(
-                    &json!({ "provider": "claude", "accountId": "acc-old", "cwd": "/tmp/ws" }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .expect("create session");
-            let sid = session.id.as_str();
-            db.with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, role, \
-                     source, ts, updated_at, account_id) \
-                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2, 'acc-old')",
-                    params![sid, "2026-01-01T00:00:00Z"],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(
-                db.session_login_in_use(sid, "claude").unwrap(),
-                Some(Some("acc-old".to_string()))
-            );
-            if account_change {
-                db.update_session(sid, &json!({ "accountId": null }))
-                    .unwrap();
-            } else {
-                db.set_session_login_in_use(sid, "claude", None).unwrap();
-                db.release_unproven_session_login(sid, "claude").unwrap();
-            }
-            assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
-            db.set_session_login_in_use(sid, "claude", None).unwrap();
-            assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
-            db.update_session(sid, &json!({ "provider": "codex" }))
-                .unwrap();
-            db.set_session_login_in_use(sid, "codex", Some("acc-codex"))
-                .unwrap();
-            db.update_session(sid, &json!({ "provider": "claude" }))
-                .unwrap();
-            assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
-        }
-    }
-
-    #[test]
-    fn a_picked_default_login_stays_after_a_failed_login_once_the_chat_has_an_answer() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        for (turn_status, kept) in [("completed", true), ("failed", false)] {
-            let (session, _) = db
-                .create_session(
-                    &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .expect("create session");
-            let sid = session.id.as_str();
-            db.with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
-                     VALUES ('one', ?1, ?1, ?2, '2026-01-01T00:00:00Z')",
-                    params![sid, turn_status],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            db.set_session_login_in_use(sid, "codex", Some("acc-used"))
-                .unwrap();
-            db.confirm_session_login(sid, "codex").unwrap();
-            db.use_picked_host_login(sid, "codex").unwrap();
-            assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), Some(None));
-            db.set_session_login_in_use(sid, "codex", None).unwrap();
-            db.release_unproven_session_login(sid, "codex").unwrap();
-            assert_eq!(
-                db.session_login_in_use(sid, "codex").unwrap(),
-                kept.then_some(None),
-                "{turn_status}"
-            );
-        }
-    }
-
-    #[test]
-    fn each_provider_keeps_its_own_login_when_messages_change_the_provider() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let sid = session.id.as_str();
-        let choose = |provider: &str| {
-            let selection = super::ChatTurnModel {
-                provider: provider.to_string(),
-                model: "default".to_string(),
-                account_id: None,
-                effort: None,
-                clear_effort: false,
-                subscription_only: false,
-                preserve_account_if_same_provider: true,
-            };
-            db.with_conn(|conn| selection.apply(conn, sid, false))
-                .unwrap();
-        };
-        db.set_session_resume_token_if_identity_matches(sid, "claude-token", "claude", None)
-            .unwrap();
-        db.set_session_resume_account_id(sid, "claude-token", None)
-            .unwrap();
-        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
-        db.set_session_login_in_use(sid, "claude", None).unwrap();
-
-        choose("codex");
-        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), None);
-        db.set_session_login_in_use(sid, "codex", Some("acc-codex"))
-            .unwrap();
-        choose("claude");
-        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
-        assert_eq!(
-            db.session_login_in_use(sid, "codex").unwrap(),
-            Some(Some("acc-codex".to_string()))
-        );
-    }
-
-    #[test]
-    fn only_a_login_that_answered_is_kept_after_a_failed_login() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        for (older_turn, released) in [("completed", false), ("failed", true)] {
-            let (session, _) = db
-                .create_session(
-                    &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .expect("create session");
-            let sid = session.id.as_str();
-            db.with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
-                     VALUES ('one', ?1, ?1, ?2, '2026-01-01T00:00:00Z')",
-                    params![sid, older_turn],
-                )?;
-                conn.execute(
-                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
-                     role, source, ts, updated_at, account_id) \
-                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2, \
-                     'default:claude')",
-                    params![sid, "2026-01-01T00:00:00Z"],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            db.set_session_login_in_use(sid, "claude", None).unwrap();
-            db.release_unproven_session_login(sid, "claude").unwrap();
-            assert_eq!(
-                db.session_login_in_use(sid, "claude").unwrap(),
-                (!released).then_some(None),
-                "{older_turn}"
-            );
-
-            for (provider, account) in [("codex", None), ("claude", Some("acc-next"))] {
-                db.set_session_login_in_use(sid, provider, account).unwrap();
-                db.release_unproven_session_login(sid, provider).unwrap();
-                assert_eq!(db.session_login_in_use(sid, provider).unwrap(), None);
-                db.set_session_login_in_use(sid, provider, account).unwrap();
-                db.confirm_session_login(sid, provider).unwrap();
-                db.release_unproven_session_login(sid, provider).unwrap();
-                assert_eq!(
-                    db.session_login_in_use(sid, provider).unwrap(),
-                    Some(account.map(ToString::to_string))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_answer_from_another_provider_does_not_keep_an_unanswered_login() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let sid = session.id.as_str();
-        db.with_conn(|conn| {
-            for (turn, provider, status) in
-                [("one", "codex", "completed"), ("two", "claude", "failed")]
-            {
-                conn.execute(
-                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
-                     VALUES (?1, ?2, ?2, ?3, '2026-01-01T00:00:00Z')",
-                    params![turn, sid, status],
-                )?;
-                conn.execute(
-                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
-                     role, source, ts, updated_at, account_id) \
-                     VALUES (?1, ?2, ?1, ?3, 'm', 'agent', 'session', ?4, ?4, ?5)",
-                    params![
-                        sid,
-                        turn,
-                        provider,
-                        "2026-01-01T00:00:00Z",
-                        format!("default:{provider}")
-                    ],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        db.set_session_login_in_use(sid, "claude", None).unwrap();
-        db.release_unproven_session_login(sid, "claude").unwrap();
-        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
-    }
-
-    #[test]
-    fn login_in_use_is_read_from_older_records_when_the_chat_has_no_flag() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let sid = session.id.as_str();
-        db.with_conn(|conn| {
-            for (turn, account, at) in [
-                ("one", Some("acc-old"), "2026-01-01T00:00:00Z"),
-                ("two", None, "2026-01-02T00:00:00Z"),
-            ] {
-                conn.execute(
-                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, role, \
-                     source, ts, updated_at, account_id) \
-                     VALUES (?1, ?2, ?1, 'claude', 'm', 'agent', 'session', ?3, ?3, ?4)",
-                    params![sid, turn, at, account],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
-        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), None);
-        db.set_session_resume_account_id(sid, "token", Some("acc-old"))
-            .unwrap();
-        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
-        db.set_session_resume_token_if_identity_matches(sid, "token", "claude", None)
-            .unwrap();
-        assert_eq!(
-            db.session_login_in_use(sid, "claude").unwrap(),
-            Some(Some("acc-old".to_string()))
-        );
-        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), None);
-    }
-
-    #[test]
-    fn account_reseed_flag_tracks_account_changes_and_clears_explicitly() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({
-                    "provider": "claude",
-                    "accountId": "acc-c1",
-                    "cwd": "/tmp/ws"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        assert!(!db.has_session_account_reseed(&session.id).unwrap());
-
-        db.update_session(&session.id, &json!({ "title": "only title" }))
-            .unwrap();
-        assert!(!db.has_session_account_reseed(&session.id).unwrap());
-
-        db.update_session(&session.id, &json!({ "accountId": "acc-c2" }))
-            .unwrap();
-        assert!(db.has_session_account_reseed(&session.id).unwrap());
-
-        db.clear_session_account_reseed(&session.id).unwrap();
-        assert!(!db.has_session_account_reseed(&session.id).unwrap());
-
-        let _turn = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "hello" }),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let preserve_same = super::ChatTurnModel {
-            provider: "claude".to_string(),
-            model: "sonnet".to_string(),
-            account_id: None,
-            effort: None,
-            clear_effort: false,
-            subscription_only: true,
-            preserve_account_if_same_provider: true,
-        };
-        db.with_conn(|conn| {
-            preserve_same.apply(conn, &session.id, false)?;
-            Ok(())
-        })
-        .unwrap();
-        assert!(!db.has_session_account_reseed(&session.id).unwrap());
-
-        let explicit_change = super::ChatTurnModel {
-            account_id: Some("acc-c3".to_string()),
-            preserve_account_if_same_provider: false,
-            ..preserve_same
-        };
-        db.with_conn(|conn| {
-            explicit_change.apply(conn, &session.id, false)?;
-            Ok(())
-        })
-        .unwrap();
-        assert!(db.has_session_account_reseed(&session.id).unwrap());
-    }
-
-    #[test]
-    fn complete_session_turn_clears_reseed_only_when_identity_matches_and_not_skipped() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({
-                    "provider": "claude",
-                    "accountId": "acc-c1",
-                    "cwd": "/tmp/ws"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        db.update_session(&session.id, &json!({ "accountId": "acc-c2" }))
-            .unwrap();
-        assert!(db.has_session_account_reseed(&session.id).unwrap());
-
-        let turn1 = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "t1" }),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let tid = turn1["threadId"].as_str().unwrap().to_string();
-        let t1_id = turn1["turnId"].as_str().unwrap().to_string();
-        db.append_session_turn_message(&session.id, "interrupt", &json!({}), TurnOrigin::Host)
-            .unwrap();
-        let skipped = db
-            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
-                session_id: &session.id,
-                thread_id: &tid,
-                turn_id: &t1_id,
-                assistant_text: "late",
-                resume_token: Some("tok-c2"),
-                file_evidence: None,
-                genui_blocks: Vec::new(),
-                expected_provider: Some("claude"),
-                expected_account_id: Some(Some("acc-c2")),
-            })
-            .unwrap();
-        assert_eq!(skipped["ok"], false);
-        assert_eq!(skipped["skipped"], true);
-        assert!(db.has_session_account_reseed(&session.id).unwrap());
-
-        let turn2 = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "t2" }),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let t2_id = turn2["turnId"].as_str().unwrap().to_string();
-        db.update_session(&session.id, &json!({ "accountId": "acc-c3" }))
-            .unwrap();
-        let mismatched = db
-            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
-                session_id: &session.id,
-                thread_id: &tid,
-                turn_id: &t2_id,
-                assistant_text: "stale",
-                resume_token: Some("tok-c2"),
-                file_evidence: None,
-                genui_blocks: Vec::new(),
-                expected_provider: Some("claude"),
-                expected_account_id: Some(Some("acc-c2")),
-            })
-            .unwrap();
-        assert_eq!(mismatched["ok"], true);
-        assert_eq!(mismatched["identityMatches"], false);
-        assert!(db.has_session_account_reseed(&session.id).unwrap());
-        assert_eq!(db.get_session(&session.id).unwrap().resume_token, None);
-
-        let turn3 = db
-            .append_session_turn_message(
-                &session.id,
-                "messages",
-                &json!({ "text": "t3" }),
-                TurnOrigin::Host,
-            )
-            .unwrap();
-        let t3_id = turn3["turnId"].as_str().unwrap().to_string();
-        let matched = db
-            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
-                session_id: &session.id,
-                thread_id: &tid,
-                turn_id: &t3_id,
-                assistant_text: "ok",
-                resume_token: Some("tok-c3"),
-                file_evidence: None,
-                genui_blocks: Vec::new(),
-                expected_provider: Some("claude"),
-                expected_account_id: Some(Some("acc-c3")),
-            })
-            .unwrap();
-        assert_eq!(matched["ok"], true);
-        assert_eq!(matched["identityMatches"], true);
-        assert!(!db.has_session_account_reseed(&session.id).unwrap());
-        assert_eq!(
-            db.get_session(&session.id).unwrap().resume_token.as_deref(),
-            Some("tok-c3")
-        );
-    }
-
-    #[test]
-    fn worktree_preserves_explicit_subdir_and_falls_back_on_outside_or_escape() {
-        let base = std::env::temp_dir().join(format!("af-db-f5a-{}", super::new_uuid()));
-        let wt = base.join("wt");
-        let wt_sub = wt.join("packages/sub");
-        let outside = base.join("outside");
-        let proj_dir = base.join("proj");
-        std::fs::create_dir_all(&wt_sub).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&proj_dir).unwrap();
-        let wt_file = wt.join("README.md");
-        std::fs::write(&wt_file, "hi").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, wt.join("link-out")).unwrap();
-
-        let wt_s = wt.to_string_lossy().to_string();
-        let wt_sub_s = wt_sub.to_string_lossy().to_string();
-        let outside_s = outside.to_string_lossy().to_string();
-        let proj_s = proj_dir.to_string_lossy().to_string();
-
-        assert_eq!(
-            super::resolve_session_cwd_from_project(Some(&wt_s), &wt_sub_s, Some(&proj_s)),
-            wt_sub_s
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(Some(&wt_s), &outside_s, Some(&proj_s)),
-            wt_s
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(
-                Some(&wt_s),
-                &format!("{wt_s}/packages/../../outside"),
-                Some(&proj_s)
-            ),
-            wt_s
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            super::resolve_session_cwd_from_project(
-                Some(&wt_s),
-                &format!("{wt_s}/link-out"),
-                Some(&proj_s)
-            ),
-            wt_s
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(
-                Some(&wt_s),
-                &format!("{wt_s}/missing-dir"),
-                Some(&proj_s)
-            ),
-            wt_s
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(
-                Some(&wt_s),
-                &wt_file.to_string_lossy(),
-                Some(&proj_s)
-            ),
-            wt_s
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(Some(&wt_s), "packages/sub", Some(&proj_s)),
-            wt_s
-        );
-        assert_eq!(
-            super::resolve_session_cwd_from_project(Some(&wt_s), ".", Some(&proj_s)),
-            wt_s
-        );
-
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (proj, _) = db
-            .create_project(&json!({ "name": "f5a-proj", "path": proj_s }))
-            .unwrap();
-        let (sess, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "provider": "codex",
-                    "role": "worker",
-                    "cwd": wt_sub_s,
-                    "worktreePath": wt_s
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(sess.cwd, wt_sub_s);
-        assert_eq!(sess.worktree_path.as_deref(), Some(wt_s.as_str()));
-
-        let (forked_live, _) = db
-            .fork_session(
-                &sess.id,
-                &json!({}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(forked_live.cwd, wt_sub_s);
-        assert_eq!(forked_live.worktree_path.as_deref(), Some(wt_s.as_str()));
-
-        db.mark_session_worktree_removed(&sess.id).unwrap();
-        let (forked_removed, _) = db
-            .fork_session(
-                &sess.id,
-                &json!({}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(forked_removed.cwd, proj_s);
-        assert_eq!(forked_removed.worktree_path, None);
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     #[cfg(unix)]
     #[test]
     fn worktree_rejects_external_symlink_rebases_alias_and_matches_canonical_prefix() {
@@ -9078,6 +5975,8 @@ mod tests {
         let proj_dir = base.join("proj");
         std::fs::create_dir_all(&wt_sub).unwrap();
         std::fs::create_dir_all(&proj_dir).unwrap();
+        let wt_file = wt.join("README.md");
+        std::fs::write(&wt_file, "hi").unwrap();
 
         let ext_link = base.join("ext-link");
         std::os::unix::fs::symlink(&wt_sub, &ext_link).unwrap();
@@ -9101,6 +6000,22 @@ mod tests {
             .to_string_lossy()
             .to_string();
 
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &format!("{wt_s}/packages/../../outside"),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &wt_file.to_string_lossy(),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
         assert_eq!(
             super::resolve_session_cwd_from_project(Some(&wt_s), &ext_link_s, Some(&proj_s)),
             wt_s
@@ -9212,163 +6127,6 @@ mod tests {
     }
 
     #[test]
-    fn create_session_persists_and_round_trips_everyday_session_mode_and_lens() {
-        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
-        for mode in super::SessionModeKind::ALL {
-            if !mode.is_everyday() {
-                let (code_sess, _) = db
-                    .create_session(
-                        &json!({
-                            "provider": "claude",
-                            "role": "agent",
-                            "sessionMode": mode.as_wire_str(),
-                        }),
-                        crate::write_usage::UsageInitiatorKind::Unknown,
-                    )
-                    .unwrap();
-                assert_eq!(code_sess.session_mode, Some(json!("code")));
-                assert_eq!(code_sess.lens, None);
-                continue;
-            }
-            for lens in super::EverydayLens::ALL {
-                let (created, _) = db
-                    .create_session(
-                        &json!({
-                            "projectId": null,
-                            "role": "agent",
-                            "provider": "claude",
-                            "sessionMode": mode.as_wire_str(),
-                            "lens": lens.as_wire_str(),
-                            "input": { "text": "Compare options" }
-                        }),
-                        crate::write_usage::UsageInitiatorKind::Unknown,
-                    )
-                    .unwrap();
-                assert_eq!(created.session_mode, Some(json!(mode.as_wire_str())));
-                assert_eq!(created.lens, Some(json!(lens.as_wire_str())));
-
-                let fetched = db.get_session(&created.id).unwrap();
-                assert_eq!(fetched.session_mode, Some(json!(mode.as_wire_str())));
-                assert_eq!(fetched.lens, Some(json!(lens.as_wire_str())));
-
-                let snap = db.session_snapshot(&created.id, None).unwrap();
-                assert_eq!(snap.session.session_mode, Some(json!(mode.as_wire_str())));
-                assert_eq!(snap.session.lens, Some(json!(lens.as_wire_str())));
-            }
-        }
-
-        let listed = db.list_sessions(None, None, None, false).unwrap();
-        assert!(listed.iter().any(|s| {
-            s.session_mode == Some(json!("ideation")) && s.lens == Some(json!("decision_2x2"))
-        }));
-        let snap_sessions = db.snapshot_sessions().unwrap();
-        assert!(snap_sessions.iter().any(|s| {
-            s.session_mode == Some(json!("doc")) && s.lens == Some(json!("writing_planning"))
-        }));
-    }
-
-    #[test]
-    fn create_session_rejects_invalid_session_mode_lens_and_project_bindings_fail_closed() {
-        let base = std::env::temp_dir().join(format!("af-db-think-val-{}", super::new_uuid()));
-        std::fs::create_dir_all(&base).unwrap();
-        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
-        let (proj, _) = db
-            .create_project(&json!({ "name": "p1", "path": base.to_string_lossy() }))
-            .unwrap();
-
-        for (payload, expected_code) in [
-            (
-                json!({ "provider": "claude", "sessionMode": "bogus" }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({ "provider": "claude", "sessionMode": "   " }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({ "provider": "claude", "sessionMode": 42 }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({ "provider": "claude", "sessionMode": "code", "lens": "decision_2x2" }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({ "provider": "claude", "lens": "decision_2x2" }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({ "provider": "claude", "sessionMode": "ideation", "lens": "bogus_lens" }),
-                "invalid_lens",
-            ),
-            (
-                json!({ "provider": "claude", "sessionMode": "ideation", "lens": 99 }),
-                "invalid_lens",
-            ),
-            (
-                json!({
-                    "projectId": proj.id,
-                    "role": "agent",
-                    "provider": "claude",
-                    "sessionMode": "ideation",
-                    "lens": "free_brainstorm"
-                }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({
-                    "projectId": null,
-                    "role": "pm",
-                    "provider": "claude",
-                    "sessionMode": "ideation",
-                    "lens": "free_brainstorm"
-                }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({
-                    "projectId": null,
-                    "role": "agent",
-                    "provider": "claude",
-                    "sessionMode": "doc",
-                    "worktreePath": base.to_string_lossy()
-                }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({
-                    "projectId": null,
-                    "role": "agent",
-                    "provider": "claude",
-                    "sessionMode": "general",
-                    "workspace": { "mode": "worktree" }
-                }),
-                "invalid_session_mode",
-            ),
-            (
-                json!({
-                    "projectId": null,
-                    "role": "agent",
-                    "provider": "claude",
-                    "sessionMode": "general",
-                    "untilChecksPass": true
-                }),
-                "invalid_session_mode",
-            ),
-        ] {
-            let err = db
-                .create_session(&payload, crate::write_usage::UsageInitiatorKind::Unknown)
-                .expect_err("invalid everyday payload must fail closed");
-            match err {
-                crate::DbError::InvalidInput { code, .. } => assert_eq!(code, expected_code),
-                other => panic!("expected InvalidInput({expected_code}), got {other:?}"),
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn create_session_null_top_level_session_mode_or_lens_strips_poisoned_start_meta_and_nested_meta()
      {
         let base = std::env::temp_dir().join(format!("af-db-think-mask-{}", super::new_uuid()));
@@ -9449,115 +6207,6 @@ mod tests {
         assert_eq!(code_fetched.lens, None);
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn fork_session_preserves_everyday_mode_and_lens_and_read_normalizes_or_preserves_malformed() {
-        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
-        let (src, _) = db
-            .create_session(
-                &json!({
-                    "projectId": null,
-                    "role": "agent",
-                    "provider": "claude",
-                    "sessionMode": "ideation",
-                    "lens": "decision_2x2"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let (forked, _) = db
-            .fork_session(
-                &src.id,
-                &json!({}),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(forked.session_mode, Some(json!("ideation")));
-        assert_eq!(forked.lens, Some(json!("decision_2x2")));
-
-        let (forked_override, _) = db
-            .fork_session(
-                &src.id,
-                &json!({
-                    "startMeta": { "session_mode": "doc" }
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(forked_override.session_mode, Some(json!("doc")));
-        assert_eq!(forked_override.lens, Some(json!("decision_2x2")));
-
-        let (probe, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "agent" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        for (raw_meta, expected_mode, expected_lens) in [
-            (
-                r#"{"session_mode":"  IdEaTiOn  ","lens":"  DeViLs_AdVoCaTe  "}"#,
-                Some(json!("ideation")),
-                Some(json!("devils_advocate")),
-            ),
-            (
-                r#"{"sessionMode":null,"lens":null,"meta":{"session_mode":" Doc ","lens":" Writing_Planning "}}"#,
-                Some(json!("doc")),
-                Some(json!("writing_planning")),
-            ),
-            (
-                r#"{"sessionMode":"bogus","lens":99}"#,
-                Some(json!("bogus")),
-                Some(json!(99)),
-            ),
-        ] {
-            db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET start_meta = ?1 WHERE id = ?2",
-                    rusqlite::params![raw_meta, probe.id],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            let loaded = db.get_session(&probe.id).unwrap();
-            assert_eq!(loaded.session_mode, expected_mode);
-            assert_eq!(loaded.lens, expected_lens);
-        }
-    }
-
-    #[test]
-    fn retryable_failure_code_is_false_only_when_resending_cannot_succeed() {
-        for code in [
-            "auth_required",
-            "usage_limit_reached",
-            "aborted",
-            "endpoint_host_not_allowed",
-            "unsupported_model",
-            "unsupported_provider",
-            "provider_disabled",
-            "model_not_allowed",
-            "protected_path",
-            "account_unavailable",
-            "credential_forwarding_forbidden",
-            "completion_spoofing_forbidden",
-            "permission_escalation_denied",
-            "provider_contract_unsupported",
-            " auth_required ",
-        ] {
-            assert!(!super::is_retryable_failure_code(code), "{code}");
-        }
-        for code in [
-            "cli_error",
-            "cli_failed",
-            "overloaded",
-            "transient_error",
-            "service_unavailable",
-            "network_error",
-            "turn_timeout",
-            "session_not_found",
-        ] {
-            assert!(super::is_retryable_failure_code(code), "{code}");
-        }
     }
 
     #[test]
@@ -9753,121 +6402,12 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions(None).unwrap();
+        let resumable = db.list_resumable_sessions(None, true).unwrap();
         assert!(
             resumable
                 .iter()
                 .all(|s| s.id != legacy.id && s.id != legacy_alias.id)
         );
-    }
-
-    #[test]
-    fn fork_session_writes_canonical_started_by_and_forked_from_and_read_normalizes_legacy_rows() {
-        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
-        let (proj, _) = db
-            .create_project(&json!({ "name": "ForkContract", "path": "/tmp/fork-contract" }))
-            .unwrap();
-        let (source, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "role": "agent",
-                    "provider": "claude",
-                    "title": "Source session",
-                    "cwd": "/tmp/fork-contract"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        let (forked, _) = db
-            .fork_session(
-                &source.id,
-                &json!({ "turnId": "turn-42" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(forked.started_by, json!({ "kind": "user" }));
-        assert_eq!(
-            forked.forked_from,
-            Some(json!({
-                "sessionId": source.id,
-                "checkpoint": null,
-                "kind": "fork",
-                "turnId": "turn-42"
-            }))
-        );
-
-        let (legacy_input_sess, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj.id,
-                    "role": "agent",
-                    "provider": "codex",
-                    "startedBy": "human",
-                    "forkedFrom": source.id,
-                    "cwd": "/tmp/fork-contract"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(legacy_input_sess.started_by, json!({ "kind": "user" }));
-        assert_eq!(
-            legacy_input_sess.forked_from,
-            Some(json!({
-                "sessionId": source.id,
-                "checkpoint": null,
-                "kind": "fork"
-            }))
-        );
-
-        for (raw_started_by, raw_forked_from, expected_started_by, expected_forked_from) in [
-            (
-                r#""human""#,
-                Some(source.id.as_str()),
-                json!({ "kind": "user" }),
-                Some(json!({
-                    "sessionId": source.id,
-                    "checkpoint": null,
-                    "kind": "fork"
-                })),
-            ),
-            (
-                "human",
-                Some(r#"{"sessionId":"legacy-src","kind":"handoff"}"#),
-                json!({ "kind": "user" }),
-                Some(json!({
-                    "sessionId": "legacy-src",
-                    "checkpoint": null,
-                    "kind": "handoff"
-                })),
-            ),
-            (
-                r#"{"kind":"human"}"#,
-                Some(
-                    r#"{"sessionId":"legacy-src","checkpoint":2,"kind":"review","reviewedSha":"abc123"}"#,
-                ),
-                json!({ "kind": "user" }),
-                Some(json!({
-                    "sessionId": "legacy-src",
-                    "checkpoint": 2,
-                    "kind": "review",
-                    "reviewedSha": "abc123"
-                })),
-            ),
-            (r#""schedule""#, None, json!({ "kind": "automation" }), None),
-        ] {
-            db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET started_by = ?1, forked_from = ?2 WHERE id = ?3",
-                    rusqlite::params![raw_started_by, raw_forked_from, legacy_input_sess.id],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            let loaded = db.get_session(&legacy_input_sess.id).unwrap();
-            assert_eq!(loaded.started_by, expected_started_by);
-            assert_eq!(loaded.forked_from, expected_forked_from);
-        }
     }
 
     #[test]
@@ -10077,53 +6617,326 @@ mod tests {
     }
 
     #[test]
-    fn bulk_dismiss_and_restore_leave_finished_notices_alone() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        db.with_conn(|conn| {
-            for (id, status) in [("open", "open"), ("done", "resolved"), ("gone", "dismissed")] {
-                conn.execute(
-                    "INSERT INTO inbox_items (id, kind, status, title, created_at, updated_at) VALUES (?1, 'message', ?2, ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
-                    [id, status],
-                )?;
+    fn turn_stop_reason_splits_user_restart_policy_and_system_paths() {
+        use super::repair_orphaned_running_turns_on_conn;
+        use crate::write_usage::UsageInitiatorKind;
+        use rusqlite::params;
+        use serde_json::Value;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-turn-stop-reason-db-{}", uuid::Uuid::new_v4()));
+        let pre_dir = dir.join("pre_migrations");
+        std::fs::create_dir_all(&pre_dir).expect("mkdir pre_migrations");
+        let all_dir = crate::test_support::migrations_dir();
+        let target_mig = "20261226090000_turn_stop_reason";
+        for entry in std::fs::read_dir(&all_dir).expect("read migrations") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+                continue;
             }
-            Ok(())
-        })
-        .unwrap();
-        let ids = ["open", "done", "gone"].map(str::to_string);
-        let states = || ids.clone().map(|id| db.get_inbox_item(&id).unwrap().status);
-        let changed_ids = |after: i64| {
-            db.list_events_after(after, 100)
-                .unwrap()
-                .into_iter()
-                .filter(|event| event.event_type == "inbox.updated")
-                .map(|event| (event.seq, event.payload["id"].as_str().unwrap().to_string()))
-                .collect::<Vec<_>>()
+            let dst = pre_dir.join(&name);
+            std::fs::create_dir_all(&dst).expect("mkdir dst");
+            std::fs::copy(
+                entry.path().join("migration.sql"),
+                dst.join("migration.sql"),
+            )
+            .expect("copy migration.sql");
+        }
+
+        let db_path = dir.join("agentflow.db");
+        let legacy_tid = "turn-legacy-null";
+        let legacy_sid = {
+            let pre_db = DeskDb::open(&db_path, Some(&pre_dir)).expect("open pre db");
+            let (sess, _) = pre_db
+                .create_session(
+                    &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                    UsageInitiatorKind::Unknown,
+                )
+                .expect("create legacy session");
+            let thread_id = sess
+                .root_thread_id
+                .clone()
+                .unwrap_or_else(|| sess.id.clone());
+            pre_db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO threads (session_id, id, created_at)
+                         VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                        params![&sess.id, &thread_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                         VALUES (?1, ?2, ?3, 'interrupted', '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z')",
+                        params![&sess.id, legacy_tid, &thread_id],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed legacy null turn");
+            pre_db.close().expect("close pre db");
+            sess.id
         };
 
-        assert_eq!(db.dismiss_open_inbox_items(&ids, None).unwrap(), 1);
-        assert_eq!(states(), ["dismissed", "resolved", "dismissed"]);
-        let dismissed = changed_ids(0);
+        let db = DeskDb::open(&db_path, Some(&all_dir)).expect("upgrade db");
+        let legacy_turns = db.list_turns(&legacy_sid).expect("list legacy turns");
+        assert_eq!(legacy_turns.len(), 1);
+        assert_eq!(legacy_turns[0].status, "interrupted");
+        assert_eq!(legacy_turns[0].stop_reason, None);
+        let legacy_json = serde_json::to_value(&legacy_turns[0]).expect("serialize legacy turn");
+        assert!(legacy_json["stopReason"].is_null());
+
+        let (user_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create user stop session");
+        db.append_session_turn_message(
+            &user_sess.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Owner,
+        )
+        .expect("start user turn");
+        db.append_session_turn_message(&user_sess.id, "stop", &json!({}), TurnOrigin::Owner)
+            .expect("user stop");
+        let user_turns = db.list_turns(&user_sess.id).expect("user turns");
+        assert_eq!(user_turns[0].status, "interrupted");
+        assert_eq!(user_turns[0].stop_reason.as_deref(), Some("user_stop"));
+        let user_completed: Value = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE session_id = ?1 AND type = 'agent.turn.completed' ORDER BY seq DESC LIMIT 1",
+                    [&user_sess.id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .expect("user completed event");
+        assert_eq!(user_completed["stopReason"], "user_stop");
+        assert_eq!(user_completed["turn"]["stopReason"], "user_stop");
+
+        let (queued_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create queued session");
+        db.append_session_turn_message(
+            &queued_sess.id,
+            "messages",
+            &json!({ "text": "running" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running turn");
+        let queued = db
+            .append_session_turn_message(
+                &queued_sess.id,
+                "messages",
+                &json!({ "text": "queued" }),
+                TurnOrigin::Owner,
+            )
+            .expect("queued turn");
+        let queued_turn_id = queued["turnId"].as_str().expect("queued turn id");
+        db.change_queued_owner_turn(&queued_sess.id, queued_turn_id, None)
+            .expect("delete queued turn");
+        let q_turns = db
+            .list_turns(&queued_sess.id)
+            .expect("queued session turns");
+        let deleted = q_turns
+            .iter()
+            .find(|t| t.id == queued_turn_id)
+            .expect("deleted turn");
+        assert_eq!(deleted.status, "interrupted");
+        assert_eq!(deleted.stop_reason.as_deref(), Some("user_stop"));
+
+        let (policy_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create policy session");
+        db.append_session_turn_message(
+            &policy_sess.id,
+            "messages",
+            &json!({ "text": "policy check" }),
+            TurnOrigin::Host,
+        )
+        .expect("start policy turn");
+        db.append_session_turn_message(
+            &policy_sess.id,
+            "interrupt",
+            &json!({ "reason": "estop_active", "message": "estop" }),
+            TurnOrigin::Host,
+        )
+        .expect("policy stop");
+        let policy_turns = db.list_turns(&policy_sess.id).expect("policy turns");
+        assert_eq!(policy_turns[0].status, "interrupted");
+        assert_eq!(policy_turns[0].stop_reason.as_deref(), Some("policy_stop"));
         assert_eq!(
-            dismissed
-                .iter()
-                .map(|(_, id)| id.as_str())
-                .collect::<Vec<_>>(),
-            ["open"]
+            policy_turns[0]
+                .error
+                .as_ref()
+                .and_then(|e| e["code"].as_str()),
+            Some("estop_active")
+        );
+        let policy_completed: Value = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE session_id = ?1 AND type = 'agent.turn.completed' ORDER BY seq DESC LIMIT 1",
+                    [&policy_sess.id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .expect("policy completed event");
+        assert_eq!(policy_completed["stopReason"], "policy_stop");
+        assert_eq!(policy_completed["turn"]["stopReason"], "policy_stop");
+        assert_eq!(policy_completed["reason"], "estop_active");
+
+        let (restart_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create restart session");
+        db.append_session_turn_message(
+            &restart_sess.id,
+            "messages",
+            &json!({ "text": "orphan" }),
+            TurnOrigin::Host,
+        )
+        .expect("start orphan turn");
+        db.with_conn(|conn| {
+            repair_orphaned_running_turns_on_conn(conn)?;
+            Ok(())
+        })
+        .expect("repair orphans");
+        let restart_turns = db.list_turns(&restart_sess.id).expect("restart turns");
+        assert_eq!(restart_turns[0].status, "interrupted");
+        assert_eq!(
+            restart_turns[0].stop_reason.as_deref(),
+            Some("server_restart")
         );
 
-        let after = dismissed.last().unwrap().0;
+        let (archive_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create archive session");
+        db.append_session_turn_message(
+            &archive_sess.id,
+            "messages",
+            &json!({ "text": "archiving" }),
+            TurnOrigin::Host,
+        )
+        .expect("start archive turn");
+        db.set_session_archived(&archive_sess.id, true)
+            .expect("archive session");
+        let archive_turns = db.list_turns(&archive_sess.id).expect("archive turns");
+        assert_eq!(archive_turns[0].status, "interrupted");
         assert_eq!(
-            db.reopen_dismissed_inbox_items(&["open".into(), "done".into()], None)
-                .unwrap(),
-            1
+            archive_turns[0].stop_reason.as_deref(),
+            Some("system_interrupted")
         );
-        assert_eq!(states(), ["open", "resolved", "dismissed"]);
+        let archive_event: Value = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE session_id = ?1 AND type = 'agent.turn.cancelled' ORDER BY seq DESC LIMIT 1",
+                    [&archive_sess.id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .expect("archive cancelled event");
+        assert_eq!(archive_event["stopReason"], "system_interrupted");
+        assert_eq!(archive_event["turn"]["stopReason"], "system_interrupted");
+
+        let (supersede_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create supersede session");
+        let first = db
+            .append_session_turn_message(
+                &supersede_sess.id,
+                "messages",
+                &json!({ "text": "first" }),
+                TurnOrigin::Owner,
+            )
+            .expect("first turn");
+        let first_id = first["turnId"].as_str().expect("first turn id");
+        db.append_session_turn_message(
+            &supersede_sess.id,
+            "respond",
+            &json!({ "text": "override" }),
+            TurnOrigin::Owner,
+        )
+        .expect("override turn");
+        let supersede_turns = db.list_turns(&supersede_sess.id).expect("supersede turns");
+        let superseded = supersede_turns
+            .iter()
+            .find(|t| t.id == first_id)
+            .expect("superseded turn");
+        assert_eq!(superseded.status, "interrupted");
         assert_eq!(
-            changed_ids(after)
-                .iter()
-                .map(|(_, id)| id.as_str())
-                .collect::<Vec<_>>(),
-            ["open"]
+            superseded.stop_reason.as_deref(),
+            Some("system_interrupted")
         );
+
+        for (raw_reason, expected) in [
+            (Some("user"), "user_stop"),
+            (Some("runner_restart"), "server_restart"),
+            (Some("policy_stop"), "policy_stop"),
+            (None, "system_interrupted"),
+        ] {
+            let (lc_sess, _) = db
+                .create_session(
+                    &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                    UsageInitiatorKind::Unknown,
+                )
+                .expect("create lifecycle session");
+            let lc_turn = db
+                .append_session_turn_message(
+                    &lc_sess.id,
+                    "messages",
+                    &json!({ "text": "lc" }),
+                    TurnOrigin::Host,
+                )
+                .expect("start lc turn");
+            let lc_turn_id = lc_turn["turnId"].as_str().expect("lc turn id");
+            let mut msg = json!({
+                "sessionId": lc_sess.id,
+                "turnId": lc_turn_id,
+            });
+            if let Some(reason) = raw_reason {
+                msg["reason"] = json!(reason);
+            }
+            db.apply_runner_session_lifecycle_event("turn.cancelled", &msg)
+                .expect("apply lifecycle cancel");
+            let turns = db.list_turns(&lc_sess.id).expect("lc turns");
+            assert_eq!(turns[0].status, "interrupted");
+            assert_eq!(turns[0].stop_reason.as_deref(), Some(expected));
+        }
+
+        let legacy_deser: crate::models::TurnRecord = serde_json::from_value(json!({
+            "sessionId": "s",
+            "id": "t",
+            "threadId": "th",
+            "status": "interrupted",
+            "startedAt": "2026-01-01T00:00:00Z",
+            "completedAt": "2026-01-01T00:00:01Z",
+            "error": null,
+            "forkPoint": null,
+            "kind": null
+        }))
+        .expect("deserialize legacy TurnRecord without stopReason");
+        assert_eq!(legacy_deser.stop_reason, None);
+
+        db.close().expect("close db");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

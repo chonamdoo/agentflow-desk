@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
@@ -51,35 +51,11 @@ fn write_executable(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
+#[path = "support/server_bin.rs"]
+mod server_bin;
+
 fn resolve_server_binary() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(bin);
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(target_dir).join("debug/af-desk-server");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    let fallback = manifest_dir.join("../../target/debug/af-desk-server");
-    if fallback.is_file() {
-        return fallback;
-    }
-    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../target"));
-    let status = Command::new(cargo_bin)
-        .args(["build", "--locked", "--manifest-path"])
-        .arg(manifest_dir.join("../../Cargo.toml"))
-        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .status()
-        .expect("build af-desk-server");
-    assert!(status.success(), "cargo build af-desk-server failed");
-    target_dir.join("debug/af-desk-server")
+    server_bin::resolve_server_binary()
 }
 
 fn spawn_isolated_server(
@@ -473,6 +449,61 @@ exit 1
         accts2.iter().find(|a| a["id"] == "acc-agy").unwrap()["status"]["authState"],
         "unknown"
     );
+
+    let (st_copy, copy_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_copy, StatusCode::OK);
+    assert!(copy_body.get("argv").is_some());
+    assert!(copy_body.get("command").is_some());
+
+    let (st_start, start_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "start", "requestId": "req-e2e-1" })),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::CONFLICT);
+    assert_eq!(start_body["error"]["code"], "login_unsupported");
+
+    let (st_bad, bad_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({
+            "action": "start",
+            "requestId": "req-e2e-2",
+            "oauthCode": "secret-do-not-echo"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    assert!(!bad_body.to_string().contains("secret-do-not-echo"));
+
+    let (st_status, status_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "status", "attemptId": "att-missing-e2e" })),
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::NOT_FOUND);
+    assert_eq!(status_body["error"]["code"], "login_attempt_not_found");
+
+    let (st_cancel, cancel_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "cancel", "attemptId": "att-missing-e2e" })),
+    )
+    .await;
+    assert_eq!(st_cancel, StatusCode::NOT_FOUND);
+    assert_eq!(cancel_body["error"]["code"], "login_attempt_not_found");
 
     server_2.shutdown();
     ollama_task.abort();

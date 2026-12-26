@@ -129,7 +129,7 @@ mod tests {
     struct TempRoot(PathBuf);
 
     impl TempRoot {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-wt-id-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).expect("temp root");
             Self(root)

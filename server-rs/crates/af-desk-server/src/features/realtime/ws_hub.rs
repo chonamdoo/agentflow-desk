@@ -494,10 +494,10 @@ async fn run_main_ws(
                         if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
                             continue;
                         }
-                        if !crate::mobile_project_scope::ephemeral_event_in_scope(
+                        if !crate::mobile_project_scope::filter_ephemeral_event_in_scope(
                             &db,
                             &project_scope,
-                            &ev,
+                            &mut ev,
                         )
                         .await
                         {

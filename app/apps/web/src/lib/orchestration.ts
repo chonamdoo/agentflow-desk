@@ -8,6 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import { isActive } from "./format";
 import { useSnapshotData } from "./queries";
+import { isWorkSession } from "./session-filter";
 
 export const projectStatusKey = (projectId: string) => ["project-status", projectId] as const;
 
@@ -33,7 +34,7 @@ function activeWork(sessions: readonly Session[], projectId: string): WorkSummar
     .filter(
       (s) =>
         s.projectId === projectId &&
-        s.role === "agent" &&
+        isWorkSession(s) &&
         !isSideChatSession(s) &&
         isActive(s.status),
     )

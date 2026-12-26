@@ -7,7 +7,7 @@ import { toast } from "sonner";
 import { ExperimentalBadge } from "@/components/factory/autonomy-dialog";
 import { DrainChip } from "@/components/factory/drain-chip";
 import { FactoryRunButtons } from "@/components/factory/factory-actions";
-import { FactoryGuideButton } from "@/components/factory/factory-guide";
+import { FactoryGuideButton } from "@/components/factory/factory-guide-triggers";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { LOOP_LABEL } from "@/components/factory/meta";
 import { WipChip } from "@/components/factory/wip-chip";

@@ -139,6 +139,24 @@ data class ApprovalSummary(
 
 @Immutable
 @Serializable
+data class SkillScriptFile(
+    val relPath: String,
+    val sha256: String,
+    val bytes: Long,
+)
+
+@Immutable
+@Serializable
+data class SkillScriptApproval(
+    val skillId: String,
+    val skillName: String,
+    val treeSha256: String,
+    val files: ImmutableList<SkillScriptFile> = persistentListOf(),
+    val keptUntil: String = "",
+)
+
+@Immutable
+@Serializable
 data class BotApprovalItem(
     val approvalId: String,
     val botId: String,
@@ -153,6 +171,9 @@ data class BotApprovalItem(
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
+    val skillScript: SkillScriptApproval? = null,
+    val stoppedRun: Boolean = false,
+    val awaitingSend: Boolean = false,
 )
 
 @Serializable
@@ -237,7 +258,12 @@ data class OutboundSendPreview(
     val attachmentSha256s: ImmutableList<String> = persistentListOf(),
     val threadId: String? = null,
     val payloadSha256: String,
-)
+    val wireJson: String? = null,
+    val unlistedChannelName: String? = null,
+) {
+    val channelLabelKo: String
+        get() = unlistedChannelName ?: kind.labelKo
+}
 
 @Immutable
 data class BotRoutineSummary(
@@ -474,6 +500,7 @@ data class ApprovalDecision(
     val policyEpoch: Int = 0,
     /** Approving financial or destructive work needs a server challenge signed by the biometric-bound key before dispatch. */
     val needsBiometricChallenge: Boolean = false,
+    val stoppedRun: StoppedRunTarget? = null,
 )
 
 @Serializable
@@ -483,6 +510,7 @@ data class ApprovalOutcome(
     val exitCode: AfExitCode,
     val awaitingSnapshot: Boolean,
     val detail: String,
+    val errorCode: String? = null,
 )
 
 @Serializable
@@ -905,6 +933,15 @@ data class RegisteredProject(
 )
 
 @Immutable
+enum class SessionMessageTurnState {
+    SENT,
+    QUEUED,
+    CANCELLED;
+
+    val isSent: Boolean get() = this == SENT
+}
+
+@Immutable
 data class ProjectSessionMessage(
     val messageId: String,
     val role: BotChatRole,
@@ -914,6 +951,9 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
+    val hasAttachments: Boolean = false,
+    val rawUserText: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
@@ -1048,12 +1088,28 @@ object InlineA2UiFences {
 }
 
 @Immutable
+data class QueuedSessionMessage(
+    val messageId: String,
+    val text: String,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean = false,
+)
+
+class SessionDetailFetchException(
+    val httpStatus: Int,
+    val errorCode: String? = null,
+    message: String,
+) : IllegalStateException(message)
+
+@Immutable
 data class ProjectSessionDetail(
     val session: ProjectSessionSummary,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),
 )
 
 @Immutable

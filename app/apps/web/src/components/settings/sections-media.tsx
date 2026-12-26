@@ -33,10 +33,24 @@ const CATEGORIES: { id: InboxNotify; labelKey: MessageKey; helpKey: MessageKey }
   },
 ];
 
+function categoryPatch(id: InboxNotify, on: boolean): Partial<Record<InboxNotify, boolean>> {
+  switch (id) {
+    case "needs_you":
+      return { needs_you: on };
+    case "failure":
+      return { failure: on };
+    case "factory":
+      return { factory: on };
+    case "automation":
+      return { automation: on };
+  }
+}
+
 export function NotificationSettings() {
   const { settings, update } = useSettings();
   const { t } = useI18n();
   const [permission, setPermission] = useState(platform.notificationPermission());
+  const [requestingPermission, setRequestingPermission] = useState(false);
   const categories = settings.notifications.categories;
   return (
     <SettingsSection
@@ -61,7 +75,7 @@ export function NotificationSettings() {
           {CATEGORIES.map((c) => (
             <div
               key={c.id}
-              className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+              className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[var(--lift-1)]"
             >
               <div className="min-w-0">
                 <div className="text-[13px] font-medium">{t(c.labelKey)}</div>
@@ -73,7 +87,7 @@ export function NotificationSettings() {
                 aria-label={t(c.labelKey)}
                 checked={categories[c.id]}
                 onCheckedChange={(on) =>
-                  update({ notifications: { categories: { ...categories, [c.id]: on } } })
+                  update({ notifications: { categories: categoryPatch(c.id, on) } })
                 }
               />
             </div>
@@ -103,17 +117,11 @@ export function NotificationSettings() {
         </div>
       </SettingRow>
       <SettingRow
-        label={
-          platform.capabilities.osIntegration
-            ? t("settings.notifications.system")
-            : t("settings.notifications.browser")
-        }
+        label={t("settings.notifications.browser")}
         help={
           permission === "denied"
             ? t("settings.notifications.blocked")
-            : platform.capabilities.osIntegration
-              ? t("settings.notifications.windowUnfocused")
-              : t("settings.notifications.tabUnfocused")
+            : t("settings.notifications.tabUnfocused")
         }
       >
         <div className="flex items-center gap-2">
@@ -121,7 +129,20 @@ export function NotificationSettings() {
             <Button
               size="sm"
               variant="outline"
-              onClick={async () => setPermission(await platform.requestNotificationPermission())}
+              disabled={requestingPermission}
+              onClick={async () => {
+                if (requestingPermission) return;
+                setRequestingPermission(true);
+                try {
+                  const next = await platform.requestNotificationPermission();
+                  setPermission(next);
+                  if (next === "granted") {
+                    update({ notifications: { browser: true } });
+                  }
+                } finally {
+                  setRequestingPermission(false);
+                }
+              }}
             >
               <BellRing /> {t("settings.notifications.allow")}
             </Button>

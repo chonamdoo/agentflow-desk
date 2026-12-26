@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 
 use af_protocol::policy::ProviderContractInput;
 
+pub use crate::provider_kinds::AccountProviderKind;
+
 use super::{
     BotRouting, Capabilities, ReadOnlySupport, SkillTransport, StructuredProgressSupport,
     SupportedProvider, UsageMode, read_only_supported,
@@ -650,13 +652,6 @@ pub fn evaluate_provider_contract_action(
     }
 
     Ok(spec)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountProviderKind<'a> {
-    Absent,
-    Known(&'a str),
-    Unreadable,
 }
 
 pub fn provider_contract_policy_input(

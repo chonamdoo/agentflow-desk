@@ -230,7 +230,6 @@ export function NewSessionStarters({
     project.id,
     selectedMaterialKey,
     draftEpoch,
-    permissionGeneration,
     hostInstanceId,
     accountScope,
   ];
@@ -246,16 +245,19 @@ export function NewSessionStarters({
         throw new Error("Starter issues API unavailable");
       }
       const capturedProjectId = project.id;
-      const capturedGeneration = permissionGeneration;
       const capturedMaterialKey = selectedMaterialKey;
+      const capturedHostInstanceId = hostInstanceId;
+      const capturedAccountScope = accountScope;
       try {
         const res = await client.starterIssues.list(capturedProjectId, { limit: 3 });
+        const conn = useConnectionStore.getState();
         if (
           !mountedRef.current ||
           activeProjectIdRef.current !== capturedProjectId ||
-          permissionGenerationRef.current !== capturedGeneration ||
           !materialAllowsIssuesRef.current ||
           selectedMaterialKeyRef.current !== capturedMaterialKey ||
+          (conn.hostInstanceId ?? "") !== capturedHostInstanceId ||
+          (conn.accountScope ?? "") !== capturedAccountScope ||
           !hasDraftAccessNow()
         ) {
           return null;

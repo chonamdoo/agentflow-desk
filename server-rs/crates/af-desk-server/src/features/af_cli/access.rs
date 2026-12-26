@@ -9,9 +9,12 @@ use serde_json::Value;
 use af_desk_db::ProjectionReader;
 
 use crate::approved_recall::RecallProjectScope;
-use crate::oncall_repro::is_owner_approval_actor;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, SCOPE_MOBILE_STANDARD, parse_json_body_or_empty_obj};
+use crate::batch1_context::db_error_response;
+use crate::features::af_cli::context::AfHttpContext;
+use crate::http_primitives::SCOPE_MOBILE_STANDARD;
+use crate::http_primitives::is_owner_approval_actor;
+use crate::http_primitives::parse_json_body_or_empty_obj_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::json_error_opts;
 
 use super::cli::{non_empty_body_str, resolve_af_project_cwd};
@@ -79,9 +82,9 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
     }
 }
 
-pub(crate) async fn refuse_phone_outside_project(
+pub async fn refuse_phone_outside_project(
     project: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if ctx.actor != SCOPE_MOBILE_STANDARD {
         return None;
@@ -96,10 +99,10 @@ pub(crate) async fn refuse_phone_outside_project(
         .map(|refusal| *refusal)
 }
 
-pub(crate) async fn refuse(
+pub async fn refuse(
     method: &Method,
     path: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if matches!(*method, Method::GET | Method::HEAD) {
         return None;
@@ -111,14 +114,14 @@ pub(crate) async fn refuse(
         .map(|refusal| *refusal)
 }
 
-pub(crate) async fn refuse_new_project(ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
+pub async fn refuse_new_project(ctx: &AfHttpContext<'_>) -> Option<Response<Full<Bytes>>> {
     check_phone(PhoneAccess::AddProject, "project-add", &Value::Null, ctx)
         .await
         .err()
         .map(|refusal| *refusal)
 }
 
-async fn check(method: &Method, route: &str, ctx: &Batch2Context<'_>) -> Result<(), Refusal> {
+async fn check(method: &Method, route: &str, ctx: &AfHttpContext<'_>) -> Result<(), Refusal> {
     if is_owner_approval_actor(ctx.actor) {
         return Ok(());
     }
@@ -130,7 +133,7 @@ async fn check(method: &Method, route: &str, ctx: &Batch2Context<'_>) -> Result<
             ctx,
         )
     })?;
-    let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
+    let body = parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp)?;
     check_phone(access, route, &body, ctx).await?;
     let is_op = *method == Method::POST && !route.contains('/');
     if is_op && body.get("argv").is_some() {
@@ -148,7 +151,7 @@ async fn check_phone(
     access: PhoneAccess,
     route: &str,
     body: &Value,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<(), Refusal> {
     let scope = ctx
         .as_batch1()
@@ -246,7 +249,7 @@ fn stays_inside(root: &Path, file: &str) -> bool {
 async fn require_allowed_run(
     scope: &RecallProjectScope,
     body: &Value,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<bool, Refusal> {
     let Some(run) = non_empty_body_str(body, &["run"]).map(str::to_string) else {
         return Ok(false);
@@ -264,7 +267,7 @@ async fn require_allowed_run(
 async fn require_allowed(
     scope: &RecallProjectScope,
     project: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<(), Refusal> {
     let scope = scope.clone();
     let project = project.to_string();
@@ -275,7 +278,7 @@ async fn require_allowed(
     }
 }
 
-pub(crate) fn project_forbidden(ctx: &Batch2Context<'_>) -> Refusal {
+pub fn project_forbidden(ctx: &AfHttpContext<'_>) -> Refusal {
     error(
         StatusCode::FORBIDDEN,
         "project_forbidden",
@@ -284,7 +287,7 @@ pub(crate) fn project_forbidden(ctx: &Batch2Context<'_>) -> Refusal {
     )
 }
 
-fn error(status: StatusCode, code: &str, message: &str, ctx: &Batch2Context<'_>) -> Refusal {
+fn error(status: StatusCode, code: &str, message: &str, ctx: &AfHttpContext<'_>) -> Refusal {
     Box::new(json_error_opts(
         status,
         code,

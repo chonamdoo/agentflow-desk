@@ -1576,6 +1576,20 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         tracked_py.push('\n');
     }
     sandbox.write("tracked-py.txt", &tracked_py);
+    let mut mock_lib_tests = String::from("mock_test: test\n");
+    for filter in script_body
+        .lines()
+        .skip_while(|line| *line != "SERVER_LIB_TEST_FILTERS=(")
+        .skip(1)
+        .take_while(|line| *line != ")")
+    {
+        let filter = filter.trim().trim_matches('"');
+        if !filter.is_empty() {
+            mock_lib_tests.push_str(filter);
+            mock_lib_tests.push_str(": test\n");
+        }
+    }
+    sandbox.write("mock-lib-tests.txt", &mock_lib_tests);
     sandbox.write(
         "tools/lint-diff.sh",
         "#!/bin/sh\nif [ \"${MOCK_FAIL_REPO_GUARDS:-0}\" = \"1\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--check-repo-guards\" ]; then\n      echo \"mock repo guards failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexit 0\n",
@@ -1585,7 +1599,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "#!/bin/sh\nexit 0\n",
     );
     sandbox.write(
-        "server-rs/target/release/af-desk-server",
+        "server-rs/target/dist/af-desk-server",
         "#!/bin/sh\nexit 0\n",
     );
     sandbox.write(
@@ -1596,9 +1610,20 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "server-rs/target/debug/af-desk-server",
         "#!/bin/sh\nexit 0\n",
     );
+    sandbox.write(
+        "server-rs/target/debug/af-desk-tools",
+        "#!/bin/sh\nexit 0\n",
+    );
+    sandbox.write(
+        "server-rs/target/debug/af-feature-map-check",
+        "#!/bin/sh\nexit 0\n",
+    );
     sandbox.write("bin/pnpm", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/node", "#!/bin/sh\nexit 0\n");
-    sandbox.write("bin/cargo", "#!/bin/sh\necho mock_test: test\nexit 0\n");
+    sandbox.write(
+        "bin/cargo",
+        "#!/bin/sh\ncat \"$(dirname \"$0\")/../mock-lib-tests.txt\"\nexit 0\n",
+    );
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write(
         "bin/git",
@@ -1612,9 +1637,11 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
             "tools/check-adr-ci.sh",
             "tools/lint-diff.sh",
             "server-rs/target/release/af-desk-tools",
-            "server-rs/target/release/af-desk-server",
+            "server-rs/target/dist/af-desk-server",
             "server-rs/target/release/af-journey-runner",
             "server-rs/target/debug/af-desk-server",
+            "server-rs/target/debug/af-desk-tools",
+            "server-rs/target/debug/af-feature-map-check",
             "bin/pnpm",
             "bin/node",
             "bin/cargo",
@@ -2760,6 +2787,121 @@ fn gpui_direct_design_value_target_paths_and_dim_module() {
     assert_eq!(found[0].line, 4);
 }
 
+#[test]
+fn gpui_multicrate_design_value_and_ssot_boundaries() {
+    let raw = "fn f() -> Div { div().bg(rgb(0x112233)).p(px(13.0)).p_2().text_xs() }";
+
+    for path in [
+        "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs",
+        "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs",
+    ] {
+        assert!(
+            direct_design_values(path, raw).is_empty(),
+            "expected {path} to be SSOT-exempt"
+        );
+        let diff = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{raw}\n"
+        );
+        assert!(
+            !has_rule(&lint_diff_text(&diff, false), "ADR-0008-DESIGN-SYSTEM-SSOT"),
+            "expected {path} to be SSOT-exempt from ADR-0008-DESIGN-SYSTEM-SSOT"
+        );
+    }
+
+    for path in [
+        "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-pane-bots/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-pane-ops/src/generated_tokens.rs",
+        "experiments/desk-gpui/crates/desk-ui-kit/src/nested/theme.rs",
+    ] {
+        let found = direct_design_values(path, raw);
+        assert_eq!(
+            found.len(),
+            4,
+            "expected P1/P3/P4 findings for {path}, got {found:?}"
+        );
+        let diff = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{raw}\n"
+        );
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0008-DESIGN-SYSTEM-SSOT"),
+            "expected ADR-0008-DESIGN-SYSTEM-SSOT for {path}"
+        );
+    }
+
+    let ui_kit_tokens = "experiments/desk-gpui/crates/desk-ui-kit/src/design_tokens.rs";
+    let dim_only = "pub mod dim {\n    pub fn panel_max() -> Pixels { px(180.0) }\n}\n";
+    assert!(
+        direct_design_values(ui_kit_tokens, dim_only).is_empty(),
+        "desk-ui-kit design_tokens.rs dim module must remain exempt"
+    );
+
+    let pane_tokens = "experiments/desk-gpui/crates/desk-pane-chat/src/design_tokens.rs";
+    let found = direct_design_values(pane_tokens, dim_only);
+    assert!(
+        !found.is_empty(),
+        "pane crate design_tokens.rs must not bypass via dim module"
+    );
+}
+
+#[test]
+fn gpui_vertical_crush_and_external_refs_cover_multicrate_and_block_backend_bypass() {
+    let crush_body = "pub fn row() { let _ = div().flex().child(div().min_w_0().child(\"t\")).child(div().flex_shrink_0()); }";
+    for path in [
+        "experiments/desk-gpui/crates/desk-ui-kit/src/card.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/card.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/backend.rs",
+    ] {
+        let diff = make_added_file_diff(path, crush_body);
+        assert!(
+            has_rule(
+                &lint_diff_text(&diff, false),
+                "ADR-0001-GPUI-VERTICAL-CRUSH"
+            ),
+            "expected ADR-0001-GPUI-VERTICAL-CRUSH for {path}"
+        );
+    }
+    let proto_crush = make_added_file_diff(
+        "experiments/desk-gpui/crates/desk-protocol/src/card.rs",
+        crush_body,
+    );
+    assert!(!has_rule(
+        &lint_diff_text(&proto_crush, false),
+        "ADR-0001-GPUI-VERTICAL-CRUSH"
+    ));
+
+    let ext_ref_body = "pub fn label() -> &'static str { \"CodeDen\" }";
+    for path in [
+        "experiments/desk-gpui/crates/desk-ui-kit/src/view.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/backend.rs",
+    ] {
+        let diff = make_added_file_diff(path, ext_ref_body);
+        assert!(
+            has_rule(
+                &lint_diff_text(&diff, false),
+                "ADR-0008-NO-EXTERNAL-REF-NAMES"
+            ),
+            "expected ADR-0008-NO-EXTERNAL-REF-NAMES for {path}"
+        );
+    }
+    for exempt in [
+        "experiments/desk-gpui/crates/desk-protocol/src/lib.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/backend.rs",
+    ] {
+        let diff = make_added_file_diff(exempt, ext_ref_body);
+        assert!(
+            !has_rule(
+                &lint_diff_text(&diff, false),
+                "ADR-0008-NO-EXTERNAL-REF-NAMES"
+            ),
+            "expected {exempt} exempt from ADR-0008-NO-EXTERNAL-REF-NAMES"
+        );
+    }
+}
+
 fn gpui_pane_diff(added_body: &str) -> String {
     format!(
         "diff --git a/{GPUI_PANE} b/{GPUI_PANE}\n--- a/{GPUI_PANE}\n+++ b/{GPUI_PANE}\n@@ -1,3 +1,6 @@\n fn legacy() -> Div {{\n     div().p(px(12.0)).gap_1()\n }}\n+fn fresh() -> Div {{\n+    {added_body}\n+}}\n"
@@ -3612,6 +3754,49 @@ fn design_token_baseline_ignores_untracked_scratch_files() {
 }
 
 #[test]
+fn design_token_baseline_scans_sibling_gpui_crates_and_rejects_fake_theme() {
+    let pane_view = "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs";
+    let fake_theme = "experiments/desk-gpui/crates/desk-pane-chat/src/theme.rs";
+    let ui_kit_theme = "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs";
+    let protocol_lib = "experiments/desk-gpui/crates/desk-protocol/src/lib.rs";
+    let repo = token_repo(
+        "token-multicrate",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(pane_view, "pub fn v() -> Div { div().p(px(13.0)) }\n");
+    repo.write(
+        fake_theme,
+        "pub fn t() -> Div { div().bg(rgb(0x112233)) }\n",
+    );
+    repo.write(
+        ui_kit_theme,
+        "pub fn ok() -> Div { div().bg(rgb(0x112233)) }\n",
+    );
+    repo.write(
+        protocol_lib,
+        "pub fn proto() -> Div { div().bg(rgb(0x112233)) }\n",
+    );
+    run_git_cmd(
+        repo.path(),
+        &["add", pane_view, fake_theme, ui_kit_theme, protocol_lib],
+    );
+
+    let out = check_tokens(&repo);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(pane_view) && stderr.contains("P1 count 1 exceeds 0"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(fake_theme) && stderr.contains("P3 count 1 exceeds 0"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(ui_kit_theme), "{stderr}");
+    assert!(!stderr.contains(protocol_lib), "{stderr}");
+}
+
+#[test]
 fn design_token_baseline_fails_fast_without_the_source_tree() {
     let repo = TempDir::new("token-noroot");
     run_git_cmd(repo.path(), &["init", "-b", "main"]);
@@ -3623,7 +3808,7 @@ fn design_token_baseline_fails_fast_without_the_source_tree() {
     assert_eq!(out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&out.stderr)
-            .contains("no tracked .rs files under experiments/desk-gpui/crates/desk-gpui/src"),
+            .contains("no tracked .rs files under experiments/desk-gpui/crates"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

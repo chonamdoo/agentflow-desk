@@ -34,7 +34,7 @@ use rt::GMAIL_READ_SCOPE as READ;
 const TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
-enum Error {
+pub enum Error {
     Invalid,
     Missing,
     Changed,
@@ -73,7 +73,7 @@ impl Error {
 type PendingRefresh = std::sync::Weak<tokio::sync::watch::Receiver<Option<ResultOf<Value>>>>;
 
 #[derive(Default)]
-pub(crate) struct State {
+pub struct State {
     observations: Mutex<HashMap<String, (i64, Observation)>>,
     refreshes: Mutex<HashMap<Link, PendingRefresh>>,
     logins: Mutex<HashMap<String, Login>>,
@@ -219,7 +219,7 @@ async fn receive(
         }
         let service = hyper::service::service_fn(|req| {
             let result = parse_return(&req, &host, &state);
-            let mut response = Response::new(Full::new(Bytes::from_static(b"Return to Desk.")));
+            let mut response = Response::new(Full::new(Bytes::from_static(b"Return to Nara.")));
             if let Some(value) = result {
                 if let Some(tx) = sender.lock().unwrap().take() {
                     cancelled.store(value.is_none(), Ordering::Release);
@@ -259,7 +259,7 @@ struct Start {
     connection_id: Option<String>,
 }
 
-async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Value> {
+pub async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Value> {
     let input: Start = serde_json::from_slice(ctx.body).map_err(|_| Error::Invalid)?;
     if !input.personal {
         return Err(Error::Invalid);

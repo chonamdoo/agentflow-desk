@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -510,6 +511,11 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     );
 
     await pageA.getByTestId("work-item-title-input").fill("세션 A 임시 초안");
+    await pageA.setViewportSize({ width: 650, height: 800 });
+    await expect(pageA.getByTestId("right-sheet")).toBeVisible();
+    await expect(pageA.getByTestId("work-item-title-input")).toHaveValue("세션 A 임시 초안");
+    await pageA.setViewportSize({ width: 1280, height: 800 });
+    await expect(pageA.getByTestId("work-item-title-input")).toHaveValue("세션 A 임시 초안");
     await pageA.goto(`${devStandard.base}/sessions/${encodeURIComponent(sidB)}`, {
       waitUntil: "networkidle",
     });
@@ -621,6 +627,75 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       );
     }
     await ctxAfter.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test("running worker session is counted in status bar, searchable in palette, and shows StatusDot in header", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer();
+  try {
+    await apiJson(server.url, "POST", "/setup/complete", server.token, {});
+    await apiJson(server.url, "PATCH", "/settings", server.token, {
+      appearance: { language: "ko" },
+    });
+    const proj = await apiJson<{ project: { id: string } }>(
+      server.url,
+      "POST",
+      "/projects",
+      server.token,
+      { source: { type: "local", path: server.repo } },
+    );
+    expect(proj.status).toBeLessThan(300);
+    const created = await apiJson<{ sessionId: string }>(
+      server.url,
+      "POST",
+      "/sessions",
+      server.token,
+      {
+        projectId: proj.json.project.id,
+        provider: "codex",
+        role: "agent",
+        purpose: "Worker role visibility check",
+        title: "워커 역할 점검 작업",
+        input: { text: "check" },
+      },
+    );
+    expect(created.status).toBeLessThan(300);
+    const sid = created.json.sessionId;
+    await expect
+      .poll(async () => {
+        const snap = await apiJson<{ session?: { status?: string } }>(
+          server.url,
+          "GET",
+          `/sessions/${sid}/snapshot`,
+          server.token,
+        );
+        return snap.json.session?.status;
+      })
+      .toBe("idle");
+    const db = new DatabaseSync(join(server.home, "agentflow.db"));
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.prepare("UPDATE sessions SET role = 'worker', status = 'running' WHERE id = ?").run(sid);
+    } finally {
+      db.close();
+    }
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${sid}`);
+    await expect(page.getByRole("heading", { name: "워커 역할 점검 작업" })).toBeVisible();
+    await expect(page.locator('[data-role="worker"]')).toHaveCount(0);
+    await expect(page.getByTestId("statusbar-working-count")).toContainText("1");
+    await expect(page.getByTestId("app-sidebar").getByText("워커 역할 점검 작업")).toHaveCount(0);
+
+    await page.keyboard.press("Control+k");
+    const palette = page.getByRole("dialog");
+    await palette.getByRole("combobox").fill("워커 역할 점검 작업");
+    await expect(palette.getByRole("option", { name: /^워커 역할 점검 작업/ })).toBeVisible();
   } finally {
     await server.stop();
   }

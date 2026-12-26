@@ -392,4 +392,23 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       store.clear(WORKTREE_SESSION.id);
     }
   });
+
+  it("clears stale selectedFile in layout store when switching sessions", () => {
+    useLayoutStore.setState({
+      selectedFile: { sessionId: WORKTREE_SESSION.id, path: "README.md", seq: 1 },
+    });
+    const client = makeClient([WORKTREE_SESSION, IN_PLACE_SESSION]);
+    const view = renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    const wrap = (sessionId: string) => (
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={sessionId} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>
+    );
+    view.rerender(wrap(IN_PLACE_SESSION.id));
+    expect(useLayoutStore.getState().selectedFile).toBeNull();
+  });
 });

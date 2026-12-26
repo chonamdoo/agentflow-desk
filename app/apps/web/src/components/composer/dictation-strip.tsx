@@ -38,7 +38,7 @@ function LevelMeter({ store }: { store: LevelStore }) {
 }
 
 const control =
-  "inline-flex size-11 shrink-0 items-center justify-center rounded-full border border-border text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
+  "nara-focus-inset inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-[var(--s2)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:opacity-50";
 
 export function DictationToolbar({
   dictation,

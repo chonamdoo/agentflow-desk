@@ -82,6 +82,7 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("shows cached lists immediately and updates changed items after stale", async () => {
@@ -239,6 +240,176 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     ).toEqual([alphaOption.id, betaOption.id, readmeOption.id]);
     expect(box.getAttribute("aria-activedescendant")).toBe(betaOption.id);
     expect(betaOption.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("shows loading instead of no matches while waiting for late file results", async () => {
+    vi.useFakeTimers();
+    const calls: Array<{
+      query: string;
+      pending: Deferred<MentionCandidate[]>;
+    }> = [];
+    const searchProjectMentions = vi.fn<CodeDenClient["searchProjectMentions"]>(
+      (_projectId, query) => {
+        const pending = deferred<MentionCandidate[]>();
+        calls.push({ query, pending });
+        return pending.promise;
+      },
+    );
+    const client = createStaticClient({ searchProjectMentions });
+
+    renderWithClient(
+      <Composer
+        draftKey="p-loading"
+        source={{ kind: "project", projectId: "p-loading", provider: "fake" }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "@");
+    await flushTimers();
+
+    const listbox = screen.getByRole("listbox");
+    expect(within(listbox).getByText("Loading…")).toBeTruthy();
+    expect(within(listbox).queryByText("No matches")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
+
+    await act(async () => {
+      calls[0]?.pending.resolve([{ path: "README.md", kind: "file" }]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(within(listbox).getByRole("option", { name: "README.md, file" })).toBeTruthy();
+
+    typeIntoComposer(box, "@readmx");
+    await flushTimers();
+    expect(within(listbox).getByText("Loading…")).toBeTruthy();
+    expect(within(listbox).queryByText("No matches")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
+
+    await flushTimers(120);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.query).toBe("readmx");
+    expect(within(listbox).getByText("Loading…")).toBeTruthy();
+    expect(within(listbox).queryByText("No matches")).toBeNull();
+
+    await act(async () => {
+      calls[1]?.pending.resolve([]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(within(listbox).queryByText("Loading…")).toBeNull();
+    expect(within(listbox).getByText("No matches")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("No matches for @readmx");
+  });
+
+  it("keeps initially highlighted file when bots arrive later and inserts it on Enter", async () => {
+    vi.useFakeTimers();
+    const botsDeferred = deferred<Response>();
+    const filesDeferred = deferred<MentionCandidate[]>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = requestUrl(input);
+      if (!url.endsWith("/api/bots")) throw new Error(`Unexpected fetch: ${url}`);
+      return botsDeferred.promise;
+    });
+
+    const searchMentions = vi.fn<CodeDenClient["searchMentions"]>(() => filesDeferred.promise);
+    const client = createStaticClient({ searchMentions });
+
+    renderWithClient(
+      <Composer
+        draftKey="s-files-first"
+        source={{ kind: "session", sessionId: "s-files-first", homeMentions: true }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "@");
+    await flushTimers();
+
+    await act(async () => {
+      filesDeferred.resolve([{ path: "README.md", kind: "file" }]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const listbox = screen.getByRole("listbox");
+    const readmeOption = within(listbox).getByRole("option", { name: "README.md, file" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(readmeOption.id);
+    expect(readmeOption.getAttribute("aria-selected")).toBe("true");
+
+    await act(async () => {
+      botsDeferred.resolve(
+        botsResponse([
+          { botId: "b-alpha", slug: "alpha-bot", displayName: "Alpha Bot" },
+          { botId: "b-beta", slug: "beta-bot", displayName: "Beta Bot" },
+        ]),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const alphaOption = within(listbox).getByRole("option", { name: "Alpha Bot, bot" });
+    const betaOption = within(listbox).getByRole("option", { name: "Beta Bot, bot" });
+    const alphaId = alphaOption.id;
+    expect(
+      within(listbox)
+        .getAllByRole("option")
+        .map((el) => el.id),
+    ).toEqual([alphaId, betaOption.id, readmeOption.id]);
+    expect(box.getAttribute("aria-activedescendant")).toBe(readmeOption.id);
+    expect(readmeOption.getAttribute("aria-selected")).toBe("true");
+    expect(alphaOption.getAttribute("aria-selected")).toBe("false");
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box.value).toBe("@README.md ");
+
+    typeIntoComposer(box, "@");
+    await flushTimers();
+    const reopenedFirst = within(screen.getByRole("listbox")).getAllByRole("option")[0];
+    expect(reopenedFirst?.id).toBe(alphaId);
+    expect(box.getAttribute("aria-activedescendant")).toBe(alphaId);
+  });
+
+  it("moves the highlight to the best command when commands arrive late", async () => {
+    vi.useFakeTimers();
+    type Commands = Awaited<ReturnType<NonNullable<CodeDenClient["listGlobalSlashCommands"]>>>;
+    const commands = deferred<Commands>();
+    const client = createStaticClient({ listGlobalSlashCommands: () => commands.promise });
+    renderWithClient(
+      <Composer
+        draftKey="s-commands-late"
+        source={{
+          kind: "role",
+          role: "orchestrator",
+          projectId: null,
+          provider: "brand-new-local",
+        }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "/d");
+    await flushTimers();
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
+
+    await act(async () => {
+      commands.resolve([{ name: "deploy", description: "Deploy", kind: "command" }]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box.value).toBe("/deploy ");
   });
 
   it("starts from the first row when the menu closes, reopens or the query changes", async () => {
@@ -668,5 +839,159 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     );
     expect(within(screen.getByRole("listbox")).queryAllByRole("option")).toHaveLength(0);
     expect(screen.getByRole("status").textContent).toBe("No matches");
+  });
+
+  it("keeps the selected file visible when 6+ bots arrive late and does not pin highlight to placeholder data after deleting", async () => {
+    vi.useFakeTimers();
+    const botsDeferred = deferred<Response>();
+    const filesDeferred = deferred<MentionCandidate[]>();
+    const narrowerFiles = deferred<MentionCandidate[]>();
+    let mentionCall = 0;
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly notify: () => void) {}
+        observe(target: Element) {
+          observers.set(target, this.notify);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.getAttribute("role") === "listbox" ? 288 : 48;
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("role") === "listbox") {
+        return {
+          top: 100,
+          bottom: 388,
+          left: 0,
+          right: 300,
+          width: 300,
+          height: 288,
+          x: 0,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.getAttribute("role") === "option") {
+        const index = Number(this.getAttribute("data-index") ?? 0);
+        const list = this.closest('[role="listbox"]');
+        const scrollTop = list instanceof HTMLElement ? list.scrollTop : 0;
+        const top = 100 + index * 48 - scrollTop;
+        return {
+          top,
+          bottom: top + 48,
+          left: 0,
+          right: 300,
+          width: 300,
+          height: 48,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = requestUrl(input);
+      if (!url.endsWith("/api/bots")) throw new Error(`Unexpected fetch: ${url}`);
+      return botsDeferred.promise;
+    });
+
+    const searchMentions = vi.fn<CodeDenClient["searchMentions"]>(() => {
+      mentionCall += 1;
+      if (mentionCall === 1) return filesDeferred.promise;
+      if (mentionCall === 2) return Promise.resolve([{ path: "README.md", kind: "file" }]);
+      return narrowerFiles.promise;
+    });
+    const client = createStaticClient({ searchMentions });
+
+    renderWithClient(
+      <Composer
+        draftKey="s-scroll-and-placeholder"
+        source={{ kind: "session", sessionId: "s-scroll-and-placeholder", homeMentions: true }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "@");
+    await flushTimers();
+
+    await act(async () => {
+      filesDeferred.resolve([
+        { path: "README.md", kind: "file" },
+        ...Array.from({ length: 7 }, (_, i) => ({ path: `file-${i}.ts`, kind: "file" as const })),
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const listbox = screen.getByRole("listbox");
+    const readmeOption = within(listbox).getByRole("option", { name: "README.md, file" });
+    expect(readmeOption.getAttribute("aria-selected")).toBe("true");
+    expect(listbox.scrollTop).toBe(0);
+
+    await act(async () => {
+      botsDeferred.resolve(
+        botsResponse(
+          Array.from({ length: 7 }, (_, i) => ({
+            botId: `b-${i}`,
+            slug: `bot-${i}`,
+            displayName: `Bot ${i}`,
+          })),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(readmeOption.getAttribute("aria-selected")).toBe("true");
+    expect(readmeOption.getAttribute("data-index")).toBe("7");
+    const content = listbox.firstElementChild;
+    if (!content) throw new Error("no list content");
+    observers.get(content)?.();
+    expect(listbox.scrollTop).toBeGreaterThanOrEqual(96);
+
+    typeIntoComposer(box, "@readme");
+    await flushTimers(120);
+    expect(within(listbox).getByRole("option", { name: "README.md, file" })).toBeTruthy();
+
+    typeIntoComposer(box, "@readm");
+    await flushTimers(120);
+    expect(mentionCall).toBe(3);
+
+    await act(async () => {
+      narrowerFiles.resolve([
+        { path: "ALPHA-readm.md", kind: "file" },
+        { path: "README.md", kind: "file" },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const alphaOption = within(listbox).getByRole("option", { name: "ALPHA-readm.md, file" });
+    expect(alphaOption.getAttribute("aria-selected")).toBe("true");
+    expect(box.getAttribute("aria-activedescendant")).toBe(alphaOption.id);
   });
 });

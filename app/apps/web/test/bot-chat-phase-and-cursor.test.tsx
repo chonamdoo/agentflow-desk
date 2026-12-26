@@ -12,7 +12,6 @@ import {
   filterBotMessagesByConversation,
   hasOlderBotMessages,
   isBotMessageFinal,
-  isBotMessageInProgress,
   isLoadingOlderBotMessages,
   mergeBotChatMessages,
   pickBotChatMessage,
@@ -97,7 +96,6 @@ describe("Web Bot Chat 5-step pipeline and cursor state machine (A-09..A-17)", (
     });
     expect(resolveBotMessagePhase(doneRow)).toBe("done");
     expect(isBotMessageFinal(doneRow)).toBe(true);
-    expect(isBotMessageInProgress(doneRow)).toBe(false);
 
     const stream: BotChatStreamState = {
       messageId: "m-a09",
@@ -138,7 +136,6 @@ describe("Web Bot Chat 5-step pipeline and cursor state machine (A-09..A-17)", (
     });
     expect(resolveBotMessagePhase(pass2Row)).toBe("pass2");
     expect(isBotMessageFinal(pass2Row)).toBe(false);
-    expect(isBotMessageInProgress(pass2Row)).toBe(true);
 
     const stream: BotChatStreamState = {
       messageId: "m-a10",
