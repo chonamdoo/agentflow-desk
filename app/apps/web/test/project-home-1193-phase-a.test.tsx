@@ -363,7 +363,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     const view = renderWithClient(<PmPage projectId="p-mixed" />, client, { withRouter: true });
     expect(await screen.findByTestId("pm-d-guide")).toBeTruthy();
-    expect(screen.getByTestId("pm-project-context-pill").textContent).toContain("녹취 기록");
+    expect(screen.getByTestId("pm-project-context-pill").title).toBe("녹취 기록");
     expect(screen.getByTestId("pm-starter-writing").textContent).toContain("글 다듬기");
     expect(screen.getByTestId("pm-starter-todo").textContent).toContain("할 일 정리하기");
     expect(screen.queryByTestId("pm-starter-issues")).toBeNull();
@@ -855,7 +855,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.click(screen.getByTestId("switch-to-b"));
     await waitFor(() =>
-      expect(screen.getByTestId("pm-project-context-pill").textContent).toContain("다른 프로젝트"),
+      expect(screen.getByTestId("pm-project-context-pill").title).toBe("다른 프로젝트"),
     );
 
     await act(async () => {

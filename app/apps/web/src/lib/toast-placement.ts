@@ -21,18 +21,17 @@ const GAP = 8;
 
 /**
  * The toaster's bottom offsets that keep toasts clear of the composer (§13), for toasts in the
- * bottom corner on `side`. Narrow screens show toasts full width, so they always sit above the
+ * bottom-right corner. Narrow screens show toasts full width, so they always sit above the
  * composer. Wider ones lift them only when the toast column would overlap the composer, so a
  * composer beside the column (a wide desktop window) leaves toasts in the corner. Without a
  * composer on screen, toasts keep the default offsets.
  */
 export function toasterOffsets(
   composer: ComposerBounds | null,
-  side: "left" | "right",
 ): Pick<ToasterProps, "offset" | "mobileOffset"> {
   if (!composer) return {};
   const lifted = Math.max(0, composer.viewportHeight - composer.top) + GAP;
-  const columnLeft = side === "right" ? composer.viewportWidth - OFFSET - TOAST_WIDTH : OFFSET;
+  const columnLeft = composer.viewportWidth - OFFSET - TOAST_WIDTH;
   const beside = composer.right <= columnLeft || composer.left >= columnLeft + TOAST_WIDTH;
   return {
     mobileOffset: { bottom: Math.max(MOBILE_OFFSET, lifted) },

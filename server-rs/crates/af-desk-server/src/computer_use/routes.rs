@@ -1,24 +1,36 @@
+use std::sync::Arc;
+
+use af_desk_db::DeskDb;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 
-use crate::approved_recall::recall_scope_unverified;
-use crate::computer_use::ComputerRouteError;
 use crate::computer_use::protocol::{
     ComputerActionRequest, ComputerTakeoverRequest, OpenPermissionsRequest, PermissionResetScope,
     ResetPermissionsRequest,
 };
-use crate::routes_batch4::Batch4HttpContext;
+use crate::computer_use::{ComputerRouteError, ComputerUseManager};
+use crate::event_hub::Batch4State;
+use crate::recall_scope::recall_scope_unverified;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+pub struct ComputerHttpContext<'a> {
+    pub db: &'a Arc<DeskDb>,
+    pub realtime: &'a Arc<Batch4State>,
+    pub computer_use: &'a Arc<ComputerUseManager>,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub body: &'a [u8],
+}
 
 pub async fn try_handle_computer_http(
     method: &Method,
     decoded_path: &str,
-    ctx: &Batch4HttpContext<'_>,
+    ctx: &ComputerHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if decoded_path == "/api/computer/status" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::read_scope(&recall_scope_unverified());
+        let scope = crate::recall_scope::read_scope(&recall_scope_unverified());
         return Some(match ctx.computer_use.status(ctx.db, scope).await {
             Ok(resp) => json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp),
             Err(err) => route_error_response(err, ctx),
@@ -150,7 +162,7 @@ pub async fn try_handle_computer_http(
 
 fn route_error_response(
     err: ComputerRouteError,
-    ctx: &Batch4HttpContext<'_>,
+    ctx: &ComputerHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     match err {
         ComputerRouteError::BadRequest { code, message } => json_error_opts(

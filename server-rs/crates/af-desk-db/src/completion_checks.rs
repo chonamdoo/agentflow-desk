@@ -420,60 +420,7 @@ pub fn compute_commands_hash(source: &str, checks: &[ProjectCheckConfig]) -> Str
     sha256_lower_hex(encoded.as_bytes())
 }
 
-pub fn validate_completion_checks_setting(pid: &str, value: &Value) -> Result<(), DbError> {
-    let Some(obj) = value.as_object() else {
-        return Err(DbError::InvalidInput {
-            code: "invalid_settings_patch",
-            message: format!("projects.{pid}.completionChecks must be an object"),
-        });
-    };
-    for key in obj.keys() {
-        if !matches!(key.as_str(), "enabled" | "approvedHash" | "approvedAt") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: format!("Unknown field projects.{pid}.completionChecks.{key}"),
-            });
-        }
-    }
-    let enabled = match obj.get("enabled") {
-        Some(v) => v.as_bool().ok_or_else(|| DbError::InvalidInput {
-            code: "invalid_settings_patch",
-            message: format!("projects.{pid}.completionChecks.enabled must be a boolean"),
-        })?,
-        None => {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: format!("projects.{pid}.completionChecks.enabled is required"),
-            });
-        }
-    };
-    for key in ["approvedHash", "approvedAt"] {
-        if let Some(v) = obj.get(key)
-            && !v.is_null()
-            && !v.is_string()
-        {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: format!("projects.{pid}.completionChecks.{key} must be a string or null"),
-            });
-        }
-    }
-    if enabled
-        && obj
-            .get("approvedHash")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-    {
-        return Err(DbError::InvalidInput {
-            code: "invalid_settings_patch",
-            message: format!(
-                "projects.{pid}.completionChecks.approvedHash is required when enabled"
-            ),
-        });
-    }
-    Ok(())
-}
+pub use af_desk_db_core::validate_completion_checks_setting;
 
 pub fn read_project_completion_checks_setting(
     settings: &Value,
@@ -573,9 +520,7 @@ pub struct SessionRetryChoice {
     pub max_returns: i64,
 }
 
-pub(crate) fn read_session_checks(raw: Option<String>) -> Option<Value> {
-    raw.map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
-}
+pub(crate) use af_desk_db_sessions::session_read::read_session_checks;
 
 pub fn session_retry_choice(checks: Option<&Value>) -> SessionRetryChoice {
     let Some(checks) = checks.filter(|v| !v.is_null()) else {

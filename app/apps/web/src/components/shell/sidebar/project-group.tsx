@@ -17,10 +17,11 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useRef, useState } from "react";
+import { type CSSProperties, memo, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
+import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -208,14 +209,19 @@ function SessionTaskMenuRow({
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const renameDoneRef = useRef(false);
   const renameFocusedRef = useRef(false);
   const rowRef = useRef<HTMLDivElement>(null);
-  const entries = sessionMenuEntries(actions, () => {
-    renameDoneRef.current = false;
-    renameFocusedRef.current = false;
-    setRenaming(true);
-  });
+  const entries = sessionMenuEntries(
+    actions,
+    () => {
+      renameDoneRef.current = false;
+      renameFocusedRef.current = false;
+      setRenaming(true);
+    },
+    () => setDeleteOpen(true),
+  );
 
   const finishRename = (next: string | null, byKey: boolean) => {
     if (renameDoneRef.current) return;
@@ -234,6 +240,8 @@ function SessionTaskMenuRow({
     <div
       ref={rowRef}
       data-session-id={session.id}
+      data-sidebar-row=""
+      data-active={active ? "true" : undefined}
       className={cn(rowClassName, "group/task gap-1 pr-1")}
     >
       {renaming ? (
@@ -252,7 +260,7 @@ function SessionTaskMenuRow({
             maxLength={200}
             aria-label="Session title"
             data-testid={`sidebar-project-task-rename-input-${task.sessionId}`}
-            className="h-7 min-w-0 flex-1 rounded-sm border border-[var(--line,var(--input))] bg-[var(--bg,var(--background))] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg,var(--foreground))] outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring pointer-coarse:h-11 touch:h-11"
+            className="h-7 min-w-0 flex-1 rounded-sm border border-[var(--line,var(--input))] bg-[var(--bg,var(--background))] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg,var(--foreground))] outline-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:h-11 touch:h-11"
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -270,11 +278,14 @@ function SessionTaskMenuRow({
             title={task.tooltip}
             data-testid={`sidebar-project-task-${task.id}`}
             data-active={active ? "true" : undefined}
-            className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
+            className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
           >
             <StatusDot tone={task.tone} />
             <span
-              className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}
+              className={cn(
+                "min-w-0 flex-1 truncate",
+                settled && !active && "text-sidebar-foreground/60",
+              )}
             >
               {task.title}
             </span>
@@ -295,7 +306,7 @@ function SessionTaskMenuRow({
               e.stopPropagation();
               onRequestArchive();
             }}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
           >
             <Archive className="size-3" />
           </button>
@@ -305,9 +316,19 @@ function SessionTaskMenuRow({
   );
 
   return (
-    <RowMenu menu={menu} entries={entries}>
-      {content}
-    </RowMenu>
+    <>
+      <RowMenu menu={menu} entries={entries}>
+        {content}
+      </RowMenu>
+      {deleteOpen ? (
+        <DeleteSessionDialog
+          session={session}
+          title={task.title}
+          actions={actions}
+          onClose={() => setDeleteOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -398,18 +419,25 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             onRequestArchive={() => setConfirming(true)}
           />
         ) : (
-          <div className={cn(rowClassName, "group/task gap-1 pr-1")}>
+          <div
+            data-sidebar-row=""
+            data-active={active ? "true" : undefined}
+            className={cn(rowClassName, "group/task gap-1 pr-1")}
+          >
             <Link
               to="/sessions/$sessionId"
               params={{ sessionId: task.sessionId }}
               title={task.tooltip}
               data-testid={`sidebar-project-task-${task.id}`}
               data-active={active ? "true" : undefined}
-              className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
+              className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
             >
               <StatusDot tone={task.tone} />
               <span
-                className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}
+                className={cn(
+                  "min-w-0 flex-1 truncate",
+                  settled && !active && "text-sidebar-foreground/60",
+                )}
               >
                 {task.title}
               </span>
@@ -424,7 +452,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
                 e.stopPropagation();
                 setConfirming(true);
               }}
-              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
             >
               <Archive className="size-3" />
             </button>
@@ -471,12 +499,19 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
       params={{ projectId: task.projectId }}
       search={{ tab: "work" }}
       title={task.tooltip}
+      data-sidebar-row=""
       data-testid={`sidebar-project-task-${task.id}`}
       data-active={active ? "true" : undefined}
+      aria-current={active ? "page" : undefined}
       className={rowClassName}
     >
       <StatusDot tone={task.tone} />
-      <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
+      <span
+        className={cn(
+          "min-w-0 flex-1 truncate",
+          settled && !active && "text-sidebar-foreground/60",
+        )}
+      >
         {task.title}
       </span>
     </Link>
@@ -508,17 +543,38 @@ export interface ProjectDrag {
   isDragging: boolean;
 }
 
-export function ProjectGroup({
-  project,
-  sessions,
-  drag,
-  position,
-}: {
+interface ProjectGroupProps {
   project: Project;
   sessions: Session[];
+  waitingCount?: number;
   drag?: ProjectDrag;
   position: GroupPosition;
-}) {
+  forceExpand?: boolean;
+}
+
+function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): boolean {
+  return (
+    a.project === b.project &&
+    a.sessions === b.sessions &&
+    a.waitingCount === b.waitingCount &&
+    a.position.index === b.position.index &&
+    a.position.count === b.position.count &&
+    Boolean(a.forceExpand) === Boolean(b.forceExpand) &&
+    Boolean(a.drag) === Boolean(b.drag) &&
+    a.drag?.isDragging === b.drag?.isDragging &&
+    a.drag?.style.transform === b.drag?.style.transform &&
+    a.drag?.style.transition === b.drag?.style.transition
+  );
+}
+
+export const ProjectGroup = memo(function ProjectGroup({
+  project,
+  sessions,
+  waitingCount: waitingCountProp,
+  drag,
+  position,
+  forceExpand = false,
+}: ProjectGroupProps) {
   const { t } = useI18n();
   const navigate = useNavigate();
   const active = useIsActive(`/projects/${project.id}`, false);
@@ -530,7 +586,9 @@ export function ProjectGroup({
   }, []);
   const storedExpanded = useLayoutStore((s) => s.expandedProjects[project.id]);
   const toggleProject = useLayoutStore((s) => s.toggleProject);
-  const collapsed = !(storedExpanded ?? position.count <= COMPACT_PROJECT_LIMIT);
+  const collapsed = forceExpand
+    ? false
+    : !(storedExpanded ?? position.count <= COMPACT_PROJECT_LIMIT);
 
   const afState = useSnapshotData((s) => s.af, undefined);
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
@@ -555,17 +613,20 @@ export function ProjectGroup({
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
-  const childTasks = buildChildTasks(project.id, agents, runs, afCards);
+  const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
+  const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
-  const waitingCount = countWaiting(
-    withToolApprovals(inbox, toolApprovals, sessions).filter(
-      (item) => item.projectId === project.id,
-    ),
-    conflicts.filter((c) => c.projectId === project.id),
-    0,
-  );
+  const waitingCount =
+    waitingCountProp ??
+    countWaiting(
+      withToolApprovals(inbox, toolApprovals, sessions).filter(
+        (item) => item.projectId === project.id,
+      ),
+      conflicts.filter((c) => c.projectId === project.id),
+      0,
+    );
   const needsCount = Math.max(waitingCount, needsCardCount, waitingSessions);
   const readyToMerge = afCards.some((c) => c.card_state === "READY_TO_MERGE");
   const workingCardCount = afCards.filter((c) => c.card_state === "WORKING").length;
@@ -627,9 +688,11 @@ export function ProjectGroup({
   const head = (
     <div
       {...drag?.listeners}
+      data-sidebar-row=""
+      data-active={active ? "true" : undefined}
       className={cn(
         rowBase,
-        "group/head pr-[var(--s1u)] has-[a:focus-visible]:outline-solid has-[a:focus-visible]:outline-[length:var(--border-thick)] has-[a:focus-visible]:outline-[var(--ring)] has-[a:focus-visible]:outline-offset-[var(--s0_5u)] pointer-coarse:flex-wrap pointer-coarse:gap-0",
+        "group/head pr-[var(--s1u)] pointer-coarse:flex-wrap pointer-coarse:gap-0",
         active && rowActive,
       )}
     >
@@ -639,7 +702,7 @@ export function ProjectGroup({
           ref={drag.setActivatorNodeRef}
           {...drag.attributes}
           aria-label={`Reorder ${project.name}`}
-          className="absolute top-1/2 -left-3 flex h-5 w-3 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none transition-opacity group-hover/head:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:cursor-grabbing pointer-coarse:pointer-events-none pointer-coarse:not-focus-visible:sr-only pointer-coarse:focus-visible:left-0"
+          className="absolute top-1/2 -left-3 flex h-5 w-3 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none transition-opacity group-hover/head:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] active:cursor-grabbing pointer-coarse:pointer-events-none pointer-coarse:not-focus-visible:sr-only pointer-coarse:focus-visible:left-0"
         >
           <GripVertical className="size-3" />
         </button>
@@ -656,7 +719,7 @@ export function ProjectGroup({
             e.stopPropagation();
             toggleProject(project.id, collapsed);
           }}
-          className="-ml-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+          className="-ml-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground outline-none transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
         >
           {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
         </button>
@@ -768,4 +831,4 @@ export function ProjectGroup({
       />
     </div>
   );
-}
+}, sameProjectGroupProps);

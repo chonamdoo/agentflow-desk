@@ -387,7 +387,7 @@ function attachCompiledBlockDecisionMetadata(
   block: GenUiBlock,
   rawRecord: Record<string, unknown>,
 ): GenUiBlock {
-  if (!isAllowedBlock(block)) return block;
+  if (!isRenderableGenUiBlock(block)) return block;
   if (block.kind === "choice_list") {
     const container = findGenUiDecisionContainer(rawRecord, true);
     if (!container) return block;
@@ -670,10 +670,6 @@ export function normalizeServerGenUiBlock(
 }
 
 export function isRenderableGenUiBlock(block: GenUiBlock): block is GenUiAllowedBlock {
-  return isAllowedBlock(block);
-}
-
-function isAllowedBlock(block: GenUiBlock): block is GenUiAllowedBlock {
   switch (block.kind) {
     case "form":
       return "fields" in block && Array.isArray(block.fields);
@@ -1551,7 +1547,7 @@ export function GenUiSurface({
   toggleMeta,
   ...props
 }: GenUiSurfaceProps) {
-  if (!isAllowedBlock(block)) {
+  if (!isRenderableGenUiBlock(block)) {
     const unknownBlock = block as GenUiUnknownBlock;
     const heading =
       locale === "en"

@@ -87,6 +87,9 @@ export function BotMemoryPanel({
   const [editPinned, setEditPinned] = useState(false);
   const [editPriority, setEditPriority] = useState(0);
   const [editExpectedRev, setEditExpectedRev] = useState(0);
+  const [editScopeRef, setEditScopeRef] = useState<string | null>(null);
+  const [editSourceRef, setEditSourceRef] = useState<string | null>(null);
+  const [editExpiresAt, setEditExpiresAt] = useState<number | null>(null);
   const [conflictNoteId, setConflictNoteId] = useState<string | null>(null);
   const [confirmForgetId, setConfirmForgetId] = useState<string | null>(null);
   const [pack, setPack] = useState<BotMemoryPack | null>(null);
@@ -125,14 +128,19 @@ export function BotMemoryPanel({
   });
 
   const updateMutation = useMutation({
-    mutationFn: (noteId: string) =>
-      updateBotMemoryNote(botId, noteId, {
+    mutationFn: (noteId: string) => {
+      const keepExpiresAt = editExpiresAt !== null && editExpiresAt > Date.now();
+      return updateBotMemoryNote(botId, noteId, {
         expectedRev: editExpectedRev,
         title: editTitle.trim(),
         body: editBody.trim(),
         pinned: editPinned,
         priority: editPriority,
-      }),
+        scopeRef: editScopeRef,
+        sourceRef: editSourceRef,
+        ...(keepExpiresAt ? { expiresAt: editExpiresAt } : {}),
+      });
+    },
     onSuccess: async () => {
       setEditingNoteId(null);
       setConflictNoteId(null);
@@ -231,6 +239,9 @@ export function BotMemoryPanel({
     setEditPinned(note.pinned);
     setEditPriority(note.priority);
     setEditExpectedRev(note.rev);
+    setEditScopeRef(note.scopeRef ?? null);
+    setEditSourceRef(note.sourceRef ?? null);
+    setEditExpiresAt(note.expiresAt ?? null);
     setConflictNoteId(null);
     setConfirmForgetId(null);
     setNotice(null);
@@ -367,9 +378,14 @@ export function BotMemoryPanel({
                             size="sm"
                             variant="outline"
                             data-testid="bot-memory-conflict-confirm-btn"
-                            disabled={busy}
+                            disabled={busy || memoryQuery.isFetching}
                             onClick={() => {
                               setEditExpectedRev(note.rev);
+                              setEditPinned(note.pinned);
+                              setEditPriority(note.priority);
+                              setEditScopeRef(note.scopeRef ?? null);
+                              setEditSourceRef(note.sourceRef ?? null);
+                              setEditExpiresAt(note.expiresAt ?? null);
                               setConflictNoteId(null);
                               setNotice(null);
                             }}

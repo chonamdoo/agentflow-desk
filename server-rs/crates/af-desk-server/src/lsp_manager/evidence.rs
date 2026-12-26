@@ -559,7 +559,7 @@ struct ScopedEvidenceFileCache<'a> {
 }
 
 impl<'a> ScopedEvidenceFileCache<'a> {
-    fn new(
+    pub fn new(
         root: &'a CanonicalWorktreeRoot,
         buffer_override: Option<BufferTextSnapshot<'_>>,
     ) -> Self {

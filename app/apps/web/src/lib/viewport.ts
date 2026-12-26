@@ -24,6 +24,7 @@ const QUERIES = {
   narrow: "(max-width: 1023.98px)",
   medium: "(max-width: 1279.98px)",
   coarse: "(pointer: coarse)",
+  shortLandscape: "(max-height: 479.98px)",
 } as const;
 
 type Key = keyof typeof QUERIES;
@@ -47,10 +48,14 @@ function subscribe(onChange: () => void): () => void {
 }
 
 /** Derive the layout modes from the media query results. */
-export function viewportFrom(flags: Record<Key, boolean>): Viewport {
-  const drawerNav = flags.phone || (flags.narrow && flags.coarse);
+export function viewportFrom(
+  flags: Omit<Record<Key, boolean>, "shortLandscape"> & { shortLandscape?: boolean },
+): Viewport {
+  const shortLandscape = Boolean(flags.shortLandscape);
+  const phone = flags.phone || shortLandscape;
+  const drawerNav = phone || (flags.narrow && flags.coarse);
   const railNav = !drawerNav && flags.medium && flags.coarse;
-  return { phone: flags.phone, drawerNav, railNav, sheetPanels: drawerNav || railNav };
+  return { phone, drawerNav, railNav, sheetPanels: drawerNav || railNav };
 }
 
 function readWindowWidth(): number {
@@ -70,12 +75,15 @@ export function useWindowWidth(): number {
 
 /** The current layout modes, updated as the window resizes or rotates. */
 export function useViewport(): Viewport {
-  const key = useSyncExternalStore(subscribe, read, () => "0000");
-  const [phone, narrow, medium, coarse] = [...key].map((c) => c === "1") as boolean[];
+  const key = useSyncExternalStore(subscribe, read, () => "00000");
+  const [phone, narrow, medium, coarse, shortLandscape] = [...key].map(
+    (c) => c === "1",
+  ) as boolean[];
   return viewportFrom({
     phone: Boolean(phone),
     narrow: Boolean(narrow),
     medium: Boolean(medium),
     coarse: Boolean(coarse),
+    shortLandscape: Boolean(shortLandscape),
   });
 }

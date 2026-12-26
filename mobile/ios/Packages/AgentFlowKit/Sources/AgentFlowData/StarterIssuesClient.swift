@@ -186,7 +186,7 @@ public final class LiveStarterIssuesRepository: StarterIssuesRepository, Sendabl
             )
         } catch {
             return StarterIssuesDraftPolicy.blockPreSend(
-                reason: .transportOrDecodeFailure(error.localizedDescription),
+                reason: .transportOrDecodeFailure(UserFacingCopy.errorMessageKo(error)),
                 draftText: draftText,
                 attachmentCount: attachmentCount
             )

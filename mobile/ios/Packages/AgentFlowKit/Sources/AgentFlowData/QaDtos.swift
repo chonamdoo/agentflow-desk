@@ -9,6 +9,8 @@ public struct HostStatusResponseDTO: Decodable, Sendable {
     public let desktopConnected: Bool?
     public let qaNodeOnline: Bool?
     public let activeRunCount: Int?
+    public let hostResources: HostResourcesSnapshotDTO?
+    public let servers: [HostLocalServerDTO]?
 }
 
 public struct HostResumeResponseDTO: Decodable, Sendable {
@@ -142,7 +144,9 @@ enum QaDtoMapper {
             instanceId: dto.instanceId,
             desktopConnected: dto.desktopConnected,
             qaNodeOnline: dto.qaNodeOnline,
-            activeRunCount: dto.activeRunCount
+            activeRunCount: dto.activeRunCount,
+            hostResources: dto.hostResources.map(HostResourcesDtoMapper.mapSnapshot),
+            servers: dto.servers.map { $0.map(HostResourcesDtoMapper.mapServer) }
         )
     }
 
@@ -155,7 +159,7 @@ enum QaDtoMapper {
 
     static func mapRequest(_ dto: QaRequestDTO) throws -> QaRequest {
         guard dto.isAfRunDone == false else {
-            throw DomainError.networkFailure("QA 응답은 완료(run.done) 계약을 대체할 수 없습니다.")
+            throw DomainError.networkFailure("QA 응답은 완료 판정을 대체할 수 없습니다.")
         }
         guard let state = QaRequestState(rawValue: dto.state) else {
             throw DomainError.networkFailure("알 수 없는 QA 요청 상태입니다: \(dto.state)")
@@ -192,7 +196,7 @@ enum QaDtoMapper {
 
     static func mapAttempt(_ dto: QaAttemptDTO) throws -> QaAttempt {
         guard dto.isAfRunDone == false else {
-            throw DomainError.networkFailure("QA 시도는 완료(run.done) 계약을 대체할 수 없습니다.")
+            throw DomainError.networkFailure("QA 시도는 완료 판정을 대체할 수 없습니다.")
         }
         guard let platform = QaPlatform(rawValue: dto.platform) else {
             throw DomainError.networkFailure("알 수 없는 QA 플랫폼입니다: \(dto.platform)")
@@ -237,7 +241,7 @@ enum QaDtoMapper {
 
     static func mapResult(_ dto: QaJobResultDTO) throws -> QaJobResult {
         guard dto.isAfRunDone == false else {
-            throw DomainError.networkFailure("QA 결과는 완료(run.done) 계약을 대체할 수 없습니다.")
+            throw DomainError.networkFailure("QA 결과는 완료 판정을 대체할 수 없습니다.")
         }
         guard let status = QaVerdict(rawValue: dto.status) else {
             throw DomainError.networkFailure("알 수 없는 QA 판정입니다: \(dto.status)")

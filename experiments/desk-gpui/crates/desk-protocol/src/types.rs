@@ -3,7 +3,9 @@ pub use af_protocol::capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 pub use af_protocol::host_mode::{
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
+    HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
+    HostStatusResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

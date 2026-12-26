@@ -55,13 +55,13 @@ public extension DsGlyph {
     ])
 
     static let tabHome = DsGlyph([
-        .stroke("M3.6 10.6L12 3.8l8.4 6.8"),
-        .stroke("M5.8 9.6v9.2a1.6 1.6 0 0 0 1.6 1.6h9.2a1.6 1.6 0 0 0 1.6-1.6V9.6"),
-        .stroke("M9.8 20.4v-5.6a1.2 1.2 0 0 1 1.2-1.2h2a1.2 1.2 0 0 1 1.2 1.2v5.6")
+        .stroke("M4.4 5.4a2.2 2.2 0 0 1 2.2-2.2h10.8a2.2 2.2 0 0 1 2.2 2.2v8.2a2.2 2.2 0 0 1-2.2 2.2H9.6L5.4 19.6v-3.8a2.2 2.2 0 0 1-1-1.9z"),
+        .stroke("M8.4 8.6h7.2"),
+        .stroke("M8.4 11.8h4.6")
     ])
     static let tabConfirmations = DsGlyph([
-        .stroke("M4.2 5.2a2 2 0 0 1 2-2h11.6a2 2 0 0 1 2 2v13.6a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2z"),
-        .stroke("M8.2 12.2l2.6 2.6 5.2-5.4")
+        .stroke("M12 3.2L5 6v5.6c0 4.6 3.1 8.5 7 9.8 3.9-1.3 7-5.2 7-9.8V6z"),
+        .stroke("M8.8 12.2l2.3 2.3 4.3-4.6")
     ])
     static let tabProjects = DsGlyph([
         .stroke("M3.6 6.4a2 2 0 0 1 2-2h4.2l2 2.2h6.6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5.6a2 2 0 0 1-2-2z"),

@@ -15,7 +15,7 @@
 | 5 | `.agent-flow/arch-rules.toml`에 규칙을 추가한다 | 파일이 없어요. PR-2c가 이 저장소 최초의 규칙 파일과 `.agent-flow/checks/`를 만들어요. |
 | 6 | Web에 `bot-message-merge.ts`·페이징·`loadingOlder`가 있다 | 없어요. `app/apps/web/src`에서 `bot.chat.message`·`bot.chat.progress` 매치도 0건이에요. Web은 신규 구현이에요. |
 | 7 | 턴 큐·티켓이 있다 | 없어요. 대화별 취소 맵(`bot_chat_runner.rs:4456`)과 전역 세마포어 4(`:54`)뿐이고 대화별 직렬화가 없어요. |
-| 8 | `status_code`가 완료 상태를 담는다 | Rust에서 읽기만 하고 쓰는 곳이 0건이에요. `phase`는 이벤트 payload에만 실리고 행에는 저장되지 않아요(`write_bots.rs:3415-3422`). |
+| 8 | `status_code`가 완료 상태를 담는다 | Rust에서 읽기만 하고 쓰는 곳이 0건이에요. `phase`는 이벤트 payload에만 실리고 행에는 저장되지 않아요(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3451-3458`). |
 
 ---
 
@@ -80,7 +80,7 @@ END;
 
 - CHECK 제약 대신 트리거를 쓰는 이유: 테이블 CHECK를 더하면 Drizzle이 테이블을 재생성해 기존 `trg_bot_chat_messages_after_insert`가 사라질 수 있어요 `[추정]`. `ADD COLUMN`은 Rust 적용기가 멱등으로 건너뛰어요(`migrate.rs:392-414`).
 - 백필의 문자열 비교는 **이 마이그레이션 한 번**만 쓰는 데이터 이행이에요. 정확 일치 세 가지만 잡아요(`bot_chat_runner.rs:147-148`의 상수와 빈 문자열).
-- **남는 한계**: 과거에 `…실행 중…`으로 끝난 채 멈춘 행과 `Queued for bot …`(`write_bots.rs:3333`) 행은 완료 답변과 구분할 수 없어 `done`으로 남아요. 접미사 `LIKE`는 정상 답변을 실패로 바꿀 수 있어 쓰지 않아요(R3 m1과 같은 오류).
+- **남는 한계**: 과거에 `…실행 중…`으로 끝난 채 멈춘 행과 `Queued for bot …`(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3369`) 행은 완료 답변과 구분할 수 없어 `done`으로 남아요. 접미사 `LIKE`는 정상 답변을 실패로 바꿀 수 있어 쓰지 않아요(R3 m1과 같은 오류).
 
 **상태 전이표.** 순위는 `pending=0, pass1=1, pass2=2`, 종결은 `done`·`failed`예요.
 
@@ -92,7 +92,7 @@ END;
 | done | 거부 | 거부 | 거부 | 거부 | 거부 |
 | failed | 거부 | 거부 | 거부 | 거부 | 거부 |
 
-`update_bot_chat_message_on_conn`의 UPDATE(`write_bots.rs:965-974`)를 아래로 바꿔요. 본문·`phase`·`content_revision`이 한 문장에서 같이 바뀌어요.
+`update_bot_chat_message_on_conn`의 UPDATE(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:967-976`)를 아래로 바꿔요. 본문·`phase`·`content_revision`이 한 문장에서 같이 바뀌어요.
 
 ```sql
 UPDATE bot_chat_messages
@@ -109,9 +109,9 @@ RETURNING bot_id, conversation_id, content_revision, phase
 ```
 
 - 0행이면 `DbError { code: "bot_message_phase_conflict" }`를 돌려줘요. 이벤트는 발행하지 않아요.
-- `update_bot_chat_message_content_with_phase_and_tool_events`(`write_bots.rs:3390-3427`)의 `phase: &str` 인자를 `af-desk-db`의 `BotMessagePhase` enum으로 바꿔요.
+- `update_bot_chat_message_content_with_phase_and_tool_events`(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3426-3463`)의 `phase: &str` 인자를 `af-desk-db`의 `BotMessagePhase` enum으로 바꿔요.
 - 러너 호출 대응: `:4226` → `Pass1`, `:4269` → `Pass2`, `:4400` → `Done`, `:4405-4441` → `Failed`.
-- assistant placeholder INSERT(`write_bots.rs:3336-3340`)는 `phase = 'pending'`을 명시해요. `bot_chat_messages`에 INSERT하는 다른 지점은 구현자가 Grep으로 전수 확인해요(확인 안 함). 나중에 UPDATE로 채워지는 assistant 행만 `pending`이고 나머지는 기본값 `done`이에요.
+- assistant placeholder INSERT(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3372-3376`)는 `phase = 'pending'`을 명시해요. `bot_chat_messages`에 INSERT하는 다른 지점은 구현자가 Grep으로 전수 확인해요(확인 안 함). 나중에 UPDATE로 채워지는 assistant 행만 `pending`이고 나머지는 기본값 `done`이에요.
 - `bot.chat.progress`의 `phase`(`pass1·pass2·single·synthesis` 등, `bot_chat_runner.rs:2259-2266`)는 **별도 어휘**예요. 표시 라벨 전용이고 클라이언트는 여기서 완료를 추론하지 않아요.
 
 **고아 행 reconcile은 3겹이에요.**
@@ -138,11 +138,11 @@ WHERE role = 'assistant'
 
 | 표면 | `e0f32320` | 변경 |
 |---|---|---|
-| `GET /api/bots/:id/messages` 레거시 행(`read_bots.rs:1105-1147`) | `statusCode`, `contentRevision` | `phase`, `isFinal` 추가 |
+| `GET /api/bots/:id/messages` 레거시 행(`server-rs/crates/af-desk-db-bots/src/read_bots.rs:1176-1218`) | `statusCode`, `contentRevision` | `phase`, `isFinal` 추가 |
 | 같은 경로 페이지 행(`history_paging.rs:326-345`) | `pageSeq`, `contentRevision`, `statusCode` | `phase`, `isFinal` 추가 |
 | 페이지 응답 `conversationId`(`history_paging.rs:366`) | 요청 필터를 그대로 반사, 미지정이면 `null` | 서버가 고른 실효 대화 ID를 항상 반환 |
-| WS `bot.chat.message` 갱신(`write_bots.rs:3415-3422`) | `{botId, conversationId, messageId, phase, contentRevision, toolEvents}` | `isFinal` 추가, `phase`는 영속값과 동일 |
-| WS `bot.chat.message` 삽입(`write_bots.rs:3341-3346`) | `{botId, conversationId, messageId}` | 변경 없음 |
+| WS `bot.chat.message` 갱신(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3451-3458`) | `{botId, conversationId, messageId, phase, contentRevision, toolEvents}` | `isFinal` 추가, `phase`는 영속값과 동일 |
+| WS `bot.chat.message` 삽입(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3377-3382`) | `{botId, conversationId, messageId}` | 변경 없음 |
 | `bot.chat.progress`(`bot_chat_runner.rs:2268-2308`) | 휘발 라벨 | 변경 없음 |
 | `TerminalProgressGate`(`ws_hub.rs:53-100`) | `done·failed`를 종결로 기록 | 변경 없음 |
 | SSE(`bot_run_events`) | 확인 안 함 | `bot.chat.message`를 중계한다면 같은 payload 객체를 그대로 통과시켜요. 별도 스키마를 만들지 않아요. |
@@ -237,7 +237,7 @@ function shouldReleaseStream(stream: Stream, merged: Row[], terminal: TerminalEv
 
 - 서버가 종결 뒤 역전을 막으므로 `contentRevision`이 가장 큰 행이 항상 최신이에요. 동률은 구 서버(`contentRevision` 없음 → 0)에서만 생기고 이때는 들어온 스냅샷이 이겨요.
 - GPUI: `BotChatPhase`(`realtime.rs:67-73`)에 `Pending`·`Unknown`을 더하고 `parse_bot_chat_phase`가 미지 문자열을 `Unknown`으로 돌려줘요. `BotChatMessage`(`bots.rs:911-950`)에 `phase`를 `#[serde(default)]`로 추가해요.
-- Web: `BotChatMessageRow`(`bots-api.ts:174-189`)에 `phase?`, `isFinal?`, `contentRevision?`, `pageSeq?`를 추가하고, `bot.chat.message` 구독을 새로 만들어요. 활성 대화의 이벤트면 최신 페이지를 요청 바인딩과 함께 다시 가져와요. payload에 본문이 없기 때문이에요(`write_bots.rs:3415-3422`).
+- Web: `BotChatMessageRow`(`bots-api.ts:174-189`)에 `phase?`, `isFinal?`, `contentRevision?`, `pageSeq?`를 추가하고, `bot.chat.message` 구독을 새로 만들어요. 활성 대화의 이벤트면 최신 페이지를 요청 바인딩과 함께 다시 가져와요. payload에 본문이 없기 때문이에요(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3451-3458`).
 - Android: `DeskRealtimeEvent.BotChatMessageTerminal`(`AppViewModels.kt:641-669`)을 단계 5의 `terminal` 입력으로 써요.
 
 ### 2.4 Web 커서 연속성 상태 머신과 `loadingOlder` 세대 불변식
@@ -314,7 +314,7 @@ ALTER TABLE `bot_conversations` ADD COLUMN `resume_epoch` integer DEFAULT 0 NOT 
 | 10 | `through_seq` | 회전 시에는 이번 턴의 assistant `seq`, 대조 시에는 `user_seq - 1` |
 
 - `instructions_sha256`이 필요한 이유: Codex는 resume일 때 역할 지시문 접두를 생략해요(`codex.rs:230-238`). 지시문이 바뀌었는데 이어가면 변경이 반영되지 않아요.
-- `through_seq`가 필요한 이유: `seq`는 대화 안에서 `MAX+1`로 조밀하게 부여되고 user가 `next_seq`, assistant가 `next_seq + 1`이에요(`write_bots.rs:3320-3340`). 직전 완료 턴 뒤에 다른 행이 끼어들면 해시가 달라져 재시드돼요.
+- `through_seq`가 필요한 이유: `seq`는 대화 안에서 `MAX+1`로 조밀하게 부여되고 user가 `next_seq`, assistant가 `next_seq + 1`이에요(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3356-3376`). 직전 완료 턴 뒤에 다른 행이 끼어들면 해시가 달라져 재시드돼요.
 
 **트랜잭션 P(pre-clear).** 티켓이 큐 선두에 오고 세마포어를 얻은 뒤, 프로바이더 기동 **전**에 `BEGIN IMMEDIATE` 하나로 수행해요.
 
@@ -350,7 +350,7 @@ WHERE conversation_id = ?1 AND resume_epoch = ?4
 | F1 | P 커밋 후 기동 전 크래시 | `Empty` | 다음 턴이 DB 이력으로 재시드해요. 잃는 것은 캐시 효율뿐이에요. |
 | F2 | 도구 실행 뒤 프로바이더 실패 | `Empty` | R이 없으니 진행된 세션을 다시 가리킬 방법이 없어요. |
 | F3 | 사용자 취소 | `Empty` | F2와 같아요. |
-| F4 | 턴 중 estop | `Empty` | `done` 기록이 estop 검사에 막혀요(`write_bots.rs:3402-3404`). R도 같은 트랜잭션이라 같이 막혀요. |
+| F4 | 턴 중 estop | `Empty` | `done` 기록이 estop 검사에 막혀요(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3438-3440`). R도 같은 트랜잭션이라 같이 막혀요. |
 | F5 | `done` UPDATE 실패 | `Empty` | R이 같이 롤백돼요. |
 | F6 | 프로바이더 종료 후 `done` 커밋 전 크래시 | `Empty` | 부팅 reconcile이 행을 `failed`로 닫아요. |
 | F7 | P 자체가 실패 | `Stored` 유지 | 프로바이더가 기동되지 않았으니 세션이 진행되지 않았어요. S1 유지. |
@@ -507,9 +507,9 @@ let retry = evidence.resume_requested
 
 | 시점 | 동작 |
 |---|---|
-| 턴 시작 | `ensure_not_estopped_on_conn`(`write_bots.rs:3238`)이 막아요. |
+| 턴 시작 | `ensure_not_estopped_on_conn`(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3274`)이 막아요. |
 | P 시점 | 지우지 않고 기동하지 않아요. 행은 `failed`로 닫아요(`failed` 기록은 estop에서도 허용, `:3402-3404`). |
-| 재시드 준비 중 | `compact_bot_conversation_checkpoint`가 기존 체크포인트를 읽기 전용으로 돌려줘요(`bot_chat_runner.rs:1026-1028`). 최근 20건은 `list_prior_bot_chat_messages`가 DC1 필터를 적용해요(`read_bots.rs:743-749`). 새 체크포인트는 쓰지 않아요. |
+| 재시드 준비 중 | `compact_bot_conversation_checkpoint`가 기존 체크포인트를 읽기 전용으로 돌려줘요(`bot_chat_runner.rs:1026-1028`). 최근 20건은 `list_prior_bot_chat_messages`가 DC1 필터를 적용해요(`server-rs/crates/af-desk-db-bots/src/read_bots.rs:786-793`). 새 체크포인트는 쓰지 않아요. |
 | 턴 종료 | `done`과 R이 같이 막혀요. |
 
 **#205 수락 기준.**
@@ -741,7 +741,7 @@ pub fn redact_spans(text: &str, style: MarkerStyle) -> RedactedText {
 | `UrlUserinfo`, `QuerySecret`, `RemoteImagePath` | 기존 마스커(`:2010-2021`) | 기존 범위 | 스팬 형태로만 재표현 |
 | `DebugEndpoint` | `ws://` 또는 `wss://` … `/devtools/(browser\|page\|worker)/<id>`, 또는 키 `webSocketDebuggerUrl` | `<id>` 구간 또는 값 전체 | 신규. R3의 CDP 세부 요구는 확인 안 함 |
 
-- 공개 API 이름은 유지하고 내부만 바꿔요: `inspect_text_for_persistence`(`:3009`), `inspect_chat_markdown_for_persistence`(`:3013-3038`), `inspect_json_for_persistence`(`:3040-3058`), `redact_text_secrets_untruncated_json`(`:2031`), `redact_sensitive_text`(`:2059`), `RedactedText`. 호출자(`write_bots.rs:111` 등)는 바뀌지 않아요.
+- 공개 API 이름은 유지하고 내부만 바꿔요: `inspect_text_for_persistence`(`:3009`), `inspect_chat_markdown_for_persistence`(`:3013-3038`), `inspect_json_for_persistence`(`:3040-3058`), `redact_text_secrets_untruncated_json`(`:2031`), `redact_sensitive_text`(`:2059`), `RedactedText`. 호출자(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:116` 등)는 바뀌지 않아요.
 - `contains_*` 탐지 함수들은 삭제하고 규칙별 `spans_*`로 대체해요. `has_unquoted_sensitive_header_or_kv`(`:2760-2824`)는 본문 확인 안 함 — `SensitiveKeyValue`로 흡수할 때 기존 시험을 그대로 통과시켜요.
 - **남는 한계**: 전각 문자 같은 동형 문자로 쓴 접두사는 잡지 못해요.
 

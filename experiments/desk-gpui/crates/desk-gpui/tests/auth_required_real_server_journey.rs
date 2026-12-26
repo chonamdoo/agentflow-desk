@@ -559,6 +559,7 @@ fn unresolved_session_meta() -> SessionModelMeta {
         branch: None,
         worktree_path: None,
         status: "starting".to_string(),
+        archived: false,
     }
 }
 

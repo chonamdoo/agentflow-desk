@@ -320,7 +320,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
       return json({ runs: [], blocks: [], rooms: [], packs: [], library: [] });
     });
 
-    renderWithClient(<BotsPage />);
+    renderWithClient(<BotsPage routeBotId="bot-conv-1" />);
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-chat-msg-msg-hist-2").textContent).toContain(

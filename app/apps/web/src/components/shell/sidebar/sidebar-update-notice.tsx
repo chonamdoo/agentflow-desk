@@ -66,7 +66,7 @@ export function SidebarUpdateNotice({
               aria-label={label}
               data-testid="sidebar-rail-update-notice"
               data-touch-target="true"
-              className="mb-[var(--s2u)] flex size-9 shrink-0 items-center justify-center rounded-[var(--r-lg)] bg-[var(--tile-bg)] text-[var(--tile-fg)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)]"
+              className="mb-[var(--s2u)] flex size-9 shrink-0 items-center justify-center rounded-[var(--r-lg)] bg-[var(--tile-bg)] text-[var(--tile-fg)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] focus-visible:outline-[var(--fg3)] pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)]"
             >
               <Download className="size-4" strokeWidth={1.8} aria-hidden="true" />
             </Link>
@@ -84,7 +84,7 @@ export function SidebarUpdateNotice({
         params={{ section: "updates" }}
         data-testid="sidebar-update-notice"
         data-target-version={evaluation.targetVersion}
-        className="mx-[var(--s3u)] mt-[var(--s1u)] mb-[var(--s2u)] flex min-h-[var(--sz-control-lg)] w-[calc(100%-var(--s6u))] shrink-0 items-center justify-start gap-[var(--s2u)] self-center rounded-[var(--r-lg)] bg-[var(--tile-bg)] px-[var(--s3u)] text-[length:var(--t-body)] font-semibold text-[var(--tile-fg)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+        className="mx-[var(--s3u)] mt-[var(--s1u)] mb-[var(--s2u)] flex min-h-[var(--sz-control-lg)] w-[calc(100%-var(--s6u))] shrink-0 items-center justify-start gap-[var(--s2u)] self-center rounded-[var(--r-lg)] bg-[var(--tile-bg)] px-[var(--s3u)] text-[length:var(--t-body)] font-semibold text-[var(--tile-fg)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] focus-visible:outline-[var(--fg3)]"
       >
         <Download
           className="size-[var(--sz-icon-lg)] shrink-0"

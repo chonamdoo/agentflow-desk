@@ -174,7 +174,7 @@ pub(crate) fn is_expected_runtime_path(runtime: DirectApiRuntime, path: &str) ->
     }
 }
 
-pub(crate) fn validate_target(
+pub fn validate_target(
     runtime: DirectApiRuntime,
     logical_url: &str,
     allowed_hosts: &[String],
@@ -284,7 +284,7 @@ impl fmt::Debug for DirectApiAuthHeader {
     }
 }
 
-pub(crate) fn build_auth_header(
+pub fn build_auth_header(
     runtime: DirectApiRuntime,
     secret: DirectApiSecret,
 ) -> DirectApiAuthHeader {

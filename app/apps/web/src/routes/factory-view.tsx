@@ -11,6 +11,7 @@ import { type ReactNode, useMemo, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { FactoryNotConnectedNotice } from "@/components/factory/factory-not-connected";
 import { StartThrottleNotice } from "@/components/factory/start-throttle-notice";
+import { WorkerRefusalNotice } from "@/components/factory/worker-refusal-notice";
 import { FactorySideChat } from "@/components/factory-view/factory-side-chat";
 import type { SceneChat } from "@/components/factory-view/floor/floor-scene";
 import { useChatColumn, useNow, useRoomy, useWide } from "@/components/factory-view/hooks";
@@ -31,7 +32,10 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { Skeleton } from "@/components/ui/skeleton";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { useFactoryStatus } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { useProject, useSessionLookups, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { isWorkSession } from "@/lib/session-filter";
+import { keepOpenOnToast } from "@/lib/side-chat";
 
 const CHAT_KEY = "codeden.factoryView.chat";
 const noSessions: Session[] = [];
@@ -76,6 +80,7 @@ function Frame({ children }: { children: ReactNode }) {
  * WebSocket, as on the factory panel.
  */
 export function FactoryViewPage({ projectId }: { projectId: string }) {
+  const { t } = useI18n();
   const { data: snapshot } = useSnapshot();
   const project = useProject(projectId);
   const factory = project ? isFactoryMode(project.autonomyMode) : false;
@@ -93,7 +98,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       sessionList.filter(
         (s) =>
           s.projectId === projectId &&
-          s.role === "agent" &&
+          isWorkSession(s) &&
           isActiveSession(s) &&
           !factoryOwnedSet.has(s.id),
       ).length,
@@ -121,7 +126,11 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
     );
   }, [sessionList, itemSessions, providers]);
   const now = useNow();
-  const pipeline = useMemo(() => (f ? viewPipeline(f, sessions, now) : null), [f, sessions, now]);
+  const { lang } = useI18n();
+  const pipeline = useMemo(
+    () => (f && lang ? viewPipeline(f, sessions, now) : null),
+    [f, sessions, now, lang],
+  );
   // A dark factory's Floor has two storeys: the Workshop and the Lookout above it. Phones show
   // one at a time.
   const pm = useRoleSession("pm", projectId);
@@ -172,7 +181,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       <Frame>
         <EmptyState icon={<Factory />} title="Project not found" className="flex-1">
           <Link to="/" className="text-primary hover:underline">
-            Back to AgentFlow
+            {t("nav.lastConversation")}
           </Link>
         </EmptyState>
       </Frame>
@@ -201,7 +210,9 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
     return (
       <Frame>
         <FactoryNotConnectedNotice
+          projectId={projectId}
           startThrottle={factoryError.startThrottle}
+          workerRefusal={factoryError.workerRefusal}
           backToProjectId={projectId}
           className="m-6"
         />
@@ -235,6 +246,15 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
         />
         {f.startThrottle && (
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-view-start-throttle" />
+        )}
+        {f.workerRefusal && (
+          <div className="px-3 pt-3">
+            <WorkerRefusalNotice
+              refusal={f.workerRefusal}
+              projectId={projectId}
+              testId="factory-view-worker-refusal"
+            />
+          </div>
         )}
         <div className="flex min-h-0 flex-1">
           {scene ? (
@@ -308,7 +328,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               aria-label="Show the PM chat"
               data-testid="factory-view-chat-show"
             >
-              <Bot className="size-4 text-[var(--sealed,oklch(0.720_0.170_278))]" aria-hidden />
+              <Bot className="size-4 text-[var(--sealed)]" aria-hidden />
               <span className="[writing-mode:vertical-rl]">PM chat</span>
             </button>
           )}
@@ -330,11 +350,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               side={wide ? "right" : "bottom"}
               showCloseButton={false}
               className="gap-0 p-0 data-[side=bottom]:h-[85dvh] data-[side=bottom]:rounded-t-2xl data-[side=right]:w-[min(26rem,90vw)] data-[side=right]:sm:max-w-none"
-              onInteractOutside={(event) => {
-                const target = event.target;
-                if (target instanceof Element && target.closest("[data-sonner-toaster]"))
-                  event.preventDefault();
-              }}
+              onInteractOutside={keepOpenOnToast}
             >
               <SheetTitle className="sr-only">Project manager chat</SheetTitle>
               <SheetDescription className="sr-only">

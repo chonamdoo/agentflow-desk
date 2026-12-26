@@ -410,16 +410,18 @@ fun PersonalAssistantScreen(
             }
         }
 
-        item {
-            SectionLabel("웹 로그인 인계 상태")
-        }
+        if (state.showWebHandoffCard) {
+            item {
+                SectionLabel("웹 로그인 인계 상태")
+            }
 
-        item {
-            WebHandoffStatusCard(
-                state = state,
-                onSessionInputChange = onWebHandoffSessionInputChange,
-                onCheckStatus = onRefreshWebHandoffStatus,
-            )
+            item {
+                WebHandoffStatusCard(
+                    state = state,
+                    onSessionInputChange = onWebHandoffSessionInputChange,
+                    onCheckStatus = onRefreshWebHandoffStatus,
+                )
+            }
         }
     }
 }

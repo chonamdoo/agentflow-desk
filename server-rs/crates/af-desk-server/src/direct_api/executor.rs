@@ -112,10 +112,10 @@ pub struct ProductionCapabilityGate;
 
 impl DirectApiCapabilityGate for ProductionCapabilityGate {
     fn is_runtime_available(&self, runtime: DirectApiRuntime) -> bool {
-        let probe = crate::capability::ProbeCtx::default();
+        let probe = af_desk_core::capability::ProbeCtx::default();
         matches!(
-            crate::capability::capability_state(runtime.capability(), &probe),
-            crate::capability::State::Available
+            af_desk_core::capability::capability_state(runtime.capability(), &probe),
+            af_desk_core::capability::State::Available
         )
     }
 }
@@ -563,7 +563,7 @@ impl DirectApiExecutor for DirectApiCallExecutor {
             };
             match self.db.settle_direct_api_call(&permit_id, &settlement) {
                 Ok(DirectApiSettleOutcome::Settled(_)) => {
-                    crate::budget_alerts::check(&self.db).await;
+                    af_desk_core::budget_alerts::check(&self.db).await;
                     Ok(DirectApiCallOutcome::Executed {
                         response: parsed,
                         turn_pin,

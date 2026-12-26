@@ -114,13 +114,21 @@ pub fn extract_rust_calls(src: &str, source_file: &str) -> Result<Vec<ClientHttp
     let file = syn::parse_file(src)
         .map_err(|err| format!("failed to parse rust file {source_file}: {err}"))?;
     let consts = collect_rust_consts(&file.items);
+    Ok(extract_rust_calls_from_ast(&file, &consts, source_file))
+}
+
+pub(crate) fn extract_rust_calls_from_ast(
+    file: &syn::File,
+    consts: &BTreeMap<String, Vec<String>>,
+    source_file: &str,
+) -> Vec<ClientHttpCall> {
     let mut visitor = RustFileVisitor {
         source_file: source_file.to_string(),
         consts,
         calls: Vec::new(),
     };
-    visitor.visit_file(&file);
-    Ok(visitor.calls)
+    visitor.visit_file(file);
+    visitor.calls
 }
 
 pub(crate) fn extract_rust_block_calls(
@@ -152,13 +160,13 @@ pub(crate) fn collect_rust_consts(items: &[Item]) -> BTreeMap<String, Vec<String
     map
 }
 
-struct RustFileVisitor {
+struct RustFileVisitor<'a> {
     source_file: String,
-    consts: BTreeMap<String, Vec<String>>,
+    consts: &'a BTreeMap<String, Vec<String>>,
     calls: Vec<ClientHttpCall>,
 }
 
-impl<'ast> Visit<'ast> for RustFileVisitor {
+impl<'ast> Visit<'ast> for RustFileVisitor<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         match item {
             Item::Mod(item_mod) => {
@@ -171,7 +179,7 @@ impl<'ast> Visit<'ast> for RustFileVisitor {
                 if has_test_or_cfg_test_attr(&item_fn.attrs) {
                     return;
                 }
-                let mut fn_visitor = RustFnVisitor::new(&self.source_file, &self.consts);
+                let mut fn_visitor = RustFnVisitor::new(&self.source_file, self.consts);
                 fn_visitor.visit_block(&item_fn.block);
                 self.calls.extend(fn_visitor.calls);
             }
@@ -183,7 +191,7 @@ impl<'ast> Visit<'ast> for RustFileVisitor {
                     if let syn::ImplItem::Fn(method) = impl_item
                         && !has_test_or_cfg_test_attr(&method.attrs)
                     {
-                        let mut fn_visitor = RustFnVisitor::new(&self.source_file, &self.consts);
+                        let mut fn_visitor = RustFnVisitor::new(&self.source_file, self.consts);
                         fn_visitor.visit_block(&method.block);
                         self.calls.extend(fn_visitor.calls);
                     }

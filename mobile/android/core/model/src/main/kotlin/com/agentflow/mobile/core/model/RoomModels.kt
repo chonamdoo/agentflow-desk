@@ -437,6 +437,11 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class BotApprovalsChanged(
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class SubagentItemUpdated(
         val sessionId: String,
         val eventType: String,
@@ -533,6 +538,7 @@ sealed interface DeskRealtimeEvent {
         val reason: String,
         override val timestampEpochMs: Long,
         val hasConnectionId: Boolean = false,
+        val sameConnection: Boolean = false,
     ) : DeskRealtimeEvent
 
     @Immutable

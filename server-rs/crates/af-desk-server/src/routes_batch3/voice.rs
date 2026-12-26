@@ -25,10 +25,8 @@ use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, process::Command, sync::watch};
 use url::Url;
 
-use crate::routes_batch1::parse_query_map;
-use crate::routes_batch2::{
-    automations_github_qa::validate_ssrf_remote_image_url, parse_json_body,
-};
+use crate::http_primitives::parse_query_map;
+use crate::http_primitives::{parse_json_body_opts, validate_ssrf_remote_image_url};
 use crate::routes_batch3::{Batch3Context, connectors_runtime::resolve_vault};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::vault::scrub_child_command_env;
@@ -123,7 +121,7 @@ impl VoiceEngineState {
 
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
-    fn new(p: &str) -> Result<Self, VoiceErr> {
+    pub fn new(p: &str) -> Result<Self, VoiceErr> {
         let d = std::env::temp_dir().join(format!("af-voice-{p}-{}", new_uuid()));
         fs::create_dir_all(&d).map_err(io_err)?;
         Ok(Self(d))
@@ -1090,7 +1088,7 @@ async fn handle_voices(ctx: &Batch3Context<'_>) -> RespRes {
 }
 
 async fn handle_tts(ctx: &Batch3Context<'_>) -> RespRes {
-    let body = parse_json_body(ctx.body, &ctx.as_batch2())
+    let body = parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp)
         .map_err(|_| bad_req("invalid_json", "Invalid JSON"))?;
     let text = jstr(&body, "text")
         .filter(|t| !t.trim().is_empty() && t.chars().count() <= 5_000)
@@ -1392,7 +1390,7 @@ fn speech_excerpt(plain: &str, max_chars: usize, max_sents: usize) -> String {
 }
 
 fn handle_speech_summary(ctx: &Batch3Context<'_>) -> RespRes {
-    let body = parse_json_body(ctx.body, &ctx.as_batch2())
+    let body = parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp)
         .map_err(|_| bad_req("invalid_json", "Invalid JSON"))?;
     let text = jstr(&body, "text")
         .filter(|t| !t.trim().is_empty() && t.chars().count() <= 200_000)

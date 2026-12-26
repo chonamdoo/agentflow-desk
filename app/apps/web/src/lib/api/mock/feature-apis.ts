@@ -110,7 +110,7 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     listMcp: () => delay({ servers }),
     upsertMcp: (req) => {
       if (req.provider !== "claude" && req.provider !== "codex") {
-        throw new Error(`AgentFlow does not edit ${req.provider} MCP servers`);
+        throw new Error(`Nara does not edit ${req.provider} MCP servers`);
       }
       const { spec, ...t } = req;
       servers = servers.filter(

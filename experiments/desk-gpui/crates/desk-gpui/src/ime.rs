@@ -53,9 +53,8 @@ impl ImeComposition {
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
         let (start_u8, end_u8, start_u16) = self.resolve_utf8_range(range_utf16);
-        let mut updated = String::with_capacity(
-            self.marked_text.len() - (end_u8 - start_u8) + new_text.len(),
-        );
+        let mut updated =
+            String::with_capacity(self.marked_text.len() - (end_u8 - start_u8) + new_text.len());
         updated.push_str(&self.marked_text[..start_u8]);
         updated.push_str(new_text);
         updated.push_str(&self.marked_text[end_u8..]);
@@ -153,6 +152,13 @@ pub fn offset_from_utf16(s: &str, utf16_offset: usize) -> usize {
     utf8_count
 }
 
+pub fn should_guard_ime_key(composing: bool, key: &str, key_code: Option<u32>) -> bool {
+    if !desk_ui_kit::nara_layout::should_guard_ime_shortcut(composing, key_code) {
+        return false;
+    }
+    matches!(key, "escape" | "enter" | "tab")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +242,15 @@ mod tests {
         ime.replace_and_mark_text_in_range(Some(1..3), "하", Some(1..1));
         assert_eq!(ime.marked_text(), "가하나");
         assert_eq!(ime.selected_text_range(), 2..2);
+    }
+
+    #[test]
+    fn guards_escape_enter_and_tab_during_cjk_composition() {
+        assert!(should_guard_ime_key(true, "escape", None));
+        assert!(should_guard_ime_key(true, "enter", None));
+        assert!(should_guard_ime_key(true, "tab", None));
+        assert!(should_guard_ime_key(false, "escape", Some(229)));
+        assert!(!should_guard_ime_key(false, "escape", Some(27)));
+        assert!(!should_guard_ime_key(true, "a", None));
     }
 }

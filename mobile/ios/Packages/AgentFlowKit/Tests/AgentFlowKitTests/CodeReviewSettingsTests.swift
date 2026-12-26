@@ -1025,7 +1025,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         )
         let vm = CodeReviewSettingsViewModel(canEditWorkspace: true)
         await vm.loadInitial(client: stub)
-        XCTAssertEqual(vm.loadError, "temporary outage")
+        XCTAssertEqual(vm.loadError, "네트워크 오류로 요청을 처리하지 못했습니다.")
 
         await stub.setContextResult(.success(ReviewWorkspaceContext(parallelReviewAvailable: true, projects: [ReviewProjectOption(id: "proj-1", name: "Alpha")])))
         await stub.setFloorResult(.success(ReviewMutationResponse(ok: true, status: singleFloorStatus)))
@@ -1100,7 +1100,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         await vm.loadInitial(client: hostBStub)
         XCTAssertNil(vm.status)
         XCTAssertNil(vm.activeDraft)
-        XCTAssertEqual(vm.loadError, "host B unreachable")
+        XCTAssertEqual(vm.loadError, "네트워크 오류로 요청을 처리하지 못했습니다.")
         await vm.savePolicy(client: hostBStub)
         let hostBMutations = await hostBStub.updateCalls.count
         XCTAssertEqual(hostBMutations, 0)

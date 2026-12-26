@@ -33,14 +33,14 @@ impl StructuredProgressSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NormalizedTodoStatus {
+pub enum NormalizedTodoStatus {
     Pending,
     InProgress,
     Completed,
 }
 
 impl NormalizedTodoStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::InProgress => "in_progress",
@@ -50,7 +50,7 @@ impl NormalizedTodoStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NormalizedItemStatus {
+pub enum NormalizedItemStatus {
     InProgress,
     Completed,
     Failed,
@@ -59,7 +59,7 @@ pub(crate) enum NormalizedItemStatus {
 }
 
 impl NormalizedItemStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::InProgress => "in_progress",
             Self::Completed => "completed",
@@ -69,7 +69,7 @@ impl NormalizedItemStatus {
         }
     }
 
-    pub(crate) const fn is_terminal(self) -> bool {
+    pub const fn is_terminal(self) -> bool {
         match self {
             Self::InProgress => false,
             Self::Completed | Self::Failed | Self::Declined | Self::Cancelled => true,
@@ -78,14 +78,14 @@ impl NormalizedItemStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NormalizedTodoEntry {
-    pub(crate) id: Option<String>,
-    pub(crate) text: String,
-    pub(crate) status: NormalizedTodoStatus,
+pub struct NormalizedTodoEntry {
+    pub id: Option<String>,
+    pub text: String,
+    pub status: NormalizedTodoStatus,
 }
 
 impl NormalizedTodoEntry {
-    pub(crate) fn to_wire_json(&self) -> Value {
+    pub fn to_wire_json(&self) -> Value {
         let mut obj = Map::new();
         if let Some(id) = &self.id {
             obj.insert("id".to_string(), Value::String(id.clone()));
@@ -100,18 +100,18 @@ impl NormalizedTodoEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct NormalizedSubagentStats {
-    pub(crate) total_tokens: Option<u64>,
-    pub(crate) tool_uses: Option<u64>,
-    pub(crate) duration_ms: Option<u64>,
+pub struct NormalizedSubagentStats {
+    pub total_tokens: Option<u64>,
+    pub tool_uses: Option<u64>,
+    pub duration_ms: Option<u64>,
 }
 
 impl NormalizedSubagentStats {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.total_tokens.is_none() && self.tool_uses.is_none() && self.duration_ms.is_none()
     }
 
-    pub(crate) fn to_wire_json(&self) -> Option<Value> {
+    pub fn to_wire_json(&self) -> Option<Value> {
         if self.is_empty() {
             return None;
         }
@@ -130,7 +130,7 @@ impl NormalizedSubagentStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NormalizedProgressEvent {
+pub enum NormalizedProgressEvent {
     TodoList {
         provider_item_id: Option<String>,
         status: NormalizedItemStatus,
@@ -172,7 +172,7 @@ struct TrackedClaudeSubagent {
     started: bool,
 }
 
-pub(crate) struct LiveProgressParser {
+pub struct LiveProgressParser {
     dialect: StreamDialect,
     pending_claude_todos: HashMap<String, PendingClaudeTodoOp>,
     claude_todos: Vec<NormalizedTodoEntry>,
@@ -183,12 +183,12 @@ pub(crate) struct LiveProgressParser {
 }
 
 impl LiveProgressParser {
-    #[cfg(test)]
-    pub(crate) fn new(dialect: StreamDialect) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(dialect: StreamDialect) -> Self {
         Self::new_with_initial_todos(dialect, Vec::new())
     }
 
-    pub(crate) fn new_with_initial_todos(
+    pub fn new_with_initial_todos(
         dialect: StreamDialect,
         initial_todos: Vec<NormalizedTodoEntry>,
     ) -> Self {
@@ -205,7 +205,7 @@ impl LiveProgressParser {
         parser
     }
 
-    pub(crate) fn observe_value(&mut self, val: &Value) -> Vec<NormalizedProgressEvent> {
+    pub fn observe_value(&mut self, val: &Value) -> Vec<NormalizedProgressEvent> {
         let mut out = Vec::new();
         self.observe_value_into(val, &mut out);
         out
@@ -1090,7 +1090,7 @@ impl LiveProgressParser {
     }
 }
 
-pub(crate) fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
+pub fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
     item.get("todos")
         .and_then(Value::as_array)
         .map(parse_todo_entries)

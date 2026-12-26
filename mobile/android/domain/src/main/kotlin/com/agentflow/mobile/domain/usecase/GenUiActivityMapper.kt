@@ -14,6 +14,7 @@ import com.agentflow.mobile.core.model.GenUiPolicyGate
 import com.agentflow.mobile.core.model.GenUiRequest
 import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.GenUiStatus
+import com.agentflow.mobile.core.model.NaraInlineReportParser
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -25,7 +26,11 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
-data class CoreGenUiBlock(val fenceIndex: Int, val result: GenUiGateResult)
+data class CoreGenUiBlock(
+    val fenceIndex: Int,
+    val result: GenUiGateResult,
+    val stripFence: Boolean = true,
+)
 
 /**
  * Reads agent-drawn UI blocks from AG-UI `ACTIVITY_SNAPSHOT` events of type `genui` (any letter case),
@@ -197,6 +202,35 @@ object GenUiActivityMapper {
                     val rejected = rejectedStoredRequest(botDisplayName, safeId, block)
                     return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
                 }
+            }
+            val presentation = entryObj.text("presentation")?.trim()?.takeIf { it.isNotEmpty() }
+            if (NaraInlineReportParser.isReportPresentation(presentation)) {
+                val fallback = NaraInlineReportParser.parseFallbackTable(block)
+                val parsedReport = NaraInlineReportParser.parseReport(entryObj)
+                val fallbackText = buildList {
+                    if (fallback.title.isNotBlank()) add(fallback.title)
+                    if (fallback.columns.isNotEmpty()) add(fallback.columns.joinToString(" | "))
+                    fallback.rows.forEach { row -> add(row.joinToString(" | ")) }
+                }.joinToString("\n")
+                val reportRequest = GenUiRequest(
+                    id = "$MESSAGE_ID_PREFIX$blockId",
+                    botDisplayName = botDisplayName,
+                    componentType = block.text("kind")?.trim()?.ifEmpty { "table" } ?: "table",
+                    title = fallback.title,
+                    payload = GenUiPayload(
+                        tableHeaders = fallback.columns,
+                        tableRows = fallback.rows,
+                        fallbackText = fallbackText,
+                    ),
+                    blockId = blockId,
+                    presentation = presentation,
+                    inlineReport = parsedReport,
+                )
+                return@mapNotNull CoreGenUiBlock(
+                    fenceIndex = fenceIndex,
+                    result = GenUiPolicyGate.evaluate(reportRequest),
+                    stripFence = false,
+                )
             }
             val stored = storedContent(block)
             val settled = if (isFlatForm(stored, blockId)) withAgreedFields(stored) else stored

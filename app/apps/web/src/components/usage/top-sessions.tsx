@@ -55,7 +55,7 @@ export function TopSessionsTable({
               <Link
                 to="/sessions/$sessionId"
                 params={{ sessionId: s.sessionId }}
-                className="t-ui block truncate text-fg hover:underline"
+                className="nara-focus-inset t-ui block truncate rounded-[var(--r-sm)] text-[var(--fg)] hover:underline"
               >
                 {s.title}
               </Link>

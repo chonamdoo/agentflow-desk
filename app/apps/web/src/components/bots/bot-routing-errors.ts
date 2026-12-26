@@ -41,6 +41,7 @@ const SERVER_ERROR_CODE_MAP: Readonly<Record<string, MessageKey>> = {
   queued_media_must_be_last_step: "bots.routing.videoMustBeLast",
   binding_not_found: "bots.routing.err.bindingNotFound",
   binding_generation_conflict: "bots.routing.err.changedElsewhere",
+  project_forbidden: "bots.routing.err.sharedOutOfScope",
   subscription_owner_only_required: "bots.routing.err.ownerOnlyChat",
   direct_api_owner_only_chat_required: "bots.routing.err.ownerOnlyChat",
   bot_not_found: "bots.routing.err.botNotFound",

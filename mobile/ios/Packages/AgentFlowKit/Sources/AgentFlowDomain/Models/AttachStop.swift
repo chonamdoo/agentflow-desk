@@ -32,20 +32,20 @@ public struct AttachStop: Sendable, Equatable, Identifiable {
     public func reasonText(timeZone: TimeZone = .current) -> String {
         switch code {
         case "no_scope":
-            return "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요."
+            return "격리 설정 없이 시작한 작업이라 AI가 이어서 하지 못해요."
         case "unsupported":
-            return "자동 연결을 지원하지 않는 프로바이더입니다."
+            return "이 프로바이더는 작업을 자동으로 이어서 하지 못해요."
         case "needs_interactive_session":
-            return "비대화형 권한 방식이 없어 대화형 세션이 필요합니다."
+            return "지금 권한으로는 AI가 혼자 이어서 하지 못해요."
         case "provider_not_locked":
-            return "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다."
+            return "이 프로바이더의 실행 파일을 확인하지 못해 시작하지 못했어요."
         case "backed_off":
-            var parts = ["빠른 종료가 반복되어 잠시 쉬는 중입니다"]
+            var parts = ["시작하자마자 꺼지는 일이 되풀이돼 잠시 쉬고 있어요"]
             if let count { parts.append("\(count)회") }
-            if let until { parts.append("재시도 예정: \(BoardCard.clock(until, timeZone: timeZone))") }
+            if let until { parts.append("\(BoardCard.clock(until, timeZone: timeZone))에 다시 시도") }
             return parts.joined(separator: " · ")
         case "stalled":
-            let stalled = "진전 없는 턴이 이어져 연결이 멈췄습니다"
+            let stalled = "진행이 없어서 멈췄어요"
             guard let count else { return stalled }
             return "\(stalled) · \(count)턴"
         default:
@@ -56,17 +56,17 @@ public struct AttachStop: Sendable, Equatable, Identifiable {
     public var nextStepText: String {
         switch code {
         case "no_scope":
-            return "컴퓨터에서 이 작업의 실행 범위를 초기화한 뒤 새로 시작해 주세요."
+            return "컴퓨터에서 af scope init을 실행한 뒤 작업을 새로 시작해 주세요."
         case "unsupported":
-            return "컴퓨터에서 이 작업을 직접 이어 하거나, 다른 프로바이더로 새로 시작해 주세요."
+            return "컴퓨터에서 직접 이어서 하거나 다른 프로바이더로 새로 시작해 주세요."
         case "needs_interactive_session":
-            return "컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요."
+            return "컴퓨터에서 직접 이어서 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용돼요."
         case "provider_not_locked":
-            return "컴퓨터에서 이 프로바이더의 설치 상태와 잠금 목록을 확인해 주세요."
+            return "컴퓨터에서 프로바이더가 설치돼 있는지 확인해 주세요."
         case "backed_off":
-            return "기다리면 자동으로 다시 시도합니다. 계속되면 컴퓨터에서 이 작업을 확인해 주세요."
+            return "기다리면 자동으로 다시 시도해요. 계속되면 컴퓨터에서 이 작업을 확인해 주세요."
         case "stalled":
-            return "컴퓨터에서 이 작업을 확인한 뒤 '다시 붙이기'를 눌러 주세요."
+            return "컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요."
         default:
             return "컴퓨터에서 이 작업의 상태를 확인해 주세요."
         }
