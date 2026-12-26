@@ -1,3 +1,6 @@
+#[path = "policy_model/d22_policy.rs"]
+mod d22_policy;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::thread;
@@ -2939,6 +2942,7 @@ fn main() -> ExitCode {
     if covered.len() != PROPS.len() {
         ok = false;
     }
+    ok &= d22_policy::check();
     println!(
         "결과: {}",
         if ok {
