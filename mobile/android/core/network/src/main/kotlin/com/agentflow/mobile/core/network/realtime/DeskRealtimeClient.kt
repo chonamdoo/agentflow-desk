@@ -67,7 +67,7 @@ object DeskRealtimeEventParser {
 
     internal data class ResyncSignal(
         val reason: String,
-        val headSeq: Long?,
+        val resumeSeq: Long?,
         val timestampEpochMs: Long,
     )
 
@@ -92,17 +92,18 @@ object DeskRealtimeEventParser {
 
     fun parseHelloSeq(rawJson: String): Long? = parseHello(rawJson)?.seq
 
-    internal fun parseResyncRequired(
+    internal fun parseResync(
         rawJson: String,
         fallbackNowMs: Long = System.currentTimeMillis(),
     ): ResyncSignal? {
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
-        if (root.optionalString("type") != "resync_required") return null
-        val reason = root.optionalString("reason") ?: "resync_required"
-        val headSeq = root["headSeq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+        val type = root.optionalString("type")
+        if (type != "resync" && type != "resync_required") return null
+        val reason = root.optionalString("reason") ?: type
+        val resumeSeq = root.optionalLong("headSeq") ?: root.optionalLong("seq")
         return ResyncSignal(
             reason = reason,
-            headSeq = headSeq,
+            resumeSeq = resumeSeq,
             timestampEpochMs = parseTimestampMs(root, root) ?: fallbackNowMs,
         )
     }
@@ -499,6 +500,9 @@ object DeskRealtimeEventParser {
     private fun JsonObject.optionalString(key: String): String? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
 
+    private fun JsonObject.optionalLong(key: String): Long? =
+        this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+
     private fun JsonObject.optionalInt(key: String): Int? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
 
@@ -653,15 +657,20 @@ class DeskRealtimeClient(
                             }
                             return
                         }
-                        val resync = DeskRealtimeEventParser.parseResyncRequired(text)
+                        val resync = DeskRealtimeEventParser.parseResync(text)
                         if (resync != null) {
-                            resync.headSeq?.let { head ->
-                                lastSeenSeq.updateAndGet { prev -> if (prev == null) head else maxOf(prev, head) }
+                            resync.resumeSeq?.let { seq ->
+                                if (resync.reason == "server_restarted") {
+                                    lastSeenSeq.set(seq)
+                                } else {
+                                    lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
+                                }
                             }
                             trySend(
                                 DeskRealtimeEvent.Reconnected(
                                     reason = resync.reason,
                                     timestampEpochMs = resync.timestampEpochMs,
+                                    sameConnection = true,
                                 ),
                             )
                             return

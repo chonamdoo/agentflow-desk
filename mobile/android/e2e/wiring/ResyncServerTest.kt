@@ -1,0 +1,114 @@
+package com.agentflow.mobile.e2e
+
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import java.io.File
+import java.util.concurrent.TimeUnit
+import kotlinx.collections.immutable.persistentListOf
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
+class ResyncServerTest : WiringServerCase() {
+    private fun showsOnScreen(vm: RoomThreadViewModel, text: String) {
+        await { vm.state.value.room?.messages.orEmpty().any { it.content == text } }
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text))
+        compose.onNodeWithText(text).assertIsDisplayed()
+    }
+
+    private fun awaitQuietEvents() {
+        var head = ""
+        var since = System.nanoTime()
+        await {
+            val now = sqlite("SELECT COALESCE(MAX(seq), 0) FROM events;")
+            if (now != head) {
+                head = now
+                since = System.nanoTime()
+            }
+            System.nanoTime() - since > TimeUnit.SECONDS.toNanos(3)
+        }
+    }
+
+    @Test
+    fun theOpenRoomKeepsUpAcrossAServerRestartAndAResync() {
+        File(root, "bin/claude").writeText(
+            listOf(
+                "#!/bin/sh",
+                "case \"\$*\" in *--no-session-persistence*) exit 0 ;; esac",
+                "IFS= read -r first || first=",
+                "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\",\"session_id\":\"cl-1\"}'",
+            ).joinToString("\n", postfix = "\n"),
+        )
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"providers":{"allowlist":[{"provider":"claude","account":"default","model":"claude-test-model"}]}}""",
+        )
+        listOf("bot-a" to "점검 봇", "bot-b" to "정리 봇").forEach { (id, name) ->
+            call(
+                "POST",
+                "/api/bots",
+                """{"botId":"$id","slug":"$id","displayName":"$name","role":"reviewer","agentHarness":"claude","model":"claude-test-model"}""",
+            )
+        }
+        call("POST", "/api/bots/rooms", """{"roomId":"room-1","name":"점검 방","mode":"standup","memberBotIds":["bot-a","bot-b"]}""")
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val vm = RoomThreadViewModel(owner.rooms)
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                RoomThreadScreen(
+                    state = state,
+                    installedBots = persistentListOf(),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    nowMs = System.currentTimeMillis(),
+                    onEditInput = {},
+                    onInsertMention = {},
+                    onSendMessage = {},
+                    onRetryDelivery = {},
+                    onDiscardDelivery = {},
+                    onUpdateRoom = { _, _, _ -> },
+                    onStopRoom = {},
+                    onStopBot = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.runOnIdle { vm.openRoom("room-1") }
+        await { vm.state.value.room != null }
+
+        restartDesk()
+        call("POST", "/api/bots/rooms/room-1/messages", """{"content":"다시 켠 뒤의 새 말"}""")
+        showsOnScreen(vm, "다시 켠 뒤의 새 말")
+
+        awaitQuietEvents()
+        sqlite(
+            """
+            BEGIN IMMEDIATE;
+            INSERT INTO p4_room_messages (msg_id, room_id, chain_id, origin_class, author_ref, taint, body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order)
+            SELECT 'wiring-missed', 'room-1', NULL, 'owner', 'owner', 0, 'msg:wiring-missed', '지워진 알림의 말', '', NULL, CAST(strftime('%s', 'now') AS INTEGER) * 1000, MAX(seq_order) + 1 FROM p4_room_messages WHERE room_id = 'room-1';
+            INSERT INTO events (type, payload, ts) VALUES ('wiring.pruned', '{}', '2026-01-01T00:00:00Z');
+            INSERT INTO events (type, payload, ts) VALUES ('wiring.kept', '{}', '2026-01-01T00:00:00Z');
+            DELETE FROM events WHERE seq < (SELECT MAX(seq) FROM events);
+            COMMIT;
+            """.trimIndent(),
+        )
+        showsOnScreen(vm, "지워진 알림의 말")
+    }
+}
