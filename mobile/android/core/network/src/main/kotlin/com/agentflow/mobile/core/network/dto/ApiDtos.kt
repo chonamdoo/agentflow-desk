@@ -352,10 +352,18 @@ data class QueuedMessageDto(
 )
 
 @Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val status: String = "",
+    val stopReason: String? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
 )
 
