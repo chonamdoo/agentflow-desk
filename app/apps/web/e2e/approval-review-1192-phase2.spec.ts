@@ -111,7 +111,7 @@ async function assertUnlocked(page: Page) {
   });
   expect(snapStatus).toBe(200);
   const bodyText = await page.evaluate(() => document.body?.textContent ?? "");
-  expect(bodyText).not.toContain("AgentFlow is locked");
+  expect(bodyText).not.toContain("Nara is locked");
 }
 
 async function waitForAnimationsSettled(page: Page) {
@@ -451,6 +451,9 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     });
     const bashInboxOpenBtn = narrowPage.getByTestId(`inbox-open-detail-${bashInboxId}`);
     await expect(bashInboxOpenBtn).toBeVisible({ timeout: 15_000 });
+    await expect(narrowPage.locator(`[id="inbox-item-${bashInboxId}"]`)).toContainText(
+      "git status --short",
+    );
     await bashInboxOpenBtn.tap();
     const narrowBashDetail = narrowPage.getByTestId("approval-review-detail");
     await expect(narrowBashDetail).toBeVisible({ timeout: 15_000 });

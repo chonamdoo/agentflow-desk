@@ -41,7 +41,7 @@ async function botWithRun(server: E2eServer, api: ReturnType<typeof apiFor>) {
       )
       .run(bot.botId, Date.now(), Date.now()),
   );
-  return async (stepId: string): Promise<string> => {
+  const ask = async (stepId: string): Promise<string> => {
     const created = await api("POST", `/bots/${encodeURIComponent(bot.botId)}/approvals`, {
       runId: "run-ask",
       stepId,
@@ -51,6 +51,7 @@ async function botWithRun(server: E2eServer, api: ReturnType<typeof apiFor>) {
     });
     return created.approvalId;
   };
+  return Object.assign(ask, { botId: bot.botId as string });
 }
 
 test("the confirm list shows every waiting bot approval its count includes", async ({
@@ -82,7 +83,7 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await page.goto(server.launchUrl);
     for (const theme of ["dark", "light"]) {
       await api("PATCH", "/settings", { appearance: { theme } });
-      for (const width of [390, 1440]) {
+      for (const width of [320, 390, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(`${server.url}/inbox`);
         await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
@@ -90,7 +91,11 @@ test("the confirm list shows every waiting bot approval its count includes", asy
         const count = width < 768 ? "mobile-tab-inbox-count" : "sidebar-inbox-total-badge";
         await expect(page.getByTestId(count)).toHaveText("4");
         const name = `inbox-ko-${theme}-${width}.png`;
-        await page.screenshot({ path: info.outputPath(name), fullPage: true });
+        await page.screenshot({
+          path: info.outputPath(name),
+          fullPage: true,
+          animations: "disabled",
+        });
       }
     }
 
@@ -130,6 +135,14 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await expect(page.getByTestId("mobile-tab-inbox-count")).toHaveText("2");
     await expect(cards).toBeVisible();
     expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+
+    const scrollArea = page.getByTestId("inbox-scroll");
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(scrollArea).toBeVisible();
+      const overflow = await scrollArea.evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(overflow, `inbox-scroll overflow at ${width}px`).toBeLessThanOrEqual(1);
+    }
   } finally {
     await server.stop();
   }
@@ -151,7 +164,7 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
     ] as const) {
       for (const theme of ["dark", "light"]) {
         await api("PATCH", "/settings", { appearance: { language, theme } });
-        for (const width of [390, 1440]) {
+        for (const width of [320, 390, 1440]) {
           await page.setViewportSize({ width, height: 900 });
           await page.goto(`${server.url}/inbox`);
           await expect(cards).toHaveCount(1);
@@ -159,7 +172,11 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
           await expect(cards.getByRole("button")).toHaveText([label]);
           expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
           const name = `stopped-run-${language}-${theme}-${width}.png`;
-          await page.screenshot({ path: info.outputPath(name), fullPage: true });
+          await page.screenshot({
+            path: info.outputPath(name),
+            fullPage: true,
+            animations: "disabled",
+          });
         }
       }
     }
@@ -302,11 +319,11 @@ test("cancelling a stopped run on /bots clears the sidebar confirm badge without
     const api = apiFor(page, server);
     await api("POST", "/setup/complete", {});
     await api("PATCH", "/settings", { appearance: { language: "ko" } });
-    await botWithRun(server, api);
+    const ask = await botWithRun(server, api);
     writeDb(server, (db) => db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU'"));
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/bots`);
+    await page.goto(`${server.url}/bots/${encodeURIComponent(ask.botId)}`);
     const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
     await expect(badge).toHaveText("1");
     const cards = page.getByTestId("bot-inline-approvals").getByRole("article");
@@ -314,6 +331,159 @@ test("cancelling a stopped run on /bots clears the sidebar confirm badge without
     await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
     await expect(badge).toHaveCount(0);
     expect((await api("GET", "/bots/approvals")).cards).toHaveLength(0);
+  } finally {
+    await server.stop();
+  }
+});
+
+function buildSkillZip(
+  entries: ReadonlyArray<{ readonly path: string; readonly content: string }>,
+): Buffer {
+  const crc32 = (bytes: Uint8Array): number => {
+    let crc = 0xffffffff;
+    for (const b of bytes) {
+      crc ^= b;
+      for (let i = 0; i < 8; i += 1) {
+        crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+      }
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const localChunks: Buffer[] = [];
+  const centralChunks: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBytes = Buffer.from(entry.path, "utf8");
+    const dataBytes = Buffer.from(entry.content, "utf8");
+    const crc = crc32(dataBytes);
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(dataBytes.length, 18);
+    localHeader.writeUInt32LE(dataBytes.length, 22);
+    localHeader.writeUInt16LE(nameBytes.length, 26);
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(dataBytes.length, 20);
+    centralHeader.writeUInt32LE(dataBytes.length, 24);
+    centralHeader.writeUInt16LE(nameBytes.length, 28);
+    centralHeader.writeUInt32LE(offset, 42);
+    localChunks.push(localHeader, nameBytes, dataBytes);
+    centralChunks.push(centralHeader, nameBytes);
+    offset += localHeader.length + nameBytes.length + dataBytes.length;
+  }
+  const centralSize = centralChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localChunks, ...centralChunks, eocd]);
+}
+
+test("skill script approval card shows on /bots and /inbox and settles deny and approve through existing routes", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const api = apiFor(page, server);
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko", theme: "light" } });
+    const { bot } = await api("POST", "/bots", {
+      displayName: "Script bot",
+      slug: "script-bot",
+      role: "Runs skills",
+    });
+    const zip = buildSkillZip([
+      {
+        path: "script-helper/SKILL.md",
+        content:
+          "---\nname: script-helper\ndescription: Helper with script\n---\n# Script Helper\n",
+      },
+      {
+        path: "script-helper/scripts/run.sh",
+        content: "echo 1\n",
+      },
+    ]);
+    await api("POST", `/bots/${encodeURIComponent(bot.botId)}/skills/import`, {
+      zipBase64: zip.toString("base64"),
+      fileName: "script-helper.zip",
+    });
+    const requestScriptApproval = async () => {
+      const run = await api("POST", `/bots/${encodeURIComponent(bot.botId)}/runs`, {
+        domain: "custom",
+      });
+      const res = await page.request.fetch(
+        `${server.url}/api/bots/${encodeURIComponent(bot.botId)}/skills/activate`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${server.token}` },
+          data: {
+            runId: run.runId,
+            skillId: "script-helper",
+            skillDir: `bots/${bot.botId}/skills/script-helper`,
+          },
+        },
+      );
+      expect(res.status()).toBe(403);
+      const body = await res.json();
+      expect(body.error?.code).toBe("script_execution_not_approved");
+      return body.approval.approvalId as string;
+    };
+
+    const firstApprovalId = await requestScriptApproval();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots/${encodeURIComponent(bot.botId)}`);
+    const inlineCard = page
+      .getByTestId("bot-inline-approvals")
+      .locator('[data-skill-script="true"]');
+    await expect(inlineCard).toHaveCount(1);
+    await expect(inlineCard).toContainText("스크립트가 든 스킬을 쓸까요?");
+    await expect(inlineCard).toContainText("scripts/run.sh");
+    await expect(inlineCard).toContainText("7 B");
+    await expect(inlineCard).toContainText("내용이 바뀌면 다시 물어봐요");
+    await expect(inlineCard).not.toContainText("할 수 있는 일");
+
+    await page.goto(`${server.url}/inbox`);
+    const inboxCard = page.getByTestId("inbox-bot-approvals").locator('[data-skill-script="true"]');
+    await expect(inboxCard).toHaveCount(1);
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect.poll(() => inboxCard.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+    }
+    await inboxCard.getByRole("button", { name: "쓰지 않기", exact: true }).click();
+    await expect(inboxCard).toHaveCount(0);
+    await expect(
+      page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge"),
+    ).toHaveCount(0);
+    writeDb(server, (db) => {
+      const row = db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(firstApprovalId);
+      expect(row?.status).toBe("denied");
+    });
+
+    const secondApprovalId = await requestScriptApproval();
+    await page.goto(`${server.url}/inbox`);
+    await expect(inboxCard).toHaveCount(1);
+    await inboxCard.getByRole("button", { name: "승인하고 쓰기", exact: true }).click();
+    await expect(inboxCard).toHaveCount(0);
+    await expect(
+      page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge"),
+    ).toHaveCount(0);
+    writeDb(server, (db) => {
+      const row = db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(secondApprovalId);
+      expect(row?.status).toBe("approved");
+    });
   } finally {
     await server.stop();
   }

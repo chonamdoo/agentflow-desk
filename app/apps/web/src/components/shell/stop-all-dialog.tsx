@@ -22,7 +22,7 @@ import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { automationKeys } from "@/lib/automations";
 import { factoryKeys } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
 import { BOTS_STATUS_KEY, LIVE_BOTS_STATUS, useBotsStatus } from "./bots-status";
 
@@ -133,15 +133,17 @@ function BotRow() {
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+
 function RunningNow() {
   const { t } = useI18n();
-  const { data: snapshot } = useSnapshot();
-  const factory = snapshot?.settings.factory;
-  const factories = (
-    factory?.enabled && !factory.killSwitch ? (snapshot?.projects ?? []) : []
-  ).filter(
-    (project) => isFactoryMode(project.autonomyMode) && !project.killSwitch && !project.archivedAt,
-  );
+  const factories = useSnapshotData((s) => {
+    const factory = s.settings.factory;
+    return (factory?.enabled && !factory.killSwitch ? s.projects : EMPTY_PROJECTS).filter(
+      (project) =>
+        isFactoryMode(project.autonomyMode) && !project.killSwitch && !project.archivedAt,
+    );
+  }, EMPTY_PROJECTS);
   return (
     <section>
       <h3 className="mb-1.5 text-2xs font-medium text-muted-foreground">{t("stopAll.now")}</h3>

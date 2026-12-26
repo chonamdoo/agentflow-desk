@@ -385,7 +385,7 @@ fn observe_interval(class_b_off: Option<&str>, test_secs: Option<&str>) -> Optio
 }
 
 impl Problem {
-    fn new(pr: &OpenPr, since_ms: i64) -> Self {
+    pub fn new(pr: &OpenPr, since_ms: i64) -> Self {
         Self {
             pr: pr.clone(),
             since_ms,

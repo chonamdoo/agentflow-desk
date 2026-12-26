@@ -36,7 +36,7 @@ struct WorkspaceMenuButton: View {
 
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
-    var title: String = "AgentFlow"
+    var title: String = "Nara"
     let pillState: HomeConnectionPillState
     let hasAttentionDot: Bool
     let estopActive: Bool
@@ -812,7 +812,7 @@ struct HomeQuickAccessSheet: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         BrandLogoView(size: AgentFlowComponentSize.avatarSm, showTile: true)
-                        Text("AgentFlow")
+                        Text("Nara")
                             .font(AgentFlowFont.title)
                         Spacer()
                         Button(action: onClose) {
@@ -855,7 +855,7 @@ struct HomeQuickAccessSheet: View {
                                 WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
                                     if matches.count == 1, let match = matches.first { onTarget?(match) }
                                 }
-                                ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                                ForEach(matchingItems.filter { ![.settings, .usage, .halt].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
                                     entry(item, palette: palette)
                                 }
                             }
@@ -904,6 +904,9 @@ struct HomeQuickAccessSheet: View {
                     }
                     .scrollDismissesKeyboard(.interactively)
                     Divider()
+                    if let halt = items.first(where: { $0.id == .halt }) {
+                        entry(halt, palette: palette)
+                    }
                     if let settings = items.first(where: { $0.id == .settings }) {
                         HStack(spacing: AgentFlowSpace.u1) {
                             entry(settings, palette: palette)

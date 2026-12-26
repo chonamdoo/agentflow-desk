@@ -10,12 +10,12 @@ use super::mobile::{
     IOS_FRAMESTATS_BLOCKED_REASON, IOS_HIERARCHY_BLOCKED_REASON, Platform, ScrollDirection,
     UiSelector,
 };
-use super::policy::{Viewport, browser_url};
+pub use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
 use super::{AllowedProjects, QaBrowserManager, QaError, QaResult, SessionHandle};
-use crate::capability::{Capability, Reason};
+use af_desk_core::capability_status::{Capability, Reason};
 
-pub(crate) async fn handle(
+pub async fn handle(
     method: &Method,
     path: &str,
     raw_query: Option<&str>,
@@ -97,7 +97,7 @@ pub(crate) async fn handle(
     Some(response)
 }
 
-async fn create(
+pub async fn create(
     manager: &Arc<QaBrowserManager>,
     allowed: AllowedProjects<'_>,
     body: &[u8],
@@ -332,7 +332,7 @@ fn parse_session_id(id: &str) -> QaResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| QaError::not_found())
 }
 
-pub(crate) enum Reply {
+pub enum Reply {
     Json(StatusCode, Value),
     Png(Vec<u8>),
 }
@@ -376,7 +376,7 @@ impl JsonBody {
             .ok_or_else(|| QaError::invalid(&format!("Missing {key}")))
     }
 
-    fn number(&self, key: &str) -> QaResult<Option<f64>> {
+    pub fn number(&self, key: &str) -> QaResult<Option<f64>> {
         self.optional(key, Value::as_f64)
     }
 

@@ -18,7 +18,9 @@ use af_protocol::feature_discovery::{
     FeatureStatusResponse, LspInstallMode, LspServerAvailability, LspUnavailableCode,
 };
 use af_protocol::host_mode::{
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
+    HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
+    HostStatusResponse,
 };
 use af_protocol::settings::{
     AfAttachBackoffSettings, AfProgressSettings, ImageEngineSetting, MAX_ATTACHMENTS_PER_MESSAGE,
@@ -233,9 +235,14 @@ pub fn build_default_registry() -> ContractRegistry {
     r.register_type::<LspInstallMode>("feature-discovery.ts");
     r.register_type::<LspServerAvailability>("feature-discovery.ts");
     r.register_type::<LspUnavailableCode>("feature-discovery.ts");
+    r.register_type::<HostLocalServer>("host-mode.ts");
     r.register_type::<HostMode>("host-mode.ts");
     r.register_type::<HostModeChangedPayload>("host-mode.ts");
+    r.register_type::<HostPressureKind>("host-mode.ts");
+    r.register_type::<HostResourcesChangedPayload>("host-mode.ts");
+    r.register_type::<HostResourcesSnapshot>("host-mode.ts");
     r.register_type::<HostResumeResponse>("host-mode.ts");
+    r.register_type::<HostServerSource>("host-mode.ts");
     r.register_type::<HostStatusResponse>("host-mode.ts");
     r.register_type::<AfAttachBackoffSettings>("settings.ts");
     r.register_type::<AfProgressSettings>("settings.ts");

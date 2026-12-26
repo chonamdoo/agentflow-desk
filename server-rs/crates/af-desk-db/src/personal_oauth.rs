@@ -135,14 +135,6 @@ impl DeskDb {
         })
     }
 
-    pub fn personal_oauth_source(
-        &self,
-        owner: &Owner,
-        connector: &str,
-    ) -> Result<Option<String>, DbError> {
-        self.with_write_tx(|tx| source(tx, owner, connector))
-    }
-
     pub fn google_source(
         &self,
         owner: &Owner,

@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { type CodeDenClient, useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { splitForDismiss } from "@/lib/inbox";
 import { snapshotKey } from "@/lib/queries";
 
@@ -160,6 +161,7 @@ export function DismissView({
   items: InboxItem[];
   alsoStaying?: StayingItem[];
 }) {
+  const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
   const bulk = useBulkDismiss(notices);
   const { dismiss, stay } = splitForDismiss(items);
@@ -205,7 +207,7 @@ export function DismissView({
             </div>
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={() => bulk.mutate(dismiss)}>Dismiss {n}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

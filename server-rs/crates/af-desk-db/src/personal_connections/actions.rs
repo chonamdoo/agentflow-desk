@@ -382,8 +382,6 @@ CREATE INDEX IF NOT EXISTS personal_action_dedup_idx
     ON personal_action_approvals(owner, service_kind, account_id, effect_fingerprint, state);
 CREATE INDEX IF NOT EXISTS personal_action_conn_state_idx
     ON personal_action_approvals(connection_id, state);
-CREATE INDEX IF NOT EXISTS personal_action_approval_idx
-    ON personal_action_approvals(approval_id);
 CREATE TABLE IF NOT EXISTS personal_action_audit (
     audit_id TEXT PRIMARY KEY NOT NULL,
     action_id TEXT NOT NULL,
@@ -3645,4 +3643,61 @@ pub(super) fn propose_and_request_approval_on_tx(
     )?;
     let row = load_action_row(tx, &input.owner, &action_id)?;
     Ok(row.to_summary(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ensure_schema;
+    use crate::DeskDb;
+
+    #[test]
+    fn ensure_schema_omits_redundant_approval_id_index() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            ensure_schema(conn)?;
+            let redundant_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'personal_action_approval_idx'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(redundant_count, 0);
+
+            let mut stmt = conn.prepare("PRAGMA index_list('personal_action_approvals')")?;
+            let indexes: Vec<(String, i64)> = stmt
+                .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(indexes.iter().any(|(name, unique)| {
+                name == "personal_action_dedup_idx" && *unique == 0
+            }));
+            assert!(indexes.iter().any(|(name, unique)| {
+                name == "personal_action_conn_state_idx" && *unique == 0
+            }));
+            assert!(indexes.iter().any(|(name, unique)| {
+                if *unique != 1 {
+                    return false;
+                }
+                let Ok(mut info) = conn.prepare(&format!("PRAGMA index_info('{name}')")) else {
+                    return false;
+                };
+                let cols: Vec<String> = info
+                    .query_map([], |r| r.get(2))
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                    .unwrap_or_default();
+                cols == ["approval_id"]
+            }));
+
+            let detail: String = conn.query_row(
+                "EXPLAIN QUERY PLAN SELECT device_scope FROM personal_action_approvals WHERE approval_id = ?1",
+                ["ap-1"],
+                |r| r.get(3),
+            )?;
+            assert!(
+                detail.contains("USING INDEX sqlite_autoindex_personal_action_approvals_"),
+                "unexpected query plan: {detail}"
+            );
+            Ok(())
+        })
+        .expect("verify personal_action_approvals indexes");
+    }
 }

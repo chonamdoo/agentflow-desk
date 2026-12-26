@@ -14,6 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::auth::IngressMode;
+use crate::batch1_context::db_error_response;
 use crate::capability::{Capability, Reason};
 use crate::features::browser_core::handoff::{
     HandoffState, HandoffStateMachine, SessionPersistenceMode, constant_time_eq,
@@ -31,8 +32,8 @@ use crate::features::browser_core::redaction::{
     validate_screenshot_redaction,
 };
 use crate::features::browser_core::wall::WallKind;
+use crate::http_primitives::run_db;
 use crate::qa_browser::png_diff::{decode_png, encode_rgba_png_bytes};
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 

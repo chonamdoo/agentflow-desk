@@ -37,6 +37,7 @@ export function matchingMessages(
 
 export interface BotMessageSearchHandle {
   open(): void;
+  focusInput(): void;
 }
 
 export function BotMessageSearch({
@@ -48,6 +49,8 @@ export function BotMessageSearch({
   conversationId,
   feed,
   hasOlder,
+  triggerClassName,
+  returnFocusTo,
 }: {
   ref?: Ref<BotMessageSearchHandle>;
   badges: ReactNode;
@@ -57,6 +60,8 @@ export function BotMessageSearch({
   conversationId: string | null;
   feed: RefObject<HTMLDivElement | null>;
   hasOlder: boolean;
+  triggerClassName?: string;
+  returnFocusTo?: RefObject<HTMLElement | null>;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
@@ -72,6 +77,7 @@ export function BotMessageSearch({
   const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
   useImperativeHandle(ref, () => ({
     open: () => (open ? input.current?.focus() : setOpen(true)),
+    focusInput: () => input.current?.focus(),
   }));
   const matches = matchingMessages(messages, botId, conversationId, query);
   const selected = matches.findIndex((m) => m.messageId === current?.id);
@@ -79,7 +85,11 @@ export function BotMessageSearch({
     setQuery("");
     setCurrent(null);
     setOpen(false);
-    trigger.current?.focus();
+    if (trigger.current && trigger.current.getClientRects().length > 0) {
+      trigger.current.focus();
+    } else {
+      returnFocusTo?.current?.focus();
+    }
   };
   const move = (direction: number) => {
     if (!matches.length) return;
@@ -122,7 +132,7 @@ export function BotMessageSearch({
   }, [target]);
   return (
     <>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-[var(--s1_5u)]">
         {badges}
         <Button
           type="button"
@@ -132,6 +142,7 @@ export function BotMessageSearch({
           aria-label={title}
           aria-expanded={open}
           aria-controls={open ? id : undefined}
+          className={triggerClassName}
           onClick={() => (open ? close() : setOpen(true))}
         >
           <Search />
@@ -149,7 +160,7 @@ export function BotMessageSearch({
             aria-label={title}
             placeholder={title}
             value={query}
-            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-ring [&::-webkit-search-cancel-button]:hidden"
+            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] [&::-webkit-search-cancel-button]:hidden"
             onChange={(event) => {
               setQuery(event.target.value);
               setCurrent(null);

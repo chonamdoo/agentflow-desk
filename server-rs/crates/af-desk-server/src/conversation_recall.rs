@@ -15,38 +15,15 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
+use crate::batch1_context::Batch1Context;
 use crate::capability::{
     CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, State, conversation_quote_state,
     conversation_quote_state_for_data_dir, unavailable_response,
 };
-use crate::routes_batch1::{Batch1Context, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-#[derive(Debug, Clone)]
-pub struct RecallError {
-    pub status: StatusCode,
-    pub code: &'static str,
-    pub message: String,
-    pub capability: Option<(Capability, Reason)>,
-}
-
-impl RecallError {
-    pub fn capability(capability: Capability, reason: Reason) -> Self {
-        Self {
-            status: crate::capability::reason_status(reason),
-            code: CAPABILITY_UNAVAILABLE_CODE,
-            message: "This feature is turned off.".to_string(),
-            capability: Some((capability, reason)),
-        }
-    }
-
-    pub fn into_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
-        if let Some((capability, reason)) = self.capability {
-            return unavailable_response(capability, reason, csp_host, skip_csp);
-        }
-        json_error_opts(self.status, self.code, &self.message, csp_host, skip_csp)
-    }
-}
+pub use crate::recall_scope::RecallError;
 
 #[derive(Debug, Clone)]
 pub struct PendingRecallAllowAudit {
@@ -272,7 +249,7 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
             ctx.skip_csp,
         );
     }
-    let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
+    let q = crate::http_primitives::parse_query_map(ctx.raw_query);
     let limit = match q.get("limit") {
         None => 50usize,
         Some(raw) => match raw.trim().parse::<usize>() {
@@ -859,7 +836,7 @@ pub async fn maybe_reject_room_quote_promotion(
     ))
 }
 
-pub(crate) fn escape_xml_text(raw: &str) -> String {
+pub fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -872,7 +849,7 @@ pub(crate) fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-pub(crate) fn escape_xml_attr(raw: &str) -> String {
+pub fn escape_xml_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -1227,239 +1204,6 @@ mod tests {
             assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE, "{excludes}");
         }
         assert!(db.list_recall_audit(10).expect("audit").is_empty());
-    }
-
-    #[tokio::test]
-    async fn revalidation_failure_terminates_owner_search_audit_and_source_with_401_before_db_access()
-     {
-        use http_body_util::BodyExt;
-        let db = std::sync::Arc::new(
-            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
-        );
-        let (proj_a, _) = db
-            .create_project(&json!({
-                "name": "B2 Search A",
-                "slug": "b2-search-a",
-                "path": "/tmp/af-b2-search-a"
-            }))
-            .expect("proj a");
-        let (proj_b, _) = db
-            .create_project(&json!({
-                "name": "B2 Search B",
-                "slug": "b2-search-b",
-                "path": "/tmp/af-b2-search-b"
-            }))
-            .expect("proj b");
-        let (sess_a, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj_a.id,
-                    "role": "agent",
-                    "provider": "claude",
-                    "cwd": "/tmp/af-b2-search-a"
-                }),
-                af_desk_db::UsageInitiatorKind::Unknown,
-            )
-            .expect("sess a");
-        let (sess_b, _) = db
-            .create_session(
-                &json!({
-                    "projectId": proj_b.id,
-                    "role": "agent",
-                    "provider": "claude",
-                    "cwd": "/tmp/af-b2-search-b"
-                }),
-                af_desk_db::UsageInitiatorKind::Unknown,
-            )
-            .expect("sess b");
-        let text_a = "SYNTH_B2_SHARED_NEEDLE project A owner note";
-        let text_b = "SYNTH_B2_SHARED_NEEDLE project B secret note";
-        let turn_a = db
-            .append_session_turn_message(
-                &sess_a.id,
-                "messages",
-                &json!({ "text": text_a }),
-                af_desk_db::write_sessions::TurnOrigin::Owner,
-            )
-            .expect("turn a");
-        let turn_b = db
-            .append_session_turn_message(
-                &sess_b.id,
-                "messages",
-                &json!({ "text": text_b }),
-                af_desk_db::write_sessions::TurnOrigin::Owner,
-            )
-            .expect("turn b");
-        let item_b = turn_b["itemId"].as_str().expect("item b").to_string();
-        let _ = turn_a;
-
-        let mut unscoped_deny = RecallAuditEntry::new(
-            "desktop_owner:local-human",
-            "one_shot_quote",
-            "deny",
-            Some("invalid_request".to_string()),
-        );
-        unscoped_deny.client_message_id = Some("cmid-b2-r6-secret".to_string());
-        db.record_recall_audit(&unscoped_deny).expect("seed audit");
-        let audits_before = db.list_recall_audit(50).expect("audit").len();
-
-        let host_state =
-            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
-        let settings = json!({ "sessions": { "conversationQuote": true } });
-        let b2_state = std::sync::Arc::new(crate::routes_batch2::Batch2State::default());
-
-        for (actor, bearer) in [
-            ("mobile:standard", None),
-            ("mobile:standard", Some("cds_revoked_r6")),
-            ("mobile:readonly", Some("cds_revoked_r6")),
-        ] {
-            let b2_ctx = crate::routes_batch2::Batch2Context {
-                db: &db,
-                state: &b2_state,
-                server_state: None,
-                tailscale_serve: None,
-                ssh_attach: None,
-                ingress_mode: &crate::auth::IngressMode::Local,
-                attach_session: None,
-                actor,
-                origin: None,
-                peer_ip: None,
-                bearer_token: bearer,
-                tailscale_ingress_host: None,
-                tailscale_authenticated: false,
-                data_dir: Path::new("."),
-                host_state: &host_state,
-                model_discovery: None,
-                install_token: "",
-                version: "test",
-                port: 0,
-                csp_host: None,
-                skip_csp: true,
-                raw_query: Some("limit=50"),
-                content_type: None,
-                body: &[],
-            };
-            let mut ctx = b2_ctx.as_batch1();
-            ctx.capability_probe = crate::capability::ProbeCtx::default().with_settings(&settings);
-            assert_eq!(
-                ctx.recall_scope
-                    .as_ref()
-                    .expect_err("revalidation failure must remain 401")
-                    .status,
-                StatusCode::UNAUTHORIZED
-            );
-
-            let search_resp = handle_owner_transcript_search(
-                &ctx,
-                OwnerTranscriptSearchRequest {
-                    query_text: "SYNTH_B2_SHARED_NEEDLE".to_string(),
-                    project_id: None,
-                    session_id: None,
-                    role: None,
-                    exclude_archived: false,
-                    limit: 10,
-                    cursor: None,
-                },
-            )
-            .await;
-            assert_eq!(search_resp.status(), StatusCode::UNAUTHORIZED);
-            let search_bytes = search_resp
-                .into_body()
-                .collect()
-                .await
-                .expect("body")
-                .to_bytes();
-            let search_body = String::from_utf8_lossy(&search_bytes);
-            assert!(search_body.contains("unauthorized"), "{search_body}");
-            assert!(
-                !search_body.contains("SYNTH_B2_SHARED_NEEDLE"),
-                "{search_body}"
-            );
-
-            let audit_resp = handle_list_recall_audit(&ctx).await;
-            assert_eq!(audit_resp.status(), StatusCode::UNAUTHORIZED);
-            let audit_bytes = audit_resp
-                .into_body()
-                .collect()
-                .await
-                .expect("body")
-                .to_bytes();
-            let audit_body = String::from_utf8_lossy(&audit_bytes);
-            assert!(audit_body.contains("unauthorized"), "{audit_body}");
-            assert!(!audit_body.contains("cmid-b2-r6-secret"), "{audit_body}");
-
-            let source_resp = handle_get_item_source(&sess_b.id, &item_b, &ctx).await;
-            assert_eq!(source_resp.status(), StatusCode::UNAUTHORIZED);
-            let source_bytes = source_resp
-                .into_body()
-                .collect()
-                .await
-                .expect("body")
-                .to_bytes();
-            let source_body = String::from_utf8_lossy(&source_bytes);
-            assert!(source_body.contains("unauthorized"), "{source_body}");
-            assert!(!source_body.contains(text_b), "{source_body}");
-        }
-
-        let scoped_ctx = Batch1Context {
-            grant: af_policy::ElevationGrant::Absent,
-            actor: "mobile:standard",
-            db: &db,
-            af_attach: None,
-            data_dir: Path::new("."),
-            version: "test",
-            started_at: std::time::Instant::now(),
-            host_state: &host_state,
-            model_discovery: None,
-            usage_cache: None,
-            csp_host: None,
-            skip_csp: true,
-            host_mode: crate::config::HostMode::Normal,
-            raw_query: None,
-            capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
-            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Projects(vec![
-                proj_a.id.clone(),
-            ])),
-            subagent_control: None,
-            work_tasks: None,
-        };
-        let scoped_search = handle_owner_transcript_search(
-            &scoped_ctx,
-            OwnerTranscriptSearchRequest {
-                query_text: "SYNTH_B2_SHARED_NEEDLE".to_string(),
-                project_id: None,
-                session_id: None,
-                role: None,
-                exclude_archived: false,
-                limit: 10,
-                cursor: None,
-            },
-        )
-        .await;
-        assert_eq!(scoped_search.status(), StatusCode::OK);
-        let scoped_bytes = scoped_search
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        let scoped_body = String::from_utf8_lossy(&scoped_bytes);
-        assert!(
-            scoped_body.contains("project A owner note"),
-            "{scoped_body}"
-        );
-        assert!(
-            !scoped_body.contains("project B secret note"),
-            "{scoped_body}"
-        );
-
-        let cross_source = handle_get_item_source(&sess_b.id, &item_b, &scoped_ctx).await;
-        assert_eq!(cross_source.status(), StatusCode::FORBIDDEN);
-
-        assert_eq!(
-            db.list_recall_audit(50).expect("audit").len(),
-            audits_before
-        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ import {
 export function mockExportSession(snap: SessionSnapshot): SessionTranscriptExport {
   const { session } = snap;
   const title = session.title ?? session.purpose;
-  const blocks = [`# ${title}`, "_Exported from the AgentFlow mock._", "---"];
+  const blocks = [`# ${title}`, "_Exported from the Nara mock._", "---"];
   for (const { threadId, item } of snap.items) {
     if (threadId !== session.rootThreadId) continue;
     if (item.kind === "user_message") blocks.push(`**User**\n\n${item.input.text.trim()}`);

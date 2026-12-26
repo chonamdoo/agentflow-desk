@@ -47,7 +47,7 @@ import {
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 const SELECT_CLS =
-  "in h-[var(--sz-control-sm)] min-w-0 max-w-full rounded-[var(--r-md)] px-[var(--s2_5u)] text-[length:var(--t-ui)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+  "in nara-focus-inset h-[var(--sz-control-sm)] min-w-0 max-w-full rounded-[var(--r-md)] px-[var(--s2_5u)] text-[length:var(--t-ui)] outline-none disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 function formatLockReasons(status: AfReviewStatusResponse): string[] {
   const reasons: string[] = [];

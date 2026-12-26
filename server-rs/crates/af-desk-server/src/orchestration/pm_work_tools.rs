@@ -6,14 +6,13 @@ use af_desk_db::{
 use af_redact::SecretVerdict;
 use serde_json::{Map, Value, json};
 
-use crate::mcp_contract::ToolAnnotations;
-use crate::routes_batch1::run_db;
-use crate::routes_batch3::connectors_runtime::{WorkSendShape, work_send_shape};
+use crate::http_primitives::run_db;
+use crate::mcp_contract::{ToolAnnotations, WorkSendShape, work_send_shape};
 
-pub(crate) const SUBMIT_RESULT: &str = "desk.session.work.submit_result";
-pub(crate) const ASK_OWNER: &str = "desk.session.work.ask_owner";
-pub(crate) const REQUEST_SEND: &str = "desk.session.work.request_send";
-pub(crate) const WORK_TASK_TOOLS: [&str; 3] = [SUBMIT_RESULT, ASK_OWNER, REQUEST_SEND];
+pub use crate::harness_issue_tool::SUBMIT_RESULT;
+pub const ASK_OWNER: &str = "desk.session.work.ask_owner";
+pub const REQUEST_SEND: &str = "desk.session.work.request_send";
+pub const WORK_TASK_TOOLS: [&str; 3] = [SUBMIT_RESULT, ASK_OWNER, REQUEST_SEND];
 
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 2_000;
@@ -24,7 +23,7 @@ const MAX_RECIPIENTS: usize = 20;
 const FORMATS: [&str; 3] = ["markdown", "html", "svg"];
 const NEXT_STEP: &str = "The owner has the request. End this turn now; the answer comes as the next message. The task is not complete yet.";
 
-pub(crate) fn work_task_tool_descriptors() -> Vec<Value> {
+pub fn work_task_tool_descriptors() -> Vec<Value> {
     let annotations = ToolAnnotations::local_write(false).to_json();
     let text = |description: &str, max: usize| json!({ "type": "string", "description": description, "minLength": 1, "maxLength": max });
     let format = json!({ "type": "string", "enum": FORMATS, "description": "How `content` is shown. Default markdown." });
@@ -367,7 +366,7 @@ fn send_request(
     })
 }
 
-pub(crate) async fn execute_work_task_tool(
+pub async fn execute_work_task_tool(
     tool: &str,
     args: &Value,
     session_id: &str,

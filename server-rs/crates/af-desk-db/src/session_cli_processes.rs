@@ -75,7 +75,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
+                let changed = tx.execute(
                     "INSERT INTO session_cli_processes \
                      (session_id, turn_id, cli_pid, cli_pgid, cli_start_time, cli_boot_id, unverified_at, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7) \
@@ -85,9 +85,16 @@ impl DeskDb {
                        cli_start_time = excluded.cli_start_time, \
                        cli_boot_id = excluded.cli_boot_id, \
                        unverified_at = NULL, \
-                       updated_at = excluded.updated_at",
+                       updated_at = excluded.updated_at \
+                     WHERE session_cli_processes.unverified_at IS NULL",
                     params![sid, tid, pid, pgid, start_time, boot_id, now],
                 )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: PREVIOUS_CLI_UNVERIFIED_CODE,
+                        message: PREVIOUS_CLI_UNVERIFIED_MESSAGE.to_string(),
+                    });
+                }
                 Ok(())
             })
         })

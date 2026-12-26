@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::outbound_send_outcomes::{FailedOutboundSend, OutboundSendKey};
+use af_desk_db::telegram_receive::TelegramReceiveStep;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     CONNECTOR_PLAIN_FIELDS, ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
@@ -16,7 +17,6 @@ use af_desk_db::{
 };
 use bytes::Bytes;
 use http::StatusCode;
-use http::header::{CACHE_CONTROL, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
@@ -25,9 +25,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use url::Url;
 
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
+use crate::http_primitives::run_db;
+use crate::http_primitives::validate_ssrf_remote_image_url;
+use crate::routes_batch3::channels_ops::{IncomingChannelText, hand_over_channel_text};
 use crate::routes_batch3::outbound_delivery::GATE_CLOSED;
 use crate::routes_batch3::{Batch3Context, Batch3State, messenger_rejection, outbound_delivery};
 use crate::routes_wave0::json_response_opts;
@@ -36,9 +38,14 @@ use crate::vault::{
     ForgottenSecret, PersistenceMode, SecretUndo, ServerVault, VaultError, VaultWarning, Zeroizing,
     scrub_child_command_env,
 };
+use crate::workflow_runtime::channel_text::ChannelHandoff;
+use crate::workflow_runtime::telegram_receive;
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const TELEGRAM_UPDATES_PER_SYNC: usize = 40;
+const WAITING_NOTICE: &str = "봇이 받지 못해 기다리는 글이 있어요";
+const TELEGRAM_KEEPS_UPDATES_MS: i64 = 24 * 60 * 60_000;
 const OAUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_PENDING_OAUTH_SESSIONS: usize = 64;
 
@@ -109,11 +116,7 @@ pub(super) struct HttpRequestSpec {
     pub(super) body: Option<String>,
 }
 
-pub fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
+pub use crate::http_primitives::with_no_store;
 
 pub fn connector_vault_key(connector_id: &str) -> Result<String, &'static str> {
     if !is_valid_connector_id(connector_id) {
@@ -2072,9 +2075,54 @@ pub async fn handle_connector_oauth_complete(
     ))
 }
 
+fn telegram_account(secrets: &Map<String, Value>) -> Option<String> {
+    let token = secret_str(secrets, "botToken")?;
+    Some(match token.split_once(':') {
+        Some((id, _)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => id.to_string(),
+        _ => sha256_lower_hex(token.as_bytes())[..12].to_string(),
+    })
+}
+
+pub(crate) fn messenger_account(
+    vault: &ServerVault,
+    rec: &ConnectorRuntimeRecord,
+) -> Option<String> {
+    if rec.kind != "telegram" {
+        return None;
+    }
+    telegram_account(&load_connector_secrets(vault, &rec.id)?)
+}
+
+fn telegram_offset(rec: &ConnectorRuntimeRecord, account: Option<&str>) -> Option<i64> {
+    let saved_account = rec.cursor.get("account").and_then(Value::as_str);
+    if saved_account.is_some() && saved_account != account {
+        return None;
+    }
+    let last_update_at = rec.cursor.get("lastUpdateAt").and_then(Value::as_i64);
+    if last_update_at.is_some_and(|at| now_millis() - at > TELEGRAM_KEEPS_UPDATES_MS) {
+        return None;
+    }
+    rec.cursor
+        .get("offset")
+        .and_then(Value::as_i64)
+        .filter(|offset| *offset > 0)
+}
+
+fn telegram_updates_url(
+    rec: &ConnectorRuntimeRecord,
+    secrets: &Map<String, Value>,
+    query: &str,
+) -> Result<String, String> {
+    let base = nonsecret_base_url(rec).unwrap_or_else(|| default_api_base(&rec.kind).to_string());
+    let token = secret_str(secrets, "botToken")
+        .ok_or_else(|| "Missing Telegram botToken in vault".to_string())?;
+    Ok(format!("{base}/bot{token}/getUpdates?{query}"))
+}
+
 fn build_sync_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
+    telegram_query: &str,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let base = nonsecret_base_url(rec).unwrap_or_else(|| default_api_base(&rec.kind).to_string());
     match rec.kind.as_str() {
@@ -2106,21 +2154,10 @@ fn build_sync_spec(
                 vec![("Authorization".to_string(), format!("Bearer {token}"))],
             ))
         }
-        "telegram" => {
-            let token = secret_str(secrets, "botToken")
-                .ok_or_else(|| "Missing Telegram botToken in vault".to_string())?;
-            let offset = rec
-                .cursor
-                .get("offset")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let url = if offset > 0 {
-                format!("{base}/bot{token}/getUpdates?limit=20&offset={offset}")
-            } else {
-                format!("{base}/bot{token}/getUpdates?limit=20")
-            };
-            Ok((url, Vec::new()))
-        }
+        "telegram" => Ok((
+            telegram_updates_url(rec, secrets, telegram_query)?,
+            Vec::new(),
+        )),
         "discord" => {
             let token = secret_str(secrets, "botToken")
                 .ok_or_else(|| "Missing Discord botToken in vault".to_string())?;
@@ -2172,17 +2209,135 @@ fn build_sync_spec(
     }
 }
 
+fn allowlist_entries<'a>(allowlist: &'a Value, key: &str) -> Vec<&'a str> {
+    allowlist
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct TelegramHandover {
+    next_offset: Option<i64>,
+    queued: u64,
+    duplicates: u64,
+    skipped: u64,
+    not_saved: Option<&'static str>,
+    waiting: Option<Value>,
+    saw_new: bool,
+}
+
+fn json_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+async fn hand_over_telegram_update(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    update: &Value,
+) -> Result<ChannelHandoff, DbError> {
+    let message = &update["message"];
+    let (Some(text), Some(sender_id), Some(channel_id)) = (
+        message["text"].as_str(),
+        json_id(message.pointer("/from/id")),
+        json_id(message.pointer("/chat/id")),
+    ) else {
+        return Ok(ChannelHandoff::NotRun("not_a_message"));
+    };
+    let Some(sender) = run_db(ctx.db, move |db| {
+        db.find_active_channel_pairing("telegram", &sender_id)
+    })
+    .await?
+    else {
+        return Ok(ChannelHandoff::NotRun("sender_not_paired"));
+    };
+    let message_id = json_id(message.get("message_id"));
+    let incoming = IncomingChannelText {
+        provider: "telegram",
+        connector_id: Some(&rec.id),
+        channel_id: &channel_id,
+        message_id: message_id.as_deref(),
+        sender_name: message.pointer("/from/username").and_then(Value::as_str),
+        text,
+    };
+    hand_over_channel_text(ctx, incoming, sender).await
+}
+
+async fn hand_over_telegram_updates(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    body: &Value,
+    offset: Option<i64>,
+    skip_before_ms: Option<i64>,
+) -> TelegramHandover {
+    let mut updates: Vec<(i64, &Value)> = body["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|update| Some((update["update_id"].as_i64()?, update)))
+        .filter(|(id, _)| offset.is_none_or(|from| *id >= from))
+        .collect();
+    updates.sort_by_key(|(id, _)| *id);
+    let mut done = TelegramHandover {
+        next_offset: offset,
+        queued: 0,
+        duplicates: 0,
+        skipped: 0,
+        not_saved: None,
+        waiting: None,
+        saw_new: false,
+    };
+    for (update_id, update) in updates {
+        let sent_at = update.pointer("/message/date").and_then(Value::as_i64);
+        let is_old = skip_before_ms
+            .zip(sent_at)
+            .is_some_and(|(start, sent)| sent < start / 1_000);
+        if is_old {
+            done.skipped += 1;
+            if done.waiting.is_none() {
+                done.next_offset = Some(update_id + 1);
+            }
+            continue;
+        }
+        done.saw_new |= sent_at.is_some();
+        match hand_over_telegram_update(ctx, rec, update).await {
+            Ok(handoff) if !handoff.is_settled() => {
+                done.waiting
+                    .get_or_insert_with(|| handoff.to_json()["reason"].clone());
+                if matches!(handoff, ChannelHandoff::RateLimited(_)) {
+                    break;
+                }
+            }
+            Ok(ChannelHandoff::Queued(_)) => done.queued += 1,
+            Ok(ChannelHandoff::Duplicate) => done.duplicates += 1,
+            Ok(ChannelHandoff::NotSaved(reason)) => {
+                done.skipped += 1;
+                done.not_saved = Some(reason);
+            }
+            Ok(_) => done.skipped += 1,
+            Err(_) => {
+                done.waiting.get_or_insert_with(|| json!("delivery_failed"));
+            }
+        }
+        if done.waiting.is_none() {
+            done.next_offset = Some(update_id + 1);
+        }
+    }
+    done
+}
+
 fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64, Value) {
-    let allowed_senders: Vec<&str> = allowlist
-        .get("allowlistedSenders")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let allowed_channels: Vec<&str> = allowlist
-        .get("allowlistedChannels")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let allowed_senders = allowlist_entries(allowlist, "allowlistedSenders");
+    let allowed_channels = allowlist_entries(allowlist, "allowlistedChannels");
 
     let items: &[Value] = match kind {
         "gmail" => body
@@ -2232,14 +2387,17 @@ fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64
             .or_else(|| item.get("id"))
             .and_then(Value::as_str);
 
-        let sender_ok = allowed_senders.is_empty()
-            || sender.is_none()
-            || sender.is_some_and(|s| allowed_senders.contains(&s));
-        let channel_ok = allowed_channels.is_empty()
-            || channel.is_none()
-            || channel.is_some_and(|c| allowed_channels.contains(&c));
+        let sender_id = json_id(item.pointer("/message/from/id"));
+        let chat_id = json_id(item.pointer("/message/chat/id"));
+        let admits = |allowed: &[&str], found: [Option<&str>; 2]| {
+            allowed.is_empty()
+                || found.iter().all(Option::is_none)
+                || found.iter().flatten().any(|id| allowed.contains(id))
+        };
 
-        if sender_ok && channel_ok {
+        if admits(&allowed_senders, [sender, sender_id.as_deref()])
+            && admits(&allowed_channels, [channel, chat_id.as_deref()])
+        {
             fetched += 1;
         } else {
             rejected += 1;
@@ -2268,13 +2426,59 @@ fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64
     (fetched, rejected, Value::Object(next_cursor))
 }
 
+async fn record_sync_failure(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    message: &str,
+    automatic: bool,
+) {
+    if automatic && rec.state == "error" && rec.last_error.as_deref() == Some(message) {
+        return;
+    }
+    record_connector_error(ctx, &rec.id, true, message, "connector.sync_failed").await;
+}
+
+fn in_telegram_time(
+    at_ms: i64,
+    asked_ms: i64,
+    answered_ms: i64,
+    headers: &HashMap<String, String>,
+) -> i64 {
+    let Some(telegram_ms) = headers
+        .get("date")
+        .and_then(|raw| chrono::DateTime::parse_from_rfc2822(raw).ok())
+        .map(|at| at.timestamp_millis())
+    else {
+        return at_ms;
+    };
+    let ahead_at_least = telegram_ms - answered_ms;
+    let ahead_at_most = telegram_ms + 999 - asked_ms;
+    if ahead_at_least <= 0 && ahead_at_most >= 0 {
+        at_ms
+    } else {
+        at_ms + ahead_at_least
+    }
+}
+
 pub async fn handle_connector_sync(
     connector_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    sync_connector(connector_id, ctx, false).await
+}
+
+pub(crate) async fn sync_connector(
+    connector_id: &str,
+    ctx: &Batch3Context<'_>,
+    automatic: bool,
+) -> Response<Full<Bytes>> {
     if let Err(resp) = require_connector_gate_open(ctx).await {
         return resp;
     }
+    let receive_lock = ctx
+        .state
+        .card_commit_lock("connector_receive", connector_id);
+    let _receive_guard = receive_lock.lock().await;
     let b1 = ctx.as_batch1();
     let cid = connector_id.to_string();
     let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
@@ -2288,6 +2492,35 @@ pub async fn handle_connector_sync(
         }
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if automatic && !rec.receives_on_its_own() {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if rec.kind == "telegram" && rec.state == "paused" {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "fetchedCount": 0,
+                "rejectedCount": 0,
+                "cursor": rec.cursor,
+                "delivery": {
+                    "queued": 0,
+                    "duplicates": 0,
+                    "skipped": 0,
+                    "notSaved": null,
+                    "waiting": "connector_paused",
+                },
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let vault = resolve_vault(ctx);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
@@ -2378,6 +2611,7 @@ pub async fn handle_connector_sync(
                 "lastUid": sync.last_uid,
             })),
             event_kind: Some("connector.synced"),
+            keep_paused: true,
             ..Default::default()
         };
         let _ = run_db(ctx.db, move |db| {
@@ -2400,78 +2634,160 @@ pub async fn handle_connector_sync(
         );
     }
 
-    let (url, headers) = match build_sync_spec(&rec, &secrets) {
+    let account = (rec.kind == "telegram")
+        .then(|| telegram_account(&secrets))
+        .flatten();
+    let receive_step = match account.clone() {
+        Some(account) if telegram_receive::is_on(ctx.state) => {
+            let connector_id = rec.id.clone();
+            match run_db(ctx.db, move |db| {
+                db.begin_telegram_receive(&connector_id, &account, now_millis())
+            })
+            .await
+            {
+                Ok(step) => step,
+                Err(err) => return db_error_response(err, &b1),
+            }
+        }
+        _ => None,
+    };
+    if automatic && receive_step.is_none() {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let offset = telegram_offset(&rec, account.as_deref());
+    let telegram_query = match offset {
+        Some(offset) => format!("limit={TELEGRAM_UPDATES_PER_SYNC}&offset={offset}"),
+        None => format!("limit={TELEGRAM_UPDATES_PER_SYNC}"),
+    };
+
+    let (url, headers) = match build_sync_spec(&rec, &secrets, &telegram_query) {
         Ok(s) => s,
         Err(msg) => {
             return ctx.err(StatusCode::CONFLICT, "connector_credentials_missing", &msg);
         }
     };
 
+    let asked_ms = now_millis();
     let resp = match safe_connector_http_request("GET", &url, &headers, None, ctx).await {
         Ok(r) => r,
         Err(fail) => {
             let redacted = af_redact::redact_sensitive_text(&fail.message);
-            let cid_err = rec.id.clone();
-            let patch = ConnectorRuntimePatch {
-                state: Some("error".to_string()),
-                last_error: Some(Some(redacted.clone())),
-                event_kind: Some("connector.sync_failed"),
-                ..Default::default()
-            };
-            let _ = run_db(ctx.db, move |db| {
-                db.update_connector_runtime(&cid_err, &patch)
-            })
-            .await;
+            record_sync_failure(ctx, &rec, &redacted, automatic).await;
             return ctx.err(fail.status, fail.code, &redacted);
         }
     };
+    let answered_ms = now_millis();
     let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
     if let Err(rejection) =
         messenger_rejection::check(&rec.kind, resp.status, &parsed_body, &secrets)
     {
         let redacted = af_redact::redact_sensitive_text(&rejection.message);
-        let cid_err = rec.id.clone();
-        let patch = ConnectorRuntimePatch {
-            state: Some("error".to_string()),
-            last_error: Some(Some(redacted.clone())),
-            event_kind: Some("connector.sync_failed"),
-            ..Default::default()
-        };
-        let _ = run_db(ctx.db, move |db| {
-            db.update_connector_runtime(&cid_err, &patch)
-        })
-        .await;
+        record_sync_failure(ctx, &rec, &redacted, automatic).await;
         return ctx.err(StatusCode::BAD_GATEWAY, "sync_failed", &redacted);
     }
 
-    let (fetched_count, rejected_count, next_cursor) =
+    let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
+    let mut delivery = None;
+    let mut notice = None;
+    let starting_at = match receive_step {
+        Some(TelegramReceiveStep::Starting { at_ms }) => Some(at_ms),
+        _ => None,
+    };
+    let page_len = parsed_body["result"].as_array().map_or(0, Vec::len);
+    let mut start_is_over = false;
+    let mut worth_saving = !automatic || rec.state != "connected";
+    if rec.kind == "telegram" {
+        let skip_before_ms =
+            starting_at.map(|at_ms| in_telegram_time(at_ms, asked_ms, answered_ms, &resp.headers));
+        let handed =
+            hand_over_telegram_updates(ctx, &rec, &parsed_body, offset, skip_before_ms).await;
+        start_is_over = handed.saw_new || page_len < TELEGRAM_UPDATES_PER_SYNC;
+        let saved_offset = rec.cursor.get("offset").and_then(Value::as_i64);
+        worth_saving |= handed.queued > 0 || handed.next_offset != saved_offset;
+        if let Some(cursor) = next_cursor.as_object_mut() {
+            cursor.insert("account".to_string(), json!(account));
+            cursor.insert(
+                "lastUpdateAt".to_string(),
+                if page_len > 0 {
+                    json!(now_millis())
+                } else {
+                    rec.cursor["lastUpdateAt"].clone()
+                },
+            );
+            cursor.remove("offset");
+            if let Some(offset) = handed.next_offset {
+                cursor.insert("offset".to_string(), json!(offset));
+            }
+        }
+        notice = handed
+            .waiting
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(|reason| format!("{WAITING_NOTICE} ({reason})"))
+            .or_else(|| {
+                handed.not_saved.map(|reason| {
+                    format!("저장할 수 없는 글이 있어 봇에게 넘기지 않았어요 ({reason})")
+                })
+            });
+        delivery = Some(json!({
+            "queued": handed.queued,
+            "duplicates": handed.duplicates,
+            "skipped": handed.skipped,
+            "notSaved": handed.not_saved,
+            "waiting": handed.waiting,
+        }));
+    }
+    let saw_texts = !automatic || page_len > 0;
+    let told_to_wait = rec
+        .last_error
+        .as_deref()
+        .is_some_and(|told| told.starts_with(WAITING_NOTICE));
+    let worth_reporting = saw_texts || told_to_wait || rec.state != "connected";
+    let worth_saving = worth_saving || (worth_reporting && notice != rec.last_error);
     let now_iso = millis_to_iso_utc(now_millis());
     let cid_ok = rec.id.clone();
     let patch = ConnectorRuntimePatch {
         state: Some("connected".to_string()),
-        last_error: Some(None),
-        last_inbound_at: Some(now_iso),
+        last_error: worth_reporting.then_some(notice),
+        last_inbound_at: saw_texts.then_some(now_iso),
         cursor_json: Some(next_cursor.clone()),
         event_kind: Some("connector.synced"),
+        keep_paused: true,
         ..Default::default()
     };
-    let _ = run_db(ctx.db, move |db| {
-        db.update_connector_runtime(&cid_ok, &patch)
+    let stored = run_db(ctx.db, move |db| {
+        if worth_saving {
+            db.update_connector_runtime(&cid_ok, &patch)?;
+        }
+        if let Some(at_ms) = starting_at.filter(|_| start_is_over) {
+            db.finish_telegram_receive_start(&cid_ok, at_ms)?;
+        }
+        Ok(())
     })
     .await;
+    if automatic && let Err(err) = stored {
+        return db_error_response(err, &b1);
+    }
+    if starting_at.is_some() && !start_is_over {
+        ctx.state.telegram_receive_notify.notify_one();
+    }
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "fetchedCount": fetched_count,
-            "rejectedCount": rejected_count,
-            "cursor": next_cursor,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+    let mut synced = json!({
+        "ok": true,
+        "fetchedCount": fetched_count,
+        "rejectedCount": rejected_count,
+        "cursor": next_cursor,
+    });
+    if let Some(delivery) = delivery {
+        synced["delivery"] = delivery;
+    }
+    json_response_opts(StatusCode::OK, &synced, ctx.csp_host, ctx.skip_csp)
 }
 
 fn parse_preview_input(
@@ -2705,26 +3021,7 @@ pub async fn handle_connector_send_request(
     }
 }
 
-pub(crate) struct WorkSendShape {
-    pub(crate) recipients: usize,
-    pub(crate) subject: bool,
-    pub(crate) thread: bool,
-}
-
-pub(crate) fn work_send_shape(kind: &str) -> Option<WorkSendShape> {
-    let (recipients, subject, thread) = match kind {
-        "gmail" => (usize::MAX, true, true),
-        "slack" => (1, false, true),
-        "telegram" | "discord" | "whatsapp" | "linkedin" => (1, false, false),
-        "x" => (0, false, false),
-        _ => return None,
-    };
-    Some(WorkSendShape {
-        recipients,
-        subject,
-        thread,
-    })
-}
+pub use crate::mcp_contract::{WorkSendShape, work_send_shape};
 
 fn build_outbound_send_spec(
     rec: &ConnectorRuntimeRecord,

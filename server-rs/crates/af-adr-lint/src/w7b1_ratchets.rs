@@ -6,7 +6,7 @@ use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::repo_guards::{RepoGuardRule, walk_dir_skipping};
-use crate::rules::is_test_path;
+use crate::rules::{is_gpui_ui_crate_src_path, is_test_path};
 use crate::text::{is_word_end, is_word_start};
 
 pub const NOT_BUILT_ZERO_RULE: &str = "ADR-0027-NOT-BUILT-ZERO";
@@ -22,6 +22,8 @@ pub const G3_PENDING_PATH: &str = "tools/g3-settings-pending.txt";
 
 const CLASS_A_CORE_PREFIXES: &[&str] = &[
     "server-rs/crates/af-desk-db/src/",
+    "server-rs/crates/af-desk-db-core/src/",
+    "server-rs/crates/af-desk-db-usage/src/",
     "server-rs/crates/af-factory-core/src/",
     "server-rs/crates/af-protocol/src/",
     "server-rs/crates/af-redact/src/",
@@ -388,9 +390,7 @@ fn first_user_facing_ui_or_route_line(
             && !path.starts_with("app/apps/web/src/components/ui/")
             && path.ends_with(".tsx"));
 
-    let is_gpui_ui = path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/")
-        && path.ends_with(".rs")
-        && !is_gpui_exempt_file(path);
+    let is_gpui_ui = is_gpui_ui_crate_src_path(path) && !is_gpui_exempt_file(path);
 
     let is_mobile_ui = (path.starts_with("mobile/android/app/src/main/") && path.ends_with(".kt"))
         || (path.starts_with("mobile/ios/AgentFlowApp/") && path.ends_with(".swift"));
@@ -452,25 +452,27 @@ fn is_gpui_exempt_file(path: &str) -> bool {
     {
         return true;
     }
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
     matches!(
-        name,
-        "theme.rs"
-            | "generated_spacing.rs"
-            | "generated_tokens.rs"
-            | "design_tokens.rs"
-            | "ui_components.rs"
-            | "icons.rs"
-            | "bot_avatars.rs"
-            | "cli.rs"
-            | "backend.rs"
-            | "bench.rs"
-            | "server_host.rs"
-            | "remote_attach.rs"
-            | "chat_transport.rs"
+        path,
+        "experiments/desk-gpui/crates/desk-gpui/src/theme.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/generated_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/design_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/design_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/icons.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/bot_avatars.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/bot_avatars.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/cli.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/backend.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/bench.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/server_host.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/remote_attach.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/chat_transport.rs"
     )
 }
 
@@ -663,7 +665,20 @@ pub fn check_class_ab_repo_isolation(
     repo_root: &Path,
     violations: &mut Vec<Violation>,
 ) -> Result<(), String> {
-    for prefix in CLASS_A_CORE_PREFIXES {
+    let mut scan_dirs: BTreeSet<String> = CLASS_A_CORE_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let crates_dir = repo_root.join("server-rs/crates");
+    if let Ok(entries) = fs::read_dir(&crates_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("af-desk-db-") {
+                scan_dirs.insert(format!("server-rs/crates/{name}/src/"));
+            }
+        }
+    }
+    for prefix in &scan_dirs {
         let dir = repo_root.join(prefix);
         if !dir.is_dir() {
             continue;
@@ -699,10 +714,22 @@ pub fn check_class_ab_repo_isolation(
     Ok(())
 }
 
+pub(crate) fn is_desk_db_src_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("server-rs/crates/af-desk-db") else {
+        return false;
+    };
+    rest.starts_with("/src/")
+        || rest
+            .strip_prefix('-')
+            .and_then(|tail| tail.split_once("/src/"))
+            .is_some_and(|(suffix, _)| !suffix.is_empty() && !suffix.contains('/'))
+}
+
 fn is_class_a_core_path(path: &str) -> bool {
-    CLASS_A_CORE_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+    (is_desk_db_src_path(path)
+        || CLASS_A_CORE_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix)))
         && path.ends_with(".rs")
 }
 

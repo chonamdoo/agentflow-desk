@@ -24,7 +24,6 @@ import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestrati
 import { PreviousSessionFailure } from "@/components/previous-session-failure";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestHeading } from "@/components/request-example";
-import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
@@ -1280,11 +1279,7 @@ export function PmPage({
               <PmWelcome key={project.id} project={project} />
             ) : (
               <RequestHeading
-                icon={
-                  <span className="hidden size-12 items-center justify-center border border-[var(--line)] bg-[var(--s2)] sm:flex">
-                    <ProjectTile project={project} />
-                  </span>
-                }
+                icon={null}
                 title={
                   <span
                     className="block truncate"
@@ -1292,7 +1287,7 @@ export function PmPage({
                     data-testid="pm-project-context-pill"
                     data-project-id={project.id}
                   >
-                    {t("pm.title", { name: project.name })}
+                    {t("pm.title")}
                   </span>
                 }
                 subtitle={t("pm.subtitle")}

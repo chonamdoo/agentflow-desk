@@ -78,10 +78,6 @@ impl ManualLookupClock {
         self.mono_ms
             .fetch_add(delta_ms.max(0), AtomicOrdering::SeqCst);
     }
-
-    pub fn set_ms(&self, value_ms: i64) {
-        self.wall_ms.store(value_ms, AtomicOrdering::SeqCst);
-    }
 }
 
 impl LookupClock for ManualLookupClock {

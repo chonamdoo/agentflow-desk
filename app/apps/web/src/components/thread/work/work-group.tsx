@@ -114,7 +114,7 @@ export function WorkGroup({
         <span className="min-w-0 truncate text-muted-foreground">{summarizeWork(work)}</span>
         {failed > 0 && (
           <span className="shrink-0 rounded bg-status-failed/12 px-1.5 text-3xs font-medium text-status-failed">
-            {failed} failed
+            {t("thread.work.failedCount", { count: failed })}
           </span>
         )}
         <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-[var(--s2u)]">
@@ -135,7 +135,7 @@ export function WorkGroup({
       ) : current ? (
         <div
           className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5"
-          title={`Now: ${entryLabel(current).verb}`}
+          title={t("thread.work.nowPrefix", { verb: entryLabel(current).verb })}
         >
           <ToolRow sessionId={sessionId} entry={current} />
         </div>

@@ -14,6 +14,8 @@ use crate::auto_resolve::{
 use crate::fs_no_follow::read_regular_file_no_follow;
 use crate::registry::reviewed_releases;
 
+pub mod low_value_tests;
+
 /// Check ID for lint and type suppression directives (`coding-and-review-principles`, `comment-authoring-discipline`).
 pub const CHECK_NO_LINT_SUPPRESSION: &str = "no_lint_suppression_directives";
 /// Check ID for unsafe Kotlin coroutine scope/blocking patterns (`GlobalScope`, `runBlocking`).
@@ -28,6 +30,8 @@ pub const CHECK_PYTHON_NO_BARE_EXCEPT: &str = "python_no_bare_except";
 pub const CHECK_NO_HARDCODED_SECRET: &str = "no_hardcoded_secret_assignment";
 /// Check ID verifying that production source edits include accompanying test evidence.
 pub const CHECK_TEST_EVIDENCE: &str = "source_changes_have_test_evidence";
+/// Check ID rejecting low-value test antipatterns (source-file `include_str!`, constant self-mirrors).
+pub const CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN: &str = "no_low_value_test_antipattern";
 /// Check ID verifying that host/MCP loaded-skill receipts were recorded and match immutable bundle digests.
 pub const CHECK_LOADED_RECEIPT: &str = "loaded_receipt_present";
 /// Check ID verifying that all untracked workspace source files were scanned without cap truncation or read failures.
@@ -824,27 +828,29 @@ fn run_check_test_evidence(
     }
 }
 
-fn check_id_for_skill(skill_id: &str) -> Option<&'static str> {
+fn check_ids_for_skill(skill_id: &str) -> &'static [&'static str] {
     match skill_id {
-        "coding-and-review-principles" | "comment-authoring-discipline" => {
-            Some(CHECK_NO_LINT_SUPPRESSION)
-        }
+        "coding-and-review-principles" => &[
+            CHECK_NO_LINT_SUPPRESSION,
+            CHECK_TEST_EVIDENCE,
+            CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
+        ],
+        "code-review" => &[CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN],
         "android-clean-architecture"
         | "android-code-review"
         | "android-guides"
         | "android-clean-presentation-architecture"
         | "kotlin-backend-development-guide"
-        | "kotlin-backend-hexagonal-architecture" => Some(CHECK_KOTLIN_CONCURRENCY),
+        | "kotlin-backend-hexagonal-architecture" => &[CHECK_KOTLIN_CONCURRENCY],
         "typescript-development-guide"
         | "react-development-guide"
-        | "react-native-development-guide" => Some(CHECK_TS_NO_EXPLICIT_ANY),
-        "dart-development-guide" | "flutter-development-guide" => Some(CHECK_DART_NO_IGNORE),
+        | "react-native-development-guide" => &[CHECK_TS_NO_EXPLICIT_ANY],
+        "dart-development-guide" | "flutter-development-guide" => &[CHECK_DART_NO_IGNORE],
         "python-development-guide" | "python-api-clean-architecture" => {
-            Some(CHECK_PYTHON_NO_BARE_EXCEPT)
+            &[CHECK_PYTHON_NO_BARE_EXCEPT]
         }
-        "security-audit" => Some(CHECK_NO_HARDCODED_SECRET),
-        "code-generation-discipline" | "tdd" => Some(CHECK_TEST_EVIDENCE),
-        _ => None,
+        "security-audit" => &[CHECK_NO_HARDCODED_SECRET],
+        _ => &[],
     }
 }
 
@@ -916,10 +922,21 @@ pub fn verify_diff_text(
     diff_text: &str,
     options: &VerifyOptions,
 ) -> SkillVerifyReport {
+    evaluate_diff(workspace_label, resolution, diff_text, options, None)
+}
+
+fn evaluate_diff(
+    workspace_label: &str,
+    resolution: &AutoSkillResolution,
+    diff_text: &str,
+    options: &VerifyOptions,
+    workspace_root: Option<&Path>,
+) -> SkillVerifyReport {
     let added_lines = parse_unified_diff_added_lines(diff_text);
     let mut executed_checks = BTreeSet::new();
     let mut compliance_checks = Vec::new();
     let mut advisory_only = Vec::new();
+    let mut has_low_value_finding = false;
     let mut resolved_skills = Vec::with_capacity(resolution.skills.len());
 
     let (verified_receipts, receipt_errors) =
@@ -946,38 +963,49 @@ pub fn verify_diff_text(
 
     for skill in &resolution.skills {
         resolved_skills.push(skill.id.clone());
-        let Some(check_id) = check_id_for_skill(&skill.id) else {
+        let check_ids = check_ids_for_skill(&skill.id);
+        if check_ids.is_empty() {
             advisory_only.push(skill.id.clone());
             continue;
-        };
-
-        if !executed_checks.insert(check_id) {
-            continue;
         }
 
-        if options.disabled_checks.contains(check_id) {
-            compliance_checks.push(SkillComplianceCheck {
-                skill_slug: skill.id.clone(),
-                check_id: check_id.to_string(),
-                status: CheckStatus::Disabled,
-                evidence: vec!["Check explicitly disabled by caller options".to_string()],
-            });
-            continue;
-        }
-
-        let result = match check_id {
-            CHECK_NO_LINT_SUPPRESSION => run_check_no_lint_suppression(&skill.id, &added_lines),
-            CHECK_KOTLIN_CONCURRENCY => run_check_kotlin_concurrency(&skill.id, &added_lines),
-            CHECK_TS_NO_EXPLICIT_ANY => run_check_ts_no_explicit_any(&skill.id, &added_lines),
-            CHECK_DART_NO_IGNORE => run_check_dart_no_ignore(&skill.id, &added_lines),
-            CHECK_PYTHON_NO_BARE_EXCEPT => run_check_python_no_bare_except(&skill.id, &added_lines),
-            CHECK_NO_HARDCODED_SECRET => run_check_no_hardcoded_secret(&skill.id, &added_lines),
-            CHECK_TEST_EVIDENCE => {
-                run_check_test_evidence(&skill.id, &added_lines, options.require_test_evidence)
+        for &check_id in check_ids {
+            if !executed_checks.insert(check_id) {
+                continue;
             }
-            _ => continue,
-        };
-        compliance_checks.push(result);
+
+            if options.disabled_checks.contains(check_id) {
+                compliance_checks.push(SkillComplianceCheck {
+                    skill_slug: skill.id.clone(),
+                    check_id: check_id.to_string(),
+                    status: CheckStatus::Disabled,
+                    evidence: vec!["Check explicitly disabled by caller options".to_string()],
+                });
+                continue;
+            }
+
+            let result = match check_id {
+                CHECK_NO_LINT_SUPPRESSION => run_check_no_lint_suppression(&skill.id, &added_lines),
+                CHECK_KOTLIN_CONCURRENCY => run_check_kotlin_concurrency(&skill.id, &added_lines),
+                CHECK_TS_NO_EXPLICIT_ANY => run_check_ts_no_explicit_any(&skill.id, &added_lines),
+                CHECK_DART_NO_IGNORE => run_check_dart_no_ignore(&skill.id, &added_lines),
+                CHECK_PYTHON_NO_BARE_EXCEPT => {
+                    run_check_python_no_bare_except(&skill.id, &added_lines)
+                }
+                CHECK_NO_HARDCODED_SECRET => run_check_no_hardcoded_secret(&skill.id, &added_lines),
+                CHECK_TEST_EVIDENCE => {
+                    run_check_test_evidence(&skill.id, &added_lines, options.require_test_evidence)
+                }
+                CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN => {
+                    let (check, found) =
+                        low_value_tests::run_check(&skill.id, &added_lines, workspace_root);
+                    has_low_value_finding |= found;
+                    check
+                }
+                _ => continue,
+            };
+            compliance_checks.push(result);
+        }
     }
 
     let has_failed = compliance_checks
@@ -996,6 +1024,7 @@ pub fn verify_diff_text(
     let (verdict, exit_code) = if has_failed {
         (VerifyVerdict::Blocked, 1)
     } else if has_missing_tests
+        || has_low_value_finding
         || has_disabled_check
         || verified_receipts.is_empty()
         || !has_passed_check
@@ -1260,11 +1289,12 @@ pub fn verify_workspace_diff(
     let max_skills = options.max_skills.unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
     let resolution = resolve_auto_skills(workspace_root, task_kind, query_hint, max_skills)?;
     let (diff_text, untracked_skipped) = collect_workspace_git_diff(workspace_root, base_ref)?;
-    let mut report = verify_diff_text(
+    let mut report = evaluate_diff(
         &workspace_root.display().to_string(),
         &resolution,
         &diff_text,
         options,
+        Some(workspace_root),
     );
     if !untracked_skipped.is_empty() {
         if options

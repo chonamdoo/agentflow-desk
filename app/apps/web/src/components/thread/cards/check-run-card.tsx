@@ -93,9 +93,10 @@ export function CheckRunCard({
   sessionId: string;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const stop = useMutation({
     mutationFn: () => client.interrupt(sessionId),
-    onError: (e) => toast.error("Couldn't stop the checks", { description: e.message }),
+    onError: (e) => toast.error(t("checkRun.stopError"), { description: e.message }),
   });
   const running = item.status === "in_progress";
   const failed = data.outcome !== undefined && data.outcome !== "passed";
@@ -115,7 +116,7 @@ export function CheckRunCard({
         <span className="min-w-0 flex-1 truncate">{item.message}</span>
         {data.round > 0 && (
           <span className="shrink-0 tabular-nums">
-            Round {data.round} of {data.maxRounds}
+            {t("checkRun.round", { round: data.round, max: data.maxRounds })}
           </span>
         )}
         {running && (
@@ -126,7 +127,7 @@ export function CheckRunCard({
             disabled={stop.isPending}
             onClick={() => stop.mutate()}
           >
-            <Square className="size-2.5 fill-current" /> Stop
+            <Square className="size-2.5 fill-current" /> {t("sessionMenu.stop")}
           </Button>
         )}
       </div>

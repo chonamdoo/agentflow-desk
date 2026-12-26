@@ -1,4 +1,5 @@
 import type {
+  Project,
   PromoteSessionRequestInit,
   PromoteSessionResponse,
   Session,
@@ -20,7 +21,7 @@ import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { copyWithFeedback } from "@/lib/copy";
 import { everydayLensLabel } from "@/lib/everyday";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 
 function EverydayPromoteDropdown({
   session,
@@ -104,13 +105,19 @@ function EverydayPromoteDropdown({
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+
 export function EverydayPromoteMenu({ session }: { session: Session }) {
-  const { data } = useSnapshot();
-  const capabilities = data?.capabilities;
-  const promoteAvailable = isCapabilityAvailable(capabilities, "sessions.promote");
+  const promoteAvailable = useSnapshotData(
+    (s) => isCapabilityAvailable(s.capabilities, "sessions.promote"),
+    false,
+  );
   const [lastResult, setLastResult] = useState<PromoteSessionResponse | null>(null);
   const lensLabel = everydayLensLabel(session.lens);
-  const projects = (data?.projects ?? []).filter((project) => !project.archivedAt);
+  const projects = useSnapshotData(
+    (s) => s.projects.filter((project) => !project.archivedAt),
+    EMPTY_PROJECTS,
+  );
 
   return (
     <div className="flex items-center gap-1.5" data-testid="everyday-promote-controls">

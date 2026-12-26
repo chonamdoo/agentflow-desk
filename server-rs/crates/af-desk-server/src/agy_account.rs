@@ -219,7 +219,7 @@ pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id:
     }
 }
 
-pub(crate) fn acp_account_scope_key(
+pub fn acp_account_scope_key(
     provider_id: &str,
     profile_kind: AgyProfileKind,
     account_id: &str,
@@ -637,8 +637,8 @@ pub fn assess_agy_account_profile(
     }
 }
 
-pub(crate) const REVIEW_HOME_DIR: &str = "agy-gated";
-pub(crate) const REVIEW_APP_DATA_DIR: &str = "review";
+pub const REVIEW_HOME_DIR: &str = "agy-gated";
+pub const REVIEW_APP_DATA_DIR: &str = "review";
 
 pub fn isolated_acp_home(profile: &Path) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
@@ -661,7 +661,7 @@ pub fn isolated_acp_home(profile: &Path) -> Option<PathBuf> {
     )
 }
 
-pub(crate) fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
+pub fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
     Some([
         "--gemini-dir".to_string(),
         isolated_acp_home(profile)?.display().to_string(),
@@ -670,7 +670,7 @@ pub(crate) fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
     ])
 }
 
-pub(crate) fn bind_isolated_home(
+pub fn bind_isolated_home(
     cmd: &mut tokio::process::Command,
 ) -> Result<Option<PathBuf>, &'static str> {
     let profile = isolated_home(cmd)?;
@@ -684,9 +684,7 @@ pub(crate) fn bind_isolated_home(
     Ok(profile)
 }
 
-pub(crate) fn isolated_home(
-    cmd: &tokio::process::Command,
-) -> Result<Option<PathBuf>, &'static str> {
+pub fn isolated_home(cmd: &tokio::process::Command) -> Result<Option<PathBuf>, &'static str> {
     let env_value = |key: &str| {
         cmd.as_std()
             .get_envs()
@@ -716,18 +714,18 @@ pub fn is_legacy_agy_alias(id: &str) -> bool {
     matches!(id.trim(), "default:agy" | "legacy:agy")
 }
 
-pub(crate) enum AgyDir {
+pub enum AgyDir {
     Host,
     IsolatedProfile,
     IsolatedCli,
 }
 
-pub(crate) fn valid_isolated_agy_profile(data_dir: &Path, profile: &Path) -> bool {
+pub fn valid_isolated_agy_profile(data_dir: &Path, profile: &Path) -> bool {
     profile.parent() == Some(data_dir.join("profiles").as_path())
         && is_agy_dir_initialized(profile, AgyDir::IsolatedProfile)
 }
 
-pub(crate) fn is_agy_dir_initialized(dir: &Path, kind: AgyDir) -> bool {
+pub fn is_agy_dir_initialized(dir: &Path, kind: AgyDir) -> bool {
     if matches!(kind, AgyDir::Host) {
         return dir.is_dir()
             && [dir.to_path_buf(), dir.join(".gemini/antigravity-cli")]
@@ -819,7 +817,7 @@ fn build_resolved(
     }
 }
 
-pub(crate) fn isolated_profile_env(profile: &Path) -> BTreeMap<String, String> {
+pub fn isolated_profile_env(profile: &Path) -> BTreeMap<String, String> {
     build_resolved(profile.to_path_buf(), false, true).env
 }
 

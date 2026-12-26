@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -29,6 +30,7 @@ export function PlanApprovalCard({
   compact?: boolean;
   plan?: string;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   /** Feedback being written for "Keep planning"; null while the box is closed. */
@@ -66,7 +68,11 @@ export function PlanApprovalCard({
     const approved = item.decision !== undefined && item.decision !== "deny";
     const Icon = approved ? ClipboardCheck : ClipboardList;
     return (
-      <div className="flex items-center gap-2 rounded-lg border border-border bg-card/50 px-3 py-2 text-[13px] text-muted-foreground">
+      <div
+        data-part="ask"
+        data-state="done"
+        className="flex items-center gap-2 rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] text-[var(--fg3)]"
+      >
         <Icon
           className={cn("size-4 shrink-0", approved ? "text-status-done" : "text-muted-foreground")}
         />
@@ -84,12 +90,14 @@ export function PlanApprovalCard({
   const keepPlanning = () => decide.mutate({ decision: "deny", message: feedback?.trim() });
   return (
     <div
-      className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise"
+      data-part="ask"
+      data-state="waiting"
+      className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
       data-testid="plan-approval"
     >
-      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
-        <ClipboardCheck className="size-4 text-[var(--needs,var(--status-waiting))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
+      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+        <ClipboardCheck className="size-4 text-[var(--needs)]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           Plan ready
         </span>
       </div>
@@ -157,7 +165,7 @@ export function PlanApprovalCard({
                 className="text-muted-foreground"
                 onClick={() => setFeedback(null)}
               >
-                Cancel
+                {t("ambient.cancel")}
               </Button>
             </>
           )}

@@ -51,7 +51,7 @@ class ApprovalNotifier @Inject constructor(
             )
             val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_agentflow)
-                .setContentTitle("AgentFlow · 확인 필요")
+                .setContentTitle("Nara · 확인 필요")
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .build()

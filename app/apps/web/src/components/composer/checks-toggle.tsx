@@ -46,7 +46,11 @@ export function ChecksToggle({
         <Button
           variant="ghost"
           size="sm"
-          className={cn(TRIGGER_CLASS, on && "bg-primary/10 text-primary hover:text-primary")}
+          className={cn(
+            TRIGGER_CLASS,
+            "nara-focus-inset",
+            on && "bg-[var(--sel)] text-[var(--fg)] hover:text-[var(--fg)]",
+          )}
           aria-label="Keep going until checks pass"
           aria-pressed={on}
           disabled={disabled}
@@ -66,7 +70,7 @@ export function ChecksToggle({
           <span className="min-w-0 flex-1">
             <span className="block text-[13px]">Keep going until checks pass</span>
             <span className="block text-2xs text-muted-foreground">
-              After each turn AgentFlow runs the checks and sends failures back to the agent.
+              After each turn Nara runs the checks and sends failures back to the agent.
             </span>
           </span>
         </DropdownMenuCheckboxItem>

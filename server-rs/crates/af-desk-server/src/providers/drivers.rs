@@ -20,6 +20,25 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::cli_output::{
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
+    classify_cli_turn_error, codex_startup_timeout_duration, collect_rate_limits_from_value,
+    inactivity_timeout_duration,
+};
+use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
+    ProviderCliOutput, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
+};
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use crate::process_group::is_process_group_alive;
+pub use crate::process_group::is_safe_child_pgid;
+#[cfg(unix)]
+pub use crate::process_group::reap_process_group_async;
+pub use crate::process_group::{
+    ProcessGroupGuard, reap_child_process_group, reap_held_process_group,
+};
+#[cfg(unix)]
+pub use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
@@ -40,26 +59,16 @@ use crate::providers::{
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnTransport,
 };
-use crate::routes_batch3::Batch3State;
-use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
-    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
-    UsageSnapshotSink, classify_cli_turn_error, codex_startup_timeout_duration,
-    collect_rate_limits_from_value, inactivity_timeout_duration, pgid_reap_grace_duration,
-    turn_timeout_duration,
-};
+use crate::runtime_state::ExecEnvState;
 use crate::setup_status::{ProbeRules, probe_executable};
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 
-const PGID_POLL_INTERVAL: Duration = Duration::from_millis(20);
-#[cfg(unix)]
-const KILLED_GROUP_WAIT: Duration = Duration::from_millis(250);
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const PIPE_READ_CHUNK_BYTES: usize = 8_192;
-pub(crate) const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) trait JsonStreamIngestor: Send {
+pub trait JsonStreamIngestor: Send {
     fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value);
     fn observe_evidence_record(&mut self, _evidence: &mut TurnExecutionEvidence, _val: &Value) {}
     fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot);
@@ -76,7 +85,7 @@ struct OfficialStreamIngestor {
 }
 
 impl OfficialStreamIngestor {
-    fn new(dialect: StreamDialect) -> Self {
+    pub fn new(dialect: StreamDialect) -> Self {
         Self {
             dialect,
             claude_saw_result: false,
@@ -132,23 +141,23 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StreamTerminal {
-    pub(crate) text: Option<String>,
+pub struct StreamTerminal {
+    pub text: Option<String>,
     pub(crate) fatal_error: Option<String>,
-    pub(crate) transient_error: Option<String>,
+    pub transient_error: Option<String>,
     pub(crate) saw_text: bool,
-    pub(crate) completed: bool,
-    pub(crate) saw_json_record: bool,
+    pub completed: bool,
+    pub saw_json_record: bool,
 }
 
 impl StreamTerminal {
-    pub(crate) fn record_text(&mut self, text: &str) {
+    pub fn record_text(&mut self, text: &str) {
         self.text = Some(cap_stream_terminal_text(text, MAX_CLI_STDOUT_BYTES));
         self.saw_text = true;
         self.completed = false;
     }
 
-    pub(crate) fn record_fatal_error(&mut self, record: &Value) {
+    pub fn record_fatal_error(&mut self, record: &Value) {
         if self.fatal_error.is_none() {
             self.fatal_error = Some(cap_stream_terminal_text(
                 &record.to_string(),
@@ -157,14 +166,14 @@ impl StreamTerminal {
         }
     }
 
-    pub(crate) fn record_transient_error(&mut self, record: &Value) {
+    pub fn record_transient_error(&mut self, record: &Value) {
         self.transient_error = Some(cap_stream_terminal_text(
             &record.to_string(),
             MAX_CLI_STDERR_BYTES,
         ));
     }
 
-    pub(crate) fn error_record(&self) -> Option<&str> {
+    pub fn error_record(&self) -> Option<&str> {
         self.fatal_error
             .as_deref()
             .or(self.transient_error.as_deref())
@@ -186,15 +195,15 @@ fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
     finalize_capped_stream_bytes(text.as_bytes(), cap, text.len() > cap, "stdout")
 }
 
-pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
+pub type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
 
-pub(crate) type LaunchGateFuture<'a> = std::pin::Pin<
+pub type LaunchGateFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<tokio::process::Child, CliTurnError>> + Send + 'a>,
 >;
 
-pub(crate) type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
+pub type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
 
-pub(crate) struct TurnHandles<'a> {
+pub struct TurnHandles<'a> {
     pub provider_label: &'a str,
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
@@ -236,7 +245,7 @@ pub(crate) fn apply_isolated_env_clear(cmd: &mut Command) {
     }
 }
 
-pub(crate) fn isolated_bin_dir_from_env() -> Option<PathBuf> {
+pub fn isolated_bin_dir_from_env() -> Option<PathBuf> {
     resolve_isolated_bin_dir(
         std::env::var(AFDESK_TEST_ENV_VAR).ok().as_deref(),
         std::env::var(AFDESK_ISOLATED_BIN_DIR_ENV_VAR)
@@ -255,7 +264,7 @@ pub struct TestProviderExecEnv {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn test_provider_home_dir(state: &Batch3State) -> Option<PathBuf> {
+pub fn test_provider_home_dir(state: &ExecEnvState) -> Option<PathBuf> {
     state
         .test_provider_exec_env
         .lock()
@@ -265,11 +274,11 @@ pub(crate) fn test_provider_home_dir(state: &Batch3State) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn test_provider_home_dir(_state: &Batch3State) -> Option<PathBuf> {
+pub fn test_provider_home_dir(_state: &ExecEnvState) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn resolve_agy_home_and_env_with_isolated_home(
+pub fn resolve_agy_home_and_env_with_isolated_home(
     isolated_home: Option<&Path>,
     data_dir: &Path,
 ) -> (PathBuf, Option<String>) {
@@ -284,8 +293,8 @@ pub(crate) fn resolve_agy_home_and_env_with_isolated_home(
     (resolve_user_home_dir(data_dir), env_agy_home)
 }
 
-pub(crate) fn resolve_provider_agy_home_and_env(
-    state: &Batch3State,
+pub fn resolve_provider_agy_home_and_env(
+    state: &ExecEnvState,
     data_dir: &Path,
 ) -> (PathBuf, Option<String>) {
     let isolated_home = test_provider_home_dir(state);
@@ -298,16 +307,16 @@ pub struct ProviderCli {
     pub binary: PathBuf,
     pub path: String,
     pub cwd: PathBuf,
-    pub(crate) sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
-    pub(crate) clear_inherited_env: bool,
-    pub(crate) project_ci_env: bool,
+    pub sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
+    pub clear_inherited_env: bool,
+    pub project_ci_env: bool,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) test_exec_env: Option<TestProviderExecEnv>,
+    pub test_exec_env: Option<TestProviderExecEnv>,
 }
 
 impl ProviderCli {
-    pub(crate) fn resolve(
-        state: &Batch3State,
+    pub fn resolve(
+        state: &ExecEnvState,
         provider: SupportedProvider,
         data_dir: &Path,
         cwd: &Path,
@@ -316,8 +325,8 @@ impl ProviderCli {
         Self::resolve_named(state, desc.id, desc.binary_name, data_dir, cwd)
     }
 
-    pub(crate) fn resolve_named(
-        state: &Batch3State,
+    pub fn resolve_named(
+        state: &ExecEnvState,
         provider_label: &str,
         bin_name: &str,
         data_dir: &Path,
@@ -412,7 +421,7 @@ impl ProviderCli {
         cmd
     }
 
-    pub(crate) async fn with_project_ci_env(
+    pub async fn with_project_ci_env(
         mut self,
         db: &Arc<af_desk_db::DeskDb>,
         project_id: Option<&str>,
@@ -489,7 +498,7 @@ impl ProviderCli {
     }
 }
 
-pub(crate) async fn run_turn<F>(
+pub async fn run_turn<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -501,7 +510,7 @@ where
     run_turn_with_evidence(cli, transport, handles, None, on_progress).await
 }
 
-pub(crate) async fn run_turn_with_evidence<F>(
+pub async fn run_turn_with_evidence<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -516,9 +525,86 @@ where
 }
 
 #[derive(Clone)]
-pub(crate) struct LiveProgressStreamConfig {
-    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
-    pub(crate) initial_todos: Vec<NormalizedTodoEntry>,
+pub struct LiveProgressStreamConfig {
+    pub tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
+    pub initial_todos: Vec<NormalizedTodoEntry>,
+}
+
+pub type CliProcessTrackFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+pub trait TrackedCliProcessGuard: Send {
+    fn clear_if_gone(self: Box<Self>) -> CliProcessTrackFuture<bool>;
+}
+
+pub trait CliProcessRecorder: Send + Sync {
+    fn record_spawned(
+        &self,
+        child_pid: u32,
+    ) -> CliProcessTrackFuture<Option<Box<dyn TrackedCliProcessGuard>>>;
+}
+
+#[derive(Clone)]
+pub struct CliProcessTracker {
+    recorder: Arc<dyn CliProcessRecorder>,
+    clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl CliProcessTracker {
+    pub fn new(recorder: Arc<dyn CliProcessRecorder>) -> Self {
+        Self {
+            recorder,
+            clear_flag: None,
+        }
+    }
+
+    pub(crate) fn with_clear_flag(&self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            recorder: Arc::clone(&self.recorder),
+            clear_flag: Some(flag),
+        }
+    }
+
+    pub async fn record_spawned(&self, child_pid: Option<u32>) -> Option<TrackedCliProcess> {
+        let pid = child_pid?;
+        let flag = self.clear_flag.clone();
+        self.recorder
+            .record_spawned(pid)
+            .await
+            .map(|guard| TrackedCliProcess {
+                guard,
+                clear_flag: flag,
+            })
+    }
+}
+
+pub struct TrackedCliProcess {
+    guard: Box<dyn TrackedCliProcessGuard>,
+    clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl TrackedCliProcess {
+    pub async fn clear_if_gone(self) -> bool {
+        let cleared = self.guard.clear_if_gone().await;
+        if let Some(flag) = self.clear_flag {
+            flag.store(cleared, std::sync::atomic::Ordering::Release);
+        }
+        cleared
+    }
+}
+
+pub(crate) async fn record_spawned_cli_process(
+    tracker: Option<&CliProcessTracker>,
+    child_pid: Option<u32>,
+) -> Option<TrackedCliProcess> {
+    let tracker = tracker?;
+    tracker.record_spawned(child_pid).await
+}
+
+pub(crate) async fn clear_spawned_cli_process_if_gone(tracked: Option<TrackedCliProcess>) -> bool {
+    match tracked {
+        Some(proc) => proc.clear_if_gone().await,
+        None => true,
+    }
 }
 
 pub(crate) struct OneShotControlOptions<'a> {
@@ -526,8 +612,8 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
-    pub(crate) cli_process_tracker: Option<crate::session_cli_process::CliProcessTracker>,
+    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -564,13 +650,13 @@ where
     .await
 }
 
-pub(crate) struct TurnExecutionControl {
-    pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
-    pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
-    pub(crate) chat_id: Option<String>,
-    pub(crate) cli_process_tracker: Option<crate::session_cli_process::CliProcessTracker>,
+pub struct TurnExecutionControl {
+    pub evidence_sink: Option<TurnExecutionEvidenceSink>,
+    pub tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub live_progress: Option<LiveProgressStreamConfig>,
+    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub chat_id: Option<String>,
+    pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -602,7 +688,7 @@ where
     .await
 }
 
-pub(crate) async fn run_turn_with_live_progress_and_control<F>(
+pub async fn run_turn_with_live_progress_and_control<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -623,7 +709,7 @@ where
     .await
 }
 
-pub(crate) async fn run_turn_with_auth_records<F>(
+pub async fn run_turn_with_auth_records<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -659,6 +745,10 @@ where
             let retry_approval = tool_approval.clone();
             let retry_live_progress = live_progress.clone();
             let retry_cli_process_tracker = cli_process_tracker.clone();
+            let first_cleared = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let first_tracker = cli_process_tracker
+                .as_ref()
+                .map(|tracker| tracker.with_clear_flag(Arc::clone(&first_cleared)));
             let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
@@ -671,7 +761,7 @@ where
                     tool_approval,
                     live_progress,
                     subagent_control,
-                    cli_process_tracker,
+                    cli_process_tracker: first_tracker,
                 },
                 &mut on_progress,
             )
@@ -682,6 +772,7 @@ where
                     .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0)
             });
             if let Err(ref err) = first
+                && first_cleared.load(std::sync::atomic::Ordering::Acquire)
                 && *dialect == StreamDialect::CodexJsonl
                 && zero_side_effects
                 && let Some(resume_tok) = extract_codex_resume_token(&spawn.args)
@@ -754,18 +845,18 @@ where
     }
 }
 
-pub(crate) struct OneShotProcessOutput {
-    pub(crate) status: std::process::ExitStatus,
-    pub(crate) stdout: String,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr_bytes: Vec<u8>,
-    pub(crate) usage: Option<CliUsageSnapshot>,
+pub struct OneShotProcessOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stdout_truncated: bool,
+    pub stderr_bytes: Vec<u8>,
+    pub usage: Option<CliUsageSnapshot>,
     pub(crate) claude_terminal: Option<Value>,
-    pub(crate) stream_terminal: StreamTerminal,
-    pub(crate) streamed_files: Option<bool>,
+    pub stream_terminal: StreamTerminal,
+    pub streamed_files: Option<bool>,
 }
 
-pub(crate) async fn execute_managed_one_shot<F>(
+pub async fn execute_managed_one_shot<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
     startup_timeout_policy: StartupTimeout,
@@ -873,11 +964,8 @@ where
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
-    let tracked_process = crate::session_cli_process::record_spawned_cli_process(
-        cli_process_tracker.as_ref(),
-        child_pgid,
-    )
-    .await;
+    let tracked_process =
+        record_spawned_cli_process(cli_process_tracker.as_ref(), child_pgid).await;
     let timeout = turn_timeout_duration();
     let inactivity_timeout = inactivity_timeout_duration().min(timeout);
     let startup_timeout = match startup_timeout_policy {
@@ -924,7 +1012,7 @@ where
     } = match collected {
         Ok(Ok(ChildCollectOutcome::Completed(output))) => {
             pgid_guard.disarm();
-            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             output
         }
         Ok(Ok(ChildCollectOutcome::Cancelled { usage })) => {
@@ -933,7 +1021,7 @@ where
             let wait_limit = reap_grace + Duration::from_secs(1);
             let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             pgid_guard.disarm();
-            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
             cli_err.usage = usage
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
@@ -946,7 +1034,7 @@ where
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             });
             pgid_guard.disarm();
-            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err =
                 if err.kind() == ErrorKind::TimedOut && err.to_string() == "cli_startup_timeout" {
                     CliTurnError::new(
@@ -978,7 +1066,7 @@ where
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             });
             pgid_guard.disarm();
-            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
@@ -1005,8 +1093,8 @@ where
     })
 }
 
-#[cfg(test)]
-pub(crate) async fn run_one_shot<F>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn run_one_shot<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
     dialect: StreamDialect,
@@ -1029,7 +1117,7 @@ where
     .await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run_one_shot_with_evidence<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
@@ -1535,14 +1623,14 @@ fn starts_with_host_turn_section(prompt: &str) -> bool {
     })
 }
 
-pub(crate) fn is_safe_effort_token(s: &str) -> bool {
+pub fn is_safe_effort_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 32
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub(crate) fn resolve_account_env_for_spec(
+pub fn resolve_account_env_for_spec(
     spec: AccountEnvSpec,
     data_dir: &Path,
     profile_dir: Option<&str>,
@@ -1566,7 +1654,7 @@ pub(crate) fn resolve_account_env_for_spec(
     env
 }
 
-pub(crate) fn bind_api_key_env_for_spec(
+pub fn bind_api_key_env_for_spec(
     env: &mut BTreeMap<String, String>,
     env_remove: &mut Vec<String>,
     spec: ApiKeyEnv,
@@ -1699,8 +1787,8 @@ fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     probe_executable(bin_name, [dir.to_path_buf()], ProbeRules::HOST).executable
 }
 
-pub(crate) fn resolve_test_or_system_binary(
-    state: &Batch3State,
+pub fn resolve_test_or_system_binary(
+    state: &ExecEnvState,
     bin_name: &str,
     home_dir: &Path,
     env_path: Option<&str>,
@@ -1757,7 +1845,8 @@ pub fn probe_installed_provider_binary(
 }
 
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
-pub(crate) fn resolve_provider_binary(
+#[cfg(any(test, feature = "test-support"))]
+pub fn resolve_provider_binary(
     provider: SupportedProvider,
     home_dir: Option<&Path>,
     env_path: Option<&str>,
@@ -1771,6 +1860,7 @@ pub(crate) fn resolve_provider_binary(
 }
 
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary_with_system_dirs(
     provider: SupportedProvider,
     home_dir: Option<&Path>,
@@ -1794,14 +1884,14 @@ pub fn resolve_provider_binary_with_system_dirs(
     )
 }
 
-pub(crate) fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
+pub fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
 }
 
-pub(crate) fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
+pub fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
     for key in keys {
         if let Some(v) = obj.get(*key) {
             if let Some(i) = v.as_i64() {
@@ -1820,7 +1910,7 @@ pub(crate) fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
     None
 }
 
-pub(crate) fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+pub fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(v) = obj.get(*key)
             && let Some(f) = v.as_f64()
@@ -1832,7 +1922,7 @@ pub(crate) fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-pub(crate) fn parse_single_json_payload(stdout: &str) -> Option<Value> {
+pub fn parse_single_json_payload(stdout: &str) -> Option<Value> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
@@ -1874,7 +1964,7 @@ pub(crate) fn extract_codex_item_text(item: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
+pub fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1900,7 +1990,7 @@ pub(crate) fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
+pub fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1980,7 +2070,7 @@ pub(crate) fn is_cli_error_output_for_dialect(dialect: StreamDialect, stdout: &s
         && non_empty_trimmed(primary.get("text")).is_none()
 }
 
-pub(crate) fn parse_captured_output_for_dialect(
+pub fn parse_captured_output_for_dialect(
     dialect: StreamDialect,
     stdout: &str,
     truncated: bool,
@@ -2044,16 +2134,16 @@ enum StreamFrame {
     },
 }
 
-pub(crate) struct StreamingUsageTracker {
+pub struct StreamingUsageTracker {
     ingestor: Box<dyn JsonStreamIngestor>,
     snapshot: CliUsageSnapshot,
     frame: StreamFrame,
     record: Vec<u8>,
     nesting: JsonNestingScanner,
-    pub(crate) claude_terminal: Option<Value>,
-    pub(crate) stream_terminal: StreamTerminal,
+    pub claude_terminal: Option<Value>,
+    pub stream_terminal: StreamTerminal,
     sink: Option<UsageSnapshotSink>,
-    pub(crate) file_sink: Option<FileEvidenceSink>,
+    pub file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) live_progress_tx:
@@ -2064,7 +2154,7 @@ pub(crate) struct StreamingUsageTracker {
 }
 
 impl StreamingUsageTracker {
-    pub(crate) fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
+    pub fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
         Self::new_with_initial_todos(dialect, sink, Vec::new())
     }
 
@@ -2081,7 +2171,7 @@ impl StreamingUsageTracker {
         tracker
     }
 
-    pub(crate) fn with_ingestor(
+    pub fn with_ingestor(
         ingestor: Box<dyn JsonStreamIngestor>,
         sink: Option<UsageSnapshotSink>,
     ) -> Self {
@@ -2112,7 +2202,7 @@ impl StreamingUsageTracker {
         self.sink = sink;
     }
 
-    pub(crate) fn feed_bytes(&mut self, chunk: &[u8]) {
+    pub fn feed_bytes(&mut self, chunk: &[u8]) {
         for line in chunk.split_inclusive(|&byte| byte == b'\n') {
             self.feed_line_piece(line);
         }
@@ -2470,7 +2560,7 @@ impl StreamingUsageTracker {
         self.sync_sink();
     }
 
-    pub(crate) fn flush_remaining(&mut self) {
+    pub fn flush_remaining(&mut self) {
         let frame = std::mem::take(&mut self.frame);
         let open_record = self.nesting.depth != 0 || self.nesting.in_string;
         self.nesting.reset();
@@ -2507,7 +2597,7 @@ impl StreamingUsageTracker {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Option<CliUsageSnapshot> {
+    pub fn finish(mut self) -> Option<CliUsageSnapshot> {
         self.flush_remaining();
         (self.snapshot.has_usage()
             || !self.snapshot.rate_limits.is_empty()
@@ -2525,238 +2615,13 @@ impl Drop for StreamingUsageTracker {
     }
 }
 
-pub(crate) fn extract_usage_for_dialect(
-    dialect: StreamDialect,
-    stdout: &str,
-) -> Option<CliUsageSnapshot> {
+pub fn extract_usage_for_dialect(dialect: StreamDialect, stdout: &str) -> Option<CliUsageSnapshot> {
     if stdout.trim().is_empty() {
         return None;
     }
     let mut tracker = StreamingUsageTracker::new(dialect, None);
     tracker.feed_bytes(stdout.as_bytes());
     tracker.finish()
-}
-
-/// Returns `true` only when `pgid` can safely be targeted for `-pgid` process-group signaling.
-pub fn is_safe_child_pgid(pgid: u32) -> bool {
-    pgid > 1 && pgid <= i32::MAX as u32 && pgid != std::process::id()
-}
-
-#[cfg(unix)]
-fn signal_process_target(target: &str, signal: &str) -> bool {
-    let sig_arg = format!("-{signal}");
-    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-        match std::process::Command::new(kill_bin)
-            .args([sig_arg.as_str(), "--", target])
-            .env("LC_ALL", "C")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(status) => return status.success(),
-            Err(err) => {
-                if err.kind() == ErrorKind::NotFound {
-                    continue;
-                }
-                return false;
-            }
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &str) -> bool {
-    if !is_safe_child_pgid(pgid) {
-        return false;
-    }
-    let target = format!("-{pgid}");
-    signal_process_target(&target, signal)
-}
-
-#[cfg(unix)]
-fn signal_process(pid: u32, signal: &str) -> bool {
-    if !is_safe_child_pgid(pid) {
-        return false;
-    }
-    let target = pid.to_string();
-    signal_process_target(&target, signal)
-}
-
-#[cfg(unix)]
-pub(crate) fn is_process_group_alive(pgid: u32) -> bool {
-    if !is_safe_child_pgid(pgid) {
-        return false;
-    }
-    let target = format!("-{pgid}");
-    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-        match std::process::Command::new(kill_bin)
-            .args(["-0", "--", target.as_str()])
-            .env("LC_ALL", "C")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        {
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return crate::lock::interpret_kill_probe(out.status.success(), &stderr);
-            }
-            Err(err) => {
-                if err.kind() == ErrorKind::NotFound {
-                    continue;
-                }
-                return false;
-            }
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-async fn finish_reap_process_group_async(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + grace;
-    while is_process_group_alive(pgid) {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            let _ = signal_process_group(pgid, "KILL");
-            return;
-        }
-        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
-    }
-}
-
-#[cfg(unix)]
-fn finish_reap_process_group_blocking(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) {
-        return;
-    }
-    let deadline = std::time::Instant::now() + grace;
-    while is_process_group_alive(pgid) {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            let _ = signal_process_group(pgid, "KILL");
-            return;
-        }
-        std::thread::sleep(PGID_POLL_INTERVAL.min(deadline - now));
-    }
-}
-
-#[cfg(unix)]
-pub(crate) async fn reap_process_group_async(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
-        return;
-    }
-    let _ = signal_process_group(pgid, "TERM");
-    finish_reap_process_group_async(pgid, grace).await;
-}
-
-#[cfg(unix)]
-async fn has_running_group_member(pgid: u32) -> bool {
-    let group = pgid.to_string();
-    for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
-        let listed = tokio::process::Command::new(ps_bin)
-            .args(["-ax", "-o", "pgid=", "-o", "stat="])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-        match listed {
-            Ok(out) if out.status.success() => {
-                return String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                    let mut columns = line.split_whitespace();
-                    columns.next() == Some(group.as_str())
-                        && columns.next().is_some_and(|stat| !stat.starts_with('Z'))
-                });
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            _ => return true,
-        }
-    }
-    true
-}
-
-#[cfg(unix)]
-async fn group_ends_within(pgid: u32, wait: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + wait;
-    while has_running_group_member(pgid).await {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
-    }
-    true
-}
-
-pub(crate) async fn reap_held_process_group(
-    leader: &mut tokio::process::Child,
-    pgid: u32,
-    grace: Duration,
-) {
-    #[cfg(unix)]
-    if is_safe_child_pgid(pgid) {
-        for (signal, wait) in [("TERM", grace), ("KILL", KILLED_GROUP_WAIT)] {
-            let _ = signal_process_group(pgid, signal);
-            if group_ends_within(pgid, wait).await {
-                break;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (pgid, grace);
-    let _ = leader.wait().await;
-}
-
-pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
-    #[cfg(unix)]
-    if let Some(pgid) = pgid {
-        reap_process_group_async(pgid, grace).await;
-    }
-    #[cfg(not(unix))]
-    let _ = (pgid, grace);
-}
-
-pub(crate) struct ProcessGroupGuard {
-    pgid: Option<u32>,
-    grace: Duration,
-}
-
-impl ProcessGroupGuard {
-    pub(crate) fn new(pgid: Option<u32>, grace: Duration) -> Self {
-        Self {
-            pgid: pgid.filter(|&id| is_safe_child_pgid(id)),
-            grace,
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.pgid = None;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            let grace = self.grace;
-            let _ = signal_process_group(pgid, "TERM");
-            if is_process_group_alive(pgid) {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        finish_reap_process_group_async(pgid, grace).await;
-                    });
-                } else {
-                    let _ = std::thread::Builder::new()
-                        .name("af-pgid-reap".to_string())
-                        .spawn(move || finish_reap_process_group_blocking(pgid, grace));
-                }
-            }
-        }
-    }
 }
 
 fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
@@ -2877,7 +2742,7 @@ struct StdoutRetainer {
 }
 
 impl StdoutRetainer {
-    fn new(cap: usize, skip_claude_stream_events: bool) -> Self {
+    pub fn new(cap: usize, skip_claude_stream_events: bool) -> Self {
         Self {
             kept: Vec::new(),
             truncated: false,
@@ -2940,7 +2805,7 @@ impl StdoutRetainer {
         }
     }
 
-    fn finish(mut self) -> (Vec<u8>, bool) {
+    pub fn finish(mut self) -> (Vec<u8>, bool) {
         if !self.pending_line.is_empty() && !is_claude_stream_event_line(&self.pending_line) {
             append_capped_chunk(
                 &mut self.kept,
@@ -2970,24 +2835,24 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-pub(crate) struct ChildCollectConfig {
-    pub(crate) child_pgid: Option<u32>,
-    pub(crate) reap_grace: Duration,
-    pub(crate) stdout_cap: usize,
-    pub(crate) stderr_cap: usize,
-    pub(crate) heartbeat_interval: Duration,
-    pub(crate) startup_timeout: Option<Duration>,
-    pub(crate) inactivity_timeout: Option<Duration>,
+pub struct ChildCollectConfig {
+    pub child_pgid: Option<u32>,
+    pub reap_grace: Duration,
+    pub stdout_cap: usize,
+    pub stderr_cap: usize,
+    pub heartbeat_interval: Duration,
+    pub startup_timeout: Option<Duration>,
+    pub inactivity_timeout: Option<Duration>,
 }
 
-pub(crate) struct CollectedChildOutput {
-    pub(crate) status: std::process::ExitStatus,
-    pub(crate) stdout: String,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr: Vec<u8>,
-    pub(crate) usage: Option<CliUsageSnapshot>,
-    pub(crate) claude_terminal: Option<Value>,
-    pub(crate) stream_terminal: StreamTerminal,
+pub struct CollectedChildOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stdout_truncated: bool,
+    pub stderr: Vec<u8>,
+    pub usage: Option<CliUsageSnapshot>,
+    pub claude_terminal: Option<Value>,
+    pub stream_terminal: StreamTerminal,
 }
 
 pub(crate) enum ChildCollectOutcome {
@@ -3058,7 +2923,7 @@ struct StdinAliveGuard {
 }
 
 impl StdinAliveGuard {
-    fn new(flag: Option<Arc<std::sync::atomic::AtomicBool>>, alive: bool) -> Self {
+    pub fn new(flag: Option<Arc<std::sync::atomic::AtomicBool>>, alive: bool) -> Self {
         if let Some(f) = &flag {
             f.store(alive, std::sync::atomic::Ordering::Release);
         }
@@ -3079,8 +2944,8 @@ impl Drop for StdinAliveGuard {
 }
 
 async fn recv_stop_cmd_opt(
-    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::subagent_control::ClaudeStopTaskCommand>>,
-) -> Option<crate::subagent_control::ClaudeStopTaskCommand> {
+    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::turn_control_wire::ClaudeStopTaskCommand>>,
+) -> Option<crate::turn_control_wire::ClaudeStopTaskCommand> {
     match rx.as_mut() {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -3091,8 +2956,8 @@ type PendingControlApprovalFut = Pin<
     Box<dyn Future<Output = (String, Value, crate::tool_approvals::ToolApprovalVerdict)> + Send>,
 >;
 
-#[cfg(test)]
-pub(crate) async fn collect_child_output_with_limits<F>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn collect_child_output_with_limits<F>(
     child: &mut tokio::process::Child,
     cfg: ChildCollectConfig,
     tracker: StreamingUsageTracker,
@@ -3165,7 +3030,7 @@ where
     let mut pending_stop_requests: std::collections::HashMap<
         String,
         (
-            oneshot::Sender<crate::subagent_control::StopTaskWireOutcome>,
+            oneshot::Sender<crate::turn_control_wire::StopTaskWireOutcome>,
             tokio::time::Instant,
         ),
     > = std::collections::HashMap::new();
@@ -3267,9 +3132,9 @@ where
                 pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
                 if child_stdin.is_none() || exit_status.is_some() {
                     stdin_alive_guard.mark_dead();
-                    let _ = cmd.reply_tx.send(crate::subagent_control::StopTaskWireOutcome::Disconnected);
+                    let _ = cmd.reply_tx.send(crate::turn_control_wire::StopTaskWireOutcome::Disconnected);
                 } else {
-                    let request_line = crate::subagent_control::build_claude_stop_task_request(
+                    let request_line = crate::turn_control_wire::build_claude_stop_task_request(
                         &cmd.request_id,
                         &cmd.task_id,
                     );
@@ -3284,7 +3149,7 @@ where
                     } else {
                         child_stdin = None;
                         stdin_alive_guard.mark_dead();
-                        let _ = cmd.reply_tx.send(crate::subagent_control::StopTaskWireOutcome::Disconnected);
+                        let _ = cmd.reply_tx.send(crate::turn_control_wire::StopTaskWireOutcome::Disconnected);
                     }
                 }
             }
@@ -3337,7 +3202,7 @@ where
                                 let line_bytes: Vec<u8> = control_line_buf.drain(..=nl_pos).collect();
                                 if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes) {
                                     if let Some((resp_req_id, outcome)) =
-                                        crate::subagent_control::parse_claude_control_response(&val)
+                                        crate::turn_control_wire::parse_claude_control_response(&val)
                                         && let Some((reply_tx, _)) = pending_stop_requests.remove(resp_req_id)
                                     {
                                         let _ = reply_tx.send(outcome);
@@ -3677,7 +3542,7 @@ fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<St
     }
 }
 
-pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
+pub fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
     if let Some(arr) = value.as_array() {
         return arr.iter().rev().find_map(extract_live_tool_activity_label);
     }
@@ -4274,8 +4139,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod");
         }
-        let state = Batch3State::default();
-        *state.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
+        let env = crate::runtime_state::ExecEnvState::default();
+        *env.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
             bin_dir: dir.clone(),
             home_dir: dir.clone(),
             child_env: BTreeMap::new(),
@@ -4283,16 +4148,16 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         });
         let probe_path = format!("{}:/bin:/usr/bin", other_dir.display());
         assert_eq!(
-            resolve_test_or_system_binary(&state, "claude", &dir, Some(&probe_path)),
+            resolve_test_or_system_binary(&env, "claude", &dir, Some(&probe_path)),
             Some(stub)
         );
         for missing in ["codex", "sh", "agy"] {
             assert_eq!(
-                resolve_test_or_system_binary(&state, missing, &dir, Some(&probe_path)),
+                resolve_test_or_system_binary(&env, missing, &dir, Some(&probe_path)),
                 None
             );
         }
-        let (resolved_home, env_agy_home) = resolve_provider_agy_home_and_env(&state, &other_dir);
+        let (resolved_home, env_agy_home) = resolve_provider_agy_home_and_env(&env, &other_dir);
         assert_eq!(resolved_home, dir);
         assert_eq!(env_agy_home, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4453,8 +4318,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
 
         let (_, direct_env_agy) = resolve_agy_home_and_env_with_isolated_home(None, &data_dir);
         assert_eq!(direct_env_agy, None);
-        let state = Batch3State::default();
-        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&state, &data_dir);
+        let env = crate::runtime_state::ExecEnvState::default();
+        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&env, &data_dir);
         assert_eq!(provider_env_agy, None);
 
         let path_str = decoy_path.display().to_string();

@@ -41,6 +41,8 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -108,7 +110,7 @@ internal fun resolveProjectSessionComposerLockReason(
 internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReason): String = when (reason) {
     ProjectSessionComposerLockReason.ESTOP -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-    ProjectSessionComposerLockReason.AUTH_EXPIRED -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
+    ProjectSessionComposerLockReason.AUTH_EXPIRED -> NaraReconnectionCopy.COMPOSER_CLEARED
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
@@ -134,6 +136,7 @@ fun ProjectSessionScreen(
     onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    onReconnect: (() -> Unit)? = null,
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
     starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
@@ -345,6 +348,7 @@ fun ProjectSessionScreen(
                     SessionQuestionCard(
                         userQuestion = userQuestion,
                         disabledReason = when {
+                            lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
                             lockReason != null -> projectSessionLockNoticeText(lockReason)
                             session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
                             onAnswerQuestion == null ->
@@ -480,12 +484,20 @@ fun ProjectSessionScreen(
                     )
                 }
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
-                Text(
-                    text = projectSessionLockNoticeText(lockReason),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
-                )
+                if (lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED) {
+                    NaraReconnectionNote(
+                        draftCleared = true,
+                        onReconnect = onReconnect ?: onRetry,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                    )
+                } else {
+                    Text(
+                        text = projectSessionLockNoticeText(lockReason),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                    )
+                }
             }
         } else {
             var showAttachmentSheet by remember(state.sessionId) { mutableStateOf(false) }

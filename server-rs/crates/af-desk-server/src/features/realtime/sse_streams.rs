@@ -20,7 +20,7 @@ use crate::event_hub::EVENT_DRAIN_PAGE_SIZE;
 use crate::http1::{BoxBody, BoxBodyError};
 use crate::mobile_project_guard::read_scope;
 use crate::mobile_project_scope::{
-    ForeignOwners, ephemeral_event_in_scope, filter_persisted_ws_event,
+    ForeignOwners, filter_ephemeral_event_in_scope, filter_persisted_ws_event,
 };
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch4::{Batch4HttpContext, Batch4HttpOutcome};
@@ -439,7 +439,7 @@ async fn drain_computer_global_events(
 /// bounded pagination, and explicit `Lagged` DB re-sync.
 pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> Batch4HttpOutcome {
     let bid = bot_id.to_string();
-    let direct_api = Arc::clone(&ctx.batch3.direct_api);
+    let direct_api = Arc::clone(&ctx.batch3.bot.direct_api);
     let scope = read_scope(&recall_scope_unverified());
     let bot_scope = scope.clone();
     let bot_res = run_db(ctx.db, move |db| {
@@ -637,7 +637,12 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                     match ephemeral {
                         Ok(mut ev) => {
                             if ev.bot_id.as_deref() != Some(target.bot.as_str())
-                                || !ephemeral_event_in_scope(&target.db, &target.scope, &ev).await
+                                || !filter_ephemeral_event_in_scope(
+                                    &target.db,
+                                    &target.scope,
+                                    &mut ev,
+                                )
+                                .await
                             {
                                 continue;
                             }

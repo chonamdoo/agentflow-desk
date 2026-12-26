@@ -7,12 +7,14 @@ use af_desk_db::{
     read_disabled_providers, read_settings_json,
 };
 use af_protocol::image_engines::ImageEngine;
+use af_protocol::is_executable_file;
 use bytes::Bytes;
 use chrono::{DateTime, Local};
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
 use hyper::Response;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -21,8 +23,10 @@ use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
-use crate::incident_store::{IncidentHttpError, foreign_incident_ids, load_incidents_store_strict};
-use crate::mobile_project_scope::record_in_scope;
+pub use crate::incident_store::{
+    IncidentHttpError, foreign_incident_ids, load_incidents_store_strict,
+};
+pub use crate::mobile_project_scope::record_in_scope;
 use crate::provider_secrets_store::{
     account_probe_status, account_secret_configured, has_configured_secret,
 };
@@ -31,11 +35,10 @@ use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
-const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
 
 pub(crate) fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
@@ -70,17 +73,7 @@ pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str)
     })
 }
 
-pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            let lower = seg.to_string_lossy().to_lowercase();
-            if FORBIDDEN_READ_CONFIG_DIR_SEGMENTS.contains(&lower.as_str()) {
-                return true;
-            }
-        }
-    }
-    crate::policy_shadow::is_forbidden_config_filename(&rel.to_string_lossy())
-}
+pub(crate) use crate::policy_shadow::is_forbidden_config_relative_path;
 
 pub(crate) fn is_forbidden_read_config_target(
     base_dir: &Path,
@@ -98,6 +91,45 @@ pub(crate) fn is_forbidden_read_config_target(
         return true;
     }
     is_forbidden_config_relative_path(&resolved_target)
+}
+
+#[derive(Serialize)]
+struct ArtifactResponse {
+    #[serde(flatten)]
+    artifact: ArtifactRecord,
+    #[serde(rename = "isExecutable")]
+    is_executable: bool,
+}
+
+fn safe_artifact_disk_path(rel_or_abs: &str, data_dir: &Path) -> Option<PathBuf> {
+    if Path::new(rel_or_abs).is_absolute() {
+        return None;
+    }
+    let normalized_artifact_rel = rel_or_abs
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    if normalized_artifact_rel.is_empty()
+        || is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel))
+    {
+        return None;
+    }
+    let resolved = resolve_contained_path(data_dir, rel_or_abs).ok()?;
+    let resolved_for_guard = resolve_path_for_guard(&resolved)?;
+    let canon_data_dir = resolve_path_for_guard(data_dir)?;
+    if resolved_for_guard == canon_data_dir || is_forbidden_artifact_target(&resolved, data_dir) {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn artifact_response(artifact: ArtifactRecord, data_dir: &Path) -> ArtifactResponse {
+    let resolved = safe_artifact_disk_path(&artifact.path, data_dir);
+    let is_executable = is_executable_file(&artifact.name, resolved.as_deref())
+        || is_executable_file(&artifact.path, None);
+    ArtifactResponse {
+        artifact,
+        is_executable,
+    }
 }
 
 fn artifact_in_scope(
@@ -180,27 +212,35 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            if !scope.is_restricted() {
-                return db.list_artifacts(session_id.as_deref(), project_id.as_deref());
-            }
-            let aliases = Registry::aliases(db)?;
-            let mut list = db.list_artifacts(session_id.as_deref(), None)?;
-            list.retain(|art| {
-                let art_pid = art.project_id.as_deref();
-                let allowed = artifact_in_scope(db, &aliases, &scope, art).unwrap_or(false);
-                let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
-                    art_pid.is_some_and(|pid| {
-                        RecallProjectScope::same_project_id(req_pid, pid, &aliases)
-                    })
+            let mut list = if !scope.is_restricted() {
+                db.list_artifacts(session_id.as_deref(), project_id.as_deref())?
+            } else {
+                let aliases = Registry::aliases(db)?;
+                let mut filtered = db.list_artifacts(session_id.as_deref(), None)?;
+                filtered.retain(|art| {
+                    let art_pid = art.project_id.as_deref();
+                    let allowed = artifact_in_scope(db, &aliases, &scope, art).unwrap_or(false);
+                    let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
+                        art_pid.is_some_and(|pid| {
+                            RecallProjectScope::same_project_id(req_pid, pid, &aliases)
+                        })
+                    });
+                    allowed && matches_requested
                 });
-                allowed && matches_requested
-            });
-            Ok(list)
+                filtered
+            };
+            Ok(list
+                .drain(..)
+                .map(|art| artifact_response(art, &data_dir))
+                .collect::<Vec<_>>())
         })
         .await;
         return Some(match res {
-            Ok(list) => json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp),
+            Ok(enriched) => {
+                json_response_opts(StatusCode::OK, &enriched, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, ctx),
         });
     }
@@ -212,6 +252,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 return None;
             }
             let aid = id.to_string();
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let art = db.get_artifact(&aid)?;
                 if !artifact_in_scope(db, &Registry::aliases(db)?, &scope, &art)? {
@@ -220,11 +261,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         message: format!("No artifact {aid}"),
                     });
                 }
-                Ok(art)
+                Ok(artifact_response(art, &data_dir))
             })
             .await;
             return Some(match res {
-                Ok(art) => json_response_opts(StatusCode::OK, &art, ctx.csp_host, ctx.skip_csp),
+                Ok(enriched) => {
+                    json_response_opts(StatusCode::OK, &enriched, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, ctx),
             });
         }
@@ -313,7 +356,7 @@ pub(crate) fn evaluate_codex_image_engine(
     disabled_providers: &[String],
     accounts: &[Value],
 ) -> (bool, Option<String>) {
-    if is_provider_disabled(SupportedProvider::Codex.id(), disabled_providers) {
+    if is_provider_disabled(ImageEngine::CLI.id(), disabled_providers) {
         return (
             false,
             Some("Settings -> Providers에서 Codex가 비활성화됨".to_string()),
@@ -328,7 +371,7 @@ pub(crate) fn evaluate_codex_image_engine(
                 && acc
                     .get("providerKind")
                     .and_then(Value::as_str)
-                    .is_some_and(|pk| normalize_provider_id(pk) == SupportedProvider::Codex.id())
+                    .is_some_and(|pk| normalize_provider_id(pk) == ImageEngine::CLI.id())
         })
         .collect();
 
@@ -354,7 +397,7 @@ pub(crate) fn evaluate_codex_image_engine(
         }
     }
 
-    let cli_found = find_executable("codex", probe_env).is_some();
+    let cli_found = find_executable(ImageEngine::CLI.id(), probe_env).is_some();
     if !codex_accounts.is_empty() {
         if let Some(reason) = first_probe_failure {
             return (false, Some(reason));
@@ -481,7 +524,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
 
     let engines = [
         ImageEngineDescriptor {
-            id: SupportedProvider::Codex.id(),
+            id: ImageEngine::CLI.id(),
             label: ImageEngine::CLI.label(),
             available: codex_avail,
             reason: codex_reason,
@@ -928,6 +971,7 @@ async fn read_config_file(
                 "content": "",
                 "sha256": Value::Null,
                 "sizeBytes": 0,
+                "isExecutable": is_executable_file(&normalized_rel, None),
             }),
             ctx.csp_host,
             ctx.skip_csp,
@@ -965,6 +1009,7 @@ async fn read_config_file(
     hasher.update(&bytes);
     let sha = format!("{:x}", hasher.finalize());
     let content = String::from_utf8_lossy(&bytes).into_owned();
+    let is_executable = is_executable_file(&normalized_rel, Some(&resolved));
     json_response_opts(
         StatusCode::OK,
         &json!({
@@ -975,6 +1020,7 @@ async fn read_config_file(
             "content": content,
             "sha256": sha,
             "sizeBytes": bytes.len(),
+            "isExecutable": is_executable,
         }),
         ctx.csp_host,
         ctx.skip_csp,
@@ -1304,6 +1350,262 @@ mod tests {
         .expect_err("symlink loop must return 404 folder_not_found");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
         assert_eq!(err.1, "folder_not_found");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod is_executable_tests {
+    use std::sync::Arc;
+
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    async fn call_route(
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        path: &str,
+        raw_query: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "desktop_owner:local-human",
+            db,
+            af_attach: None,
+            data_dir,
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: None,
+            usage_cache: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query,
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+            subagent_control: None,
+            work_tasks: None,
+        };
+        let resp = handle(path, &ctx).await.expect("route response");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).expect("json body");
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn artifacts_and_files_endpoints_expose_is_executable_and_preserve_guards() {
+        let root = std::env::temp_dir().join(format!(
+            "af-exec-meta-test-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = root.join("data");
+        let art_dir = data_dir.join("artifacts");
+        let proj_dir = root.join("project");
+        let outside_file = root.join("outside.txt");
+        fs::create_dir_all(&art_dir).expect("mkdir artifacts");
+        fs::create_dir_all(&proj_dir).expect("mkdir project");
+        fs::write(&outside_file, b"outside").expect("write outside");
+
+        let art_sh = art_dir.join("run.sh");
+        let art_cmd = art_dir.join("open.command");
+        let art_bin = art_dir.join("helper");
+        let art_md = art_dir.join("notes.md");
+        let art_plain = art_dir.join("data.txt");
+        let art_app_dir = art_dir.join("Sample.app");
+        fs::write(&art_sh, b"echo hi\n").expect("write art_sh");
+        fs::write(&art_cmd, b"echo hi\n").expect("write art_cmd");
+        fs::write(&art_bin, b"#!/bin/sh\necho ok\n").expect("write art_bin");
+        fs::write(&art_md, b"# notes\n").expect("write art_md");
+        fs::write(&art_plain, b"plain\n").expect("write art_plain");
+        fs::create_dir_all(&art_app_dir).expect("mkdir app");
+
+        let proj_sh = proj_dir.join("build.sh");
+        let proj_bin = proj_dir.join("runner");
+        let proj_txt = proj_dir.join("readme.txt");
+        fs::write(&proj_sh, b"echo build\n").expect("write proj_sh");
+        fs::write(&proj_bin, b"#!/bin/sh\nexit 0\n").expect("write proj_bin");
+        fs::write(&proj_txt, b"hello\n").expect("write proj_txt");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o755))
+                .expect("chmod outside");
+            symlink(&outside_file, art_dir.join("outside-link")).expect("symlink outside");
+            fs::set_permissions(&art_sh, fs::Permissions::from_mode(0o644)).expect("chmod art_sh");
+            fs::set_permissions(&art_cmd, fs::Permissions::from_mode(0o644))
+                .expect("chmod art_cmd");
+            fs::set_permissions(&art_bin, fs::Permissions::from_mode(0o755))
+                .expect("chmod art_bin");
+            fs::set_permissions(&art_md, fs::Permissions::from_mode(0o644)).expect("chmod art_md");
+            fs::set_permissions(&art_plain, fs::Permissions::from_mode(0o644))
+                .expect("chmod art_plain");
+            fs::set_permissions(&art_app_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod app");
+            fs::set_permissions(&proj_sh, fs::Permissions::from_mode(0o644))
+                .expect("chmod proj_sh");
+            fs::set_permissions(&proj_bin, fs::Permissions::from_mode(0o755))
+                .expect("chmod proj_bin");
+            fs::set_permissions(&proj_txt, fs::Permissions::from_mode(0o644))
+                .expect("chmod proj_txt");
+        }
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let proj_str = proj_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p1', 'local', 'Demo', 'demo', ?1, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+                [&proj_str],
+            )?;
+            for (id, name, path) in [
+                ("a-sh", "run.sh", "artifacts/run.sh"),
+                ("a-cmd", "open.command", "artifacts/open.command"),
+                ("a-app", "Sample.app", "artifacts/Sample.app"),
+                ("a-bin", "helper", "artifacts/helper"),
+                ("a-md", "notes.md", "artifacts/notes.md"),
+                ("a-txt", "data.txt", "artifacts/data.txt"),
+                ("a-path-sh", "report.txt", "artifacts/run.sh"),
+                ("a-esc", "escape.txt", "../outside.txt"),
+                ("a-sym-esc", "outside-link", "artifacts/outside-link"),
+                ("a-dot", "dot", "."),
+                ("a-empty", "empty", ""),
+            ] {
+                conn.execute(
+                    "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, created_at)
+                     VALUES (?1, 'file', ?2, 'application/octet-stream', ?3, 8, 'p1', '2026-12-26T00:00:00Z')",
+                    [id, name, path],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed");
+
+        let (st, list_json) = call_route(&db, &data_dir, "/artifacts", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let items = list_json.as_array().expect("artifacts array");
+
+        let mut expected = vec![
+            ("a-sh", true),
+            ("a-cmd", true),
+            ("a-app", true),
+            ("a-md", false),
+            ("a-txt", false),
+            ("a-path-sh", true),
+            ("a-esc", false),
+            ("a-dot", false),
+            ("a-empty", false),
+        ];
+        if cfg!(unix) {
+            expected.push(("a-bin", true));
+            expected.push(("a-sym-esc", false));
+        }
+
+        for (id, want_exec) in expected {
+            let entry = items
+                .iter()
+                .find(|item| item["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing artifact {id}"));
+            assert_eq!(
+                entry["isExecutable"].as_bool(),
+                Some(want_exec),
+                "list mismatch for {id}: {entry}"
+            );
+            let (meta_st, meta_json) =
+                call_route(&db, &data_dir, &format!("/artifacts/{id}/meta"), None).await;
+            assert_eq!(meta_st, StatusCode::OK);
+            assert_eq!(
+                meta_json["isExecutable"].as_bool(),
+                Some(want_exec),
+                "meta mismatch for {id}: {meta_json}"
+            );
+            assert_eq!(meta_json["id"].as_str(), Some(id));
+        }
+
+        let (st_sh, f_sh) = call_route(
+            &db,
+            &data_dir,
+            "/files",
+            Some("root=project&projectId=p1&path=build.sh"),
+        )
+        .await;
+        assert_eq!(st_sh, StatusCode::OK);
+        assert_eq!(f_sh["isExecutable"].as_bool(), Some(true));
+        assert_eq!(f_sh["exists"].as_bool(), Some(true));
+
+        #[cfg(unix)]
+        {
+            let (st_bin, f_bin) = call_route(
+                &db,
+                &data_dir,
+                "/files",
+                Some("root=project&projectId=p1&path=runner"),
+            )
+            .await;
+            assert_eq!(st_bin, StatusCode::OK);
+            assert_eq!(f_bin["isExecutable"].as_bool(), Some(true));
+        }
+
+        let (st_txt, f_txt) = call_route(
+            &db,
+            &data_dir,
+            "/files",
+            Some("root=project&projectId=p1&path=readme.txt"),
+        )
+        .await;
+        assert_eq!(st_txt, StatusCode::OK);
+        assert_eq!(f_txt["isExecutable"].as_bool(), Some(false));
+
+        let (st_missing_sh, f_missing_sh) = call_route(
+            &db,
+            &data_dir,
+            "/files",
+            Some("root=project&projectId=p1&path=missing.sh"),
+        )
+        .await;
+        assert_eq!(st_missing_sh, StatusCode::OK);
+        assert_eq!(f_missing_sh["exists"].as_bool(), Some(false));
+        assert_eq!(f_missing_sh["isExecutable"].as_bool(), Some(true));
+
+        let (st_missing_txt, f_missing_txt) = call_route(
+            &db,
+            &data_dir,
+            "/files",
+            Some("root=project&projectId=p1&path=missing.txt"),
+        )
+        .await;
+        assert_eq!(st_missing_txt, StatusCode::OK);
+        assert_eq!(f_missing_txt["exists"].as_bool(), Some(false));
+        assert_eq!(f_missing_txt["isExecutable"].as_bool(), Some(false));
+
+        let (st_forbid, err_forbid) = call_route(
+            &db,
+            &data_dir,
+            "/files",
+            Some("root=project&projectId=p1&path=.git/config"),
+        )
+        .await;
+        assert_eq!(st_forbid, StatusCode::FORBIDDEN);
+        assert_eq!(err_forbid["error"]["code"].as_str(), Some("forbidden_file"));
+
+        let (st_bad, err_bad) = call_route(
+            &db,
+            &data_dir,
+            "/files",
+            Some("root=project&projectId=p1&path=../outside.txt"),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        assert_eq!(err_bad["error"]["code"].as_str(), Some("invalid_path"));
 
         let _ = fs::remove_dir_all(&root);
     }

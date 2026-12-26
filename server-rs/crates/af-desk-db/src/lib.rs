@@ -20,7 +20,7 @@ pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
 pub mod budget_alerts;
-pub mod budget_periods;
+pub use af_desk_db_usage::budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod completion_checks;
@@ -35,6 +35,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod idle_compaction;
 pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod material_refs;
@@ -42,7 +43,7 @@ pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
-pub mod models;
+pub use af_desk_db_core::models;
 pub mod multi_account;
 pub mod outbound_send_outcomes;
 mod personal_access;
@@ -64,6 +65,7 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+mod restart_cut;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
@@ -81,12 +83,15 @@ pub mod skill_script_approvals;
 pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
+pub mod telegram_receive;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod tool_call_items;
 pub mod tool_schema;
-pub mod types;
-pub mod validation;
+pub use af_desk_db_core::types;
+pub use af_desk_db_core::validation;
+#[cfg(test)]
+mod budget_alerts_tests;
 pub mod work_items;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;
@@ -95,6 +100,8 @@ pub mod write_bots;
 pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
+#[cfg(test)]
+mod write_usage_tests;
 
 pub use af_delegations::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
@@ -104,6 +111,8 @@ pub use af_delegations::{
     CreateAfDelegationInput, UpdateAfDelegationStatusInput, WorkflowAfCompletionEvidence,
     af_delegate_payload_sha256, is_terminal_af_delegation_status, is_valid_af_delegation_status,
 };
+pub use af_desk_db_core::DbError;
+pub use af_desk_db_core::DbHandle;
 pub use automation_guards_pr_feedback::{
     AUTOMATION_ADMISSION_RELEASED, AUTOMATION_ADMISSION_RESERVED, AUTOMATION_ADMISSION_WAITING,
     AdvanceAutomationCursorRequest, AdvanceAutomationCursorResult, AutomationAdmissionAudit,
@@ -191,7 +200,7 @@ pub use factory::{
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
-pub use migrate::{DbError, DeskDb, ProtectedLoginDirs};
+pub use migrate::{DeskDb, ProtectedLoginDirs};
 pub use models::*;
 pub use multi_account::{
     AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,

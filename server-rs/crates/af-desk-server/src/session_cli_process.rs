@@ -8,8 +8,11 @@ use af_qa_node::process_identity::{
     probe_verified_cli_process_state, reap_verified_cli_process_group_async,
 };
 
-use crate::blocking_db::run_db;
-use crate::routes_batch3::Batch3State;
+use crate::http_primitives::run_db;
+use crate::providers::drivers::{
+    CliProcessRecorder, CliProcessTrackFuture, TrackedCliProcessGuard,
+};
+use crate::session_state::SessionRuntimeState;
 
 const RESTART_REAP_GRACE: Duration = Duration::from_secs(2);
 const CLEAR_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -17,33 +20,58 @@ const CLEAR_REAP_POLL_WINDOW: Duration = Duration::from_millis(250);
 const BOOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
-pub(crate) struct CliProcessTracker {
+pub(crate) struct CliProcessTracker;
+
+impl CliProcessTracker {
+    pub(crate) fn new(
+        db: Arc<DeskDb>,
+        session_id: String,
+        turn_id: String,
+    ) -> crate::providers::drivers::CliProcessTracker {
+        crate::providers::drivers::CliProcessTracker::new(Arc::new(SessionCliProcessRecorder {
+            db,
+            session_id,
+            turn_id,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct SessionCliProcessRecorder {
     db: Arc<DeskDb>,
     session_id: String,
     turn_id: String,
 }
 
-impl CliProcessTracker {
-    pub(crate) fn new(db: Arc<DeskDb>, session_id: String, turn_id: String) -> Self {
-        Self {
-            db,
-            session_id,
-            turn_id,
-        }
+impl CliProcessRecorder for SessionCliProcessRecorder {
+    fn record_spawned(
+        &self,
+        child_pid: u32,
+    ) -> CliProcessTrackFuture<Option<Box<dyn TrackedCliProcessGuard>>> {
+        let recorder = self.clone();
+        Box::pin(async move {
+            record_spawned_cli_process_inner(recorder, child_pid)
+                .await
+                .map(|rec| Box::new(rec) as Box<dyn TrackedCliProcessGuard>)
+        })
     }
 }
 
-pub(crate) struct RecordedCliProcess {
-    tracker: CliProcessTracker,
+struct RecordedCliProcess {
+    tracker: SessionCliProcessRecorder,
     ident: VerifiedCliProcessIdentity,
 }
 
-pub(crate) async fn record_spawned_cli_process(
-    tracker: Option<&CliProcessTracker>,
-    child_pid: Option<u32>,
+impl TrackedCliProcessGuard for RecordedCliProcess {
+    fn clear_if_gone(self: Box<Self>) -> CliProcessTrackFuture<bool> {
+        Box::pin(clear_spawned_cli_process_if_gone_inner(*self))
+    }
+}
+
+async fn record_spawned_cli_process_inner(
+    tracker: SessionCliProcessRecorder,
+    pid: u32,
 ) -> Option<RecordedCliProcess> {
-    let tracker = tracker?.clone();
-    let pid = child_pid?;
     let ident = tokio::task::spawn_blocking(move || capture_verified_cli_process_identity(pid))
         .await
         .ok()
@@ -70,10 +98,7 @@ pub(crate) async fn record_spawned_cli_process(
     Some(RecordedCliProcess { tracker, ident })
 }
 
-pub(crate) async fn clear_spawned_cli_process_if_gone(recorded: Option<RecordedCliProcess>) {
-    let Some(rec) = recorded else {
-        return;
-    };
+async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> bool {
     let ident = rec.ident;
     let probe = |id: VerifiedCliProcessIdentity| async move {
         tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&id))
@@ -100,11 +125,13 @@ pub(crate) async fn clear_spawned_cli_process_if_gone(recorded: Option<RecordedC
             d.clear_session_cli_process(&sid, &tid, Some(pid))
         })
         .await;
+        true
     } else {
         let _ = run_db(&rec.tracker.db, move |d| {
             d.mark_session_cli_process_unverified(&sid, &tid, pid)
         })
         .await;
+        false
     }
 }
 
@@ -181,7 +208,7 @@ pub async fn reconcile_orphaned_session_cli_processes_on_boot(db: &Arc<DeskDb>) 
     reconcile_boot_records(db, rows).await;
 }
 
-pub async fn spawn_boot_reconcile_when_normal(db: Arc<DeskDb>, state: Arc<Batch3State>) {
+pub async fn spawn_boot_reconcile_when_normal(db: Arc<DeskDb>, state: Arc<SessionRuntimeState>) {
     let rows = match run_db(&db, |d| d.list_session_cli_processes(None)).await {
         Ok(rows) => rows,
         Err(err) => {

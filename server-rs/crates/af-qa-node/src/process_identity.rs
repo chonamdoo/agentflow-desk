@@ -68,10 +68,13 @@ enum IdentityFormat {
 
 #[cfg(unix)]
 fn cached_boot_id() -> Option<&'static str> {
-    static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    BOOT_ID
-        .get_or_init(|| read_boot_id(IdentityFormat::Current))
-        .as_deref()
+    static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(id) = BOOT_ID.get() {
+        return Some(id.as_str());
+    }
+    let id = read_boot_id(IdentityFormat::Current)?;
+    let _ = BOOT_ID.set(id);
+    BOOT_ID.get().map(String::as_str)
 }
 
 #[cfg(unix)]
@@ -269,17 +272,39 @@ fn is_process_group_all_zombies_or_gone(pgid: u32) -> bool {
 }
 
 #[cfg(unix)]
+fn current_self_pgid() -> Option<u32> {
+    let pid_arg = std::process::id().to_string();
+    for ps_bin in ["/bin/ps", "/usr/bin/ps", "ps"] {
+        let Ok(out) = std::process::Command::new(ps_bin)
+            .args(["-p", pid_arg.as_str(), "-o", "pgid="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        return raw.trim().parse::<u32>().ok().filter(|&pgid| pgid > 0);
+    }
+    None
+}
+
+#[cfg(unix)]
 pub fn capture_verified_cli_process_identity(pid: u32) -> Option<VerifiedCliProcessIdentity> {
     if !is_safe_child_pgid(pid) {
         return None;
     }
-    let live = capture_cli_ps(pid).filter(|info| !info.is_zombie);
-    let pgid = live
+    let captured = capture_cli_ps(pid);
+    let pgid = captured
         .as_ref()
         .map(|info| info.pgid)
         .filter(|&pgid| is_safe_child_pgid(pgid))
         .unwrap_or(pid);
-    let start_time = live.map(|info| info.lstart);
+    let start_time = captured.map(|info| info.lstart);
     let boot_id = current_boot_id();
     Some(VerifiedCliProcessIdentity {
         pid,
@@ -757,6 +782,15 @@ fn check_cli_process_identity_state(
     if expected.pgid == self_pid || expected.pid != expected.pgid || live.pgid != expected.pgid {
         return Some(RestartReapOutcome::UnprovableAlive);
     }
+    match current_self_pgid() {
+        Some(self_pgid) if expected.pgid == self_pgid => {
+            return Some(RestartReapOutcome::ClearMismatch);
+        }
+        None => {
+            return Some(RestartReapOutcome::UnprovableAlive);
+        }
+        Some(_) => {}
+    }
     if live.is_zombie && is_process_group_all_zombies_or_gone(expected.pgid) {
         return Some(RestartReapOutcome::AlreadyGone);
     }
@@ -783,18 +817,42 @@ pub async fn reap_verified_cli_process_group_async(
     expected: &VerifiedCliProcessIdentity,
     grace: Duration,
 ) -> RestartReapOutcome {
-    let current_boot = cached_boot_id();
-    if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+    let check = {
+        let exp = expected.clone();
+        tokio::task::spawn_blocking(move || {
+            check_cli_process_identity_state(&exp, cached_boot_id())
+        })
+        .await
+        .unwrap_or(Some(RestartReapOutcome::UnprovableAlive))
+    };
+    if let Some(outcome) = check {
         return outcome;
     }
     let pgid = expected.pgid;
-    let _ = signal_process_group(pgid, "TERM");
+    let _ = tokio::task::spawn_blocking(move || signal_process_group(pgid, "TERM")).await;
     let deadline = tokio::time::Instant::now() + grace;
     loop {
-        if matches!(probe_process_group(pgid), ProcessGroupProbe::Gone) {
+        let (group_probe, state) = {
+            let exp = expected.clone();
+            tokio::task::spawn_blocking(move || {
+                let probe = probe_process_group(pgid);
+                let state = if matches!(probe, ProcessGroupProbe::Gone) {
+                    None
+                } else {
+                    check_cli_process_identity_state(&exp, cached_boot_id())
+                };
+                (probe, state)
+            })
+            .await
+            .unwrap_or((
+                ProcessGroupProbe::Unknown,
+                Some(RestartReapOutcome::UnprovableAlive),
+            ))
+        };
+        if matches!(group_probe, ProcessGroupProbe::Gone) {
             return RestartReapOutcome::Reaped;
         }
-        if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+        if let Some(outcome) = state {
             match outcome {
                 RestartReapOutcome::AlreadyGone => return RestartReapOutcome::Reaped,
                 RestartReapOutcome::UnprovableAlive => {}
@@ -807,20 +865,45 @@ pub async fn reap_verified_cli_process_group_async(
         }
         tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
     }
-    if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+    let pre_kill = {
+        let exp = expected.clone();
+        tokio::task::spawn_blocking(move || {
+            check_cli_process_identity_state(&exp, cached_boot_id())
+        })
+        .await
+        .unwrap_or(Some(RestartReapOutcome::UnprovableAlive))
+    };
+    if let Some(outcome) = pre_kill {
         return if outcome == RestartReapOutcome::AlreadyGone {
             RestartReapOutcome::Reaped
         } else {
             outcome
         };
     }
-    let _ = signal_process_group(pgid, "KILL");
+    let _ = tokio::task::spawn_blocking(move || signal_process_group(pgid, "KILL")).await;
     let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
-        if matches!(probe_process_group(pgid), ProcessGroupProbe::Gone) {
+        let (group_probe, state) = {
+            let exp = expected.clone();
+            tokio::task::spawn_blocking(move || {
+                let probe = probe_process_group(pgid);
+                let state = if matches!(probe, ProcessGroupProbe::Gone) {
+                    None
+                } else {
+                    check_cli_process_identity_state(&exp, cached_boot_id())
+                };
+                (probe, state)
+            })
+            .await
+            .unwrap_or((
+                ProcessGroupProbe::Unknown,
+                Some(RestartReapOutcome::UnprovableAlive),
+            ))
+        };
+        if matches!(group_probe, ProcessGroupProbe::Gone) {
             return RestartReapOutcome::Reaped;
         }
-        if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+        if let Some(outcome) = state {
             match outcome {
                 RestartReapOutcome::AlreadyGone => return RestartReapOutcome::Reaped,
                 RestartReapOutcome::UnprovableAlive => {}

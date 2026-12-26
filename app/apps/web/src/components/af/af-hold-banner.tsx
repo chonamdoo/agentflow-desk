@@ -77,9 +77,9 @@ export function AfHoldBanner({
   return (
     <div
       data-testid={globalOnly ? "af-global-hold-banner" : "af-hold-banner"}
-      className="flex items-center justify-between gap-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-4 py-3 text-sm text-[var(--needs,var(--status-waiting))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="flex items-center justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-[var(--s4u)] py-[var(--s3u)] text-[length:var(--t-body)] text-[var(--needs)] shadow-[var(--lift-1)]"
     >
-      <div className="flex items-center gap-2 font-medium">
+      <div className="flex items-center gap-[var(--s2u)] font-medium">
         <ShieldAlert className="size-4 shrink-0" />
         <span>{title}</span>
       </div>
@@ -90,7 +90,7 @@ export function AfHoldBanner({
           disabled={busy || mutationsLocked}
           onClick={onClear}
           data-testid={isGlobal ? "af-global-hold-clear" : "af-hold-clear"}
-          className="border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] text-[var(--needs,var(--status-waiting))] hover:bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)]"
+          className="border-[color-mix(in_oklch,var(--needs)_35%,transparent)] text-[var(--needs)] hover:bg-[color-mix(in_oklch,var(--needs)_16%,transparent)]"
         >
           <CheckCircle2 className="mr-1.5 size-3.5" />
           {isGlobal ? "전체 잠김 해제" : "잠김 해제"}
@@ -100,13 +100,12 @@ export function AfHoldBanner({
   );
 }
 
-export function AfHoldButton({ projectId }: { projectId?: string }) {
+export function useAfProjectHold(projectId?: string) {
   const client = useClient();
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
   const { mutationsLocked } = useHostControlLocks();
-  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const rawProjectHold = projectId
@@ -114,9 +113,10 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
     : null;
   const projectHold = rawProjectHold?.scope !== "global" ? rawProjectHold : null;
   const hold = projectHold ?? afState?.hold ?? rawProjectHold ?? null;
+  const isGlobalOnly = Boolean(hold && !projectHold);
 
   const applyHold = async (mode: "pause" | "cancel" | "clear") => {
-    if (!projectId || (mode === "clear" && !projectHold)) return;
+    if (busy || !projectId || (mode === "clear" && !projectHold)) return;
     setBusy(true);
     try {
       const result = await client.afOp("hold", { project: projectId, mode });
@@ -143,34 +143,104 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
     }
   };
 
-  if (hold && !projectHold) {
+  return { projectHold, hold, isGlobalOnly, busy, mutationsLocked, applyHold };
+}
+
+export function AfCancelHoldDialog({
+  open,
+  onOpenChange,
+  busy,
+  onConfirm,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  busy: boolean;
+  onConfirm: () => void | Promise<void>;
+}) {
+  const { t } = useI18n();
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent data-testid="af-cancel-hold-dialog">
+        <DialogHeader>
+          <DialogTitle>{t("project.holdTitle")}</DialogTitle>
+          <DialogDescription>{t("project.holdDescription")}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            variant="outline"
+            disabled={busy}
+            className="max-md:min-h-[var(--sz-control-lg)]"
+            onClick={() => onOpenChange(false)}
+          >
+            {t("project.holdDismiss")}
+          </Button>
+          <Button
+            variant="destructive"
+            disabled={busy}
+            className="max-md:min-h-[var(--sz-control-lg)]"
+            onClick={async () => {
+              onOpenChange(false);
+              await onConfirm();
+            }}
+            data-testid="af-cancel-hold-confirm"
+          >
+            {t("project.holdConfirm")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function AfHoldButton({
+  projectId,
+  onRequestCancel,
+}: {
+  projectId?: string;
+  onRequestCancel?: () => void;
+}) {
+  const { t } = useI18n();
+  const { projectHold, isGlobalOnly, busy, mutationsLocked, applyHold } =
+    useAfProjectHold(projectId);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+
+  if (isGlobalOnly) {
     return (
       <div
         data-testid="af-global-hold-badge"
-        className="flex items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2.5 py-1 text-xs font-medium text-[var(--needs,var(--status-waiting))]"
+        className="flex items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_12%,transparent)] px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-medium text-[var(--needs)]"
       >
-        <ShieldAlert className="size-3.5" />
+        <ShieldAlert className="size-3.5 shrink-0" />
         <span>{t("project.holdGlobal")}</span>
       </div>
     );
   }
+
+  const openCancel = () => {
+    if (onRequestCancel) {
+      onRequestCancel();
+    } else {
+      setCancelDialogOpen(true);
+    }
+  };
 
   const cancelHoldTrigger = (
     <Button
       size="sm"
       variant="destructive"
       disabled={busy || mutationsLocked}
-      onClick={() => setCancelDialogOpen(true)}
+      onClick={openCancel}
       data-testid="af-hold-button-cancel-trigger"
+      className="max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)]"
     >
-      <AlertOctagon className="mr-1.5 size-3.5" />
+      <AlertOctagon className="size-3.5" />
       {t("project.holdStop")}
     </Button>
   );
 
   return (
     <>
-      <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5">
+      <div className="flex max-w-full flex-wrap items-center gap-[var(--s2u)]">
         {projectHold ? (
           <>
             <Button
@@ -179,9 +249,9 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
               disabled={busy || mutationsLocked}
               onClick={() => void applyHold("clear")}
               data-testid="af-hold-button-clear"
-              className="text-amber-500 hover:bg-amber-500/10"
+              className="max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)] text-[var(--needs)]"
             >
-              <CheckCircle2 className="mr-1.5 size-3.5" />
+              <CheckCircle2 className="size-3.5" />
               {t("project.holdClear")}
             </Button>
             {projectHold.mode === "pause" && cancelHoldTrigger}
@@ -194,8 +264,9 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
               disabled={busy || mutationsLocked}
               onClick={() => void applyHold("pause")}
               data-testid="af-hold-button-pause"
+              className="max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)]"
             >
-              <PauseCircle className="mr-1.5 size-3.5" />
+              <PauseCircle className="size-3.5" />
               {t("project.holdPause")}
             </Button>
             {cancelHoldTrigger}
@@ -203,31 +274,13 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         )}
       </div>
 
-      {(!projectHold || projectHold.mode === "pause") && (
-        <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
-          <DialogContent data-testid="af-cancel-hold-dialog">
-            <DialogHeader>
-              <DialogTitle>{t("project.holdTitle")}</DialogTitle>
-              <DialogDescription>{t("project.holdDescription")}</DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="outline" disabled={busy} onClick={() => setCancelDialogOpen(false)}>
-                {t("project.holdDismiss")}
-              </Button>
-              <Button
-                variant="destructive"
-                disabled={busy}
-                onClick={async () => {
-                  setCancelDialogOpen(false);
-                  await applyHold("cancel");
-                }}
-                data-testid="af-cancel-hold-confirm"
-              >
-                {t("project.holdConfirm")}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+      {!onRequestCancel && (!projectHold || projectHold.mode === "pause") && (
+        <AfCancelHoldDialog
+          open={cancelDialogOpen}
+          onOpenChange={setCancelDialogOpen}
+          busy={busy}
+          onConfirm={() => applyHold("cancel")}
+        />
       )}
     </>
   );
@@ -297,7 +350,7 @@ export function AfGlobalHoldButton({
               title={tooltip}
               disabled={busy}
               className={cn(
-                "sb-stop transition-opacity hover:bg-s3 hover:text-fg",
+                "sb-stop transition-opacity hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]",
                 idle && "opacity-45",
                 globalHold &&
                   "text-[var(--needs)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs)_44%,transparent)]",
@@ -339,11 +392,13 @@ export function AfGlobalHoldButton({
                     setMenuOpen(false);
                     void applyGlobalHold("clear");
                   }}
-                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] disabled:opacity-40"
                 >
                   <CheckCircle2 className="mt-0.5 size-4 text-[var(--needs)]" />
                   <div>
-                    <div className="text-[12.5px] font-medium text-fg">Resume all work</div>
+                    <div className="text-[length:var(--t-body)] font-medium text-fg">
+                      Resume all work
+                    </div>
                     <p className="mt-1 text-2xs leading-relaxed text-fg3">
                       Clears the global {globalHold.mode} hold so new turns and scheduled
                       automations can start again.
@@ -359,11 +414,11 @@ export function AfGlobalHoldButton({
                       setMenuOpen(false);
                       setCancelDialogOpen(true);
                     }}
-                    className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                    className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] disabled:opacity-40"
                   >
                     <Square className="mt-0.5 size-3.5 fill-current text-[var(--failed)]" />
                     <div>
-                      <div className="text-[12.5px] font-medium text-[var(--failed)]">
+                      <div className="text-[length:var(--t-body)] font-medium text-[var(--failed)]">
                         Stop active runs too
                       </div>
                       <p className="mt-1 text-2xs leading-relaxed text-fg3">
@@ -386,11 +441,13 @@ export function AfGlobalHoldButton({
                     setMenuOpen(false);
                     void applyGlobalHold("pause");
                   }}
-                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] disabled:opacity-40"
                 >
                   <Pause className="mt-0.5 size-4 text-fg3" />
                   <div>
-                    <div className="text-[12.5px] font-medium text-fg">Pause new work only</div>
+                    <div className="text-[length:var(--t-body)] font-medium text-fg">
+                      Pause new work only
+                    </div>
                     <p className="mt-1 text-2xs leading-relaxed text-fg3">
                       {activeRuns} active {activeRuns === 1 ? "run finishes" : "runs finish"}{" "}
                       cleanly. New turns and scheduled automations do not start.
@@ -405,11 +462,11 @@ export function AfGlobalHoldButton({
                     setMenuOpen(false);
                     setCancelDialogOpen(true);
                   }}
-                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] disabled:opacity-40"
                 >
                   <Square className="mt-0.5 size-3.5 fill-current text-[var(--failed)]" />
                   <div>
-                    <div className="text-[12.5px] font-medium text-[var(--failed)]">
+                    <div className="text-[length:var(--t-body)] font-medium text-[var(--failed)]">
                       Stop active runs too
                     </div>
                     <p className="mt-1 text-2xs leading-relaxed text-fg3">
@@ -484,7 +541,11 @@ export function AfGlobalHoldButton({
       disabled={busy}
       onClick={() => setCancelDialogOpen(true)}
       data-testid="af-global-hold-cancel-trigger"
-      className={compact ? "h-7 px-2 text-xs" : undefined}
+      className={
+        compact
+          ? "min-h-[var(--sz-control-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)]"
+          : undefined
+      }
     >
       <AlertOctagon className="mr-1 size-3.5" />
       전체 작업 끝내기 · 잠김
@@ -495,7 +556,11 @@ export function AfGlobalHoldButton({
     <>
       <div
         data-testid="af-global-hold-controls"
-        className={compact ? "flex flex-wrap items-center gap-1.5" : "flex items-center gap-1.5"}
+        className={
+          compact
+            ? "flex flex-wrap items-center gap-[var(--s1_5u)]"
+            : "flex items-center gap-[var(--s1_5u)]"
+        }
       >
         {globalHold ? (
           <>
@@ -507,8 +572,8 @@ export function AfGlobalHoldButton({
               data-testid="af-global-hold-button-clear"
               className={
                 compact
-                  ? "h-7 border-amber-500/40 px-2 text-xs text-amber-500 hover:bg-amber-500/10"
-                  : "text-amber-500 hover:bg-amber-500/10"
+                  ? "min-h-[var(--sz-control-sm)] border-[color-mix(in_oklch,var(--needs)_40%,transparent)] px-[var(--s2u)] text-[length:var(--t-2xs)] text-[var(--needs)] hover:bg-[color-mix(in_oklch,var(--needs)_12%,transparent)]"
+                  : "text-[var(--needs)] hover:bg-[color-mix(in_oklch,var(--needs)_12%,transparent)]"
               }
             >
               <CheckCircle2 className="mr-1 size-3.5" />
@@ -524,7 +589,11 @@ export function AfGlobalHoldButton({
               disabled={busy}
               onClick={() => void applyGlobalHold("pause")}
               data-testid="af-global-hold-pause"
-              className={compact ? "h-7 px-2 text-xs" : undefined}
+              className={
+                compact
+                  ? "min-h-[var(--sz-control-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)]"
+                  : undefined
+              }
             >
               <PauseCircle className="mr-1 size-3.5" />
               전체 멈춤
@@ -593,20 +662,20 @@ export function AfUnregisteredScopesBanner() {
   return (
     <div
       data-testid="af-unregistered-scopes-banner"
-      className="flex flex-col gap-1.5 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-4 py-2 text-xs text-[var(--needs,var(--status-waiting))]"
+      className="flex flex-col gap-[var(--s1_5u)] border-b border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-[var(--s4u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-[var(--needs)]"
     >
-      <div className="flex items-center gap-2 font-medium">
+      <div className="flex items-center gap-[var(--s2u)] font-medium">
         <ShieldAlert className="size-3.5 shrink-0" />
         <span>등록되지 않은 저장소에 살아 있는 범위가 있습니다 ({scopes.length})</span>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-[var(--s2u)]">
         {scopes.map((scope) => {
           const label = scope.path ?? scope.project ?? scope.leaf;
           return (
             <span
               key={scope.leaf}
               data-testid="af-unregistered-scope-item"
-              className="inline-flex items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[var(--sunk,var(--background))]/60 px-2.5 py-0.5 font-mono text-[11px]"
+              className="inline-flex items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[var(--well)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)]"
             >
               <span>{label}</span>
               {scope.run && <span className="opacity-75">({scope.run})</span>}

@@ -463,3 +463,187 @@ fn search_transcripts_paginates_diacritic_and_reversed_multi_term_across_mixed_r
     let expected: Vec<String> = ids.into_iter().rev().collect();
     assert_eq!(seen, expected);
 }
+
+#[test]
+fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir =
+        TempDirGuard(std::env::temp_dir().join(format!("af-search-gate-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).expect("mkdir");
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open(&dir.0.join("desk.sqlite"), Some(&mig_dir)).expect("open file db");
+    let (s1, _) = db
+        .create_session(
+            &json!({ "provider": "claude", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create s1");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?1, '2026-12-01T00:00:00Z')",
+            [&s1.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'legacy-turn', ?1, 'completed', '2026-12-01T00:00:00Z')",
+            [&s1.id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+             VALUES (?1, 'unindexed-tool-1', ?1, 'legacy-turn', 0, 'tool_call', 'completed',
+                     '{\"id\":\"unindexed-tool-1\",\"kind\":\"tool_call\",\"toolKind\":\"command\",\"command\":\"echo CONC_NEEDLE first\",\"output\":{\"text\":\"ok\"}}',
+                     '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z')",
+            [&s1.id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+             VALUES (?1, 'indexed-tool-2', ?1, 'legacy-turn', 1, 'tool_call', 'completed',
+                     '{\"id\":\"indexed-tool-2\",\"kind\":\"tool_call\",\"toolKind\":\"edit\",\"path\":\"a.rs\"}',
+                     '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z')",
+            [&s1.id],
+        )?;
+        let indexed_rowid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_search (id, session_id, item_id, text)
+             VALUES (?1, ?2, 'indexed-tool-2', 'indexed tool CONC_NEEDLE second')",
+            rusqlite::params![indexed_rowid, &s1.id],
+        )?;
+        Ok(())
+    })
+    .expect("seed mixed tool items");
+
+    let u3 = db
+        .append_session_turn_message(
+            &s1.id,
+            "messages",
+            &json!({ "text": "indexed user CONC_NEEDLE third" }),
+            TurnOrigin::Host,
+        )
+        .expect("append indexed user msg");
+    let u3_id = u3["itemId"].as_str().expect("u3 itemId").to_string();
+    let u3_created_at: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT created_at FROM items WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![&s1.id, &u3_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("query u3 created_at");
+
+    db.append_session_turn_message(
+        &s1.id,
+        "messages",
+        &json!({ "text": "unrelated row" }),
+        TurnOrigin::Host,
+    )
+    .expect("append unrelated msg");
+
+    let search_db = db.clone();
+    let search_session_id = s1.id.clone();
+    let (result, owner_result) = db
+        .with_conn(|_conn| {
+            let (tx, rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let res = search_db.search_transcripts(
+                    "conc_needle",
+                    af_desk_db::TranscriptSearchScope {
+                        session_id: Some(&search_session_id),
+                        ..Default::default()
+                    },
+                    10,
+                    None,
+                );
+                let owner_res = search_db.search_owner_transcripts(
+                    "conc_needle",
+                    af_desk_db::conversation_recall::OwnerTranscriptSearchScope {
+                        session_id: Some(&search_session_id),
+                        ..Default::default()
+                    },
+                    10,
+                    None,
+                );
+                let _ = tx.send((res, owner_res));
+            });
+            let received = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("search must finish while main connection is held");
+            handle.join().expect("join search thread");
+            Ok(received)
+        })
+        .expect("with_conn search concurrency check");
+
+    let page = result.expect("transcript search succeeds");
+    let _ = owner_result.expect("owner transcript search succeeds");
+    assert_eq!(
+        page.hits
+            .iter()
+            .map(|h| (
+                h.item_id.as_str(),
+                h.tool_kind.as_deref(),
+                h.created_at.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (u3_id.as_str(), None, u3_created_at.as_str()),
+            ("indexed-tool-2", Some("edit"), "2026-12-01T00:00:02Z"),
+            ("unindexed-tool-1", Some("command"), "2026-12-01T00:00:01Z"),
+        ]
+    );
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let paused_db = db.clone();
+    let paused_search = thread::spawn(move || {
+        paused_db.search_transcripts_scoped(
+            "conc_needle",
+            af_desk_db::TranscriptSearchScope::default(),
+            1,
+            None,
+            |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                true
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("search reaches the visibility check");
+    db.with_conn(|conn| Ok(conn.busy_timeout(Duration::ZERO)?))
+        .expect("checkpoint does not wait for readers");
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let closing_db = db.clone();
+    let closing = thread::spawn(move || {
+        let _ = closed_tx.send(closing_db.close());
+    });
+    assert!(
+        matches!(
+            closed_rx.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "close must wait for the running search"
+    );
+    drop(release_tx);
+    closed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close finishes after the search")
+        .expect("close succeeds");
+    closing.join().expect("join close thread");
+    paused_search
+        .join()
+        .expect("join paused search")
+        .expect("paused search succeeds");
+    drop(db);
+    drop(dir);
+}

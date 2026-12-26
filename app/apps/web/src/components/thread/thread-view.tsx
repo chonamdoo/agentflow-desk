@@ -1,16 +1,22 @@
 import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
+import { NaraRun } from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -32,6 +38,7 @@ import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { useUiStore } from "@/stores/ui";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
@@ -42,29 +49,52 @@ import { Transcript } from "./transcript";
 /** Follow-up chips above the composer after a turn completes (§7.5). */
 function FollowupChips({
   sessionId,
+  accountId,
   suggestions,
   onSent,
 }: {
   sessionId: string;
+  accountId: string | null | undefined;
   suggestions: FollowupSuggestion[];
   onSent?: () => void;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const setText = useComposerStore((s) => s.setText);
   const focus = useComposerStore((s) => s.focus);
   const sendInFlightRef = useRef(false);
+  const failedIdsRef = useRef<Map<string, string>>(new Map());
   const send = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: (prompt: string) => {
+    mutationFn: ({
+      prompt,
+      clientMessageId,
+    }: {
+      prompt: string;
+      key: string;
+      clientMessageId: string;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: prompt }, "send");
+      return client.sendMessage(sessionId, { text: prompt }, "send", { clientMessageId });
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSuccess: (_data, { key }) => {
+      failedIdsRef.current.delete(key);
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+    },
+    onError: (e, { key, clientMessageId }) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        failedIdsRef.current.set(key, clientMessageId);
+      } else {
+        failedIdsRef.current.delete(key);
+      }
+      if (reportAccountUnavailable(queryClient, sessionId, accountId, e)) return;
+      toast.error(t("role.sendError"), { description: e.message });
+    },
     onSettled: () => {
       sendInFlightRef.current = false;
     },
@@ -85,15 +115,18 @@ function FollowupChips({
                 toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
                 return;
               }
+              const key = `${sessionId}\0${s.prompt}`;
+              const clientMessageId = failedIdsRef.current.get(key) ?? createClientMessageId();
+              failedIdsRef.current.delete(key);
               sendInFlightRef.current = true;
               onSent?.();
-              send.mutate(s.prompt);
+              send.mutate({ prompt: s.prompt, key, clientMessageId });
             } else {
               setText(sessionId, s.prompt);
               focus();
             }
           }}
-          className="h-7 max-w-64 truncate rounded-full border border-border bg-card/70 px-3 text-xs text-muted-foreground shadow-xs transition-colors hover:border-primary/40 hover:bg-primary/[0.06] hover:text-foreground"
+          className="nara-focus-inset h-7 max-w-64 truncate rounded-[var(--r-pill)] bg-[var(--s2)] px-3 text-xs text-[var(--fg2)] transition-colors hover:bg-[var(--s3)] hover:text-[var(--fg)]"
         >
           {s.label ?? s.prompt}
         </button>
@@ -157,7 +190,7 @@ export function ThreadView({
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
   const { session, loading, lookupFailed } = useSessionLookup(sessionId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   // The latest turns, reaching back to the item it opens at; earlier ones load on scroll.
   const { transcript, focusedTranscript, isLoading, error } = useTranscript(sessionId, {
     item: focusItemId,
@@ -222,11 +255,12 @@ export function ThreadView({
   };
 
   if (!session) {
-    // Just started from the draft and not in the snapshot yet: its realtime event is on the way.
     if (firstMessage) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="h-12 shrink-0 border-b border-border" />
+          <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
+            <Skeleton className="h-[var(--s4u)] w-40" />
+          </div>
           <FirstMessage input={firstMessage} status="starting" />
         </div>
       );
@@ -234,7 +268,9 @@ export function ThreadView({
     if (loading) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="h-12 shrink-0 border-b border-border" />
+          <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
+            <Skeleton className="h-[var(--s4u)] w-40" />
+          </div>
           <TranscriptSkeleton />
         </div>
       );
@@ -322,6 +358,7 @@ export function ThreadView({
             {followups && !running && !archived && (
               <FollowupChips
                 sessionId={sessionId}
+                accountId={session.accountId}
                 suggestions={followups}
                 onSent={() => setScrollSignal((n) => n + 1)}
               />
@@ -331,21 +368,28 @@ export function ThreadView({
                 className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
                 data-testid="subagent-wait-strip"
               >
-                <div className="flex items-center gap-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-1.5 text-2xs shadow-[var(--lift-1)]">
-                  <span
-                    className="size-1.5 shrink-0 rounded-full bg-[var(--running,var(--status-running))]"
-                    aria-hidden="true"
+                <div className="rounded-[var(--r-lg)] bg-[var(--card)] px-2.5 py-1 shadow-[var(--lift-1)]">
+                  <NaraRun
+                    state="running"
+                    sentence={`${lang === "ko" ? "기다리는 중: " : "Waiting on "}${runningSubagents
+                      .slice(0, 3)
+                      .map(
+                        (s) =>
+                          s.description ||
+                          s.agentType ||
+                          (lang === "ko" ? "하위 작업" : "Subagent"),
+                      )
+                      .join(", ")}${
+                      runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""
+                    }`}
+                    timeLabel=""
+                    subtasks={runningSubagents.map((s) => ({
+                      id: s.id,
+                      owner: s.agentType || (lang === "ko" ? "하위 작업" : "Subagent"),
+                      summary: s.description || (lang === "ko" ? "실행 중" : "Running"),
+                      state: "running",
+                    }))}
                   />
-                  <span className="min-w-0 flex-1 truncate text-[var(--fg2,var(--foreground))]">
-                    Waiting on{" "}
-                    <strong className="font-medium text-[var(--fg,var(--foreground))]">
-                      {runningSubagents
-                        .slice(0, 3)
-                        .map((s) => s.description || s.agentType || "Subagent")
-                        .join(", ")}
-                      {runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""}
-                    </strong>
-                  </span>
                 </div>
               </div>
             )}
@@ -372,25 +416,26 @@ export function ThreadView({
                     <>
                       {pinnedQuestion ? (
                         <div
+                          data-part="ask"
+                          data-state="waiting"
                           className={cn(
-                            "flex items-center gap-[var(--s2u)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
-                            pinnedBanner &&
-                              "border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]",
+                            "flex items-center gap-[var(--s2u)] bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
+                            pinnedBanner && "border-b border-[var(--line)]",
                           )}
                           data-testid="pinned-question-strip"
                         >
-                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
-                          <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
+                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs)]" />
+                          <span className="shrink-0 font-semibold text-[var(--needs)]">
                             Replying to:
                           </span>
-                          <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
+                          <span className="min-w-0 flex-1 truncate text-[var(--fg)]">
                             {pinnedQuestion.questions[0]?.question}
                           </span>
                           <button
                             type="button"
                             aria-label="Dismiss pinned question"
                             onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
-                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                            className="nara-focus-inset inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--r-sm)] text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)]"
                           >
                             <X className="size-3" />
                           </button>

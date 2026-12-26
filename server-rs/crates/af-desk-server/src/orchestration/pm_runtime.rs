@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,16 +19,18 @@ use super::fleet_projector::{ProjectBoardSnapshot, ProjectSnapshotFetcher, Proje
 use super::fleet_runtime::{
     AdmissionVerdict, AfBoardFetcher, OrchestrationRuntime, admit_pm_slice, reserve_pm_start,
 };
+#[cfg(test)]
+use super::pm_mcp::SharedReadBudget;
 use super::pm_mcp::{
     PmAdmission, PmAdmissionVerdict, PmDigestQuery, PmMcpBackend, PmMcpHandle, PmMcpTurn,
     PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmPlanSlice, PmSliceVerdict,
-    PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
-    WORKER_DIGEST_LABEL, start_pm_mcp_server,
+    PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, WORKER_DIGEST_LABEL,
+    start_pm_mcp_server,
 };
 use super::pm_work_plan::{PmWorkFields, check_dependencies, new_work_task, stored_slice_json};
 use super::pm_work_view::{RunFacts, RunStatus};
 use super::pm_workflow::{self, PlanComposition};
-use super::role_wake::{RoleTarget, TurnWake};
+use super::role_wake::{RoleTarget, SessionInboxHost, TurnWake};
 use super::run_start::run_start_commits;
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
@@ -40,31 +41,28 @@ use crate::features::af_cli::attach_plan::{
     BoardCard, BoardProject, BoardRun, BoardSnapshot, parse_all_board_snapshot,
 };
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, ScopeExecRole, WorkerAutonomyPreset, apply_af_start_worker_pin,
-    build_af_op_argv, desk_host_id, invoke_af_with_options, is_canonical_uuid,
-    resolve_af_executable_with_default_xdg, resolve_af_project_cwd,
-    resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
-    with_exec_args, with_host_arg, worker_pin_from_start_body,
+    AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, apply_af_start_worker_pin, build_af_op_argv,
+    desk_host_id, invoke_af_with_options, is_canonical_uuid, resolve_af_project_cwd,
+    resolve_project_autonomy_for_af_start, start_provider_from_argv, with_exec_args, with_host_arg,
+    worker_pin_from_start_body,
 };
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::features::af_cli::worker_autonomy::capped_worker_preset;
-use crate::providers::drivers::ProviderCli;
-use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
-use crate::readonly_brief_mcp::{
-    BoxBackendFuture, MAX_READONLY_CALLS_PER_TURN, TurnReadOnlyCallBudget,
-};
-use crate::routes_batch1::run_db;
-use crate::routes_batch3::Batch3State;
-use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
+use crate::http_primitives::run_db;
+use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
+use crate::readonly_brief_mcp::BoxBackendFuture;
+use crate::session_runner::PmTurnHandle;
+use crate::session_state::SessionRuntimeState;
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
+pub use crate::turn_wake::GLOBAL_ROLE_PROJECT;
+pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
-const GLOBAL_ROLE_PROJECT: &str = "global";
 
 fn db_error(err: DbError) -> PmToolError {
     match &err {
@@ -266,16 +264,40 @@ fn work_count_unknown(err: &DbError) -> PmAdmissionVerdict {
     }
 }
 
-pub(crate) struct WorkSessionSlot {
+pub struct WorkSessionSlot {
     gate: Arc<tokio::sync::Mutex<()>>,
     permit: Option<StartPermit>,
 }
 
 impl WorkSessionSlot {
-    pub(crate) async fn release(self) {
+    pub async fn release(self) {
         let _gate = self.gate.lock().await;
         drop(self.permit);
     }
+}
+
+pub async fn admit_work_session_for(
+    db: &Arc<DeskDb>,
+    state: &Arc<SessionRuntimeState>,
+    data_dir: &Path,
+    slice: &PmSwarmSlice,
+) -> Option<WorkSessionSlot> {
+    let rt = state.orchestration();
+    let slice_id = slice.slice_id.clone();
+    let current = run_db(db, move |db| db.pm_work_session_provider(&slice_id))
+        .await
+        .ok()?;
+    let start = QueuedAdmission {
+        request_id: slice.slice_id.clone(),
+        provider: current.unwrap_or_else(|| slice.pinned_provider.clone()),
+    };
+    let (verdict, permit) = admit_slice_start(rt, db, data_dir, WORK_SESSION_POOL, &start)
+        .await
+        .ok()?;
+    verdict.is_allowed().then(|| WorkSessionSlot {
+        gate: Arc::clone(&rt.work_slot_gate),
+        permit,
+    })
 }
 
 /// Slot of a PM slice whose queued `af start` is being called again.
@@ -828,11 +850,12 @@ pub(super) fn diff_summary_lines(
 /// Host-side effects behind the `afdesk_pm` tools for one PM role turn.
 pub struct DeskPmBackend {
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     project_id: String,
     session_id: Option<String>,
+    inbox: &'static dyn SessionInboxHost,
 }
 
 fn work_tasks_disabled() -> PmToolError {
@@ -926,7 +949,7 @@ async fn read_project_board(
         .map_err(|_| PmToolError::new("af_board_unparseable", "af board output was not valid"))
 }
 
-pub(crate) async fn read_run_facts(
+pub async fn read_run_facts(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     project_id: &str,
@@ -1002,13 +1025,15 @@ pub(crate) async fn read_run_facts(
 impl DeskPmBackend {
     pub fn new(
         db: Arc<DeskDb>,
-        state: Arc<Batch3State>,
+        state: Arc<SessionRuntimeState>,
         realtime: Arc<Batch4State>,
         data_dir: PathBuf,
         project_id: String,
         session_id: impl Into<Option<String>>,
+        inbox: &'static dyn SessionInboxHost,
     ) -> Self {
         Self {
+            inbox,
             db,
             state,
             realtime,
@@ -1574,7 +1599,7 @@ impl DeskPmBackend {
             "state": state,
             "at": chrono::Utc::now().to_rfc3339(),
         }));
-        self.state.work_tasks().nudge();
+        self.state.nudge_work_tasks();
     }
 
     pub async fn revise_batch(
@@ -2548,24 +2573,8 @@ impl DeskPmBackend {
         self.dispatch_slice(slice, task, Some(done_checks)).await
     }
 
-    pub(crate) async fn admit_work_session(&self, slice: &PmSwarmSlice) -> Option<WorkSessionSlot> {
-        let rt = self.state.orchestration();
-        let slice_id = slice.slice_id.clone();
-        let current = run_db(&self.db, move |db| db.pm_work_session_provider(&slice_id))
-            .await
-            .ok()?;
-        let start = QueuedAdmission {
-            request_id: slice.slice_id.clone(),
-            provider: current.unwrap_or_else(|| slice.pinned_provider.clone()),
-        };
-        let (verdict, permit) =
-            admit_slice_start(rt, &self.db, &self.data_dir, WORK_SESSION_POOL, &start)
-                .await
-                .ok()?;
-        verdict.is_allowed().then(|| WorkSessionSlot {
-            gate: Arc::clone(&rt.work_slot_gate),
-            permit,
-        })
+    pub async fn admit_work_session(&self, slice: &PmSwarmSlice) -> Option<WorkSessionSlot> {
+        admit_work_session_for(&self.db, &self.state, &self.data_dir, slice).await
     }
 
     async fn dispatch_slice(
@@ -2818,16 +2827,17 @@ impl DeskPmBackend {
                         "a PM turn cannot message its own session",
                     ));
                 }
-                deliver_user_message_to_session(
-                    &self.db,
-                    &self.state,
-                    &self.realtime,
-                    &self.data_dir,
-                    &session_id,
-                    &message.message,
-                )
-                .await
-                .map_err(|(code, text)| PmToolError::new(code, text))?;
+                self.inbox
+                    .deliver_user_message(
+                        &self.state,
+                        &self.db,
+                        &self.realtime,
+                        &self.data_dir,
+                        &session_id,
+                        &message.message,
+                    )
+                    .await
+                    .map_err(|(code, text)| PmToolError::new(code, text))?;
                 Ok(PmMessageReceipt {
                     delivered: true,
                     detail: None,
@@ -3252,20 +3262,21 @@ impl PmTurnMcp {
     }
 }
 
-/// Per-turn inputs for starting `afdesk_pm` on a PM role session.
-pub struct PmTurnSpec<'a> {
-    pub session: &'a af_desk_db::SessionRecord,
-    pub turn_wake: Option<&'a TurnWake>,
-    pub provider: SupportedProvider,
-    pub read_budget: SharedReadBudget,
+pub use crate::role_turn_types::PmTurnSpec;
+
+impl PmTurnHandle for PmTurnMcp {
+    fn pm_swarm_attachment(&self) -> PmSwarmMcpAttachment {
+        self.attachment()
+    }
 }
 
 pub async fn start_pm_turn_mcp(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     spec: PmTurnSpec<'_>,
+    inbox: &'static dyn SessionInboxHost,
 ) -> Option<PmTurnMcp> {
     let PmTurnSpec {
         session,
@@ -3295,6 +3306,7 @@ pub async fn start_pm_turn_mcp(
         data_dir.to_path_buf(),
         project_id.clone(),
         session.id.clone(),
+        inbox,
     ));
     let turn = PmMcpTurn {
         grant,
@@ -3310,12 +3322,7 @@ pub async fn start_pm_turn_mcp(
         RoleTarget::Orchestrator => {
             super::pm_mcp::start_home_mcp_server(
                 turn,
-                crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
-                    db: Arc::clone(db),
-                    state: Arc::clone(state),
-                    realtime: Arc::clone(realtime),
-                    data_dir: data_dir.to_owned(),
-                },
+                inbox.home_wake_port(state, db, realtime, data_dir),
             )
             .await
         }
@@ -3328,131 +3335,7 @@ pub async fn start_pm_turn_mcp(
     Some(PmTurnMcp { handle })
 }
 
-/// Per-turn PM role additions shared by every launch path of one turn: the `afdesk_pm` attachment, the shared read budget, and the Linux role scope.
-#[derive(Debug, Clone, Default)]
-pub struct RoleTurnExtras {
-    pub pm_swarm: Option<PmSwarmMcpAttachment>,
-    pub read_budget: Option<SharedReadBudget>,
-    pub role_scope: Option<RoleScopeExec>,
-}
-
-impl RoleTurnExtras {
-    /// Returns the `afdesk_ro` budget that consumes the same per-turn read budget as `afdesk_pm`.
-    pub fn read_only_budget(&self) -> Option<TurnReadOnlyCallBudget> {
-        self.read_budget.clone().map(|shared| {
-            TurnReadOnlyCallBudget::with_shared_reads(MAX_READONLY_CALLS_PER_TURN, shared)
-        })
-    }
-
-    /// Returns the CLI and transport to spawn, wrapped by the role scope when available.
-    pub fn exec_target<'a>(
-        &self,
-        cli: &'a ProviderCli,
-        transport: &'a TurnTransport,
-    ) -> (Cow<'a, ProviderCli>, Cow<'a, TurnTransport>) {
-        match self
-            .role_scope
-            .as_ref()
-            .and_then(|scope| scope.wrap(cli, transport))
-        {
-            Some((wrapped_cli, wrapped_transport)) => {
-                (Cow::Owned(wrapped_cli), Cow::Owned(wrapped_transport))
-            }
-            None => (Cow::Borrowed(cli), Cow::Borrowed(transport)),
-        }
-    }
-}
-
-/// Linux scope wrapper that runs a PM or Orchestrator provider process under `af scope exec --role`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleScopeExec {
-    af_bin: PathBuf,
-    provider_bin: PathBuf,
-    role: ScopeExecRole,
-    project: String,
-}
-
-/// Builds the `af` arguments that run `provider_bin args…` under a role scope; `None` off Linux or for unsafe inputs.
-pub fn role_scope_exec_args(
-    linux: bool,
-    role: ScopeExecRole,
-    project: &str,
-    provider_bin: &Path,
-    args: &[String],
-) -> Option<Vec<String>> {
-    if !linux {
-        return None;
-    }
-    let mut argv = vec![provider_bin.display().to_string()];
-    argv.extend(args.iter().cloned());
-    role_scope_exec_argv(role, project, None, &argv)
-}
-
-impl RoleScopeExec {
-    /// Returns the wrapper for a PM or Orchestrator session when running on Linux with a resolvable `af` binary.
-    pub fn for_session(
-        linux: bool,
-        home_dir: &Path,
-        role: &str,
-        project_id: Option<&str>,
-        provider_bin: &Path,
-    ) -> Option<Self> {
-        if !linux {
-            return None;
-        }
-        let (role, project) = match role.trim().to_ascii_lowercase().as_str() {
-            "pm" => (ScopeExecRole::Pm, project_id?.trim().to_string()),
-            "orchestrator" => (ScopeExecRole::Orchestrator, GLOBAL_ROLE_PROJECT.to_string()),
-            _ => return None,
-        };
-        let af_bin = resolve_af_executable_with_default_xdg(home_dir, None).ok()?;
-        Some(Self {
-            af_bin,
-            provider_bin: provider_bin.to_path_buf(),
-            role,
-            project,
-        })
-    }
-
-    /// Rewrites a one-shot transport so the provider runs under `af scope exec`; ACP transports are left untouched.
-    pub fn wrap(
-        &self,
-        cli: &ProviderCli,
-        transport: &TurnTransport,
-    ) -> Option<(ProviderCli, TurnTransport)> {
-        let TurnTransport::OneShotCli {
-            spawn,
-            dialect,
-            startup_timeout,
-            interactive_control,
-        } = transport
-        else {
-            return None;
-        };
-        let args = role_scope_exec_args(
-            true,
-            self.role,
-            &self.project,
-            &self.provider_bin,
-            &spawn.args,
-        )?;
-        let mut wrapped_cli = cli.clone();
-        wrapped_cli.binary = self.af_bin.clone();
-        let prefix = args.len() - spawn.args.len();
-        let mut wrapped_spawn = spawn.clone();
-        wrapped_spawn.args = args;
-        wrapped_spawn.settings_at = spawn.settings_at.map(|at| at + prefix);
-        Some((
-            wrapped_cli,
-            TurnTransport::OneShotCli {
-                spawn: wrapped_spawn,
-                dialect: *dialect,
-                startup_timeout: *startup_timeout,
-                interactive_control: interactive_control.clone(),
-            },
-        ))
-    }
-}
+pub use crate::role_turn_types::RoleTurnExtras;
 
 #[cfg(test)]
 mod tests {
@@ -3462,9 +3345,9 @@ mod tests {
     };
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
-    use crate::automation_engine::AutomationRuntime;
     use crate::features::af_cli::attach_plan::BoardProject;
-    use crate::limit_resume::LimitResumeQueue;
+    use crate::features::af_cli::cli::ScopeExecRole;
+    use crate::limit_resume::{LimitResumeQueue, LimitResumeRuntime};
     use af_desk_db::limit_resume::{
         LimitFailure, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
     };
@@ -3528,49 +3411,6 @@ mod tests {
         assert!(RoleScopeExec::for_session(false, &dir, "pm", Some("p"), provider).is_none());
         assert!(RoleScopeExec::for_session(true, &dir, "worker", Some("p"), provider).is_none());
         assert!(RoleScopeExec::for_session(true, &dir, "pm", None, provider).is_none());
-    }
-
-    #[test]
-    fn role_scope_wrap_keeps_the_turn_input() {
-        let scope = RoleScopeExec {
-            af_bin: PathBuf::from("/bin/af"),
-            provider_bin: PathBuf::from("/bin/claude"),
-            role: ScopeExecRole::Pm,
-            project: "proj-1".to_string(),
-        };
-        let cli = ProviderCli {
-            binary: PathBuf::from("/bin/claude"),
-            path: String::new(),
-            cwd: std::env::temp_dir(),
-            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
-            clear_inherited_env: false,
-            project_ci_env: false,
-            test_exec_env: None,
-        };
-        let transport = TurnTransport::OneShotCli {
-            spawn: crate::providers::ProcessSpec {
-                input: Some("  task\n".to_string()),
-                args: ["-p", "--settings", "{}"].map(str::to_string).to_vec(),
-                env: BTreeMap::new(),
-                env_remove: Vec::new(),
-                login_guard: Default::default(),
-                settings_at: Some(2),
-            },
-            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
-            startup_timeout: crate::providers::StartupTimeout::Standard,
-            interactive_control: None,
-        };
-        let Some((wrapped_cli, TurnTransport::OneShotCli { spawn, .. })) =
-            scope.wrap(&cli, &transport)
-        else {
-            panic!("wrapped one-shot transport");
-        };
-        assert_eq!(wrapped_cli.binary, PathBuf::from("/bin/af"));
-        assert_eq!(spawn.input.as_deref(), Some("  task\n"));
-        assert_eq!(
-            spawn.settings_at.map(|at| spawn.args[at].as_str()),
-            Some("{}")
-        );
     }
 
     #[test]
@@ -3800,7 +3640,7 @@ mod tests {
         drop(permit);
     }
 
-    fn start(
+    pub fn start(
         rt: &OrchestrationRuntime,
         project_id: &str,
         request_id: &str,
@@ -4243,12 +4083,42 @@ mod tests {
         serde_json::from_slice(&raw).expect("json")
     }
 
+    struct UnusedInbox;
+
+    impl SessionInboxHost for UnusedInbox {
+        fn home_wake_port(
+            &self,
+            _state: &Arc<SessionRuntimeState>,
+            _db: &Arc<DeskDb>,
+            _realtime: &Arc<Batch4State>,
+            _data_dir: &Path,
+        ) -> Box<dyn crate::orchestration::role_wake::HomeWakePort> {
+            unreachable!("a PM turn does not open the home wake port")
+        }
+
+        fn deliver_user_message<'a>(
+            &'a self,
+            _state: &'a Arc<SessionRuntimeState>,
+            _db: &'a Arc<DeskDb>,
+            _realtime: &'a Arc<Batch4State>,
+            _data_dir: &'a Path,
+            _session_id: &'a str,
+            _message: &'a str,
+        ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+            unreachable!("this test does not deliver messages")
+        }
+    }
+
     #[tokio::test]
     async fn pm_turn_serves_only_the_grant_delivered_with_the_turn() {
         use super::super::role_wake::{WakeOrigin, WakeProvenance, authorize_role_wake};
 
         let (db, session, project_id) = pm_turn_fixture();
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::session_state::SessionRuntimeState::new(Arc::new(
+            crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            )),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let data_dir = std::env::temp_dir();
         let start = |wake: Option<TurnWake>| {
@@ -4269,6 +4139,7 @@ mod tests {
                         provider: SupportedProvider::Codex,
                         read_budget: SharedReadBudget::default_turn(),
                     },
+                    &UnusedInbox,
                 )
                 .await
             }
@@ -4556,8 +4427,11 @@ mod tests {
         db: &Arc<DeskDb>,
         rt: OrchestrationRuntime,
         data_dir: &Path,
-    ) -> (Arc<Batch3State>, DeskPmBackend) {
-        let mut state = Batch3State::default();
+    ) -> (Arc<SessionRuntimeState>, DeskPmBackend) {
+        let mut state =
+            SessionRuntimeState::new(Arc::new(crate::runtime_state::BotRuntimeState::new(
+                Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )));
         state.orchestration = rt;
         let state = Arc::new(state);
         let backend = DeskPmBackend::new(
@@ -4567,6 +4441,7 @@ mod tests {
             data_dir.to_path_buf(),
             "p1".to_string(),
             None,
+            &UnusedInbox,
         );
         (state, backend)
     }
@@ -4787,7 +4662,7 @@ mod tests {
     struct LimitDesk {
         root: std::path::PathBuf,
         queue: LimitResumeQueue,
-        runtime: AutomationRuntime,
+        runtime: LimitResumeRuntime,
         work: Vec<String>,
     }
 
@@ -4834,13 +4709,16 @@ mod tests {
                 Ok(())
             })
             .expect("real directory");
-            let mut state = Batch3State::default();
+            let mut state =
+                SessionRuntimeState::new(Arc::new(crate::runtime_state::BotRuntimeState::new(
+                    Arc::new(crate::runtime_state::ExecEnvState::default()),
+                )));
             state.orchestration = capped_runtime(1, 0, 0);
-            *state.test_provider_bin.lock().expect("bin") = Some(cli);
+            *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
             *state.session_auto_retry_delays.lock().expect("delays") = Some(vec![retry]);
             Self {
                 queue: LimitResumeQueue::default(),
-                runtime: AutomationRuntime {
+                runtime: LimitResumeRuntime {
                     db,
                     state: Arc::new(state),
                     realtime: Arc::new(Batch4State::default()),

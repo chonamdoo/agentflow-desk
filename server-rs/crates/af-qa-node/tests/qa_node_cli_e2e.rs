@@ -5068,10 +5068,43 @@ mod verified_cli_process {
             probe_verified_cli_process_state(&zombie_ident),
             RestartReapOutcome::AlreadyGone
         );
+        let zombie_capture =
+            capture_verified_cli_process_identity(zombie_ident.pid).expect("capture zombie ident");
+        assert!(
+            zombie_capture.start_time.is_some(),
+            "zombie capture must preserve start_time so PID reuse cannot block permanently"
+        );
         assert_eq!(
             probe_verified_cli_process_state(&live_ident),
             RestartReapOutcome::UnprovableAlive
         );
         let _ = zombie.0.wait();
+    }
+
+    #[test]
+    fn probe_verified_cli_refuses_current_process_group_leader() {
+        let self_pid = std::process::id();
+        let out = StdCommand::new("/bin/ps")
+            .args(["-p", &self_pid.to_string(), "-o", "pgid="])
+            .output()
+            .expect("run ps for self pgid");
+        let self_pgid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("parse self pgid");
+        if self_pgid <= 1 {
+            return;
+        }
+        let ident = capture_verified_cli_process_identity(self_pgid).expect("capture self pgid");
+        let expected = VerifiedCliProcessIdentity {
+            pid: self_pgid,
+            pgid: self_pgid,
+            start_time: ident.start_time,
+            boot_id: ident.boot_id,
+        };
+        assert_eq!(
+            probe_verified_cli_process_state(&expected),
+            RestartReapOutcome::ClearMismatch
+        );
     }
 }

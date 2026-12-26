@@ -74,13 +74,13 @@ fun UpdateStatusSection(
             KeyValueRow("앱 버전", updatesState.androidApp.installedVersion.ifBlank { "미확인" })
             KeyValueRow("업데이트 경로", updatesState.androidApp.channelLabel)
             Text(
-                text = "모바일 앱 업데이트는 기기 스토어에서 따로 진행합니다. 원격 Desk 서버나 CLI 도구 업데이트와 분리되어 있습니다.",
+                text = "모바일 앱 업데이트는 기기 스토어에서 따로 진행합니다. 원격 Nara 서버나 CLI 도구 업데이트와 분리되어 있습니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg3,
             )
         }
 
-        SectionLabel("원격 Desk 서버 업데이트")
+        SectionLabel("원격 Nara 서버 업데이트")
         if (host == null) {
             NoticeBox(
                 title = "호스트가 연결되어 있지 않습니다",
@@ -205,7 +205,7 @@ private fun ServerUpdateCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Desk 서버",
+                text = "Nara 서버",
                 style = MaterialTheme.typography.titleMedium,
                 color = tokens.fg,
             )
