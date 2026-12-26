@@ -819,6 +819,8 @@ struct InitialTurnConflict<'a> {
     owner: Option<&'a str>,
 }
 
+type ClaimedQueuedMessage = (Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>);
+
 type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     Option<&'b PriorFlagNarrow<'c>>,
@@ -826,6 +828,7 @@ type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<InitialTurnConflict<'a>>,
     Option<&'a str>,
     bool,
+    Option<&'a str>,
 );
 
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
@@ -1326,6 +1329,67 @@ fn store_queued_msg_artifact_ids_on_tx(
     Ok(())
 }
 
+fn finish_send_now_queued_message_on_tx(
+    tx: &Connection,
+    sid: &str,
+    mid: &str,
+    bind_target: Option<(&str, &str)>,
+    is_owner: bool,
+) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+    let target = bind_target.and_then(|(tid, iid)| {
+        let tid = tid.trim();
+        let iid = iid.trim();
+        (!tid.is_empty() && !iid.is_empty()).then(|| (tid.to_string(), iid.to_string()))
+    });
+    let tracked_ids = load_queued_msg_artifact_ids_on_conn(tx, sid, mid)?;
+    let result = delete_or_send_queued_message_on_tx(tx, sid, mid, true, is_owner)?;
+    if let Some((thread_id, item_id)) = &target
+        && !tracked_ids.is_empty()
+    {
+        let item_raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM items
+                 WHERE session_id = ?1
+                   AND thread_id = ?2
+                   AND id = ?3
+                   AND kind = 'user_message'
+                 LIMIT 1",
+                params![sid, thread_id, item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = item_raw
+            && let Ok(item_val) = serde_json::from_str::<Value>(&raw)
+        {
+            let item_artifact_ids = collect_input_artifact_ids(&item_val);
+            let project_id: Option<String> = tx
+                .query_row(
+                    "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            for artifact_id in tracked_ids {
+                if !item_artifact_ids.contains(&artifact_id) {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE artifacts
+                     SET thread_id = ?1, item_id = ?2
+                     WHERE id = ?3
+                       AND session_id = ?4
+                       AND project_id IS ?5
+                       AND thread_id IS NULL
+                       AND item_id IS NULL",
+                    params![thread_id, item_id, artifact_id, sid, project_id],
+                )?;
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn delete_or_send_queued_message_on_tx(
     tx: &Connection,
     sid: &str,
@@ -1723,7 +1787,7 @@ const SESSION_OPEN_INBOX_EXISTS_SQL: &str = "\
                    AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
     )";
 
-const SESSION_NO_OPEN_WORK_SQL: &str = "\
+const SESSION_NO_OPEN_WORK_BASE_SQL: &str = "\
     archived_at IS NULL \
     AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
     AND NOT EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
@@ -1733,6 +1797,13 @@ const SESSION_NO_OPEN_WORK_SQL: &str = "\
           AND (inbox_items.status = 'open' \
                OR (inbox_items.resolved_at IS NULL \
                    AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
+    )";
+
+const SESSION_NO_HELD_QUEUED_MESSAGE_SQL: &str = "\
+    AND NOT EXISTS ( \
+        SELECT 1 FROM queued_messages \
+        WHERE queued_messages.session_id = sessions.id \
+          AND queued_messages.held_state = 'held' \
     )";
 
 /// Repairs non-archived sessions stuck in `"waiting"` without active turns or open inbox items.
@@ -1848,24 +1919,43 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
         .collect::<Result<Vec<_>, _>>()?;
     drop(group_stmt);
 
+    let has_qm_held_state = {
+        let mut stmt = conn.prepare("PRAGMA table_info(queued_messages)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|col| col == "held_state")
+    };
+    let held_guard = if has_qm_held_state {
+        SESSION_NO_HELD_QUEUED_MESSAGE_SQL
+    } else {
+        ""
+    };
     let now = now_iso();
     let mut archived_count = 0usize;
     let update_sql = format!(
         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
-         status = 'archived', updated_at = ?2 WHERE id = ?1 AND {SESSION_NO_OPEN_WORK_SQL}"
+         status = 'archived', updated_at = ?2 WHERE id = ?1 AND {SESSION_NO_OPEN_WORK_BASE_SQL} {held_guard}"
     );
     let mut update_stmt = conn.prepare(&update_sql)?;
-    let mut member_stmt = conn.prepare(
+    let member_held_guard = if has_qm_held_state {
+        "OR EXISTS (SELECT 1 FROM queued_messages WHERE queued_messages.session_id = sessions.id AND queued_messages.held_state = 'held')"
+    } else {
+        ""
+    };
+    let member_sql = format!(
         "SELECT id FROM sessions \
          WHERE role = ?1 AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
            AND archived_at IS NULL \
          ORDER BY \
            (CASE WHEN EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
                       OR EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
+                      {member_held_guard} \
                       OR EXISTS (SELECT 1 FROM inbox_items WHERE inbox_items.session_id = sessions.id AND inbox_items.status = 'open') \
                  THEN 1 ELSE 0 END) DESC, \
-           created_at DESC, id DESC",
-    )?;
+           created_at DESC, id DESC"
+    );
+    let mut member_stmt = conn.prepare(&member_sql)?;
     for (role, project_id) in groups {
         let ids: Vec<String> = member_stmt
             .query_map(params![role, project_id], |r| r.get(0))?
@@ -3539,9 +3629,10 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, None, None, None, None, false),
+            (role_guard, None, None, None, None, false, None),
             (origin, origin == TurnOrigin::Owner, None),
         )
+        .map(|(val, _)| val)
     }
 
     pub fn append_initial_session_turn_publishing(
@@ -3565,9 +3656,11 @@ impl DeskDb {
                 Some(InitialTurnConflict { force, owner }),
                 None,
                 false,
+                None,
             ),
             (TurnOrigin::Owner, true, None),
         )
+        .map(|(val, _)| val)
     }
 
     pub fn append_session_turn_with_sender(
@@ -3588,9 +3681,57 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, Some(prior), publish, None, None, calls_bot),
+            (
+                role_guard,
+                Some(prior),
+                publish,
+                None,
+                None,
+                calls_bot,
+                None,
+            ),
             sender,
         )
+        .map(|(val, _)| val)
+    }
+
+    pub fn append_session_turn_sending_queued_message(
+        &self,
+        session_id: &str,
+        (action, message_id): (&str, &str),
+        body: &Value,
+        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
+        sender: (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
+    ) -> Result<(Value, Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+        if queued_owner_turn_id(message_id).is_some() {
+            return Err(DbError::Conflict {
+                code: "unsupported",
+                message: "A scheduled turn cannot be sent as a second message".to_string(),
+            });
+        }
+        let (val, claimed) = self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (
+                role_guard,
+                Some(prior),
+                publish,
+                None,
+                None,
+                calls_bot,
+                Some(message_id),
+            ),
+            sender,
+        )?;
+        let (popped, remaining) = claimed.unwrap_or_default();
+        Ok((val, popped, remaining))
     }
 
     pub(crate) fn append_session_turn_resuming(
@@ -3605,9 +3746,10 @@ impl DeskDb {
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, None, None, None, Some(failed_turn_id), false),
+            (None, None, None, None, Some(failed_turn_id), false, None),
             (origin, origin == TurnOrigin::Owner, None),
         )
+        .map(|(val, _)| val)
     }
 
     fn append_session_turn_inner(
@@ -3622,8 +3764,16 @@ impl DeskDb {
             bool,
             Option<&crate::held_queue::VerifiedSenderDevice>,
         ),
-    ) -> Result<Value, DbError> {
-        let (role_guard, prior, publish, initial_conflict, resumed_turn_id, calls_bot) = context;
+    ) -> Result<(Value, Option<ClaimedQueuedMessage>), DbError> {
+        let (
+            role_guard,
+            prior,
+            publish,
+            initial_conflict,
+            resumed_turn_id,
+            calls_bot,
+            send_now_queued_msg,
+        ) = context;
         Self::validate_session_turn_action(action)?;
         let sid = session_id.to_string();
         let act = action.to_string();
@@ -3633,6 +3783,11 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let is_stop = matches!(act.as_str(), "interrupt" | "stop");
                 let session = ensure_session_mutable_inner(tx, &sid, is_stop)?;
+                if let Some(mid) = send_now_queued_msg {
+                    crate::held_queue::guard_queued_message_for_send_now_on_tx(
+                        tx, &sid, mid, is_owner,
+                    )?;
+                }
                 let is_archived =
                     is_session_archived_state(session.archived_at.as_deref(), &session.status);
                 if !is_stop && is_archived {
@@ -3676,16 +3831,19 @@ impl DeskDb {
                     } else {
                         "idle"
                     };
-                    return Ok(json!({
-                        "ok": true,
-                        "seq": last_seq,
-                        "sessionId": sid,
-                        "threadId": thread_id,
-                        "turnId": Value::Null,
-                        "itemId": Value::Null,
-                        "status": compact_status,
-                        "duplicate": true
-                    }));
+                    return Ok((
+                        json!({
+                            "ok": true,
+                            "seq": last_seq,
+                            "sessionId": sid,
+                            "threadId": thread_id,
+                            "turnId": Value::Null,
+                            "itemId": Value::Null,
+                            "status": compact_status,
+                            "duplicate": true
+                        }),
+                        None,
+                    ));
                 }
                 tx.execute(
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
@@ -3811,15 +3969,18 @@ impl DeskDb {
                         "session.updated",
                         &json!({ "session": updated_val }),
                     )?;
-                    return Ok(json!({
-                        "ok": true,
-                        "seq": seq,
-                        "sessionId": sid,
-                        "threadId": eff_thread_id,
-                        "turnId": turn_id_val,
-                        "itemId": Value::Null,
-                        "status": new_status
-                    }));
+                    return Ok((
+                        json!({
+                            "ok": true,
+                            "seq": seq,
+                            "sessionId": sid,
+                            "threadId": eff_thread_id,
+                            "turnId": turn_id_val,
+                            "itemId": Value::Null,
+                            "status": new_status
+                        }),
+                        None,
+                    ));
                 }
 
                 if act == "compact" {
@@ -3879,15 +4040,18 @@ impl DeskDb {
                         "session.updated",
                         &json!({ "session": updated_val }),
                     )?;
-                    return Ok(json!({
-                        "ok": true,
-                        "seq": seq,
-                        "sessionId": sid,
-                        "threadId": eff_thread_id,
-                        "turnId": turn_id_val,
-                        "itemId": Value::Null,
-                        "status": updated.status
-                    }));
+                    return Ok((
+                        json!({
+                            "ok": true,
+                            "seq": seq,
+                            "sessionId": sid,
+                            "threadId": eff_thread_id,
+                            "turnId": turn_id_val,
+                            "itemId": Value::Null,
+                            "status": updated.status
+                        }),
+                        None,
+                    ));
                 }
 
                 let text = extract_message_text(&payload);
@@ -3932,7 +4096,7 @@ impl DeskDb {
                     if let Some(applied) = existing_applied_quotes {
                         dup_resp["appliedQuotes"] = applied;
                     }
-                    return Ok(dup_resp);
+                    return Ok((dup_resp, None));
                 }
 
                 if let Some(initial) = &initial_conflict {
@@ -4005,7 +4169,7 @@ impl DeskDb {
                 };
                 if !is_owner
                     && !should_queue
-                    && crate::held_queue::has_held_turn_in_session_on_conn(tx, &sid)?
+                    && crate::held_queue::has_held_messages_in_session_on_conn(tx, &sid)?
                 {
                     should_queue = true;
                     interrupt_queued = false;
@@ -4156,6 +4320,16 @@ impl DeskDb {
                     params![sid, item_id, thread_id, turn_id, next_pos, data_json, now],
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
+                let claimed_queued = match send_now_queued_msg {
+                    Some(mid) => Some(finish_send_now_queued_message_on_tx(
+                        tx,
+                        &sid,
+                        mid,
+                        Some((&thread_id, &item_id)),
+                        is_owner,
+                    )?),
+                    None => None,
+                };
 
                 let derived_title = if session
                     .title
@@ -4264,7 +4438,7 @@ impl DeskDb {
                 if let Some(publish) = publish {
                     publish()?;
                 }
-                Ok(response)
+                Ok((response, claimed_queued))
             })
         })
     }
@@ -5889,23 +6063,6 @@ impl DeskDb {
         message_id: &str,
         input: &Value,
         new_artifact_ids: &[String],
-        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
-    ) -> Result<Vec<QueuedMessageRecord>, DbError> {
-        self.update_queued_message_checked(
-            session_id,
-            message_id,
-            input,
-            new_artifact_ids,
-            true,
-            publish,
-        )
-    }
-    pub fn update_queued_message_checked(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        input: &Value,
-        new_artifact_ids: &[String],
         is_owner: bool,
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
@@ -6034,79 +6191,6 @@ impl DeskDb {
                     )?;
                 }
                 Ok(())
-            })
-        })
-    }
-
-    pub fn finish_send_now_queued_message_checked(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        bind_target: Option<(&str, &str)>,
-        is_owner: bool,
-    ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
-        if queued_owner_turn_id(message_id).is_some() {
-            return Err(DbError::Conflict {
-                code: "unsupported",
-                message: "A scheduled turn cannot be sent as a second message".to_string(),
-            });
-        }
-        let sid = session_id.to_string();
-        let mid = message_id.to_string();
-        let target = bind_target.and_then(|(tid, iid)| {
-            let tid = tid.trim();
-            let iid = iid.trim();
-            (!tid.is_empty() && !iid.is_empty()).then(|| (tid.to_string(), iid.to_string()))
-        });
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let tracked_ids = load_queued_msg_artifact_ids_on_conn(tx, &sid, &mid)?;
-                let result = delete_or_send_queued_message_on_tx(tx, &sid, &mid, true, is_owner)?;
-                if let Some((thread_id, item_id)) = &target
-                    && !tracked_ids.is_empty()
-                {
-                    let item_raw: Option<String> = tx
-                        .query_row(
-                            "SELECT data FROM items
-                             WHERE session_id = ?1
-                               AND thread_id = ?2
-                               AND id = ?3
-                               AND kind = 'user_message'
-                             LIMIT 1",
-                            params![sid, thread_id, item_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(raw) = item_raw
-                        && let Ok(item_val) = serde_json::from_str::<Value>(&raw)
-                    {
-                        let item_artifact_ids = collect_input_artifact_ids(&item_val);
-                        let project_id: Option<String> = tx
-                            .query_row(
-                                "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
-                                [&sid],
-                                |r| r.get(0),
-                            )
-                            .optional()?
-                            .flatten();
-                        for artifact_id in tracked_ids {
-                            if !item_artifact_ids.contains(&artifact_id) {
-                                continue;
-                            }
-                            tx.execute(
-                                "UPDATE artifacts
-                                 SET thread_id = ?1, item_id = ?2
-                                 WHERE id = ?3
-                                   AND session_id = ?4
-                                   AND project_id IS ?5
-                                   AND thread_id IS NULL
-                                   AND item_id IS NULL",
-                                params![thread_id, item_id, artifact_id, sid, project_id],
-                            )?;
-                        }
-                    }
-                }
-                Ok(result)
             })
         })
     }
@@ -8199,32 +8283,33 @@ mod tests {
             assert_eq!(waiting["status"], "queued");
             let waiting_turn = waiting["turnId"].as_str().unwrap();
             let (msg, _) = db
-                .enqueue_session_message(
+                .enqueue_session_message_with_sender(
                     &sess.id,
                     &json!({ "text": "keep me" }),
                     Some("human"),
                     &[],
+                    None,
                     None,
                 )
                 .unwrap();
             db.set_session_archived(&sess.id, true).unwrap();
 
             let turn_err = db
-                .change_queued_owner_turn(&sess.id, waiting_turn, Some("edited"))
+                .change_queued_owner_turn_checked(&sess.id, waiting_turn, Some("edited"), true)
                 .expect_err("archived session must reject queued turn patch");
             assert!(
                 matches!(turn_err, DbError::Conflict { code, .. } if code == expected_code),
                 "{role}: {turn_err:?}"
             );
             if role == "pm" {
-                let left = db
-                    .change_queued_owner_turn(&sess.id, waiting_turn, None)
+                let (left, _) = db
+                    .change_queued_owner_turn_checked(&sess.id, waiting_turn, None, true)
                     .expect("archived role session allows queued turn delete");
                 assert_eq!(left.len(), 1);
                 assert_eq!(db.get_session(&sess.id).unwrap().status, "archived");
             } else {
                 let turn_del_err = db
-                    .change_queued_owner_turn(&sess.id, waiting_turn, None)
+                    .change_queued_owner_turn_checked(&sess.id, waiting_turn, None, true)
                     .expect_err("archived non-role session rejects queued turn delete");
                 assert!(
                     matches!(turn_del_err, DbError::Conflict { code, .. } if code == expected_code),
@@ -8239,6 +8324,7 @@ mod tests {
                     &msg.id,
                     &json!({ "text": "edited" }),
                     &[],
+                    true,
                     Some(&mut || {
                         published = true;
                         Ok(())
@@ -8252,7 +8338,7 @@ mod tests {
             );
 
             let send_err = db
-                .delete_or_send_queued_message(&sess.id, &msg.id, true)
+                .delete_or_send_queued_message_checked(&sess.id, &msg.id, true, true)
                 .expect_err("archived session must reject send now");
             assert!(
                 matches!(send_err, DbError::Conflict { code, .. } if code == expected_code),
@@ -8265,7 +8351,7 @@ mod tests {
                     .any(|m| m.id == msg.id && m.input["text"] == "keep me")
             );
 
-            db.delete_or_send_queued_message(&sess.id, &msg.id, false)
+            db.delete_or_send_queued_message_checked(&sess.id, &msg.id, false, true)
                 .expect("archived session allows queue delete");
             assert!(
                 !db.list_queued_messages(&sess.id)

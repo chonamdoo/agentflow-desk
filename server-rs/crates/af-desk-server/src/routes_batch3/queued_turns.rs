@@ -110,12 +110,35 @@ pub(super) fn send_now_rights(
 
 pub(super) fn verified_sender_device_for_ctx(
     ctx: &Batch3Context<'_>,
-) -> Option<af_desk_db::held_queue::VerifiedSenderDevice> {
+) -> Result<
+    Option<af_desk_db::held_queue::VerifiedSenderDevice>,
+    crate::auth::MobileDeviceVerifyError,
+> {
     let mobile =
         crate::auth::verified_mobile_device_for_caller(ctx.actor, ctx.bearer_token, |tok| {
             ctx.b2.verify_cds_token(tok)
-        });
-    crate::policy_shadow::verified_sender_device(mobile.as_ref())
+        })?;
+    Ok(crate::policy_shadow::verified_sender_device(
+        mobile.as_ref(),
+    ))
+}
+
+pub(super) fn mobile_verify_error_response(
+    ctx: &Batch3Context<'_>,
+    err: crate::auth::MobileDeviceVerifyError,
+) -> Response<Full<Bytes>> {
+    match err {
+        crate::auth::MobileDeviceVerifyError::Unauthorized => ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "모바일 기기 인증 정보를 다시 확인해 주세요.",
+        ),
+        crate::auth::MobileDeviceVerifyError::InvalidScope => ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "모바일 기기 권한을 다시 확인해 주세요.",
+        ),
+    }
 }
 
 pub(super) async fn refuse_unless_owner_or_phone_queued_message(
@@ -227,8 +250,14 @@ pub(super) async fn refuse_unless_owner_or_phone(
             if is_send_now && pos == QueuedTurnPosition::BehindHeld {
                 return Ok((allowed, false, OWNER_REQUIRED_BEHIND_HELD_MESSAGE));
             }
-        } else if db.is_queued_message_held(&sid, &message_id)? {
-            return Ok((allowed, false, OWNER_REQUIRED_HELD_MESSAGE));
+        } else {
+            let pos = db.queued_message_position(&sid, &message_id)?;
+            if pos == QueuedTurnPosition::Held {
+                return Ok((allowed, false, OWNER_REQUIRED_HELD_MESSAGE));
+            }
+            if is_send_now && pos == QueuedTurnPosition::BehindHeld {
+                return Ok((allowed, false, OWNER_REQUIRED_BEHIND_HELD_MESSAGE));
+            }
         }
         let kept_under = turn_id.unwrap_or(&message_id);
         let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, kept_under)

@@ -458,6 +458,68 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
         "{other_denied}"
     );
 
+    let (dismiss_st, dismiss_denied) = call_as(
+        &harness,
+        &phone_c_tok,
+        Method::POST,
+        "/api/inbox/dismiss",
+        json!({ "id": expected_inbox_id }),
+    )
+    .await;
+    assert_eq!(dismiss_st, StatusCode::FORBIDDEN, "{dismiss_denied}");
+    assert_eq!(
+        dismiss_denied["error"]["code"], "owner_required",
+        "{dismiss_denied}"
+    );
+
+    let proj_b_dir = harness.root.join("proj-b");
+    fs::create_dir_all(&proj_b_dir).expect("project b dir");
+    let (pb_st, pb_made) = harness
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "proj-b", "path": proj_b_dir.display().to_string() })),
+        )
+        .await;
+    assert!(pb_st.is_success(), "{pb_made}");
+    let pid_b = pb_made["project"]["id"]
+        .as_str()
+        .expect("pid b")
+        .to_string();
+    let (_phone_b_only_sid, phone_b_only_tok) = pair_phone(
+        &harness,
+        "held-e2e-dev-b-only",
+        "Nam Phone B Only",
+        "mobile:standard",
+        &[&pid_b],
+    )
+    .await;
+    let (owner_rm_st, owner_rm_err) = harness
+        .request(
+            Method::POST,
+            "/api/af/project-remove",
+            Some(json!({ "id": pid })),
+        )
+        .await;
+    assert_eq!(owner_rm_st, StatusCode::CONFLICT, "{owner_rm_err}");
+    assert_eq!(
+        owner_rm_err["error"]["code"], "held_messages_pending",
+        "{owner_rm_err}"
+    );
+    let (scoped_rm_st, scoped_rm_err) = call_as(
+        &harness,
+        &phone_b_only_tok,
+        Method::POST,
+        "/api/af/project-remove",
+        json!({ "id": pid }),
+    )
+    .await;
+    assert_eq!(scoped_rm_st, StatusCode::FORBIDDEN, "{scoped_rm_err}");
+    assert_eq!(
+        scoped_rm_err["error"]["code"], "project_forbidden",
+        "{scoped_rm_err}"
+    );
+
     let (arch_st, arch_err) = harness
         .request(
             Method::POST,
@@ -551,6 +613,120 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
         }),
         "inbox.updated missing: {resolve_events:?}"
     );
+
+    let (del_sid_st, del_created) = harness
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider.id(),
+                "projectId": pid,
+                "text": "del-first",
+                "cwd": proj_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(del_sid_st, StatusCode::CREATED, "{del_created}");
+    let del_sid = del_created["sessionId"]
+        .as_str()
+        .expect("del sid")
+        .to_string();
+    assert_eq!(
+        answers_when_idle(&harness, &del_sid).await,
+        [answer("del-first", "completed", "reply-3")]
+    );
+    fs::write(harness.root.join("hold-4"), "1").expect("hold-4");
+    let (d1_st, d1_resp) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{del_sid}/messages"),
+            Some(json!({ "text": "del-blocker" })),
+        )
+        .await;
+    assert_eq!(d1_st, StatusCode::OK, "{d1_resp}");
+    let held_flag_4 = harness.root.join("held-4");
+    tokio::time::timeout(TIMEOUT, async {
+        while !held_flag_4.exists() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("del blocker starts");
+    let (phone_d_sid, phone_d_tok) = pair_phone(
+        &harness,
+        "held-e2e-dev-d",
+        "Nam Phone D",
+        "mobile:standard",
+        &[&pid],
+    )
+    .await;
+    let (dq1_st, dq1) = call_as(
+        &harness,
+        &phone_d_tok,
+        Method::POST,
+        &format!("/api/sessions/{del_sid}/messages"),
+        json!({ "text": "held-to-delete" }),
+    )
+    .await;
+    assert_eq!(dq1_st, StatusCode::OK, "{dq1}");
+    let (dq2_st, dq2) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{del_sid}/messages"),
+            Some(json!({ "text": "released-after-delete" })),
+        )
+        .await;
+    assert_eq!(dq2_st, StatusCode::OK, "{dq2}");
+    let (q_del_st, q_del_body) = harness
+        .request(Method::GET, &format!("/api/sessions/{del_sid}/queue"), None)
+        .await;
+    assert_eq!(q_del_st, StatusCode::OK, "{q_del_body}");
+    let held_del_id = q_del_body["messages"][0]["id"]
+        .as_str()
+        .expect("held del id")
+        .to_string();
+    let (rev_d_st, rev_d) = harness
+        .request(
+            Method::DELETE,
+            &format!("/api/network/devices/{phone_d_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(rev_d_st, StatusCode::OK, "{rev_d}");
+    fs::remove_file(harness.root.join("hold-4")).expect("release hold-4");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let snap = snapshot(&harness, &del_sid).await;
+            if snap["turns"][1]["status"] == "completed"
+                && harness.server().active_turn_count() == 0
+            {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("del blocker finishes");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls(&harness), 4);
+    let (owner_del_st, owner_del) = harness
+        .request(
+            Method::DELETE,
+            &format!("/api/sessions/{del_sid}/queue/{held_del_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(owner_del_st, StatusCode::OK, "{owner_del}");
+    assert_eq!(
+        answers_when_idle(&harness, &del_sid).await,
+        [
+            answer("del-first", "completed", "reply-3"),
+            answer("del-blocker", "completed", "reply-4"),
+            answer("", "interrupted", ""),
+            answer("released-after-delete", "completed", "reply-5"),
+        ]
+    );
+    assert_eq!(calls(&harness), 5);
 
     harness.shutdown().await;
 }

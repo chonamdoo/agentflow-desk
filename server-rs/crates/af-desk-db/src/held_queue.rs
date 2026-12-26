@@ -64,7 +64,7 @@ fn held_messages_pending_error() -> DbError {
     }
 }
 
-fn has_earlier_held_turn_on_conn(
+fn has_earlier_held_item_for_turn_on_conn(
     conn: &Connection,
     session_id: &str,
     started_at: &str,
@@ -78,12 +78,49 @@ fn has_earlier_held_turn_on_conn(
               AND h.held_state = ?2
               AND COALESCE(h.kind, '') <> ?3
               AND (h.started_at < ?4 OR (h.started_at = ?4 AND h.rowid < ?5))
+        ) OR EXISTS (
+            SELECT 1 FROM queued_messages q
+            WHERE q.session_id = ?1
+              AND q.held_state = ?2
+              AND q.created_at < ?4
         )",
         params![
             session_id,
             HELD_STATE_HELD,
             COMPLETION_CHECK_TURN_KIND,
             started_at,
+            rowid
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn has_earlier_held_item_for_queued_message_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    created_at: &str,
+    rowid: i64,
+) -> Result<bool, DbError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM turns h
+            WHERE h.session_id = ?1
+              AND h.status = 'queued'
+              AND h.held_state = ?2
+              AND COALESCE(h.kind, '') <> ?3
+              AND h.started_at <= ?4
+        ) OR EXISTS (
+            SELECT 1 FROM queued_messages q
+            WHERE q.session_id = ?1
+              AND q.held_state = ?2
+              AND (q.created_at < ?4 OR (q.created_at = ?4 AND q.rowid < ?5))
+        )",
+        params![
+            session_id,
+            HELD_STATE_HELD,
+            COMPLETION_CHECK_TURN_KIND,
+            created_at,
             rowid
         ],
         |r| r.get(0),
@@ -109,7 +146,7 @@ pub(crate) fn has_runnable_queued_turn_on_conn(
     let Some((started_at, rowid)) = first else {
         return Ok(false);
     };
-    Ok(!has_earlier_held_turn_on_conn(
+    Ok(!has_earlier_held_item_for_turn_on_conn(
         conn,
         session_id,
         &started_at,
@@ -117,22 +154,7 @@ pub(crate) fn has_runnable_queued_turn_on_conn(
     )?)
 }
 
-pub(crate) fn has_held_turn_in_session_on_conn(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<bool, DbError> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS (
-            SELECT 1 FROM turns
-            WHERE session_id = ?1 AND status = 'queued' AND held_state = ?2
-        )",
-        params![session_id, HELD_STATE_HELD],
-        |r| r.get(0),
-    )?;
-    Ok(exists)
-}
-
-fn has_held_messages_in_session_on_conn(
+pub(crate) fn has_held_messages_in_session_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<bool, DbError> {
@@ -237,7 +259,35 @@ fn queued_turn_position_on_conn(
     if held_state.as_deref() == Some(HELD_STATE_HELD) {
         return Ok(QueuedTurnPosition::Held);
     }
-    if has_earlier_held_turn_on_conn(conn, session_id, &started_at, rowid)? {
+    if has_earlier_held_item_for_turn_on_conn(conn, session_id, &started_at, rowid)? {
+        Ok(QueuedTurnPosition::BehindHeld)
+    } else {
+        Ok(QueuedTurnPosition::Runnable)
+    }
+}
+
+fn queued_message_position_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+) -> Result<QueuedTurnPosition, DbError> {
+    let row: Option<(Option<String>, String, i64)> = conn
+        .query_row(
+            "SELECT held_state, created_at, rowid
+             FROM queued_messages
+             WHERE session_id = ?1 AND id = ?2
+             LIMIT 1",
+            params![session_id, message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((held_state, created_at, rowid)) = row else {
+        return Ok(QueuedTurnPosition::NotFound);
+    };
+    if held_state.as_deref() == Some(HELD_STATE_HELD) {
+        return Ok(QueuedTurnPosition::Held);
+    }
+    if has_earlier_held_item_for_queued_message_on_conn(conn, session_id, &created_at, rowid)? {
         Ok(QueuedTurnPosition::BehindHeld)
     } else {
         Ok(QueuedTurnPosition::Runnable)
@@ -448,6 +498,21 @@ pub(crate) fn guard_queued_message_action_on_tx(
             message: format!("Queued message {mid} not found"),
         });
     };
+    if send_now && !is_owner {
+        let pos = queued_message_position_on_conn(tx, sid, mid)?;
+        if pos == QueuedTurnPosition::Held {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: OWNER_REQUIRED_HELD_MESSAGE.to_string(),
+            });
+        }
+        if pos == QueuedTurnPosition::BehindHeld {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: OWNER_REQUIRED_BEHIND_HELD_MESSAGE.to_string(),
+            });
+        }
+    }
     if popped.state.as_deref() != Some(HELD_STATE_HELD) {
         return Ok(popped);
     }
@@ -462,6 +527,37 @@ pub(crate) fn guard_queued_message_action_on_tx(
         return Err(session_archived_error(&role, sid));
     }
     Ok(popped)
+}
+
+pub(crate) fn guard_queued_message_for_send_now_on_tx(
+    tx: &Connection,
+    sid: &str,
+    mid: &str,
+    is_owner: bool,
+) -> Result<(), DbError> {
+    let pos = queued_message_position_on_conn(tx, sid, mid)?;
+    match pos {
+        QueuedTurnPosition::NotFound | QueuedTurnPosition::NotQueued => Err(DbError::NotFound {
+            code: "queue_item_not_found",
+            message: format!("Queued message {mid} not found"),
+        }),
+        QueuedTurnPosition::Held if !is_owner => Err(DbError::Forbidden {
+            code: "owner_required",
+            message: OWNER_REQUIRED_HELD_MESSAGE.to_string(),
+        }),
+        QueuedTurnPosition::BehindHeld if !is_owner => Err(DbError::Forbidden {
+            code: "owner_required",
+            message: OWNER_REQUIRED_BEHIND_HELD_MESSAGE.to_string(),
+        }),
+        QueuedTurnPosition::Held => {
+            let (role, is_archived) = load_session_role_and_archived_on_tx(tx, sid)?;
+            if is_archived {
+                return Err(session_archived_error(&role, sid));
+            }
+            Ok(())
+        }
+        QueuedTurnPosition::BehindHeld | QueuedTurnPosition::Runnable => Ok(()),
+    }
 }
 
 pub(crate) fn recompute_session_status_after_remove_on_tx(
@@ -945,7 +1041,46 @@ impl DeskDb {
                         turn_targets.push((session_id, turn_id));
                     }
                 }
-                let changed = hold_turns_and_messages_on_tx(tx, turn_targets, Vec::new(), &now)?;
+                let mut msg_stmt = tx.prepare(
+                    "SELECT q.session_id, q.id
+                     FROM queued_messages q
+                     JOIN sessions s ON s.id = q.session_id AND s.deleted_at IS NULL
+                     WHERE q.held_state IS NULL
+                       AND q.sender_device_id IS NULL
+                     ORDER BY q.session_id ASC, q.created_at ASC, q.rowid ASC",
+                )?;
+                let msg_candidates: Vec<(String, String)> = msg_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(msg_stmt);
+
+                let mut msg_targets = Vec::new();
+                for (session_id, msg_id) in msg_candidates {
+                    let sender_key = format!("{TURN_SENDER_PREFIX}{session_id}:{msg_id}");
+                    let queued_key =
+                        format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{msg_id}");
+                    let sender_raw: Option<String> = tx
+                        .query_row(
+                            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                            [&sender_key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let raw = if sender_raw.is_some() {
+                        sender_raw
+                    } else {
+                        tx.query_row(
+                            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                            [&queued_key],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    };
+                    if should_hold_on_upgrade(raw.as_deref()) {
+                        msg_targets.push((session_id, msg_id));
+                    }
+                }
+                let changed = hold_turns_and_messages_on_tx(tx, turn_targets, msg_targets, &now)?;
                 set_policy_flag_on_tx(tx, HELD_PHONE_BACKFILL_FLAG_KEY, "1", now_ms)?;
                 Ok(changed)
             })
@@ -994,7 +1129,7 @@ impl DeskDb {
                     if held_state.as_deref() == Some(HELD_STATE_HELD) {
                         return Ok((PreStartTurnOutcome::Held, false));
                     }
-                    if has_earlier_held_turn_on_conn(tx, session_id, &started_at, rowid)? {
+                    if has_earlier_held_item_for_turn_on_conn(tx, session_id, &started_at, rowid)? {
                         return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                     }
                     if let Some(ref device_id) = sender_device_id {
@@ -1066,6 +1201,14 @@ impl DeskDb {
         turn_id: &str,
     ) -> Result<QueuedTurnPosition, DbError> {
         self.with_conn(|conn| queued_turn_position_on_conn(conn, session_id, turn_id))
+    }
+
+    pub fn queued_message_position(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<QueuedTurnPosition, DbError> {
+        self.with_conn(|conn| queued_message_position_on_conn(conn, session_id, message_id))
     }
 
     pub fn is_queued_message_held(

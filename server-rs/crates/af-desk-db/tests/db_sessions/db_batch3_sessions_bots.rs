@@ -62,6 +62,7 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
             &qid,
             &json!({ "text": "edited" }),
             &[],
+            true,
             None,
         )
         .expect("edit queue");
@@ -2202,6 +2203,7 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
             ]
         }),
         &["art-patched".to_string()],
+        true,
         None,
     )
     .expect("patch queued");
@@ -2219,42 +2221,35 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
     let tracked: Vec<String> = serde_json::from_str(&flag_after_patch).expect("parse flag");
     assert_eq!(tracked, vec!["art-kept", "art-patched"]);
 
-    let tid = "thread-retry-1";
-    let iid = "item-retry-1";
-    let item_data = json!({
-        "id": iid,
-        "kind": "user_message",
-        "input": {
-            "text": "patched queued",
-            "attachments": [
-                { "source": { "type": "artifact", "artifactId": "art-kept" } },
-                { "source": { "type": "artifact", "artifactId": "art-patched" } },
-                { "source": { "type": "artifact", "artifactId": "art-removed" } },
-                { "source": { "type": "artifact", "artifactId": "art-legacy" } }
-            ]
-        }
-    });
-    db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, '2026-12-01T00:00:00Z')",
-            [sid.as_str(), tid],
-        )?;
-        conn.execute(
-            "INSERT INTO turns (session_id, thread_id, id, kind, status, started_at)
-             VALUES (?1, ?2, 'turn-retry-1', 'steer', 'completed', '2026-12-01T00:00:00Z')",
-            [sid.as_str(), tid],
-        )?;
-        conn.execute(
-            "INSERT INTO items (session_id, thread_id, turn_id, id, kind, position, data, status, created_at, updated_at)
-             VALUES (?1, ?2, 'turn-retry-1', ?3, 'user_message', 0, ?4, 'completed', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
-            af_desk_db::rusqlite::params![sid, tid, iid, item_data.to_string()],
-        )?;
-        Ok(())
-    })
-    .expect("seed committed turn item");
-
-    db.finish_send_now_queued_message_checked(&sid, &qid, Some((tid, iid)), true)
+    let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+        key: "last_turn_prov:retry-art",
+        narrow: &|prev| Some(prev.to_string()),
+    };
+    let (dispatched, popped, remaining) = db
+        .append_session_turn_sending_queued_message(
+            &sid,
+            ("steer", &qid),
+            &json!({
+                "text": "patched queued",
+                "attachments": [
+                    { "source": { "type": "artifact", "artifactId": "art-kept" } },
+                    { "source": { "type": "artifact", "artifactId": "art-patched" } },
+                    { "source": { "type": "artifact", "artifactId": "art-removed" } },
+                    { "source": { "type": "artifact", "artifactId": "art-legacy" } }
+                ]
+            }),
+            (
+                None,
+                &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            ),
+            (None, &prior, None, false),
+            (TurnOrigin::Owner, true, None),
+        )
         .expect("finish send-now retry");
+    let tid = dispatched["threadId"].as_str().expect("threadId");
+    let iid = dispatched["itemId"].as_str().expect("itemId");
+    assert_eq!(popped.as_ref().map(|m| m.id.as_str()), Some(qid.as_str()));
+    assert!(remaining.is_empty());
 
     let kept = db.get_artifact("art-kept").expect("kept");
     assert_eq!(kept.thread_id.as_deref(), Some(tid));
@@ -2449,7 +2444,7 @@ fn held_phone_session(
             "projectId": project_id,
             "role": role,
             "title": title,
-            "provider": "codex",
+            "provider": af_protocol::providers::ProviderId::ALL[0].id(),
             "cwd": "/tmp"
         }),
         af_desk_db::UsageInitiatorKind::Unknown,
@@ -2609,7 +2604,7 @@ fn held_phone_owner_only_send_delete_and_archived_exception() -> Result<(), DbEr
     db.disconnect_mobile_devices_and_hold(&["dev-a".to_string()])?;
 
     assert_eq!(
-        db.update_queued_message_checked(
+        db.update_queued_message_with_publish(
             &sid,
             &qm_normal.id,
             &json!({ "text": "qm-edited" }),
@@ -2682,7 +2677,7 @@ fn held_phone_owner_only_send_delete_and_archived_exception() -> Result<(), DbEr
             "pm",
             Some("p-own"),
             true,
-            &json!({ "provider": "codex", "cwd": "/tmp" }),
+            &json!({ "provider": af_protocol::providers::ProviderId::ALL[0].id(), "cwd": "/tmp" }),
             af_desk_db::UsageInitiatorKind::Unknown
         ),
         Err(DbError::Conflict {
@@ -2854,7 +2849,8 @@ fn held_phone_behind_held_waits_unblocks_and_survives_stop_interrupt() -> Result
 }
 
 #[test]
-fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Result<(), DbError> {
+fn held_phone_upgrade_backfill_is_idempotent_and_holds_legacy_queued_messages()
+-> Result<(), DbError> {
     let db = held_phone_open_db()?;
     let sid = held_phone_session(&db, None, "agent", "업그레이드")?;
     let _t0 = held_phone_append_turn(&db, &sid, "messages", "run", true, None)?;
@@ -2879,13 +2875,37 @@ fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Resu
         &format!("queued_turn_prov:{sid}:{mobile_id}"),
         "mobile_standard:1",
     )?;
-    db.enqueue_session_message_with_sender(
+    let (legacy_qm_missing, _) = db.enqueue_session_message_with_sender(
         &sid,
-        &json!({ "text": "legacy qm" }),
+        &json!({ "text": "legacy qm missing" }),
         Some("user"),
         &[],
         None,
         None,
+    )?;
+    let (legacy_qm_mobile, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "legacy qm mobile" }),
+        Some("user"),
+        &[],
+        None,
+        None,
+    )?;
+    let (legacy_qm_owner, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "legacy qm owner" }),
+        Some("user"),
+        &[],
+        None,
+        None,
+    )?;
+    db.set_policy_flag(
+        &format!("turn_sender:{sid}:{}", legacy_qm_mobile.id),
+        "mobile_standard:1",
+    )?;
+    db.set_policy_flag(
+        &format!("turn_sender:{sid}:{}", legacy_qm_owner.id),
+        "owner:1",
     )?;
 
     let first = db.backfill_held_queued_turns_on_startup()?;
@@ -2900,11 +2920,19 @@ fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Resu
         Some(af_desk_db::HELD_STATE_HELD)
     );
     let queued = db.list_queued_messages(&sid)?;
-    let legacy_qm = queued
+    for held_id in [&legacy_qm_missing.id, &legacy_qm_mobile.id] {
+        let qm = queued
+            .iter()
+            .find(|m| m.id == *held_id)
+            .ok_or(DbError::Poisoned)?;
+        assert_eq!(qm.state.as_deref(), Some(af_desk_db::HELD_STATE_HELD));
+        assert_eq!(qm.device_name, None);
+    }
+    let owner_qm = queued
         .iter()
-        .find(|m| m.input["text"] == "legacy qm")
+        .find(|m| m.id == legacy_qm_owner.id)
         .ok_or(DbError::Poisoned)?;
-    assert_eq!(legacy_qm.state, None);
+    assert_eq!(owner_qm.state, None);
     let backfilled = queued
         .iter()
         .find(|m| m.id == format!("turn-{mobile_id}"))
@@ -2919,6 +2947,131 @@ fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Resu
     let second = db.backfill_held_queued_turns_on_startup()?;
     assert!(!second);
     assert_eq!(held_phone_turn_row(&db, &sid, &after_id)?.1, None);
+    Ok(())
+}
+
+#[test]
+fn held_queued_message_blocks_non_owner_send_now_interrupt_and_empty_repair() -> Result<(), DbError>
+{
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "대기열 보류")?;
+    let dev_a = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-qm-a".to_string(),
+        device_name: Some("Phone A".to_string()),
+    };
+    let dev_b = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-qm-b".to_string(),
+        device_name: Some("Phone B".to_string()),
+    };
+    db.register_mobile_device_state(&dev_a.device_id)?;
+    db.register_mobile_device_state(&dev_b.device_id)?;
+
+    let (qm_a, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "held qm a" }),
+        Some("user"),
+        &[],
+        Some(&dev_a),
+        None,
+    )?;
+    let (qm_b, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "behind qm b" }),
+        Some("user"),
+        &[],
+        Some(&dev_b),
+        None,
+    )?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE queued_messages SET created_at = '2026-12-27T00:00:01Z' WHERE id = ?1",
+            [&qm_a.id],
+        )?;
+        conn.execute(
+            "UPDATE queued_messages SET created_at = '2026-12-27T00:00:02Z' WHERE id = ?1",
+            [&qm_b.id],
+        )?;
+        Ok(())
+    })?;
+
+    assert!(db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev_a.device_id))?);
+    assert_eq!(
+        db.queued_message_position(&sid, &qm_a.id)?,
+        af_desk_db::QueuedTurnPosition::Held
+    );
+    assert_eq!(
+        db.queued_message_position(&sid, &qm_b.id)?,
+        af_desk_db::QueuedTurnPosition::BehindHeld
+    );
+
+    let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+        key: "last_turn_prov:held-qm-guard",
+        narrow: &|prev| Some(prev.to_string()),
+    };
+    for target in [&qm_a.id, &qm_b.id] {
+        let denied = db.append_session_turn_sending_queued_message(
+            &sid,
+            ("steer", target),
+            &json!({ "text": "should fail" }),
+            (
+                None,
+                &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            ),
+            (None, &prior, None, false),
+            (TurnOrigin::Owner, false, Some(&dev_b)),
+        );
+        assert!(
+            matches!(
+                denied,
+                Err(DbError::Forbidden {
+                    code: "owner_required",
+                    ..
+                })
+            ),
+            "expected owner_required for {target}, got {denied:?}"
+        );
+    }
+
+    let queued_resp = held_phone_append_turn(
+        &db,
+        &sid,
+        "messages",
+        "non-owner interrupt",
+        false,
+        Some(&dev_b),
+    )?;
+    assert_eq!(queued_resp["status"], "queued");
+
+    let pm_keep = held_phone_session(&db, None, "pm", "pm-keep")?;
+    let pm_held = held_phone_session(&db, None, "pm", "pm-held")?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET created_at = '2026-12-27T00:00:01Z' WHERE id = ?1",
+            [&pm_held],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET created_at = '2026-12-27T00:00:02Z' WHERE id = ?1",
+            [&pm_keep],
+        )?;
+        Ok(())
+    })?;
+    db.enqueue_session_message_with_sender(
+        &pm_held,
+        &json!({ "text": "keep pm" }),
+        Some("user"),
+        &[],
+        Some(&dev_a),
+        None,
+    )?;
+    db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev_a.device_id))?;
+    db.with_conn(|conn| {
+        let archived =
+            af_desk_db::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
+        assert_eq!(archived, 1);
+        Ok(())
+    })?;
+    assert!(db.get_session(&pm_held)?.archived_at.is_none());
+    assert!(db.get_session(&pm_keep)?.archived_at.is_some());
     Ok(())
 }
 

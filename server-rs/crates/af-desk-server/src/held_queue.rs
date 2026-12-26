@@ -124,24 +124,16 @@ pub(crate) async fn flush_expired_before_drain(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
-) -> bool {
+) -> Result<(), DbError> {
     let state_exp = Arc::clone(state);
-    match run_db(db, move |d| {
+    let changed = run_db(db, move |d| {
         flush_expired_mobile_devices_from_state(d, &state_exp)
     })
-    .await
-    {
-        Ok(changed) => {
-            if changed {
-                sync_db_events_and_notify(db, realtime).await;
-            }
-            true
-        }
-        Err(err) => {
-            eprintln!("held_queue: expired mobile device hold failed before drain: {err}");
-            false
-        }
+    .await?;
+    if changed {
+        sync_db_events_and_notify(db, realtime).await;
     }
+    Ok(())
 }
 
 pub(crate) async fn start_queued_turn_or_hold(

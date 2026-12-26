@@ -3873,27 +3873,55 @@ async fn block_project_removal_if_held(
     path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let target = if *method == Method::DELETE {
-        path.strip_prefix("/api/projects/")
-            .filter(|id| !id.is_empty() && !id.contains('/'))
-            .map(ToString::to_string)?
+    let (target, is_af_remove) = if *method == Method::DELETE {
+        (
+            path.strip_prefix("/api/projects/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+                .map(ToString::to_string)?,
+            false,
+        )
     } else if *method == Method::POST && path == "/api/af/project-remove" {
         let body = ctx.parse_json_or_empty().ok()?;
-        body.get("id")
-            .or_else(|| body.get("project"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)?
+        (
+            body.get("id")
+                .or_else(|| body.get("project"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)?,
+            true,
+        )
     } else {
         return None;
     };
+    let scope =
+        match crate::approved_recall::recall_scope_for_bearer(ctx.actor, ctx.bearer_token, |tok| {
+            ctx.b2.verify_cds_token(tok)
+        }) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+    let target_for_err = target.clone();
     let check = crate::routes_batch1::run_db(ctx.db, move |db| {
         let Some(project_id) =
             crate::features::read_api::registry::Registry::removal_id(db, target)?
         else {
             return Ok(());
         };
+        let allowed = scope.project_filter(db)?(&project_id);
+        if !allowed {
+            return Err(if is_af_remove {
+                af_desk_db::DbError::Forbidden {
+                    code: "project_forbidden",
+                    message: "This session is not permitted to access this project.".to_string(),
+                }
+            } else {
+                af_desk_db::DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No such project {target_for_err}"),
+                }
+            });
+        }
         db.ensure_project_archivable_no_held(&project_id)
     })
     .await;

@@ -513,6 +513,7 @@ pub enum SessionTurnDispatchError {
     Attachment(AttachmentError),
     CapabilityUnavailable,
     Recall(crate::conversation_recall::RecallError),
+    MobileDevice(crate::auth::MobileDeviceVerifyError),
 }
 
 impl From<DbError> for SessionTurnDispatchError {
@@ -547,6 +548,9 @@ fn session_turn_error_response(
         }
         SessionTurnDispatchError::Recall(recall_err) => {
             recall_err.into_response(ctx.csp_host, ctx.skip_csp)
+        }
+        SessionTurnDispatchError::MobileDevice(verify_err) => {
+            super::queued_turns::mobile_verify_error_response(ctx, verify_err)
         }
     }
 }
@@ -715,7 +719,8 @@ async fn dispatch_session_turn_action_inner(
     };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    let env = TurnDispatchEnv::with_scope(ctx, recall_scope);
+    let env = TurnDispatchEnv::with_scope(ctx, recall_scope)
+        .map_err(SessionTurnDispatchError::MobileDevice)?;
     dispatch_session_turn_action_locked(
         &env,
         sid,
@@ -743,8 +748,9 @@ impl<'a> TurnDispatchEnv<'a> {
     fn with_scope(
         ctx: &Batch3Context<'a>,
         recall_scope: crate::approved_recall::RecallProjectScope,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, crate::auth::MobileDeviceVerifyError> {
+        let sender_device = super::queued_turns::verified_sender_device_for_ctx(ctx)?;
+        Ok(Self {
             db: ctx.db,
             state: &ctx.state.session,
             realtime: ctx.realtime,
@@ -752,8 +758,8 @@ impl<'a> TurnDispatchEnv<'a> {
             actor: ctx.actor,
             provenance: crate::policy_shadow::TurnProvenance::for_actor(ctx.actor),
             recall_scope,
-            sender_device: super::queued_turns::verified_sender_device_for_ctx(ctx),
-        }
+            sender_device,
+        })
     }
 }
 
@@ -906,13 +912,55 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
         SessionTurnDispatchError::Recall(recall_err) => {
             (recall_err.code.to_string(), recall_err.message)
         }
+        SessionTurnDispatchError::MobileDevice(
+            crate::auth::MobileDeviceVerifyError::Unauthorized,
+        ) => (
+            "unauthorized".to_string(),
+            "모바일 기기 인증 정보를 다시 확인해 주세요.".to_string(),
+        ),
+        SessionTurnDispatchError::MobileDevice(
+            crate::auth::MobileDeviceVerifyError::InvalidScope,
+        ) => (
+            "forbidden".to_string(),
+            "모바일 기기 권한을 다시 확인해 주세요.".to_string(),
+        ),
     }
 }
+
+type QueuedMessageClaim = (
+    Option<af_desk_db::models::QueuedMessageRecord>,
+    Vec<af_desk_db::models::QueuedMessageRecord>,
+);
 
 async fn dispatch_session_turn_action_locked(
     env: &TurnDispatchEnv<'_>,
     sid: String,
     action: String,
+    body: Value,
+    models: (
+        Option<af_desk_db::write_sessions::ChatTurnModel>,
+        af_desk_db::write_sessions::TurnEffortPatch,
+    ),
+    pending: PendingUploads,
+    flags: (Option<&WakeGrant>, bool, TurnOrigin),
+) -> Result<Value, SessionTurnDispatchError> {
+    dispatch_session_turn_action_locked_inner(
+        env,
+        sid,
+        (action, None),
+        body,
+        models,
+        pending,
+        flags,
+    )
+    .await
+    .map(|(val, _)| val)
+}
+
+async fn dispatch_session_turn_action_locked_inner(
+    env: &TurnDispatchEnv<'_>,
+    sid: String,
+    (action, send_now_queued_message_id): (String, Option<String>),
     body: Value,
     (selection, effort_patch): (
         Option<af_desk_db::write_sessions::ChatTurnModel>,
@@ -920,7 +968,7 @@ async fn dispatch_session_turn_action_locked(
     ),
     mut pending: PendingUploads,
     (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
-) -> Result<Value, SessionTurnDispatchError> {
+) -> Result<(Value, Option<QueuedMessageClaim>), SessionTurnDispatchError> {
     let recall_scope_for_db = env.recall_scope.clone();
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
@@ -958,7 +1006,8 @@ async fn dispatch_session_turn_action_locked(
         std::sync::Mutex<Option<crate::routes_batch3::ActiveAccountTurnReservation>>,
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
-    let (mut val, spawn_info, cancelled_turn_ids) = match run_db(env.db, move |db| {
+    let send_now_mid_for_db = send_now_queued_message_id;
+    let (mut val, spawn_info, cancelled_turn_ids, claimed_queued) = match run_db(env.db, move |db| {
         super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
         let cancelled_turn_ids = if interrupts_queued {
             db.list_non_held_queued_turn_ids(&sid_c)?
@@ -1229,9 +1278,34 @@ async fn dispatch_session_turn_action_locked(
             && selection.is_some()
             && crate::session_runner::calls_a_bot(db, &body)?;
         let models = (selection.as_ref(), &effort_patch);
-        let turn_append_res = if !is_control
-            && (pending.has_uploads() || extract_prompt_text(&body).is_some())
-        {
+        let mut claimed_queued: Option<QueuedMessageClaim> = None;
+        let turn_append_res = if let Some(mid) = send_now_mid_for_db.as_deref() {
+            let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
+            let narrow = |previous: &str| {
+                crate::policy_shadow::narrow_encoded_turn_provenance(previous, turn_provenance)
+            };
+            let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+                key: &prov_key,
+                narrow: &narrow,
+            };
+            db.append_session_turn_sending_queued_message(
+                &sid_c,
+                (&act, mid),
+                &body,
+                models,
+                (
+                    role_guard.as_ref(),
+                    &prior,
+                    Some(&mut || pending.publish()),
+                    calls_bot,
+                ),
+                (origin, is_owner, sender_device_for_db.as_ref()),
+            )
+            .map(|(v, popped, remaining)| {
+                claimed_queued = Some((popped, remaining));
+                v
+            })
+        } else if !is_control && (pending.has_uploads() || extract_prompt_text(&body).is_some()) {
             let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
             let narrow = |previous: &str| {
                 crate::policy_shadow::narrow_encoded_turn_provenance(previous, turn_provenance)
@@ -1388,6 +1462,7 @@ async fn dispatch_session_turn_action_locked(
                 } else {
                     Vec::new()
                 },
+                claimed_queued,
             )))
         } else {
             let mut val = val;
@@ -1420,6 +1495,7 @@ async fn dispatch_session_turn_action_locked(
                 } else {
                     Vec::new()
                 },
+                claimed_queued,
             )))
         }
     })
@@ -1522,7 +1598,7 @@ async fn dispatch_session_turn_action_locked(
     {
         obj.remove("duplicate");
     }
-    Ok(val)
+    Ok((val, claimed_queued))
 }
 
 fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
@@ -4249,14 +4325,8 @@ pub async fn handle(
                     Ok(registry) => registry,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let terminal_was_open = if archive {
-                    let had_open = ctx.realtime.pty_sessions.has_live_terminal(&sid);
-                    cancel_active_turn(&ctx.state.session, &sid);
-                    ctx.realtime.pty_sessions.kill_for_session(&sid).await;
-                    had_open
-                } else {
-                    false
-                };
+                let terminal_was_open =
+                    archive && ctx.realtime.pty_sessions.has_live_terminal(&sid);
                 let sid_c = sid.clone();
                 let data_dir_archive = ctx.data_dir.to_path_buf();
                 let checks_enabled =
@@ -4326,6 +4396,8 @@ pub async fn handle(
                         }
                     };
                 if archive {
+                    cancel_active_turn(&ctx.state.session, &sid);
+                    ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                     crate::held_queue::remove_queued_turn_wakes(
                         &ctx.state.session,
                         &sid,
@@ -4413,7 +4485,8 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let mut ids: Vec<String> = Vec::new();
-            if let Some(id) = body.get("id").and_then(Value::as_str) {
+            let single_id = body.get("id").and_then(Value::as_str);
+            if let Some(id) = single_id {
                 ids.push(id.to_string());
             }
             if let Some(arr) = body.get("ids").and_then(Value::as_array) {
@@ -4429,7 +4502,10 @@ pub async fn handle(
             if !held_ids.is_empty() {
                 if crate::http_primitives::is_owner_approval_actor(ctx.actor) {
                     ids.extend(held_ids);
-                } else if !dismiss {
+                } else if !dismiss
+                    || single_id.is_some_and(af_desk_db::held_queue::is_held_inbox_id)
+                    || (ids.is_empty() && skipped_af_ids.is_empty())
+                {
                     return Some(ctx.err(
                         StatusCode::FORBIDDEN,
                         "owner_required",
@@ -5371,6 +5447,10 @@ async fn handle_queue(
         if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
             obj.entry("clientMessageId".to_string()).or_insert(cmid);
         }
+        let sender_device = match super::queued_turns::verified_sender_device_for_ctx(ctx) {
+            Ok(device) => device,
+            Err(err) => return Some(super::queued_turns::mobile_verify_error_response(ctx, err)),
+        };
         if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
             return Some(*resp);
         }
@@ -5393,7 +5473,6 @@ async fn handle_queue(
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
         let sent_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-        let sender_device = super::queued_turns::verified_sender_device_for_ctx(ctx);
         let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
@@ -5456,6 +5535,9 @@ async fn handle_queue(
         }
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
+        if let Err(err) = super::queued_turns::verified_sender_device_for_ctx(ctx) {
+            return Some(super::queued_turns::mobile_verify_error_response(ctx, err));
+        }
         if let Some(denied) =
             super::queued_turns::refuse_unless_owner_or_phone_queued_message(ctx, &sid, mid, false)
                 .await
@@ -5560,13 +5642,15 @@ async fn handle_queue(
                 ));
             }
         };
-        let dispatched = match dispatch_session_turn_action_locked(
-            &TurnDispatchEnv {
-                provenance: rights,
-                ..TurnDispatchEnv::with_scope(ctx, queue_recall_scope)
-            },
+        let mut dispatch_env = match TurnDispatchEnv::with_scope(ctx, queue_recall_scope) {
+            Ok(env) => env,
+            Err(err) => return Some(super::queued_turns::mobile_verify_error_response(ctx, err)),
+        };
+        dispatch_env.provenance = rights;
+        let (dispatched, claimed) = match dispatch_session_turn_action_locked_inner(
+            &dispatch_env,
             sid.clone(),
-            "steer".to_string(),
+            ("steer".to_string(), Some(mid.to_string())),
             ingested_body,
             (None, effort_patch),
             saved_attachments,
@@ -5577,35 +5661,7 @@ async fn handle_queue(
             Ok(val) => val,
             Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
         };
-        let bind_target = match (
-            dispatched
-                .get("threadId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            dispatched
-                .get("itemId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            (Some(tid), Some(iid)) => Some((tid.to_string(), iid.to_string())),
-            _ => None,
-        };
-        let mid_del = mid.to_string();
-        let sid_del = sid.clone();
-        let (popped, messages) = match run_db(ctx.db, move |db| {
-            let target = bind_target
-                .as_ref()
-                .map(|(tid, iid)| (tid.as_str(), iid.as_str()));
-            db.finish_send_now_queued_message_checked(&sid_del, &mid_del, target, is_owner)
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
-        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        let (popped, messages) = claimed.unwrap_or_default();
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({
@@ -5685,7 +5741,7 @@ async fn handle_queue(
             let res = run_db(ctx.db, move |db| {
                 let mut pending = saved_attachments;
                 let new_ids = pending.artifact_ids();
-                let result = db.update_queued_message_checked(
+                let result = db.update_queued_message_with_publish(
                     &sid,
                     &mid_owned,
                     &input,

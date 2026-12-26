@@ -741,6 +741,16 @@ pub async fn handle(
             && let Ok(ref out) = res
             && should_reconcile_project_remove(out, force_cleanup)
         {
+            if let Some(ref pid) = removal_id {
+                let pid_check = pid.clone();
+                if let Err(err) = run_db(ctx.db, move |db| {
+                    db.ensure_project_archivable_no_held(&pid_check)
+                })
+                .await
+                {
+                    return Some(db_error_response(err, &ctx.as_batch1()));
+                }
+            }
             let reconcile_argv = vec!["reconcile".to_string()];
             let _ = invoke_af_with_options(AfInvokeOptions {
                 home_dir: ctx.data_dir,
@@ -754,6 +764,16 @@ pub async fn handle(
                 publish_credential: publish_cred,
             })
             .await;
+            if let Some(ref pid) = removal_id {
+                let pid_check = pid.clone();
+                if let Err(err) = run_db(ctx.db, move |db| {
+                    db.ensure_project_archivable_no_held(&pid_check)
+                })
+                .await
+                {
+                    return Some(db_error_response(err, &ctx.as_batch1()));
+                }
+            }
             res = invoke_af_with_options(AfInvokeOptions {
                 home_dir: ctx.data_dir,
                 cwd: &cwd,

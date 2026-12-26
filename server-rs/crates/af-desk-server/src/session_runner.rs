@@ -2182,7 +2182,22 @@ pub async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
-    if !crate::held_queue::flush_expired_before_drain(db, state, realtime).await {
+    if retry_queue_drain_db(
+        session_id,
+        "flush_expired_mobile_devices",
+        QUEUE_DRAIN_RETRY_BACKOFFS,
+        || {
+            let db_c = Arc::clone(db);
+            let state_c = Arc::clone(state);
+            let realtime_c = Arc::clone(realtime);
+            async move {
+                crate::held_queue::flush_expired_before_drain(&db_c, &state_c, &realtime_c).await
+            }
+        },
+    )
+    .await
+    .is_err()
+    {
         return;
     }
     let drain_host_mode = state.current_host_mode();
@@ -23246,5 +23261,31 @@ sys.stdout.flush()
         )
         .expect_err("foreign legacy alias must not fall back to Claude host login");
         assert_eq!(legacy_foreign_err.code, "account_unavailable");
+    }
+
+    #[tokio::test]
+    async fn retry_queue_drain_db_retries_transient_busy_for_expired_device_sweep() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = std::sync::Arc::clone(&attempts);
+        let result = super::retry_queue_drain_db(
+            "sess-retry-sweep",
+            "flush_expired_mobile_devices",
+            &[std::time::Duration::from_millis(1)],
+            move || {
+                let n = attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err(af_desk_db::DbError::Io(std::io::Error::other(
+                            "database is locked",
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
