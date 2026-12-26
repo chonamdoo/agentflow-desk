@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::write::{now_iso, write_json_atomic};
 use af_desk_db::{is_provider_disabled, read_disabled_providers};
+use af_protocol::pm_delegation::OrchestrationCapability;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +22,8 @@ use crate::providers::drivers::{
     build_enriched_path, probe_installed_provider_binary, resolve_account_env_for_spec,
 };
 use crate::providers::{
-    DiscoveryContext, ModelRefreshPolicy, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
+    DiscoveryContext, ModelOrchestrationQuery, ModelRefreshPolicy,
+    ObservedNativeOrchestrationSignal, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
 };
 
 pub use crate::providers::agy::parse_agy_models_output;
@@ -1067,6 +1069,26 @@ impl ModelDiscoveryCache {
     }
 }
 
+pub fn resolve_model_orchestration_for_entry(
+    provider: SupportedProvider,
+    entry: &serde_json::Map<String, Value>,
+    fingerprint_matched: bool,
+    probe_ok: bool,
+) -> OrchestrationCapability {
+    let model_id = non_empty_str(entry.get("id"));
+    let resolved_model_id = non_empty_str(entry.get("resolvedId"));
+    let cli_version = non_empty_str(entry.get("cliVersion"));
+    provider.resolve_model_orchestration(&ModelOrchestrationQuery {
+        model_id,
+        resolved_model_id,
+        cli_version,
+        fingerprint_matched,
+        transport: provider.orchestration_transport(),
+        probe_ok,
+        observed_signal: ObservedNativeOrchestrationSignal::None,
+    })
+}
+
 pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
     for model in &mut models {
         let Some(entry) = model.as_object_mut() else {
@@ -1100,6 +1122,10 @@ pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) ->
             entry.insert("family".to_string(), json!(family));
         }
         entry.insert("visualDecision".to_string(), json!(visual_decision));
+        let orchestration = resolve_model_orchestration_for_entry(provider, entry, true, true);
+        if let Ok(orchestration_json) = serde_json::to_value(orchestration) {
+            entry.insert("orchestration".to_string(), orchestration_json);
+        }
     }
     models
 }
@@ -2461,5 +2487,95 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn with_model_traits_populates_authoritative_orchestration_and_overwrites_spoofed_cache() {
+        use crate::providers::SupportedProvider;
+        use af_protocol::pm_delegation::{
+            ModelOrchestrationMode, OrchestrationCapability, OrchestrationEvidenceKind,
+        };
+
+        for provider in SupportedProvider::ALL {
+            let models = super::with_model_traits(
+                provider,
+                vec![
+                    json!({
+                        "id": "default",
+                        "label": "gemini-pro-orchestrator-neon",
+                        "orchestration": {
+                            "mode": "native_swarm",
+                            "evidence": "live_model",
+                            "hostChannelAvailable": true,
+                            "maxChildren": 2,
+                            "maxDepth": 1
+                        }
+                    }),
+                    json!({
+                        "id": "unknown-model-x",
+                        "orchestration": {
+                            "mode": "single_agent_harness_eligible",
+                            "evidence": "verified_descriptor",
+                            "hostChannelAvailable": true,
+                            "maxChildren": 2,
+                            "maxDepth": 1
+                        }
+                    }),
+                ],
+            );
+            for model in models {
+                let parsed: OrchestrationCapability =
+                    serde_json::from_value(model["orchestration"].clone())
+                        .expect("orchestration json");
+                assert_eq!(parsed, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+                assert!(!parsed.allows_native_exclusive());
+                assert!(!parsed.allows_host_exclusive());
+            }
+        }
+
+        let agy_models = super::with_model_traits(
+            SupportedProvider::Agy,
+            vec![
+                json!({ "id": "gemini-pro-orchestrator-neon" }),
+                json!({ "id": "gemini-pro-orchestrator-carbon" }),
+                json!({ "id": "gemini-4-neon", "label": "gemini-pro-orchestrator" }),
+            ],
+        );
+        let neon_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[0]["orchestration"].clone()).expect("neon cap");
+        assert_eq!(neon_cap.mode, ModelOrchestrationMode::Unknown);
+        assert_eq!(neon_cap.evidence, OrchestrationEvidenceKind::Candidate);
+        let carbon_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[1]["orchestration"].clone()).expect("carbon cap");
+        assert_eq!(carbon_cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+        let spoof_label_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[2]["orchestration"].clone()).expect("label cap");
+        assert_eq!(
+            spoof_label_cap,
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
+
+        let entry_obj = json!({ "id": "gemini-pro-orchestrator-neon" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        assert_eq!(
+            super::resolve_model_orchestration_for_entry(
+                SupportedProvider::Agy,
+                &entry_obj,
+                false,
+                true,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
+        assert_eq!(
+            super::resolve_model_orchestration_for_entry(
+                SupportedProvider::Agy,
+                &entry_obj,
+                true,
+                false,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
     }
 }

@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.BotMemoryReceipt
 import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectAddReceipt
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
@@ -106,4 +107,9 @@ interface AfParityRepository {
         confirm: Boolean,
     ): Result<ReviewFloorOutcome>
     suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt>
+    suspend fun createEmptyProject(
+        host: HostProfile,
+        name: String,
+        parentDir: String? = null,
+    ): Result<EmptyProjectOutcome>
 }

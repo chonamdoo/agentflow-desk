@@ -192,7 +192,7 @@ process.exit(1);
 
     await expect(page.getByTestId("mcp-install-id-c29-healthy")).toHaveText("c29-healthy");
     await expect(page.getByTestId("mcp-install-providers-c29-healthy")).toContainText(
-      "Claude Code · Codex · Antigravity",
+      "Claude · Codex · Antigravity",
     );
     await expect(page.getByTestId("mcp-install-usability-c29-healthy")).toHaveText("사용 불가");
     await expect(page.getByTestId("mcp-tool-search-count")).toHaveText("0개 도구");

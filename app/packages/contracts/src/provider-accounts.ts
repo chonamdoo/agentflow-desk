@@ -296,9 +296,11 @@ export type ReorderProviderAccountsRequest = z.infer<typeof ReorderProviderAccou
 export const AccountLoginCommandResponse = z.object({
   accountId: ProviderAccountId,
   command: z.string().min(1),
+  shellCommand: z.string().min(1).optional(),
   argv: z.array(z.string().min(1)),
   envKeys: z.array(z.string().min(1)),
   env: z.record(z.string(), z.string()),
+  envRemove: z.array(z.string().min(1)).optional(),
   cwd: z.string().min(1),
   profileDir: z.string().min(1),
 });

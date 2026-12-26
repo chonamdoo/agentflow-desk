@@ -224,6 +224,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     /// Structured external send details authored by the server when confirming an outbound message.
     public let sendPreview: OutboundSendPreview?
     public let skillScript: SkillScriptApproval?
+    public let runAction: RunActionTarget?
+    public let needsRunScreen: Bool
     public let awaitingSend: Bool
 
     public init(
@@ -249,6 +251,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         sendPreview: OutboundSendPreview? = nil,
         skillScript: SkillScriptApproval? = nil,
         sessionTool: SessionToolBinding? = nil,
+        runAction: RunActionTarget? = nil,
+        needsRunScreen: Bool = false,
         awaitingSend: Bool = false
     ) {
         self.id = id
@@ -273,6 +277,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.summary = summary
         self.sendPreview = sendPreview
         self.skillScript = skillScript
+        self.runAction = runAction
+        self.needsRunScreen = needsRunScreen
         self.awaitingSend = awaitingSend
     }
 
@@ -308,7 +314,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public func isExpired(at now: Date) -> Bool {
-        now >= expiresAt
+        runAction == nil && now >= expiresAt
     }
 
     public func isIdentical(to other: ApprovalRequest) -> Bool {

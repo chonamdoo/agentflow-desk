@@ -14,6 +14,7 @@ import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.EmptyProjectRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryApproveRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryCreateRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryForgetReceiptDto
@@ -215,5 +216,11 @@ interface BotParityApi {
     suspend fun projectAdd(
         @Tag host: HostBinding,
         @Body request: ProjectAddRequestDto,
+    ): Response<ProjectAddReceiptDto>
+
+    @POST("/api/projects/empty")
+    suspend fun createEmptyProject(
+        @Tag host: HostBinding,
+        @Body request: EmptyProjectRequestDto,
     ): Response<ProjectAddReceiptDto>
 }
