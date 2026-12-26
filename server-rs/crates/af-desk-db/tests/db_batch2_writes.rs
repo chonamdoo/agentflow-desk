@@ -328,6 +328,8 @@ fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactional
     let _ = fs::remove_dir_all(&dir);
 }
 
+const SEEDED_FINISHED_AT: &str = "2020-01-01T00:00:00+00:00";
+
 struct TxProbeDb {
     root: PathBuf,
     db: DeskDb,
@@ -530,4 +532,79 @@ fn panic_in_write_tx_rolls_back_propagates_and_allows_safety_stop() {
         .record_personal_safety_stop("deploy-write-tx", PersonalViolation::DuplicateExecution)
         .expect("safety stop after poisoned write_tx");
     assert_eq!(probe_count(&second, "personal_assist_safety_stops"), 1);
+}
+
+fn automation_run_events(db: &DeskDb, run_id: &str) -> Vec<String> {
+    db.list_events_after(0, 2000)
+        .expect("list events")
+        .into_iter()
+        .filter(|event| event.payload["runId"] == run_id)
+        .map(|event| event.event_type)
+        .collect()
+}
+
+#[test]
+fn late_cancel_preserves_finished_automation_runs_while_cancelling_open_runs() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let automation = db
+        .create_automation(&json!({
+            "name": "Daily Audit",
+            "trigger": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "prompt", "text": "audit" }
+        }))
+        .expect("create automation");
+
+    for finished in ["completed", "failed", "cancelled"] {
+        let run = db
+            .create_automation_run(&automation.id, None)
+            .expect("create run");
+        db.update_automation_run_state(&run.id, finished, None, None, true)
+            .expect("finish run");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE automation_runs SET finished_at = ?1 WHERE id = ?2",
+                [SEEDED_FINISHED_AT, run.id.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("seed finished_at");
+        let events_before = automation_run_events(&db, &run.id);
+
+        let late = db.cancel_automation_run(&run.id).expect("late cancel");
+
+        assert_eq!(late.status, finished);
+        assert_eq!(late.finished_at.as_deref(), Some(SEEDED_FINISHED_AT));
+        assert_eq!(automation_run_events(&db, &run.id), events_before);
+    }
+
+    for open in ["queued", "running"] {
+        let run = db
+            .create_automation_run(&automation.id, None)
+            .expect("create run");
+        db.update_automation_run_state(&run.id, open, None, None, false)
+            .expect("set open status");
+
+        let cancelled = db.cancel_automation_run(&run.id).expect("cancel run");
+
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(cancelled.finished_at.is_some());
+        assert_eq!(
+            automation_run_events(&db, &run.id)
+                .last()
+                .map(String::as_str),
+            Some("automation.run.cancelled")
+        );
+    }
+
+    let failed_run = db
+        .create_automation_run(&automation.id, None)
+        .expect("create failed run");
+    db.update_automation_run_state(&failed_run.id, "failed", None, None, true)
+        .expect("fail run");
+    let error = json!({ "code": "provider_update_in_progress" });
+    let with_error = db
+        .update_automation_run_state(&failed_run.id, "failed", None, Some(&error), true)
+        .expect("attach error");
+    assert_eq!(with_error.status, "failed");
+    assert_eq!(with_error.error, Some(error));
 }
