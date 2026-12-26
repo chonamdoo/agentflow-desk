@@ -507,9 +507,22 @@ public final class PersonalDeviceStore {
 
     private func stopReceivingIfRefused(_ error: Error) {
         guard let refusal = error as? DomainError else { return }
-        var refused = refusal.isPermissionRefusal
-        if case .serverRefused(let code, _) = refusal {
-            refused = refused || ["readonly_device_forbidden", "mobile_device_required", "device_id_mismatch"].contains(code)
+        let refused: Bool
+        switch refusal {
+        case .serverRefused(let code, _):
+            refused = [
+                "project_forbidden",
+                "forbidden",
+                "http_403",
+                "mobile_scope_denied",
+                "readonly_device_forbidden",
+                "mobile_device_required",
+                "device_id_mismatch"
+            ].contains(code)
+        case .networkFailure(let message):
+            refused = message == "HTTP 403"
+        default:
+            refused = false
         }
         guard refused || refusal == .unauthorized else { return }
         isPresenceOnline = false
