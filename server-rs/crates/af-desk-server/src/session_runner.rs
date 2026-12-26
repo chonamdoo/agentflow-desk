@@ -2481,6 +2481,24 @@ pub fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
 pub const CHAT_ACCOUNT_UNAVAILABLE: &str =
     "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
 
+pub fn effective_chat_account_id(
+    db: &DeskDb,
+    session_id: &str,
+    provider: &str,
+    chosen_account: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    if let Some(id) = chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
+        return Ok(Some(id.to_string()));
+    }
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(None);
+    }
+    Ok(db
+        .session_login_in_use(session_id, &norm_provider)?
+        .flatten())
+}
+
 pub fn chat_account_is_unavailable(
     db: &DeskDb,
     session_id: &str,
@@ -2491,13 +2509,8 @@ pub fn chat_account_is_unavailable(
     if norm_provider.is_empty() {
         return Ok(false);
     }
-    let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => Some(id.to_string()),
-        None => db
-            .session_login_in_use(session_id, &norm_provider)?
-            .flatten(),
-    };
-    let Some(used) = used else {
+    let Some(used) = effective_chat_account_id(db, session_id, &norm_provider, chosen_account)?
+    else {
         return Ok(false);
     };
     Ok(!crate::policy_shadow::is_requested_account_ready_on_db(

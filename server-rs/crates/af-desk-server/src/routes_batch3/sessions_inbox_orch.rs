@@ -966,16 +966,29 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            let chat_account_unavailable =
-                !selection.as_ref().is_some_and(|s| s.picks_host_login())
-                    && crate::session_runner::chat_account_is_unavailable(
-                        db,
-                        &sid_c,
-                        req_provider,
-                        req_account,
-                    )?;
-            let policy_account =
-                crate::policy_shadow::precheck_account(db, req_provider, req_account);
+            let picks_host_login = selection.as_ref().is_some_and(|s| s.picks_host_login());
+            let effective_account = if picks_host_login {
+                req_account.map(ToString::to_string)
+            } else {
+                crate::session_runner::effective_chat_account_id(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+            };
+            let policy_account = crate::policy_shadow::precheck_account(
+                db,
+                req_provider,
+                effective_account.as_deref(),
+            );
+            let chat_account_unavailable = !picks_host_login
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    effective_account.as_deref(),
+                )?;
             let skip_chat_account_readiness = chat_account_unavailable
                 && !crate::policy_shadow::account_belongs_to_other_provider_on_db(
                     db,
@@ -991,8 +1004,7 @@ async fn dispatch_session_turn_action_locked(
                     db,
                     req_provider,
                     policy_account,
-                )
-                .unwrap_or(false)
+                )?
             };
             crate::policy_shadow::seed_provider_policy_logged(
                 db,

@@ -2910,6 +2910,86 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
         fx.invocation_lines()
     );
 
+    let stored_default_id = "default";
+    let other_pid_for_default = providers[1 % providers.len()].id();
+    fx.db()
+        .create_provider_account(&json!({
+            "id": stored_default_id,
+            "providerKind": first_pid,
+            "label": "Disabled Stored Default",
+            "authMode": "subscription_cli",
+            "enabled": false
+        }))
+        .expect("create disabled stored default account");
+    let (st, resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": first_pid,
+                "accountId": stored_default_id,
+                "text": "P4_DISABLED_STORED_DEFAULT_BLOCKED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+    let (st, eval) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": first_pid,
+                "surface": "session",
+                "accountId": stored_default_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval}");
+    assert_eq!(eval["allowed"], false, "{eval}");
+    assert_eq!(eval["code"], "account_unavailable", "{eval}");
+    let (st, resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": other_pid_for_default,
+                "accountId": stored_default_id,
+                "text": "P4_FOREIGN_STORED_DEFAULT_BLOCKED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "credential_forwarding_forbidden",
+        "{resp}"
+    );
+    let (st, eval) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": other_pid_for_default,
+                "surface": "session",
+                "accountId": stored_default_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval}");
+    assert_eq!(eval["allowed"], false, "{eval}");
+    assert_eq!(eval["code"], "credential_forwarding_forbidden", "{eval}");
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM provider_accounts WHERE id = ?1",
+                [stored_default_id],
+            )?;
+            Ok(())
+        })
+        .expect("cleanup stored default row");
+
     let db = fx.db();
     db.with_conn(|conn| {
         conn.execute(
@@ -2975,9 +3055,14 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
             autonomy,
             provider_contract: provider_contract_input_on_db(&db, "acme-local", Some(acc)),
         });
+        let expected_deny = if acc == foreign_for_unseen.as_str() {
+            PolicyDenyReason::CredentialForwardingForbidden
+        } else {
+            PolicyDenyReason::AccountUnavailable
+        };
         assert_eq!(
             decision,
-            PolicyDecision::Deny(PolicyDenyReason::AccountUnavailable),
+            PolicyDecision::Deny(expected_deny),
             "acme-local {acc}"
         );
     }
@@ -2999,10 +3084,14 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
             is_requested_account_ready_on_db(&err_db, pid, Some(ready_first.as_str())).is_err(),
             "{pid} must not pass when db fails"
         );
-        for default_acc in [None, Some(""), Some("default")] {
+        assert!(
+            is_requested_account_ready_on_db(&err_db, pid, Some("default")).is_err(),
+            "{pid} stored default check must fail closed when db fails"
+        );
+        for default_acc in [None, Some("")] {
             assert!(
                 is_requested_account_ready_on_db(&err_db, pid, default_acc)
-                    .expect("default skips db"),
+                    .expect("empty account skips db"),
                 "{pid} {default_acc:?}"
             );
         }
@@ -3024,7 +3113,25 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
         })
         .is_err()
     );
-    for default_acc in [None, Some(""), Some("default")] {
+    assert!(
+        enforce_provider_policy(ProviderPolicyParams {
+            db: &err_db,
+            data_dir: &data_dir,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            requested_provider: first_pid,
+            requested_model: None,
+            requested_account: Some("default"),
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            write_targets: WriteTargetsInput::empty(),
+            autonomy,
+        })
+        .is_err(),
+        "explicit default must fail closed when db fails"
+    );
+    for default_acc in [None, Some("")] {
         assert!(
             enforce_provider_policy(ProviderPolicyParams {
                 db: &err_db,
@@ -3191,6 +3298,17 @@ async fn default_login_and_ready_accounts_start_without_blocking() {
         assert_eq!(
             settled["turns"][0]["status"], "completed",
             "{pid}: {settled}"
+        );
+        assert_eq!(
+            settled["session"]["accountId"], ready_id,
+            "{pid}: session must keep selected account {ready_id}: {settled}"
+        );
+        assert_eq!(
+            fx.db()
+                .session_login_in_use(&sid, pid)
+                .expect("read login in use"),
+            Some(Some(ready_id.clone())),
+            "{pid}: turn must record selected account {ready_id}"
         );
         expected_invocations += 1;
     }
@@ -3387,7 +3505,9 @@ async fn unavailable_chat_account_keeps_policy_account_for_bot_and_resend() {
         })
         .expect("set cross-provider account");
 
-    let (st, foreign_dup) = fx.req(Method::POST, &msg_path, Some(first_msg)).await;
+    let (st, foreign_dup) = fx
+        .req(Method::POST, &msg_path, Some(first_msg.clone()))
+        .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{foreign_dup}");
     assert_eq!(
         foreign_dup["error"]["code"], "credential_forwarding_forbidden",
@@ -3405,6 +3525,39 @@ async fn unavailable_chat_account_keeps_policy_account_for_bot_and_resend() {
     assert_eq!(
         foreign_bot["error"]["code"], "credential_forwarding_forbidden",
         "{foreign_bot}"
+    );
+
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET account_id = NULL WHERE id = ?1",
+                [sid.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("clear session account_id");
+    fx.db()
+        .set_session_login_in_use(&sid, "claude", Some("acc-codex-1"))
+        .expect("set foreign session_login_in_use");
+
+    let (st, login_dup) = fx.req(Method::POST, &msg_path, Some(first_msg)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{login_dup}");
+    assert_eq!(
+        login_dup["error"]["code"], "credential_forwarding_forbidden",
+        "{login_dup}"
+    );
+
+    let (st, login_bot) = fx
+        .req(
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "@helper check this" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{login_bot}");
+    assert_eq!(
+        login_bot["error"]["code"], "credential_forwarding_forbidden",
+        "{login_bot}"
     );
 
     fx.shutdown().await;

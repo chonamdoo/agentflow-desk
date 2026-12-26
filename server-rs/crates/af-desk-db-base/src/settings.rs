@@ -2794,7 +2794,9 @@ fn is_host_default_account_alias(req_id: &str, norm_provider: &str) -> bool {
         return true;
     }
     let provider_lc = norm_provider.to_ascii_lowercase();
-    if provider_lc.is_empty() || is_direct_api_runtime_id(&provider_lc) {
+    if provider_lc.is_empty()
+        || af_protocol::capabilities::CapabilityId::for_direct_api_runtime(&provider_lc).is_some()
+    {
         return false;
     }
     trimmed.strip_prefix("default:") == Some(provider_lc.as_str())
@@ -3272,6 +3274,26 @@ mod tests {
             )
             .as_deref(),
             Some("legacy:acme-local")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "openai_responses",
+                &json!({ "accountId": "default:openai_responses" }),
+                None,
+            )
+            .as_deref(),
+            Some("default:openai_responses")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "openai-responses",
+                &json!({ "accountId": "default:openai-responses" }),
+                None,
+            )
+            .as_deref(),
+            Some("default:openai-responses")
         );
 
         let err_lookup = FakeLookup {
