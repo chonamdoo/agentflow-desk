@@ -1,11 +1,13 @@
 import type { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import {
   type BotDashboard,
   type BotDashboardConfirmRequest,
   BotDashboardConfirmRequestSchema,
   type BotDashboardConfirmResponse,
   BotDashboardConfirmResponseSchema,
+  type BotDashboardDecision,
   type BotDashboardDecisionsRequest,
   BotDashboardDecisionsRequestSchema,
   type BotDashboardDecisionsResponse,
@@ -36,7 +38,6 @@ import {
   BotMemoryListSchema,
   type BotMemoryPack,
   BotMemoryPackSchema,
-  BotMemoryProposeResponseSchema,
   type BotMemoryReceipt,
   BotMemoryReceiptSchema,
 } from "./dashboard-memory-schemas";
@@ -93,8 +94,9 @@ async function requestJson<T>(
       typeof errObj?.code === "string" && errObj.code.length > 0
         ? errObj.code
         : `http_${response.status}`;
-    const message =
+    const rawMessage =
       typeof errObj?.message === "string" && errObj.message.length > 0 ? errObj.message : code;
+    const message = explainDeviceRefusal(response, code, errObj?.message) ?? rawMessage;
     throw new BotDashboardMemoryError(response.status, code, message);
   }
   return schema.parse(payload);
@@ -169,34 +171,137 @@ export function upsertBotDashboardDecisions(
   });
 }
 
+const DECISION_ADD_MAX_ATTEMPTS = 3;
+
 export async function addBotDashboardDecision(
   botId: string,
   decision: { title: string; reason?: string | undefined },
 ): Promise<BotDashboardDecisionsResponse> {
-  const latest = await fetchBotDashboard(botId);
-  const saved = latest.state === "deleted" ? [] : latest.decisionItems;
-  if (saved.length >= DECISION_LIMIT) {
-    throw new BotDashboardMemoryError(400, "decision_limit", "Decision limit reached");
+  const newItem = { ...decision, itemId: crypto.randomUUID(), status: "open" as const };
+  for (let attempt = 1; ; attempt += 1) {
+    const latest = await fetchBotDashboard(botId);
+    const saved = latest.state === "deleted" ? [] : latest.decisionItems;
+    if (saved.length >= DECISION_LIMIT) {
+      throw new BotDashboardMemoryError(400, "decision_limit", "Decision limit reached");
+    }
+    try {
+      return await upsertBotDashboardDecisions(botId, {
+        decisionItems: [...saved.map(({ updatedAt: _updatedAt, ...item }) => item), newItem],
+        ...(latest.decisionsVersion !== undefined
+          ? { expectedDecisionsVersion: latest.decisionsVersion }
+          : {}),
+      });
+    } catch (error) {
+      const isDecisionsConflict =
+        error instanceof BotDashboardMemoryError &&
+        error.status === 409 &&
+        error.code === "dashboard_decisions_conflict";
+      if (!isDecisionsConflict || attempt >= DECISION_ADD_MAX_ATTEMPTS) {
+        throw error;
+      }
+    }
   }
-  return upsertBotDashboardDecisions(botId, {
-    decisionItems: [
-      ...saved.map(({ updatedAt: _updatedAt, ...item }) => item),
-      { ...decision, itemId: crypto.randomUUID(), status: "open" },
-    ],
+}
+
+export type BotDashboardDecisionBlockReason =
+  | "deleted"
+  | "missing"
+  | "ambiguous"
+  | "status_changed"
+  | "content_changed";
+
+export type ConfirmBotDashboardDecisionResult =
+  | {
+      readonly status: "confirmed";
+      readonly response: BotDashboardDecisionsResponse;
+    }
+  | {
+      readonly status: "blocked";
+      readonly reason: BotDashboardDecisionBlockReason;
+      readonly latest: BotDashboard;
+    };
+
+function sameEvidenceLinks(
+  left: BotDashboardDecision["evidenceLinks"],
+  right: BotDashboardDecision["evidenceLinks"],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((link, index) => {
+    const other = right[index];
+    return (
+      other !== undefined &&
+      link.kind === other.kind &&
+      link.targetId === other.targetId &&
+      link.label === other.label &&
+      link.verified === other.verified
+    );
   });
+}
+
+function hasSameDecisionContent(left: BotDashboardDecision, right: BotDashboardDecision): boolean {
+  return (
+    left.itemId === right.itemId &&
+    left.title === right.title &&
+    left.reason === right.reason &&
+    sameEvidenceLinks(left.evidenceLinks, right.evidenceLinks)
+  );
+}
+
+function classifyDecisionBlockReason(
+  shown: BotDashboardDecision,
+  latest: readonly BotDashboardDecision[],
+  matchCount: number,
+): BotDashboardDecisionBlockReason {
+  const sameId = latest.filter((item) => item.itemId === shown.itemId);
+  if (sameId.length === 0) return "missing";
+  if (shown.status === "open" && matchCount > 1) return "ambiguous";
+  if (
+    sameId.some((item) => hasSameDecisionContent(item, shown)) ||
+    sameId.every((item) => item.status !== shown.status)
+  ) {
+    return "status_changed";
+  }
+  return "content_changed";
+}
+
+export async function confirmBotDashboardDecision(
+  botId: string,
+  shown: BotDashboardDecision,
+): Promise<ConfirmBotDashboardDecisionResult> {
+  const latest = await fetchBotDashboard(botId);
+  if (latest.state === "deleted") {
+    return { status: "blocked", reason: "deleted", latest };
+  }
+  const items = latest.decisionItems;
+  const matches = items.reduce<number[]>((acc, item, index) => {
+    if (item.status === shown.status && hasSameDecisionContent(item, shown)) {
+      acc.push(index);
+    }
+    return acc;
+  }, []);
+  const position = matches.length === 1 ? matches[0] : undefined;
+  if (position === undefined || shown.status !== "open") {
+    return {
+      status: "blocked",
+      reason: classifyDecisionBlockReason(shown, items, matches.length),
+      latest,
+    };
+  }
+  const response = await upsertBotDashboardDecisions(botId, {
+    decisionItems: items.map(({ updatedAt: _updatedAt, ...item }, index) =>
+      index === position ? { ...item, status: "resolved" as const } : item,
+    ),
+    ...(latest.decisionsVersion !== undefined
+      ? { expectedDecisionsVersion: latest.decisionsVersion }
+      : {}),
+  });
+  return { status: "confirmed", response };
 }
 
 export function deleteBotDashboard(botId: string, signal?: AbortSignal) {
   return requestJson(botPath(botId, "dashboard/delete"), BotDashboardDeleteResponseSchema, {
     method: "POST",
     body: {},
-    signal,
-  });
-}
-
-export function deleteBotDashboardResource(botId: string, signal?: AbortSignal) {
-  return requestJson(botPath(botId, "dashboard"), BotDashboardDeleteResponseSchema, {
-    method: "DELETE",
     signal,
   });
 }
@@ -268,28 +373,6 @@ export function createBotMemoryNote(
   signal?: AbortSignal,
 ): Promise<BotMemoryReceipt> {
   return requestJson(botPath(botId, "memory"), BotMemoryReceiptSchema, {
-    method: "POST",
-    body: input,
-    signal,
-  });
-}
-
-export interface ProposeBotMemoryNoteInput {
-  noteId?: string;
-  sourceRunId: string;
-  title: string;
-  body: string;
-  sourceTaint?: number;
-  sourceRef?: string | null;
-  scopeRef?: string | null;
-}
-
-export function proposeBotMemoryNote(
-  botId: string,
-  input: ProposeBotMemoryNoteInput,
-  signal?: AbortSignal,
-) {
-  return requestJson(botPath(botId, "memory/propose"), BotMemoryProposeResponseSchema, {
     method: "POST",
     body: input,
     signal,

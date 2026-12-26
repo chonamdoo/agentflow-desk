@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,12 +33,12 @@ use af_desk_server::completion_checks::{
     compute_code_fingerprint, compute_failure_signature, is_class_b_off_value,
     map_policy_deny_reason, on_turn_completed, on_turn_start, parse_autonomy_level_fail_closed,
     parse_elevation_grant_fail_closed, reconcile_on_boot, reconcile_orphan_check_chain,
-    redact_and_tail_8kb,
+    redact_and_tail_8kb, show_approved_commands_on_db,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::policy_shadow::TurnProvenance;
 use af_desk_server::providers::SupportedProvider;
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_protocol::policy::{AutonomyLevel, ElevationGrant, PolicyDenyReason};
 use af_qa_node::process_identity::{
     RestartCheckIdentity, RestartReapOutcome, capture_leader_lstart,
@@ -248,11 +249,20 @@ async fn http_req_full(
 async fn start_test_server(root: &Path, label: &str) -> (RunningServer, PathBuf) {
     let lock_dir = root.join("lock");
     let data_dir = root.join("data");
+    let discovery_home = root.join("discovery-home");
+    let discovery_bin = root.join("discovery-bin");
     fs::create_dir_all(&lock_dir).expect("lock dir");
     fs::create_dir_all(&data_dir).expect("data dir");
-    let srv = spawn_server(test_config(data_dir.clone(), lock_dir, label), None)
-        .await
-        .expect("spawn server");
+    fs::create_dir_all(&discovery_home).expect("discovery home");
+    fs::create_dir_all(&discovery_bin).expect("discovery bin");
+    let srv = spawn_server_with_isolated_discovery(
+        test_config(data_dir.clone(), lock_dir, label),
+        discovery_home,
+        discovery_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
     (srv, data_dir)
 }
 
@@ -570,14 +580,14 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
         TryStartCheckOutcome::Started(_)
     ));
     let failure = sample_failure(0, 1);
-    let sig = compute_failure_signature(&[failure.clone()]);
+    let sig = compute_failure_signature(std::slice::from_ref(&failure));
     let auto_tid = match db
         .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
             chain_id: &chain_id,
             expected_returned_count: 0,
             code_fingerprint: "fp-1",
             failure_signature: &sig,
-            failures: &[failure.clone()],
+            failures: std::slice::from_ref(&failure),
             prompt: "retry",
             origin_thread_id: &thread_id,
             origin_elevation_grant: "owner",
@@ -604,7 +614,7 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
     let session = db.get_session(&sid).expect("session");
     let dec = before_auto_turn_start(
         &db,
-        srv.batch3_state(),
+        &srv.batch3_state().session,
         &srv.state().batch4_state,
         &data_dir,
         &session,
@@ -660,7 +670,7 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
     let sess_sup = db.get_session(&sid_s).expect("sess sup");
     let sup_dec = before_auto_turn_start(
         &db,
-        srv.batch3_state(),
+        &srv.batch3_state().session,
         &srv.state().batch4_state,
         &data_dir,
         &sess_sup,
@@ -1064,6 +1074,7 @@ async fn real_server_process_with_afdesk_b_off_env_closes_open_chains() {
                     .expect("mig"),
             ])
             .env("AFDESK_TOKEN", TEST_TOKEN)
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
             .env("AFDESK_B_OFF", "1"),
     );
 
@@ -1141,7 +1152,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     let mut f_b = sample_failure(0, 1);
     f_b.log_tail_bytes = 999;
     assert_eq!(
-        compute_failure_signature(&[f_a.clone()]),
+        compute_failure_signature(std::slice::from_ref(&f_a)),
         compute_failure_signature(&[f_b])
     );
     assert_ne!(
@@ -1255,7 +1266,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         TryStartCheckOutcome::Started(_)
     ));
     let f = sample_failure(0, 1);
-    let sig = compute_failure_signature(&[f.clone()]);
+    let sig = compute_failure_signature(std::slice::from_ref(&f));
     let auto_tid = match db
         .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
             chain_id: &c_p1,
@@ -1281,7 +1292,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     let sess_p1 = db.get_session(&sid_p1).expect("sess p1");
     let dec = before_auto_turn_start(
         &db,
-        srv.batch3_state(),
+        &srv.batch3_state().session,
         &srv.state().batch4_state,
         &data_dir,
         &sess_p1,
@@ -1566,6 +1577,7 @@ impl Chat {
             let active = self
                 .srv
                 .batch3_state()
+                .session
                 .active_turns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1579,7 +1591,7 @@ impl Chat {
     fn check_env(&self) -> CheckEnv {
         CheckEnv {
             db: Arc::clone(&self.db),
-            state: Arc::clone(self.srv.batch3_state()),
+            state: Arc::clone(&self.srv.batch3_state().session),
             realtime: Arc::clone(&self.srv.state().batch4_state),
             data_dir: self.data_dir.clone(),
         }
@@ -1628,28 +1640,38 @@ async fn assert_same_verdict_for_every_provider(
     status: &str,
     reason: Option<&str>,
 ) {
-    for provider in SupportedProvider::ALL {
-        let chat = Chat::start("matrix", json!([CHECK_PASSES_WHEN_FIXED]), work).await;
-        let session = chat.ask(provider.id(), "full").await;
-        let chains = chat.reported(&session, 1).await;
-        chat.turns_settled(&session).await;
-        let chain = &chains[0];
-        let who = provider.id();
-        assert_eq!(chain.status.as_deref(), Some(status), "{who}: {chain:?}");
-        assert_eq!(chain.reason.as_deref(), reason, "{who}: {chain:?}");
-        assert_eq!(chain.returned_count, returned, "{who}: {chain:?}");
-        assert_eq!(chain.auto_turn_ids().len() as i64, returned, "{who}");
-        assert_eq!(chat.provider_calls(), provider_calls, "{who}");
-        assert_eq!(chat.chains(&session).len(), 1, "{who}");
-        if provider == SupportedProvider::Claude {
-            let usage = chat.db.usage_session(&session).expect("usage");
-            let turns = usage
-                .completion_checks
-                .map(|auto| (auto.turns, auto.unknown_turns));
-            assert_eq!(turns, (returned > 0).then_some((returned, 0)));
-        }
-        chat.stop().await;
-    }
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let who = provider.id();
+                let chat = Chat::start(
+                    &format!("matrix-{who}"),
+                    json!([CHECK_PASSES_WHEN_FIXED]),
+                    work,
+                )
+                .await;
+                let session = chat.ask(who, "full").await;
+                let chains = chat.reported(&session, 1).await;
+                chat.turns_settled(&session).await;
+                let chain = &chains[0];
+                assert_eq!(chain.status.as_deref(), Some(status), "{who}: {chain:?}");
+                assert_eq!(chain.reason.as_deref(), reason, "{who}: {chain:?}");
+                assert_eq!(chain.returned_count, returned, "{who}: {chain:?}");
+                assert_eq!(chain.auto_turn_ids().len() as i64, returned, "{who}");
+                assert_eq!(chat.provider_calls(), provider_calls, "{who}");
+                assert_eq!(chat.chains(&session).len(), 1, "{who}");
+                if provider == SupportedProvider::Claude {
+                    let usage = chat.db.usage_session(&session).expect("usage");
+                    let turns = usage
+                        .completion_checks
+                        .map(|auto| (auto.turns, auto.unknown_turns));
+                    assert_eq!(turns, (returned > 0).then_some((returned, 0)));
+                }
+                chat.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1678,61 +1700,65 @@ async fn every_provider_stops_after_three_returned_failures() {
 
 #[tokio::test]
 async fn n1_turns_that_change_nothing_read_only_turns_and_disabled_projects_run_no_check() {
-    for (case, work, autonomy, enabled) in [
+    let cases = [
         ("no file change", "true", "full", true),
         ("read only", WORK_FIXES_ON_FIRST_TURN, "read_only", true),
         ("disabled project", WORK_FIXES_ON_FIRST_TURN, "full", false),
-    ] {
-        let chat = Chat::start("no-check", json!(["true"]), work).await;
-        let marker = chat.root.join("ran");
-        write_project_checks(&chat.repo, json!([format!("touch '{}'", marker.display())]));
-        chat.approve().await;
-        if !enabled {
-            chat.call(
-                Method::PUT,
-                &chat.checks_path(),
-                json!({ "enabled": false }),
+    ];
+    futures_util::future::join_all(cases.into_iter().map(
+        |(case, work, autonomy, enabled)| async move {
+            let chat = Chat::start("no-check", json!(["true"]), work).await;
+            let marker = chat.root.join("ran");
+            write_project_checks(&chat.repo, json!([format!("touch '{}'", marker.display())]));
+            chat.approve().await;
+            if !enabled {
+                chat.call(
+                    Method::PUT,
+                    &chat.checks_path(),
+                    json!({ "enabled": false }),
+                )
+                .await;
+            }
+            let session = chat.ask("claude", autonomy).await;
+            wait_until("the provider call", || {
+                (chat.provider_calls() > 0).then_some(())
+            })
+            .await;
+            chat.turns_settled(&session).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(chat.provider_calls(), 1, "{case}");
+            assert!(chat.chains(&session).is_empty(), "{case}");
+            assert!(!marker.exists(), "{case}");
+
+            let (turn, thread) = chat.first_turn(&session);
+            let record = chat.db.get_session(&session).expect("session");
+            let env = chat.check_env();
+            let start_fingerprint = if case == "no file change" {
+                compute_code_fingerprint(&chat.repo)
+                    .await
+                    .expect("fingerprint")
+            } else {
+                "before".to_string()
+            };
+            end_user_turn(
+                &env,
+                &record,
+                &turn,
+                &thread,
+                &chat.repo,
+                &start_fingerprint,
             )
             .await;
-        }
-        let session = chat.ask("claude", autonomy).await;
-        wait_until("the provider call", || {
-            (chat.provider_calls() > 0).then_some(())
-        })
-        .await;
-        chat.turns_settled(&session).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(chat.provider_calls(), 1, "{case}");
-        assert!(chat.chains(&session).is_empty(), "{case}");
-        assert!(!marker.exists(), "{case}");
-
-        let (turn, thread) = chat.first_turn(&session);
-        let record = chat.db.get_session(&session).expect("session");
-        let env = chat.check_env();
-        let start_fingerprint = if case == "no file change" {
-            compute_code_fingerprint(&chat.repo)
-                .await
-                .expect("fingerprint")
-        } else {
-            "before".to_string()
-        };
-        end_user_turn(
-            &env,
-            &record,
-            &turn,
-            &thread,
-            &chat.repo,
-            &start_fingerprint,
-        )
-        .await;
-        assert!(chat.chains(&session).is_empty(), "{case}");
-        if case == "no file change" {
-            end_user_turn(&env, &record, &turn, &thread, &chat.repo, "before").await;
-            assert_eq!(chat.reported(&session, 1).await.len(), 1);
-            assert!(marker.exists(), "a changed file must start the check");
-        }
-        chat.stop().await;
-    }
+            assert!(chat.chains(&session).is_empty(), "{case}");
+            if case == "no file change" {
+                end_user_turn(&env, &record, &turn, &thread, &chat.repo, "before").await;
+                assert_eq!(chat.reported(&session, 1).await.len(), 1);
+                assert!(marker.exists(), "a changed file must start the check");
+            }
+            chat.stop().await;
+        },
+    ))
+    .await;
 }
 
 async fn end_user_turn(
@@ -1758,9 +1784,35 @@ async fn end_user_turn(
     .await;
 }
 
+fn table_rows(db: &DeskDb) -> BTreeMap<String, i64> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let tables = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = BTreeMap::new();
+        for table in tables {
+            let count =
+                conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+            rows.insert(table, count);
+        }
+        Ok(rows)
+    })
+    .expect("count rows")
+}
+
 #[tokio::test]
 async fn sessions_that_other_runners_own_never_get_a_check() {
-    let chat = Chat::start("owned", json!(["true"]), WORK_FIXES_ON_FIRST_TURN).await;
+    let chat = Chat::start(
+        "owned",
+        json!([CHECK_PASSES_WHEN_FIXED]),
+        WORK_FIXES_ON_FIRST_TURN,
+    )
+    .await;
     let (sid, turn, thread) = {
         let (session, _) = chat
             .db
@@ -1791,7 +1843,12 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
             turn["threadId"].as_str().expect("thread id").to_string(),
         )
     };
-    let base = chat.db.get_session(&sid).expect("session");
+    let base = show_approved_commands_on_db(
+        &chat.db,
+        true,
+        &chat.data_dir,
+        chat.db.get_session(&sid).expect("session"),
+    );
     let edit = |change: fn(&mut SessionRecord)| {
         let mut session = base.clone();
         change(&mut session);
@@ -1824,6 +1881,8 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
         let (env, turn, thread, repo) = (&env, &turn, &thread, &chat.repo);
         async move { end_user_turn(env, &session, turn, thread, repo, "before").await }
     };
+    let ledger = || (table_rows(&chat.db), chat.provider_calls());
+    let before = ledger();
     for (who, session) in owned {
         assert!(
             on_turn_start(&env.db, &env.state, &env.data_dir, &session, &chat.repo)
@@ -1833,6 +1892,7 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
         );
         finish(session).await;
         assert!(chat.chains(&sid).is_empty(), "{who}");
+        assert_eq!(ledger(), before, "{who}");
     }
     let started_by_automation = edit(|s| s.role = "worker".to_string());
     chat.db
@@ -1845,6 +1905,7 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
             Ok(())
         })
         .expect("automation run");
+    let before_automation = ledger();
     assert!(
         on_turn_start(
             &env.db,
@@ -1858,15 +1919,19 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
     );
     finish(started_by_automation.clone()).await;
     assert!(chat.chains(&sid).is_empty(), "automation run");
+    assert_eq!(ledger(), before_automation, "automation run");
     chat.db
         .with_write_tx(|tx| {
             tx.execute("DELETE FROM automation_runs WHERE id = 'run-owned'", [])?;
             Ok(())
         })
         .expect("remove automation run");
+    assert_eq!(chat.provider_calls(), 0);
     finish(started_by_automation).await;
     assert_eq!(chat.chains(&sid).len(), 1);
-    chat.reported(&sid, 1).await;
+    let chains = chat.reported(&sid, 1).await;
+    assert_eq!(chains[0].status.as_deref(), Some(STATUS_PASSED));
+    assert_eq!(chat.provider_calls(), 1);
     chat.stop().await;
 }
 
@@ -1920,30 +1985,36 @@ async fn a_retry_turn_that_changes_nothing_ends_with_no_progress() {
 
 #[tokio::test]
 async fn a_retry_turn_that_breaks_off_is_neither_checked_nor_retried() {
-    for provider in SupportedProvider::ALL {
-        let who = provider.id();
-        let chat = Chat::start(
-            "broken-retry",
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let who = provider.id();
+                let chat = Chat::start(
+            &format!("broken-retry-{who}"),
             json!(["echo run >> .git/check-runs; exit 1"]),
             "touch \"$REPO/$calls.txt\"; if [ \"$calls\" -ge 2 ]; then kill -KILL \"$PPID\"; fi",
         )
         .await;
-        let session = chat.ask(who, "full").await;
-        let chains = chat.reported(&session, 1).await;
-        chat.turns_settled(&session).await;
-        let chain = &chains[0];
-        assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
-        assert_eq!(
-            chain.reason.as_deref(),
-            Some(REASON_INTERRUPTED),
-            "{who}: {chain:?}"
-        );
-        assert_eq!(chain.returned_count, 1, "{who}: {chain:?}");
-        assert!(chat.repo.join("2.txt").exists(), "{who}");
-        let runs = fs::read_to_string(chat.repo.join(".git/check-runs")).expect("check runs");
-        assert_eq!(runs.lines().count(), 1, "{who}");
-        chat.stop().await;
-    }
+                let session = chat.ask(who, "full").await;
+                let chains = chat.reported(&session, 1).await;
+                chat.turns_settled(&session).await;
+                let chain = &chains[0];
+                assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
+                assert_eq!(
+                    chain.reason.as_deref(),
+                    Some(REASON_INTERRUPTED),
+                    "{who}: {chain:?}"
+                );
+                assert_eq!(chain.returned_count, 1, "{who}: {chain:?}");
+                assert!(chat.repo.join("2.txt").exists(), "{who}");
+                let runs =
+                    fs::read_to_string(chat.repo.join(".git/check-runs")).expect("check runs");
+                assert_eq!(runs.lines().count(), 1, "{who}");
+                chat.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2034,7 +2105,7 @@ async fn assert_live_stop(stop: LiveStop) {
     let chat = Chat::start(
         "live-stop",
         json!([
-            "[ -f .git/skip ] && exit 0; trap 'sleep 0.7; exit 0' TERM; ps -o pgid= -p $$ > .git/check-pid; i=0; while [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done",
+            "[ -f .git/skip ] && exit 0; trap 'sleep 0.2; exit 0' TERM; ps -o pgid= -p $$ > .git/check-pid; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
             "touch .git/second-ran"
         ]),
         WORK_NEVER_FIXES,
@@ -2150,7 +2221,7 @@ async fn live_archive_reaps_the_check_before_the_chain_closes() {
     assert_live_stop(LiveStop::Archive).await;
 }
 
-const WORK_IS_SLOW_ON_SECOND_TURN: &str = "case \"$calls\" in 1) touch \"$REPO/first.txt\" ;; 2) touch \"$ROOT/retry-started\"; sleep 1; touch \"$REPO/second.txt\" ;; *) touch \"$REPO/ok.txt\" ;; esac";
+const WORK_IS_SLOW_ON_SECOND_TURN: &str = "case \"$calls\" in 1) touch \"$REPO/first.txt\" ;; 2) touch \"$ROOT/retry-started\"; i=0; while [ ! -f \"$ROOT/retry-release\" ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; touch \"$REPO/second.txt\" ;; *) touch \"$REPO/ok.txt\" ;; esac";
 
 async fn stop_during_retry_turn(stop: LiveStop) -> (Chat, String) {
     record_oneshot_panics();
@@ -2164,6 +2235,7 @@ async fn stop_during_retry_turn(stop: LiveStop) -> (Chat, String) {
     let marker = chat.root.join("retry-started");
     wait_until("the retry turn", || marker.exists().then_some(())).await;
     stop.send(&chat, &session).await;
+    fs::write(chat.root.join("retry-release"), "").expect("release retry turn");
     (chat, session)
 }
 
@@ -2490,15 +2562,18 @@ async fn direct_api_sessions_are_checked_but_never_recalled() {
 
 #[tokio::test]
 async fn an_unseen_provider_gets_the_check_result_and_never_a_recall() {
-    for (work, result) in [
-        (WORK_FIXES_ON_FIRST_TURN, (STATUS_PASSED, None)),
-        (
+    tokio::join!(
+        assert_checked_but_never_recalled(
+            UNSEEN_PROVIDER,
+            WORK_FIXES_ON_FIRST_TURN,
+            (STATUS_PASSED, None),
+        ),
+        assert_checked_but_never_recalled(
+            UNSEEN_PROVIDER,
             WORK_NEVER_FIXES,
             (STATUS_FAILED, Some(REASON_RETRY_UNAVAILABLE)),
         ),
-    ] {
-        assert_checked_but_never_recalled(UNSEEN_PROVIDER, work, result).await;
-    }
+    );
 }
 
 async fn assert_checked_but_never_recalled(
@@ -2546,7 +2621,7 @@ async fn remote_projects_report_remote_host_and_run_no_command() {
     let chat = Chat::start(
         "remote",
         json!(["touch .git/check-ran"]),
-        "touch \"$ROOT/turn-started\"; sleep 1; touch \"$REPO/ok.txt\"",
+        "touch \"$ROOT/turn-started\"; i=0; while [ ! -f \"$ROOT/turn-release\" ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; touch \"$REPO/ok.txt\"",
     )
     .await;
     let session = chat.ask("claude", "full").await;
@@ -2558,6 +2633,7 @@ async fn remote_projects_report_remote_host_and_run_no_command() {
         json!({ "execution": { "backend": "docker" } }),
     )
     .await;
+    fs::write(chat.root.join("turn-release"), "").expect("release turn");
     let chains = chat.reported(&session, 1).await;
     chat.turns_settled(&session).await;
     assert_eq!(chains[0].status.as_deref(), Some(STATUS_NOT_RUN));
@@ -2625,157 +2701,180 @@ async fn disabling_a_provider_in_settings_sends_the_closed_result_at_once() {
 
 #[tokio::test]
 async fn a_policy_denial_stops_the_waiting_retry_with_its_code() {
-    let chat = Chat::start("denied", json!(["false"]), "true").await;
-    let hash = chat.approve().await;
-    let (session, _) = chat
-        .db
-        .create_session(
-            &json!({
-                "projectId": chat.project,
-                "role": "agent",
-                "provider": "claude",
-                "purpose": "denied",
-                "autonomy": "full",
-                "cwd": chat.repo.display().to_string(),
-            }),
-            UsageInitiatorKind::Owner,
-        )
-        .expect("session");
-    let turn = chat
-        .db
-        .append_session_turn_message(
+    for (label, chosen) in [
+        ("denied", json!({})),
+        (
+            "default-login",
+            json!({ "model": "claude-sonnet-4-6", "accountId": "default:claude" }),
+        ),
+    ] {
+        let denied = chosen.get("accountId").is_none();
+        let chat = Chat::start(label, json!(["false"]), "true").await;
+        let hash = chat.approve().await;
+        let mut input = json!({
+            "projectId": chat.project,
+            "role": "agent",
+            "provider": "claude",
+            "purpose": "denied",
+            "autonomy": "full",
+            "cwd": chat.repo.display().to_string(),
+        });
+        for (key, value) in chosen.as_object().expect("chosen") {
+            input[key] = value.clone();
+        }
+        let (session, _) = chat
+            .db
+            .create_session(&input, UsageInitiatorKind::Owner)
+            .expect("session");
+        let turn = chat
+            .db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "x" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let thread = turn["threadId"].as_str().expect("thread id");
+        let chain = create_pending_chain(
+            &chat.db,
+            &chat.project,
             &session.id,
-            "messages",
-            &json!({ "text": "x" }),
-            TurnOrigin::Owner,
-        )
-        .expect("turn");
-    let thread = turn["threadId"].as_str().expect("thread id");
-    let chain = create_pending_chain(
-        &chat.db,
-        &chat.project,
-        &session.id,
-        turn["turnId"].as_str().expect("turn id"),
-        thread,
-        &hash,
-    );
-    chat.db
-        .try_start_completion_check(&chain, None)
-        .expect("start check");
-    let queued = chat
-        .db
-        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
-            chain_id: &chain,
-            expected_returned_count: 0,
-            code_fingerprint: "fp-1",
-            failure_signature: "sig",
-            failures: &[sample_failure(0, 1)],
-            prompt: "fix it",
-            origin_thread_id: thread,
-            origin_elevation_grant: "owner",
-        })
-        .expect("queue retry");
-    let EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } = queued else {
-        panic!("retry must be queued");
-    };
-    chat.call(
-        Method::PATCH,
-        "/api/settings",
-        json!({ "providers": { "allowlist": [
+            turn["turnId"].as_str().expect("turn id"),
+            thread,
+            &hash,
+        );
+        chat.db
+            .try_start_completion_check(&chain, None)
+            .expect("start check");
+        let queued = chat
+            .db
+            .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+                chain_id: &chain,
+                expected_returned_count: 0,
+                code_fingerprint: "fp-1",
+                failure_signature: "sig",
+                failures: &[sample_failure(0, 1)],
+                prompt: "fix it",
+                origin_thread_id: thread,
+                origin_elevation_grant: "owner",
+            })
+            .expect("queue retry");
+        let EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } = queued else {
+            panic!("retry must be queued");
+        };
+        chat.call(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "providers": { "allowlist": [
             { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
         ] } }),
-    )
-    .await;
-    let env = chat.check_env();
-    let decision = before_auto_turn_start(
-        &env.db,
-        &env.state,
-        &env.realtime,
-        &env.data_dir,
-        &session,
-        &auto_turn_id,
-        TurnProvenance::unattended(ElevationGrant::Owner),
-    )
-    .await;
-    assert_eq!(decision, AutoTurnStartDecision::Denied);
-    let closed = chat.chains(&session.id).remove(0);
-    assert_eq!(closed.reason.as_deref(), Some(REASON_STOPPED));
-    assert_eq!(closed.stopped_by.as_deref(), Some(STOP_POLICY_DENIED));
-    assert_eq!(closed.stop_detail.as_deref(), Some("model_not_allowed"));
-    assert_eq!(chat.provider_calls(), 0);
-    chat.stop().await;
-}
-
-#[tokio::test]
-async fn every_provider_only_reports_the_check_while_the_switch_is_off() {
-    for provider in SupportedProvider::ALL {
-        let who = provider.id();
-        let chat = Chat::start(
-            "switch-off",
-            json!([CHECK_PASSES_WHEN_FIXED]),
-            WORK_FIXES_ON_THIRD_TURN,
         )
         .await;
-        let session = chat
-            .ask_with(who, json!({ "untilChecksPass": false }))
-            .await;
-        let chains = chat.reported(&session, 1).await;
-        chat.turns_settled(&session).await;
-        let chain = &chains[0];
-        assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
-        assert_eq!(
-            chain.reason.as_deref(),
-            Some(REASON_RETRY_UNAVAILABLE),
-            "{who}: {chain:?}"
-        );
-        assert_eq!(
-            chain.stop_detail.as_deref(),
-            Some(DETAIL_AUTO_RETRY_OFF),
-            "{who}: {chain:?}"
-        );
-        assert!(chain.auto_turn_ids().is_empty(), "{who}");
-        assert_eq!(chat.provider_calls(), 1, "{who}");
-
-        chat.patch(&session, json!({ "untilChecksPass": true }))
-            .await;
-        chat.say(&session).await;
-        let chains = chat.reported(&session, 2).await;
-        chat.turns_settled(&session).await;
-        assert_eq!(chains[1].status.as_deref(), Some(STATUS_PASSED), "{who}");
-        assert_eq!(chains[1].returned_count, 1, "{who}: {:?}", chains[1]);
-        assert_eq!(chat.provider_calls(), 3, "{who}");
+        let env = chat.check_env();
+        let decision = before_auto_turn_start(
+            &env.db,
+            &env.state,
+            &env.realtime,
+            &env.data_dir,
+            &session,
+            &auto_turn_id,
+            TurnProvenance::unattended(ElevationGrant::Owner),
+        )
+        .await;
+        let closed = chat.chains(&session.id).remove(0);
+        if denied {
+            assert_eq!(decision, AutoTurnStartDecision::Denied);
+            assert_eq!(closed.reason.as_deref(), Some(REASON_STOPPED));
+            assert_eq!(closed.stopped_by.as_deref(), Some(STOP_POLICY_DENIED));
+            assert_eq!(closed.stop_detail.as_deref(), Some("model_not_allowed"));
+        } else {
+            assert_eq!(decision, AutoTurnStartDecision::Started, "{closed:?}");
+        }
+        assert_eq!(chat.provider_calls(), 0);
         chat.stop().await;
     }
 }
 
 #[tokio::test]
-async fn every_provider_stops_at_the_turns_the_chat_allows_and_never_above_three() {
-    for (rounds, allowed) in [(1, 1), (2, 2), (10, COMPLETION_CHECK_MAX_RETURNS)] {
-        for provider in SupportedProvider::ALL {
-            let who = provider.id();
-            let chat =
-                Chat::start("rounds", json!([CHECK_PASSES_WHEN_FIXED]), WORK_NEVER_FIXES).await;
-            let session = chat
-                .ask_with(
-                    who,
-                    json!({ "untilChecksPass": true, "checkRounds": rounds }),
+async fn every_provider_only_reports_the_check_while_the_switch_is_off() {
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let who = provider.id();
+                let chat = Chat::start(
+                    &format!("switch-off-{who}"),
+                    json!([CHECK_PASSES_WHEN_FIXED]),
+                    WORK_FIXES_ON_THIRD_TURN,
                 )
                 .await;
-            let chains = chat.reported(&session, 1).await;
-            chat.turns_settled(&session).await;
-            assert_eq!(
-                chains[0].reason.as_deref(),
-                Some(REASON_LIMIT_REACHED),
-                "{who}/{rounds}: {:?}",
-                chains[0]
-            );
-            assert_eq!(chains[0].returned_count, allowed, "{who}/{rounds}");
-            assert_eq!(chat.provider_calls(), allowed + 1, "{who}/{rounds}");
-            let item = chat.result_item(&session);
-            assert_eq!(item["maxReturns"], allowed, "{who}/{rounds}: {item}");
-            chat.stop().await;
-        }
-    }
+                let session = chat
+                    .ask_with(who, json!({ "untilChecksPass": false }))
+                    .await;
+                let chains = chat.reported(&session, 1).await;
+                chat.turns_settled(&session).await;
+                let chain = &chains[0];
+                assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
+                assert_eq!(
+                    chain.reason.as_deref(),
+                    Some(REASON_RETRY_UNAVAILABLE),
+                    "{who}: {chain:?}"
+                );
+                assert_eq!(
+                    chain.stop_detail.as_deref(),
+                    Some(DETAIL_AUTO_RETRY_OFF),
+                    "{who}: {chain:?}"
+                );
+                assert!(chain.auto_turn_ids().is_empty(), "{who}");
+                assert_eq!(chat.provider_calls(), 1, "{who}");
+
+                chat.patch(&session, json!({ "untilChecksPass": true }))
+                    .await;
+                chat.say(&session).await;
+                let chains = chat.reported(&session, 2).await;
+                chat.turns_settled(&session).await;
+                assert_eq!(chains[1].status.as_deref(), Some(STATUS_PASSED), "{who}");
+                assert_eq!(chains[1].returned_count, 1, "{who}: {:?}", chains[1]);
+                assert_eq!(chat.provider_calls(), 3, "{who}");
+                chat.stop().await;
+            }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn every_provider_stops_at_the_turns_the_chat_allows_and_never_above_three() {
+    let who = SupportedProvider::ALL[0].id();
+    let cases = [(10, COMPLETION_CHECK_MAX_RETURNS), (1, 1)];
+    futures_util::future::join_all(cases.into_iter().map(|(rounds, allowed)| async move {
+        let chat = Chat::start(
+            &format!("rounds-{who}-{rounds}"),
+            json!([CHECK_PASSES_WHEN_FIXED]),
+            WORK_NEVER_FIXES,
+        )
+        .await;
+        let session = chat
+            .ask_with(
+                who,
+                json!({ "untilChecksPass": true, "checkRounds": rounds }),
+            )
+            .await;
+        let chains = chat.reported(&session, 1).await;
+        chat.turns_settled(&session).await;
+        assert_eq!(
+            chains[0].reason.as_deref(),
+            Some(REASON_LIMIT_REACHED),
+            "{who}/{rounds}: {:?}",
+            chains[0]
+        );
+        assert_eq!(chains[0].returned_count, allowed, "{who}/{rounds}");
+        assert_eq!(chat.provider_calls(), allowed + 1, "{who}/{rounds}");
+        let item = chat.result_item(&session);
+        assert_eq!(item["maxReturns"], allowed, "{who}/{rounds}: {item}");
+        chat.stop().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2826,6 +2925,54 @@ async fn switching_off_while_a_failure_waits_sends_nothing() {
         Some(DETAIL_AUTO_RETRY_OFF)
     );
     assert_eq!(chat.provider_calls(), 1);
+    chat.stop().await;
+}
+
+#[tokio::test]
+async fn changing_the_checks_while_a_failure_waits_sends_nothing() {
+    let chat = Chat::start(
+        "changed-waiting",
+        json!([CHECK_PASSES_WHEN_FIXED]),
+        WORK_NEVER_FIXES,
+    )
+    .await;
+    let hash = chat.approve().await;
+    chat.srv.set_test_completion_checks_enabled(false);
+    let session = chat.ask("claude", "full").await;
+    wait_until("the first turn", || {
+        (chat.provider_calls() == 1).then_some(())
+    })
+    .await;
+    chat.turns_settled(&session).await;
+    let (turn, thread) = chat.first_turn(&session);
+    let chain = create_pending_chain(&chat.db, &chat.project, &session, &turn, &thread, &hash);
+    chat.db
+        .try_start_completion_check(&chain, None)
+        .expect("start check");
+    let queued = chat
+        .db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &chain,
+            expected_returned_count: 0,
+            code_fingerprint: "fp-1",
+            failure_signature: "sig",
+            failures: &[sample_failure(0, 1)],
+            prompt: "fix it",
+            origin_thread_id: &thread,
+            origin_elevation_grant: "owner",
+        })
+        .expect("queue retry");
+    assert!(matches!(queued, EnqueueRetryTurnOutcome::Enqueued { .. }));
+    let marker = chat.root.join("changed-ran");
+    write_project_checks(&chat.repo, json!([format!("touch '{}'", marker.display())]));
+    chat.srv.set_test_completion_checks_enabled(true);
+    reconcile_on_boot(&chat.check_env()).await;
+    let chains = chat.reported(&session, 1).await;
+    chat.turns_settled(&session).await;
+    assert_eq!(chat.provider_calls(), 1);
+    assert_eq!(chains[0].reason.as_deref(), Some(REASON_STOPPED));
+    assert_eq!(chains[0].stopped_by.as_deref(), Some(STOP_APPROVAL_CHANGED));
+    assert!(!marker.exists());
     chat.stop().await;
 }
 

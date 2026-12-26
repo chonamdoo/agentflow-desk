@@ -2153,7 +2153,7 @@ impl FactoryIncidentsPane {
             self.error_message = Some(FactoryBannerError {
                 kind: FactoryErrorKind::General,
                 conflict: None,
-                message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                message: "Nara 서버에 연결되지 않았습니다.".to_string(),
             });
             cx.notify();
             return;
@@ -3234,7 +3234,7 @@ impl FactoryIncidentsPane {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.record_error("Desk 서버에 연결되지 않았습니다.", cx);
+            self.record_error("Nara 서버에 연결되지 않았습니다.", cx);
             return;
         };
         let summary = self.incident_summary.text().trim().to_string();

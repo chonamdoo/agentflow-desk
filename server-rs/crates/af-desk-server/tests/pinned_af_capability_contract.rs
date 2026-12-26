@@ -2,6 +2,8 @@
 
 #[path = "common/fake_provider.rs"]
 pub mod fake_provider;
+#[path = "support/pinned_queued_cap.rs"]
+mod pinned_queued_cap;
 #[path = "common/sandbox_env.rs"]
 pub mod sandbox_env;
 
@@ -10,7 +12,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
+use af_desk_server::features::af_cli::attach::AfAttachConfig;
 use af_desk_server::features::af_cli::attach_inbox::{af_action_choice_key, af_action_key};
 use af_desk_server::features::af_cli::cli::{
     build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
@@ -35,6 +39,14 @@ const PINNED_CAPABILITIES: [&str; 5] = ["afdesk/1", "afdesk/2", "afdesk/3", "afd
 const PINNED_VERSION: &str = "2.0.0-alpha.2";
 const PINNED_MACOS_ARM64_SHA256: &str =
     "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
+
+async fn start_without_background_af(label: &str) -> SandboxHarness {
+    let attach = AfAttachConfig {
+        poll_interval: Duration::from_secs(300),
+        ..AfAttachConfig::default()
+    };
+    SandboxHarness::start_with_attach(label, attach).await
+}
 
 fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     let state = env::var_os("AGENT_FLOW_STATE_ROOT")
@@ -454,7 +466,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
 }
 
 async fn registered_project(label: &str) -> (SandboxHarness, String) {
-    let h = SandboxHarness::start(label).await;
+    let h = start_without_background_af(label).await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let registration: Value =
@@ -490,14 +502,17 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
         json!({"project":file,"all":true}),
         json!({"project":id,"all":true}),
     ] {
+        let calls_before = count_af_calls(&h.data_dir);
         let (status, response) = h.request(Method::POST, endpoint, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(response["code"], 0, "{response}");
         let result: Value = serde_json::from_str(response["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(result["converged"], true, "{result}");
-        let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-        let call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-        assert_eq!(call["argv"], json!(["reconcile", "--project", id, "--all"]));
+        af_call_after(
+            &h.data_dir,
+            calls_before,
+            &json!(["reconcile", "--project", id, "--all"]),
+        );
     }
 
     run(&h, "git", &["init", "-q", "other"], 0);
@@ -582,6 +597,7 @@ async fn desk_diagnostics_argv_reads_pinned_board() {
         ("/api/af/diagnostics/compare", json!({"projectId":id})),
         ("/api/af/board", json!({"project":id})),
     ] {
+        let calls_before = count_af_calls(&h.data_dir);
         let (status, response) = h.request(Method::POST, endpoint, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(response["code"], 0, "{response}");
@@ -592,9 +608,7 @@ async fn desk_diagnostics_argv_reads_pinned_board() {
             json!(h.repo_dir.canonicalize().unwrap())
         );
         assert!(board["cards"].is_array(), "{board}");
-        let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-        let call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-        assert_eq!(call["argv"], json!(["status", "--board"]));
+        af_call_after(&h.data_dir, calls_before, &json!(["status", "--board"]));
     }
     h.shutdown().await;
 }
@@ -638,6 +652,17 @@ async fn send_with_bearer(
     (status, parsed)
 }
 
+fn af_call_after(data_dir: &Path, calls_before: usize, argv: &Value) -> Value {
+    let audit = fs::read_to_string(data_dir.join("af-calls.jsonl")).unwrap();
+    audit
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .skip(calls_before)
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|call| &call["argv"] == argv)
+        .unwrap_or_else(|| panic!("no new af call {argv} after {calls_before} in {audit}"))
+}
+
 fn count_af_calls(data_dir: &Path) -> usize {
     fs::read_to_string(data_dir.join("af-calls.jsonl"))
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
@@ -646,7 +671,7 @@ fn count_af_calls(data_dir: &Path) -> usize {
 
 #[tokio::test]
 async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_computed_inbox() {
-    let h = SandboxHarness::start("pinned-act-inbox").await;
+    let h = start_without_background_af("pinned-act-inbox").await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let repo_path = h.repo_dir.canonicalize().unwrap();
@@ -871,6 +896,7 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         "computed af inbox items must never be persisted in DB"
     );
 
+    let calls_before = count_af_calls(&h.data_dir);
     let (st, install_ok) = h
         .request(
             Method::POST,
@@ -880,11 +906,10 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         .await;
     assert_eq!(st, StatusCode::OK, "{install_ok}");
     assert_eq!(install_ok["code"], 0, "{install_ok}");
-    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-    let install_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-    assert_eq!(
-        install_call["argv"],
-        json!(["install", "--project", project_id])
+    let install_call = af_call_after(
+        &h.data_dir,
+        calls_before,
+        &json!(["install", "--project", project_id]),
     );
     assert_eq!(install_call["human"], true);
     assert_eq!(install_call["kind"], "write");
@@ -906,6 +931,7 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         "{install_missing}"
     );
 
+    let calls_before = count_af_calls(&h.data_dir);
     let (st, hold_clear) = h
         .request(
             Method::POST,
@@ -915,9 +941,7 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         .await;
     assert_eq!(st, StatusCode::OK, "{hold_clear}");
     assert_eq!(hold_clear["code"], 0, "{hold_clear}");
-    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-    let hold_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-    assert_eq!(hold_call["argv"], json!(["hold", "--clear"]));
+    let hold_call = af_call_after(&h.data_dir, calls_before, &json!(["hold", "--clear"]));
     assert_eq!(hold_call["human"], true);
 
     for (endpoint, body, expected_argv) in [
@@ -947,6 +971,7 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
             json!(["resume", "--run", "019a1b2c-3d4e-7f80-9123-456789abcd01"]),
         ),
     ] {
+        let calls_before = count_af_calls(&h.data_dir);
         let (st, op_resp) = h.request(Method::POST, endpoint, Some(body)).await;
         assert_eq!(st, StatusCode::OK, "{endpoint}: {op_resp}");
         assert!(
@@ -956,11 +981,9 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
                 .contains("needs_human"),
             "{endpoint} must carry AF_HUMAN_SURFACE=1: {op_resp}"
         );
-        let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-        let last_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-        assert_eq!(last_call["argv"], expected_argv, "{endpoint}");
-        assert_eq!(last_call["human"], true, "{endpoint}");
-        assert_eq!(last_call["kind"], "write", "{endpoint}");
+        let call = af_call_after(&h.data_dir, calls_before, &expected_argv);
+        assert_eq!(call["human"], true, "{endpoint}");
+        assert_eq!(call["kind"], "write", "{endpoint}");
     }
 
     let (st, hold_set) = h

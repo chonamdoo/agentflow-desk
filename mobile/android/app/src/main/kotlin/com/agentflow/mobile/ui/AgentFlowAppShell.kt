@@ -32,6 +32,8 @@ import androidx.navigation3.ui.NavDisplay
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BoardProjection
@@ -47,9 +49,12 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.SavedConversationRef
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.ShellAction
+import com.agentflow.mobile.navigation.StartupRestoreDecision
 import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.navigation.decideStartupRestore
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.followActiveHost
@@ -146,6 +151,7 @@ fun AgentFlowAppShell(
     incomingNotificationRoute: com.agentflow.mobile.core.model.NotificationDeepLinkGateState.ReadyToRoute? = null,
     onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
+    devicePrefs: DevicePrefs? = null,
 ) {
     val backStack = rememberNavBackStack(AppDestination.Home)
     val snackbarHostState = remember { SnackbarHostState() }
@@ -256,6 +262,7 @@ fun AgentFlowAppShell(
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
             evidenceViewModel.onSnapshot(snapshot.evidence)
+            notificationsViewModel.onSnapshotRefreshed()
         }
     }
 
@@ -463,7 +470,76 @@ fun AgentFlowAppShell(
     val realtimeConnected = connected && !homeState.authExpired
     val actionScope = homeState.actionScope(qaState.activeScope)
     val allowEdit = MobileScope.isMobileOwner(actionScope)
-    val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
+    val prefsContext = androidx.compose.ui.platform.LocalContext.current
+    val resolvedDevicePrefs = devicePrefs ?: remember(prefsContext) { DevicePrefs(prefsContext.applicationContext) }
+    val recordLastConversation: (String, String) -> Unit = { sessionId, projectName ->
+        val hostId = activeHost?.id
+        val projectId = snapshot?.projects.orEmpty().firstOrNull { project ->
+            project.sessions.any { it.sessionId == sessionId }
+        }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
+        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank()) {
+            resolvedDevicePrefs.setLastConversation(hostId, projectId, sessionId)
+        }
+    }
+    val openSession: (String, String) -> Unit = { id, title ->
+        recordLastConversation(id, title)
+        push(AppDestination.ProjectSession(id, title))
+    }
+    LaunchedEffect(activeHost?.id, currentKey, snapshot?.projects) {
+        val sessionKey = currentKey as? AppDestination.ProjectSession ?: return@LaunchedEffect
+        recordLastConversation(sessionKey.sessionId, sessionKey.projectName)
+    }
+    var restoredHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var homeEngagedHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    val engageHome = {
+        activeHost?.id?.let { hostId ->
+            homeEngagedHostId = hostId
+            restoredHostId = hostId
+        }
+    }
+    LaunchedEffect(
+        activeHost?.id,
+        snapshot,
+        realtimeConnected,
+        incomingPairingUri,
+        incomingQaAnchor,
+        incomingNotificationRoute,
+        briefingState.input,
+        briefingState.attachments.size,
+        briefingState.isSending,
+        currentKey,
+        homeEngagedHostId,
+    ) {
+        val hostId = activeHost?.id ?: return@LaunchedEffect
+        if (!realtimeConnected) return@LaunchedEffect
+        val hasActivity = homeEngagedHostId == hostId ||
+            briefingState.input.isNotBlank() ||
+            briefingState.attachments.isNotEmpty() ||
+            briefingState.isSending
+        val hasDeepLink = incomingPairingUri != null || incomingQaAnchor != null || incomingNotificationRoute != null
+        val saved = resolvedDevicePrefs.lastConversation(hostId)?.let { (projectId, sessionId) ->
+            SavedConversationRef(projectId, sessionId)
+        }
+        when (
+            val decision = decideStartupRestore(
+                hostId = hostId,
+                restoredHostId = restoredHostId,
+                snapshotLoaded = snapshot != null,
+                projects = snapshot?.projects.orEmpty(),
+                hasDeepLink = hasDeepLink,
+                hasUserActivityOnHome = hasActivity,
+                backStackIsRootHome = backStack.size == 1 && backStack.first() == AppDestination.Home,
+                saved = saved,
+            )
+        ) {
+            StartupRestoreDecision.Wait -> Unit
+            StartupRestoreDecision.LockHost -> restoredHostId = hostId
+            is StartupRestoreDecision.OpenSession -> {
+                restoredHostId = hostId
+                backStack.add(decision.destination)
+            }
+        }
+    }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
@@ -522,6 +598,16 @@ fun AgentFlowAppShell(
             }
         }
     }
+    val showShellReconnectNotice = homeState.authExpired && currentKey !in setOf(
+        AppDestination.Pairing,
+        AppDestination.Home,
+        AppDestination.Approvals,
+        AppDestination.Bots,
+    ) && currentKey !is AppDestination.ProjectSession &&
+        currentKey !is AppDestination.BotThread &&
+        currentKey !is AppDestination.RoomThread &&
+        currentKey !is AppDestination.Approval &&
+        currentKey !is AppDestination.Projects
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -538,6 +624,17 @@ fun AgentFlowAppShell(
             dispatch(action)
         },
         snackbarHostState = snackbarHostState,
+        topNotice = if (showShellReconnectNotice) {
+            {
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = { push(AppDestination.Pairing) },
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                )
+            }
+        } else {
+            null
+        },
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
@@ -613,8 +710,14 @@ fun AgentFlowAppShell(
                             pendingConfirmCount = pendingConfirmCount,
                             estopActive = snapshot?.estop?.active == true,
                             nowMs = nowMs,
-                            onEdit = briefingViewModel::edit,
-                            onSend = { sid -> briefingViewModel.send(sid, activeProjects) },
+                            onEdit = { text ->
+                                if (text.isNotEmpty()) engageHome()
+                                briefingViewModel.edit(text)
+                            },
+                            onSend = { sid ->
+                                engageHome()
+                                briefingViewModel.send(sid, activeProjects)
+                            },
                             onRetry = {
                                 homeViewModel.refresh()
                                 briefingViewModel.refresh()
@@ -643,13 +746,22 @@ fun AgentFlowAppShell(
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,
-                            onSelectProjectTarget = briefingViewModel::selectProjectTarget,
+                            onSelectProjectTarget = { targetId ->
+                                engageHome()
+                                briefingViewModel.selectProjectTarget(targetId)
+                            },
                             onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
                             onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
-                            onAddAttachment = briefingViewModel::addAttachment,
+                            onAddAttachment = { attachment ->
+                                engageHome()
+                                briefingViewModel.addAttachment(attachment)
+                            },
                             onRemoveAttachment = briefingViewModel::removeAttachment,
                             onAttachmentError = briefingViewModel::reportAttachmentError,
-                            onApplyStarter = briefingViewModel::applyStarter,
+                            onApplyStarter = { prompt, mode ->
+                                engageHome()
+                                briefingViewModel.applyStarter(prompt, mode)
+                            },
                             onUndoStarter = briefingViewModel::undoStarter,
                             onDismissUndo = briefingViewModel::dismissUndo,
                             onChoiceSelected = { choice ->
@@ -708,9 +820,11 @@ fun AgentFlowAppShell(
                     } else {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) homeState.errorMessage?.let { Text(it) }
-                            if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
-                            else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                            if (!realtimeConnected && !homeState.authExpired) {
+                                TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
+                            } else if (realtimeConnected) {
+                                TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                            }
                         }
                     }
                 }
@@ -812,6 +926,7 @@ fun AgentFlowAppShell(
                                 emptyMap()
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            lastReadEpochMs = lastRead,
                         )
                     }
                 }
@@ -880,10 +995,12 @@ fun AgentFlowAppShell(
                             projectSessionViewModel.refresh()
                         },
                         onBack = ::pop,
+                        onReconnect = { push(AppDestination.Pairing) },
                         workItemsActions = projectSessionViewModel.workItemsActions,
                         starterActions = projectSessionViewModel.starterActions,
                         recallActions = projectSessionViewModel.recallActions,
                         subagentActions = projectSessionViewModel.subagentActions,
+                        queueActions = projectSessionViewModel.queueActions,
                         onOpenExistingSession = openSession,
                         compactAction = {
                             SessionCompactAction(
@@ -981,10 +1098,12 @@ fun AgentFlowAppShell(
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
                     if (activeHost == null || homeState.authExpired) {
-                        androidx.compose.foundation.layout.Column {
-                            TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) Text("세션이 만료되었습니다")
-                            TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
+                        Column(Modifier.padding(AgentFlowSpacing.s4u)) {
+                            BackHeader(onBack = ::pop, label = "그룹")
+                            NaraReconnectionNote(
+                                draftCleared = true,
+                                onReconnect = { push(AppDestination.Pairing) },
+                            )
                         }
                         return@entry
                     }
@@ -1169,6 +1288,14 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         onSelectFilter = notificationsViewModel::selectFilter,
                         onMarkAllRead = notificationsViewModel::markAllRead,
+                        dismissedIds = notificationsState.dismissedIds,
+                        dismissNotice = notificationsState.dismissNotice,
+                        canDismiss = allowEdit && connected,
+                        onDismissEntry = { id ->
+                            notificationsViewModel.dismissNotification(id) {
+                                homeViewModel.refresh()
+                            }
+                        },
                         routeFor = { entry ->
                             com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)
                         },
@@ -1210,6 +1337,7 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
+                        onReconnect = { push(AppDestination.Pairing) },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

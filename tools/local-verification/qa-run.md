@@ -27,9 +27,10 @@ console.log(JSON.stringify(summary(report)))
 node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA --evidence /absolute/folder --provider claude --task TASK_ID
 ```
 
-- 다섯 값이 모두 필요하다. `--base`는 `--head`의 조상이어야 한다. 다른 체크아웃에서 실행하면 `foreign_checkout`으로 거절한다.
+- 다섯 값이 모두 필요하다. 선택 옵션 `--concurrency <1|2|3|4>`로 제한 병렬도를 지정할 수 있다(기본값 `2`, 최대 `4`, 직렬 `1`, `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 직렬 `1`과 중복 억제 비활성). `--base`는 `--head`의 조상이어야 한다. 다른 체크아웃에서 실행하면 `foreign_checkout`으로 거절한다.
 - 검사는 파일 안의 고정 목록 `catalog`에서만 고른다. 핸들러 경로, 모듈, 명령 문자열을 입력으로 받지 않는다.
 - 선택은 항상 최종 단계 기준이다. 같은 대상의 파일이 여러 개 바뀌어도 검사별로 한 번만 실행한다.
+- 격리된 임시 폴더(`per-scratch`), 자원 잠금(`locks`), 취소 신호(`AbortSignal`)를 갖춘 읽기 전용·순수 검사만 제한 병렬로 겹쳐 실행한다. 변이 검사(`mutation`)와 상태를 공유하는 검사(`sidebar`)는 항상 직렬로 실행한다. 보고서의 `checks` 순서는 항상 결정론적으로 유지한다.
 
 | `state` | 종료 코드 | 뜻 |
 |---|---|---|
@@ -41,7 +42,7 @@ node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA
 - `uncovered:검사:경로`는 그 파일을 확인하는 검사가 없다는 뜻이다. 하나라도 있으면 어떤 검사도 시작하지 않는다.
 - `selector_weakened`는 검증 도구를 바꾼 커밋이 다섯 검사를 모두 고르지 않았다는 뜻이다.
 - `requiredChecks`는 이 명령이 실행하지 않은 기존 필수 검사다. `passed`여도 그대로 실행한다.
-- `metrics`에는 검사 건수와 시간이 있다. 모델을 호출하지 않으므로 `modelCalls`는 0이고 `tokens`는 `null`이다.
+- `metrics`에는 검사 건수, 시간(`probeMs`, `wallMs`, `totalMs`), 병렬 겹침(`concurrency`, `maxOverlap`, `overlappedChecks`), 같은 턴 순수 중복 억제 건수(`duplicateChecksSuppressed`, `duplicateProbesSuppressed`)가 있다. 모델을 호출하지 않으므로 `modelCalls`는 0이고 `tokens`는 `null`이다.
 
 선택기와 실행 명령은 실제 Node 시험과 선택 규칙 검사를 실행한다. 완료 어댑터와 종료 훅은 실제 종료 코드, 반복 종료, 검사 무력화를 확인한다. 사이드바 표시 변경에는 웹 렌더링 시험도 필요하다. 추가 검사가 필요한 경로 중 연결하지 않은 파일은 `held`다. 대상을 늘릴 때는 그 파일을 실제로 실행하는 검사를 `catalog`에 추가한다. `--base`가 작업의 실제 시작점인지는 확인하지 못한다.
 
@@ -86,7 +87,8 @@ node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA
 `session`은 `{ provider, runId, live, selected, loadedReceipt, delivered, reported, turn }`다. `runId`와 `turn`의 연결 정보는 `runQa`가 검사한다. 나머지 형식은 `qa-behavior-replay.mjs`와 같다.
 
 - 명시한 QA 요청(`select`의 `explicitQa: true`)만 지침 전달 근거를 요구한다. 실제 로드 기록과 실제 전달 원문을 넣는다. 없으면 넣지 않는다.
-- `reported`는 `selfReport`에 따로 남는다. 판정에 쓰지 않는다.
+- `reported`는 `selfReport`와 `modelClaim`(`source: 'model_claim'`, `authoritative: false`)에 따로 남는다. 실제 실행 결과인 `observations`(`source: 'observed'`)와 구분하며 판정에 쓰지 않는다.
+- 프로브가 오래된 커밋(`head`/`build`), 모순된 판정·종료 코드·상태·실행 건수(`verdict`/`ok`/`exit`/`status`/`executed`), 잘못된 시간 제한(`timeoutMs <= 0`), 취소 신호를 반환하면 `stale_report`·`conflicting_report`·`invalid_timeout`·`cancelled`로 차단하며 통과시키지 않는다.
 - `session`에 실행 결과를 넣으면 거절한다. 전달 원문은 저장하지 않는다.
 - `live: true`면 `turn`이 필요하다. 형식은 `{ provider, runId, head, phase, isFinal, statusCode, reasonCode }`다. 응답 본문 같은 다른 필드가 있으면 `invalid_session`으로 거절한다.
 - `turn`은 `phase: 'done'`, `isFinal: true`이고 두 코드가 비어 있어야 성공이다. `provider`와 `runId`는 `session`과, `head`는 기록의 대상 커밋과 같아야 한다.
@@ -97,7 +99,7 @@ node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA
 
 - `binding`에 기준·대상 커밋, 변경 내용 해시, 환경, 선택 규칙 해시, 실행기 해시를 남긴다. 검사별 `fingerprint`에는 핸들러의 코드, 입력과 `tools`도 들어간다.
 - `qa-검사-지문-*/result.json`에 검사별 관측값이 있다. 관측값은 구조 그대로 저장한다. 오류와 실패의 문자열 `detail`만 500자로 줄인다. `qa-report-*.json`에는 건수, 사유와 근거 경로, SHA-256만 있다.
-- 같은 프로세스에서 같은 `handlers` 객체, 작업 폴더, 근거 폴더와 지문으로 실행 중인 검사는 결과를 공유한다. `counts.shared`에 남는다. 끝난 결과는 재사용하지 않는다.
+- 같은 프로세스에서 같은 턴(`provider`와 `runId`가 모두 일치하고 `live: false`)의 순수·읽기 전용(`dedup: true`) 검사만 입력·실행 환경·도구·격리 조건이 완전히 일치할 때 계산을 재사용한다. 서로 다른 공급자, 다른 실행 ID, `live: true` 작업, 변이·쓰기·행동 검사, 증거 파일 저장(`result.json`, `qa-report-*.json`)은 절대 공유하거나 중복 제거하지 않는다. 끝난 결과는 재사용하지 않는다. `execution`에 병렬 겹침(`maxOverlap`, `overlappedChecks`)과 중복 억제(`duplicateChecksSuppressed`, `duplicateProbesSuppressed`)를 남긴다.
 
 ## 제약
 

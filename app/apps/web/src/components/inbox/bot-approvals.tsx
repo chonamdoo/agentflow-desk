@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
-import { type Dispatch, type SetStateAction, useRef } from "react";
+import { type Dispatch, type SetStateAction, useRef, useState } from "react";
 import { sendFailureText } from "@/components/bots/approval-send-preview-card";
 import {
   type BotCardItem,
@@ -31,6 +31,7 @@ export function InboxBotApprovals({
   const queryClient = useQueryClient();
   const estopActive = useBotsStatus(LIVE_BOTS_STATUS, 15_000).data?.estop ?? false;
   const sending = useRef(new Set<string>());
+  const [submittingCardIds, setSubmittingCardIds] = useState<string[]>([]);
   const gone = Object.entries(failures).filter(
     ([cardId, failure]) => !failure.cardOnly && !cards.some((card) => card.cardId === cardId),
   );
@@ -39,6 +40,7 @@ export function InboxBotApprovals({
   const decide = async (card: BotCardItem, ticket: CardTicketDispatch) => {
     if (sending.current.has(card.cardId)) return;
     sending.current.add(card.cardId);
+    setSubmittingCardIds((prev) => (prev.includes(card.cardId) ? prev : [...prev, card.cardId]));
     forget(card.cardId);
     try {
       const result = await dispatchCardTicket(ticket, card);
@@ -51,6 +53,7 @@ export function InboxBotApprovals({
       await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
     } finally {
       sending.current.delete(card.cardId);
+      setSubmittingCardIds((prev) => prev.filter((id) => id !== card.cardId));
     }
   };
 
@@ -86,6 +89,7 @@ export function InboxBotApprovals({
             key={card.cardId}
             card={card}
             gateBlocked={estopActive}
+            submitting={submittingCardIds.includes(card.cardId)}
             error={failures[card.cardId]?.text}
             onDispatchTicket={(ticket) => void decide(card, ticket)}
           />

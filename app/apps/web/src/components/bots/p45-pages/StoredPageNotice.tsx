@@ -48,7 +48,8 @@ export function StoredPageNotice({
   onClose: () => void;
   onRetry: () => void;
 }) {
-  const ko = useI18n().lang === "ko";
+  const { lang, t } = useI18n();
+  const ko = lang === "ko";
   const text = copy(state, ko);
   const expired = state === "expired";
   const loading = state === "loading";
@@ -95,7 +96,7 @@ export function StoredPageNotice({
             onClick={onRetry}
           >
             {expired && <RotateCw aria-hidden="true" />}
-            {expired ? (ko ? "다시 열기" : "Reopen") : ko ? "다시 시도" : "Retry"}
+            {expired ? (ko ? "다시 열기" : "Reopen") : t("update.retry")}
           </Button>
         )}
         {!expired && (
@@ -106,7 +107,7 @@ export function StoredPageNotice({
             data-testid="close-page-viewer-btn"
             onClick={onClose}
           >
-            {ko ? "닫기" : "Close"}
+            {t("common.close")}
           </Button>
         )}
       </div>

@@ -14,6 +14,7 @@ import {
   FactoryLimits,
   FactoryLoop,
   FactoryLoopState,
+  type FactoryRetryMode,
   type FactoryRetryOptions,
   FactoryScorecard,
   type FactorySetTypeRequest,
@@ -36,6 +37,7 @@ import {
   type KillSwitchMode,
   type KillSwitchRequestInit,
   KillSwitchResponse,
+  type PipelineStep,
   ProjectStopSetting,
   type PutVisionRequest,
   PutVisionResponse,
@@ -47,6 +49,7 @@ import {
   SpecApproval,
   SpotCheck,
   type SpotCheckEntry,
+  specHeld,
   spotCheckShare,
   Timestamp,
   VisionResponse,
@@ -228,12 +231,60 @@ function adaptSpecApproval(raw: unknown, updatedAt: unknown): SpecApproval | nul
   return parsed.success ? parsed.data : null;
 }
 
+function parseOpenPr(raw: unknown): GitHubPrRef | null {
+  if (!isRecord(raw)) return null;
+  const parsed = GitHubPrRef.safeParse({ ...raw, state: "open" });
+  return parsed.success ? parsed.data : null;
+}
+
+function heldRetryInfo(
+  rawStage: unknown,
+  dataObj: Record<string, unknown>,
+): { heldRetry: FactoryRetryMode | null; pr: GitHubPrRef | null } {
+  if (rawStage !== "held" || !isRecord(dataObj.previous)) {
+    return { heldRetry: null, pr: null };
+  }
+  const previous = dataObj.previous;
+  if (previous.stage === "verifying") {
+    if (previous.pr === null) return { heldRetry: "rebuild", pr: null };
+    const pr = parseOpenPr(previous.pr);
+    return pr ? { heldRetry: "rereview", pr } : { heldRetry: null, pr: null };
+  }
+  if (previous.stage === "ready") {
+    const pr = parseOpenPr(previous.pr);
+    return pr ? { heldRetry: "rereview", pr } : { heldRetry: null, pr: null };
+  }
+  if (
+    previous.stage === "building" &&
+    previous.run === null &&
+    previous.run_confirmed_absent === true
+  ) {
+    return { heldRetry: "rebuild", pr: null };
+  }
+  return { heldRetry: null, pr: null };
+}
+
+const RUST_STEPS: Record<string, FactoryWorkItem["step"]> = {
+  queued: "queued",
+  building: "implement",
+  verifying: "review",
+  ready: "merge",
+  watching: "merge",
+};
+
+function rustStopReason(data: Record<string, unknown>): string | null {
+  if (data.stage === "failed" && data.aborted_by_human === true) return "aborted_by_human";
+  const code = data.stage === "failed" ? data.code : data.reason;
+  return typeof code === "string" && code.length > 0 ? code : null;
+}
+
 function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) return null;
   const stateObj = isRecord(entry.item) ? entry.item : {};
   const dataObj = isRecord(stateObj.data) ? stateObj.data : {};
   const rawStage = entry.stage ?? dataObj.stage ?? stateObj.stage;
   const stage = mapRustItemStage(rawStage);
+  const held = heldRetryInfo(rawStage, dataObj);
   const workKey =
     typeof entry.workKey === "string" && entry.workKey.length > 0
       ? entry.workKey
@@ -273,28 +324,54 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     trustRaw === "admitted" || trustRaw === "untrusted" || trustRaw === "trusted"
       ? trustRaw
       : "trusted";
+  const workType =
+    typeof stateObj.work_type === "string" && stateObj.work_type ? stateObj.work_type : null;
+  const type = WorkType.safeParse(workType);
+  const previous = isRecord(dataObj.previous) ? dataObj.previous : {};
+  const stepStage = rawStage === "held" ? previous.stage : rawStage;
+  const specState = adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null;
+  const designing =
+    type.data === "feature" &&
+    stepStage === "building" &&
+    specHeld({ specApproval: specState === null ? null : { state: specState } });
   const parsed = FactoryWorkItem.safeParse({
     id: entry.id,
     title,
     workKey,
     issue,
-    pr: null,
+    pr: held.pr,
     score: null,
     sessionId: null,
     stage,
-    step: rawStage === "ready" ? "merge" : undefined,
+    heldRetry: held.heldRetry,
+    step: designing ? "analyze" : typeof stepStage === "string" ? RUST_STEPS[stepStage] : undefined,
+    type: type.success ? type.data : null,
+    workType,
     trust,
     author: rawIssue && typeof rawIssue.author === "string" ? rawIssue.author : null,
     source: workKey.startsWith("issue:") || workKey.startsWith("issue-") ? "issue" : "discovery",
-    reason: typeof stateObj.reason === "string" ? stateObj.reason : null,
+    reason:
+      typeof stateObj.reason === "string" && stateObj.reason
+        ? stateObj.reason
+        : rustStopReason(dataObj),
     note: typeof stateObj.note === "string" ? stateObj.note : null,
-    specApproval: adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null,
+    specApproval: specState,
     updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
   });
   return parsed.success ? parsed.data : null;
 }
 
-function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
+export type AdaptedFactoryItemResponse = FactoryItemResponse & { serverStep?: PipelineStep };
+
+export function getFactoryItemServerStep(
+  data: FactoryItemResponse | undefined,
+): PipelineStep | undefined {
+  if (!data || !("serverStep" in data)) return undefined;
+  const candidate = (data as AdaptedFactoryItemResponse).serverStep;
+  return typeof candidate === "string" ? candidate : undefined;
+}
+
+export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemResponse {
   const whole = FactoryItemResponse.safeParse(
     isRecord(raw) && isRecord(raw.item)
       ? {
@@ -315,11 +392,11 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
   const previous = isRecord(data.previous) ? data.previous : {};
   const openPr = data.pr ?? previous.pr;
   const run = data.run ?? previous.run;
-  const pr = GitHubPrRef.safeParse(isRecord(openPr) ? { ...openPr, state: "open" } : null);
+  const pr = parseOpenPr(openPr);
   const type = WorkType.safeParse(state.work_type);
   const spotCheck = SpotCheck.safeParse(state.spotCheck);
   const followUps = z.array(FactoryFollowUp).safeParse(state.followUps);
-  return FactoryItemResponse.parse({
+  const parsed = FactoryItemResponse.parse({
     item: {
       ...work,
       projectId: raw.projectId,
@@ -331,7 +408,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
       runId: typeof run === "string" ? run : null,
       spotCheck: spotCheck.success ? spotCheck.data : null,
       followUps: followUps.success ? followUps.data : [],
-      pr: pr.success ? pr.data : null,
+      pr,
       builderSessionId: null,
       builderProvider: null,
       reviewerSessionId: null,
@@ -350,6 +427,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
     stageDurations: raw.stageDurations,
     totalDurationMs: raw.totalDurationMs,
   });
+  return { ...parsed, serverStep: work.step };
 }
 
 function adaptRustSpotCheckEntry(raw: unknown): SpotCheckEntry | null {
@@ -438,7 +516,11 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     : [];
   const backlog = items.filter((w) => w.stage === "candidate" || w.stage === "backlog");
   const inProgress = items.filter(
-    (w) => w.stage === "building" || w.stage === "verifying" || w.stage === "escalated",
+    (w) =>
+      w.stage === "building" ||
+      w.stage === "verifying" ||
+      w.stage === "watching" ||
+      w.stage === "escalated",
   );
   const recent = items.filter(
     (w) =>

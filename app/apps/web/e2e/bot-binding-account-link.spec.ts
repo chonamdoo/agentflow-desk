@@ -128,20 +128,26 @@ test("binding form names providers as the server does and keeps the chosen one a
   let panel = await openPanel();
   const select = panel.getByTestId("binding-harness-select");
   for (const provider of providers) {
-    await expect(select.locator("option", { hasText: provider.displayName })).toHaveCount(1);
+    await expect(
+      select.getByRole("option", { name: provider.displayName, exact: true, includeHidden: true }),
+    ).toHaveCount(1);
     await panel.getByTestId("binding-id-input").fill(`by-name-${provider.id}`);
     await select.selectOption({ label: provider.displayName });
     await panel.getByTestId("binding-model-input").fill("default");
     await panel.getByTestId("binding-save-btn").click();
     await expect(
-      panel.getByTestId("bot-bindings-list").getByText(`${provider.displayName} · default`),
+      panel
+        .getByTestId("bot-bindings-list")
+        .getByText(`${provider.displayName} · default`, { exact: true }),
     ).toBeVisible();
   }
 
   panel = await openPanel();
   for (const provider of providers) {
     await expect(
-      panel.getByTestId("bot-bindings-list").getByText(`${provider.displayName} · default`),
+      panel
+        .getByTestId("bot-bindings-list")
+        .getByText(`${provider.displayName} · default`, { exact: true }),
     ).toBeVisible();
   }
   await panel.screenshot({ path: test.info().outputPath("bindings.png") });

@@ -334,7 +334,7 @@ struct StageDirGuard {
 }
 
 impl StageDirGuard {
-    fn create(parent: &Path) -> Result<Self, HostAdoptError> {
+    pub fn create(parent: &Path) -> Result<Self, HostAdoptError> {
         let name = format!(".af-adopt-stage-{}-{}", std::process::id(), Uuid::new_v4());
         let path = parent.join(name);
         fs::create_dir(&path).map_err(|err| {
@@ -1752,7 +1752,7 @@ struct SanitizationContext<'a> {
     report: SqliteRestoreSanitizationReport,
 }
 
-pub(crate) fn sanitize_and_verify_restored_desk_db(
+pub fn sanitize_and_verify_restored_desk_db(
     staged_db_path: &Path,
     live_epochs: &BTreeMap<String, i64>,
     live_estop_active: bool,
@@ -4142,13 +4142,14 @@ mod tests {
         .expect("sanitize");
 
         let conn = Connection::open(&staged).expect("reopen");
-        let row: (
+        type CheckProcessIdentityRow = (
             Option<i64>,
             Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = conn
+        );
+        let row: CheckProcessIdentityRow = conn
             .query_row(
                 "SELECT check_pgid, check_boot_id, check_leader_lstart, \
                         check_restore_generation, check_unverified_since \

@@ -10,18 +10,24 @@ import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
+import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
-import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
+import {
+  factoryKeys,
+  readyForYouCount,
+  useFactoryStatus,
+  useGlobalStopSetting,
+} from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
 import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
 import { ChecksColumn, IgnoredColumn, RecentColumn } from "./factory-columns";
-import { FactoryGuideButton } from "./factory-guide";
+import { FactoryGuideButton } from "./factory-guide-triggers";
 import { FactoryNotConnectedNotice } from "./factory-not-connected";
 import { KillSwitchButton } from "./kill-switch";
 import { LessonsCard } from "./lessons-card";
@@ -52,13 +58,8 @@ function Meter(props: {
         ? "var(--needs)"
         : "var(--done)";
   return (
-    <div className="stat min-w-[9rem] flex-1 px-3 py-2.5">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="l">{label}</span>
-        <span className="text-[13px] font-semibold whitespace-nowrap tabular-nums text-fg">
-          {display}
-        </span>
-      </div>
+    <div className="min-w-[9rem] flex-1 rounded-[var(--r-lg)] bg-[var(--card)] px-3 py-2.5 shadow-[var(--lift-1)]">
+      <NaraNum label={label} value={display} />
       {value !== null && (
         <div className="meter mt-2">
           <i style={{ width: `${pct}%`, background: tone }} />
@@ -105,7 +106,8 @@ function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): st
  * agent pool and budget, merge checks, recent results and the issues ignored for their author.
  */
 export function FactoryPanel({ project }: { project: Project }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isKo = lang === "ko";
   const projectId = project.id;
   const client = useClient();
   const queryClient = useQueryClient();
@@ -150,9 +152,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
-  const readyCount = f.inProgress.filter(
-    (w) => w.step === "merge" && w.stage === "verifying",
-  ).length;
+  const readyCount = readyForYouCount(f.inProgress);
   const budgetUsd = f.limits.dailyBudget.usd;
   const budgetTokens = f.limits.dailyBudget.tokens;
   const spendUsd = spendTodayUsd(f.spendToday);
@@ -179,7 +179,7 @@ export function FactoryPanel({ project }: { project: Project }) {
               ? "The scout and trusted issues feed the pipelines; "
               : "Trusted GitHub issues feed the pipelines; "}
             {f.limits.autoMerge
-              ? "AgentFlow merges when every check passes."
+              ? "Nara merges when every check passes."
               : "you merge the pull requests."}
           </div>
         </div>
@@ -273,8 +273,10 @@ export function FactoryPanel({ project }: { project: Project }) {
             display={
               spendUnverified
                 ? budgetUsd
-                  ? `${SPEND_UNVERIFIED} / ${usd(budgetUsd)}`
-                  : SPEND_UNVERIFIED
+                  ? `${isKo ? SPEND_UNVERIFIED : "Unverified"} / ${usd(budgetUsd)}`
+                  : isKo
+                    ? SPEND_UNVERIFIED
+                    : "Unverified"
                 : budgetUsd
                   ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
                   : useTokenSpend
@@ -357,7 +359,9 @@ export function FactoryPanel({ project }: { project: Project }) {
         )}
         <p className="text-3xs text-muted-foreground/80">
           {spendUnverified
-            ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+            ? isKo
+              ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+              : "Spend today · unverified"
             : spendTokens !== null && spendUsd === 0 && spendTokens > 0
               ? `${compact(spendTokens)} tokens today`
               : `${usd(spendUsd)} spent today`}{" "}

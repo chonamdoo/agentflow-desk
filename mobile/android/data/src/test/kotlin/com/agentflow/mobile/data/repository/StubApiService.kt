@@ -13,6 +13,8 @@ import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.DismissInboxRequestDto
+import com.agentflow.mobile.core.network.dto.DismissInboxResponseDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
@@ -144,6 +146,7 @@ open class StubApiService : AgentFlowApiService {
         Response.success(EstopResponseDto())
     override suspend fun resolveInboxItem(id: String, request: ResolveInboxRequestDto): Response<Unit> =
         Response.success(Unit)
+    override suspend fun dismissInboxItems(request: DismissInboxRequestDto): Response<DismissInboxResponseDto> = unused()
     override suspend fun invokeAfOp(op: String, request: AfOperationRequestDto): Response<AfOperationResponseDto> =
         Response.success(AfOperationResponseDto())
     // Paths under test must not reach these endpoints; fail loudly if they do.
@@ -171,6 +174,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
+    override suspend fun sendQueuedMessageNow(sessionId: String, messageId: String, body: EmptyJsonBodyDto): Response<JsonObject> = unused()
+    override suspend fun deleteQueuedMessage(sessionId: String, messageId: String): Response<JsonObject> = unused()
     override suspend fun stopSubagent(sessionId: String, request: StopSubagentRequestDto): Response<StopSubagentResponseDto> = unused()
     override suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto> = unused()
     override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()

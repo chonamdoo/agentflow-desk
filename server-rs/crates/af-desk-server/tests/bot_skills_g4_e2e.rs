@@ -174,8 +174,10 @@ impl Fixture {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", addr.to_string())
-            .header("authorization", format!("Bearer {token}"));
+            .header("host", addr.to_string());
+        if !token.is_empty() {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
         if !payload.is_empty() {
             builder = builder.header("content-type", "application/json");
         }
@@ -437,6 +439,392 @@ async fn bot_skills_zip_import_and_unpin_g4_e2e() {
     )
     .expect("existing active script remains readable after rejected replacement");
     assert_eq!(active_script.as_slice(), b"#!/bin/sh\necho inert\n");
+
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn activate_skill_from_skills_screen_e2e() {
+    let f = Fixture::start().await;
+    let data_dir_str = f.root.join("data").to_string_lossy().to_string();
+    let root_str = f.root.to_string_lossy().to_string();
+
+    let (st, bound) = f
+        .request(
+            Method::PUT,
+            "/api/bots/provider-bindings/bind-fake",
+            json!({ "harness": "ollama", "model": "test-model", "authMode": "none" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{bound}");
+
+    let (st, created) = f
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-screen",
+                "slug": "bot-screen",
+                "displayName": "Screen Skill Bot",
+                "bindingId": "bind-fake",
+                "model": "test-model"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let (st, imported_text) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-screen/skills/import",
+            json!({
+                "fileName": "deflated-skill.zip",
+                "zipBase64": encode_base64(DEFLATED_SKILL_ZIP),
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{imported_text}");
+    let text_tree_sha = imported_text["skill"]["treeSha256"]
+        .as_str()
+        .expect("treeSha256")
+        .to_string();
+
+    let script_zip = build_stored_zip(&[
+        (
+            "SKILL.md",
+            b"---\nname: script-check\ndescription: Script skill\n---\n\n# Script Check\n",
+            0,
+        ),
+        ("scripts/run.sh", b"#!/bin/sh\necho ok\n", 0),
+    ]);
+    let (st, imported_script) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-screen/skills/import",
+            json!({
+                "fileName": "script-check.zip",
+                "zipBase64": encode_base64(&script_zip),
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{imported_script}");
+
+    let (st, listed) = f
+        .request(Method::GET, "/api/bots/bot-screen/skills", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(&data_dir_str));
+    assert!(!listed.to_string().contains(&root_str));
+
+    let (st, activated) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-screen/skills/activate",
+            json!({ "skillId": "deflated-skill" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{activated}");
+    assert_eq!(activated["ok"], true);
+    assert_eq!(activated["alreadyActive"], false);
+    assert_eq!(activated["treeSha256"], text_tree_sha);
+    let audit_run_id = activated["runId"].as_str().expect("runId").to_string();
+    assert!(!audit_run_id.is_empty());
+    assert!(!activated.to_string().contains(&data_dir_str));
+    assert!(!activated.to_string().contains(&root_str));
+
+    let (st, first_need) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-screen/skills/activate",
+            json!({ "skillId": "script-check" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{first_need}");
+    assert_eq!(first_need["error"]["code"], "script_execution_not_approved");
+    assert!(!first_need.to_string().contains(&data_dir_str));
+    assert!(!first_need.to_string().contains(&root_str));
+    let first_approval_id = first_need["approval"]["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+
+    let (st, second_need) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-screen/skills/activate",
+            json!({ "skillId": "script-check" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{second_need}");
+    assert_eq!(
+        second_need["error"]["code"],
+        "script_execution_not_approved"
+    );
+    assert_eq!(second_need["approval"]["approvalId"], first_approval_id);
+
+    let db = af_desk_db::DeskDb::open(&f.root.join("data/agentflow.db"), None).expect("open db");
+    let (state, domain, routine_id, tokens_used, finished_at, steps): (
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<i64>,
+        i64,
+    ) = db
+        .with_conn(|conn| {
+            let (state, domain, routine_id, tokens_used, finished_at) = conn.query_row(
+                "SELECT state, domain, routine_id, tokens_used, finished_at \
+                 FROM bot_runs WHERE run_id = ?1",
+                [&audit_run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            let steps: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM bot_run_steps WHERE run_id = ?1",
+                [&audit_run_id],
+                |r| r.get(0),
+            )?;
+            Ok((state, domain, routine_id, tokens_used, finished_at, steps))
+        })
+        .expect("read audit run");
+    assert_eq!(state, "QUIET_SKIP");
+    assert_eq!(domain, "custom");
+    assert!(routine_id.is_none());
+    assert_eq!(tokens_used, 0);
+    assert!(finished_at.is_some());
+    assert_eq!(steps, 0);
+
+    let (run_count, approval_count): (i64, i64) = db
+        .with_conn(|conn| {
+            let runs = conn.query_row(
+                "SELECT COUNT(*) FROM bot_runs WHERE bot_id = 'bot-screen'",
+                [],
+                |r| r.get(0),
+            )?;
+            let approvals = conn.query_row(
+                "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = 'bot-screen'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((runs, approvals))
+        })
+        .expect("count runs and approvals");
+    assert_eq!(run_count, 2);
+    assert_eq!(approval_count, 1);
+    drop(db);
+
+    let (st, approvals_list) = f
+        .request(Method::GET, "/api/bots/approvals", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approvals_list}");
+    assert!(!approvals_list.to_string().contains(&data_dir_str));
+    assert!(!approvals_list.to_string().contains(&root_str));
+    let listed_card = approvals_list["cards"]
+        .as_array()
+        .expect("approval cards")
+        .iter()
+        .find(|card| card["approvalId"] == first_approval_id)
+        .expect("script approval card listed");
+    assert_eq!(listed_card["botId"], "bot-screen");
+    assert_eq!(listed_card["actionId"], "skill_script:script-check");
+    assert_eq!(listed_card["status"], "pending");
+    assert_eq!(listed_card["runId"], first_need["approval"]["runId"]);
+    assert_eq!(listed_card["skillScript"]["skillId"], "script-check");
+
+    let (st, approved) = f
+        .request(
+            Method::POST,
+            &format!("/api/bots/bot-screen/approvals/{first_approval_id}/approve"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["approvalId"], first_approval_id);
+
+    let (st, reactivated) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-screen/skills/activate",
+            json!({ "skillId": "script-check" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reactivated}");
+    assert_eq!(reactivated["ok"], true);
+    assert_eq!(reactivated["scriptsApproved"], true);
+    assert_eq!(reactivated["scriptApprovalId"], first_approval_id);
+    assert!(!reactivated.to_string().contains(&data_dir_str));
+    assert!(!reactivated.to_string().contains(&root_str));
+
+    let allowed_repo = f.root.join("repo-allowed");
+    fs::create_dir_all(allowed_repo.join(".git")).expect("create allowed repo");
+    let (st, allowed_proj) = f
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({ "path": allowed_repo.to_string_lossy() }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{allowed_proj}");
+    let allowed_project_id = allowed_proj["project"]["id"]
+        .as_str()
+        .expect("allowed project id")
+        .to_string();
+
+    let (st, created_allowed) = f
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-allowed",
+                "slug": "bot-allowed",
+                "displayName": "Allowed Project Bot",
+                "bindingId": "bind-fake",
+                "model": "test-model",
+                "projectId": allowed_project_id
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_allowed}");
+
+    let (st, imported_allowed) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-allowed/skills/import",
+            json!({
+                "fileName": "deflated-skill.zip",
+                "zipBase64": encode_base64(DEFLATED_SKILL_ZIP),
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{imported_allowed}");
+
+    let (st, issued_std) = f
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({
+                "scope": "mobile:standard",
+                "projectIds": [allowed_project_id],
+                "allowLoopback": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued_std}");
+    let (st, exchanged_std) = f
+        .request_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            json!({
+                "code": issued_std["code"],
+                "deviceName": "standard phone",
+                "scope": "mobile:standard"
+            }),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged_std}");
+    let standard_token = exchanged_std["sessionToken"]
+        .as_str()
+        .expect("standard session token");
+
+    let (st, std_ok) = f
+        .request_with_token(
+            Method::POST,
+            "/api/bots/bot-allowed/skills/activate",
+            json!({ "skillId": "deflated-skill" }),
+            standard_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{std_ok}");
+    assert_eq!(std_ok["ok"], true);
+    assert_eq!(std_ok["alreadyActive"], false);
+    assert_eq!(std_ok["treeSha256"], text_tree_sha);
+    let std_run_id = std_ok["runId"].as_str().expect("std runId").to_string();
+    assert!(!std_ok.to_string().contains(&data_dir_str));
+    assert!(!std_ok.to_string().contains(&root_str));
+
+    let (st, std_denied) = f
+        .request_with_token(
+            Method::POST,
+            "/api/bots/bot-screen/skills/activate",
+            json!({ "skillId": "deflated-skill" }),
+            standard_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{std_denied}");
+    assert_eq!(std_denied["error"]["code"], "project_forbidden");
+    assert!(!std_denied.to_string().contains(&data_dir_str));
+    assert!(!std_denied.to_string().contains(&root_str));
+
+    let db = af_desk_db::DeskDb::open(&f.root.join("data/agentflow.db"), None).expect("open db");
+    let (screen_runs_after, screen_approvals_after, owner_principal, std_principal): (
+        i64,
+        i64,
+        String,
+        String,
+    ) = db
+        .with_conn(|conn| {
+            let runs = conn.query_row(
+                "SELECT COUNT(*) FROM bot_runs WHERE bot_id = 'bot-screen'",
+                [],
+                |r| r.get(0),
+            )?;
+            let approvals = conn.query_row(
+                "SELECT COUNT(*) FROM bot_approvals \
+                 WHERE bot_id = 'bot-screen' AND status = 'approved' AND consumed_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            let owner_p = conn.query_row(
+                "SELECT root_principal FROM bot_runs WHERE run_id = ?1",
+                [&audit_run_id],
+                |r| r.get(0),
+            )?;
+            let std_p = conn.query_row(
+                "SELECT root_principal FROM bot_runs WHERE run_id = ?1",
+                [&std_run_id],
+                |r| r.get(0),
+            )?;
+            Ok((runs, approvals, owner_p, std_p))
+        })
+        .expect("verify runs and approvals after mobile activation");
+    assert_eq!(screen_runs_after, 3);
+    assert_eq!(screen_approvals_after, 1);
+    assert_eq!(owner_principal, "owner");
+    assert_eq!(std_principal, "owner");
+    drop(db);
+
+    let (st, issued) = f
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({ "scope": "mobile:readonly", "allowLoopback": true }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, exchanged) = f
+        .request_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            json!({ "code": issued["code"], "deviceName": "readonly phone", "scope": "mobile:readonly" }),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    let readonly_token = exchanged["sessionToken"].as_str().expect("session token");
+
+    let (st, denied) = f
+        .request_with_token(
+            Method::POST,
+            "/api/bots/bot-screen/skills/activate",
+            json!({ "skillId": "deflated-skill" }),
+            readonly_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "forbidden");
+    assert!(!denied.to_string().contains(&data_dir_str));
+    assert!(!denied.to_string().contains(&root_str));
 
     f.finish().await;
 }

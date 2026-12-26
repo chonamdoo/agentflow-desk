@@ -97,6 +97,75 @@ describe("applyAgentEvent", () => {
     expect(activeTurn(s, T)).toBeNull();
     expect(s.turns[U]?.status).toBe("completed");
   });
+
+  it("keeps threads, turns, and untouched item entry references across item deltas", () => {
+    const before = run([
+      { type: "thread.started", thread: { id: T } },
+      { type: "turn.started", threadId: T, turnId: U },
+      {
+        type: "item.started",
+        threadId: T,
+        turnId: U,
+        item: { id: "a", kind: "assistant_message", status: "in_progress", text: "Hel" },
+      },
+      {
+        type: "item.completed",
+        threadId: T,
+        turnId: U,
+        item: {
+          id: "b",
+          kind: "user_message",
+          status: "completed",
+          input: { text: "Hi", attachments: [] },
+        },
+      },
+    ]);
+    const after = applyAgentEvent(
+      before,
+      {
+        type: "item.delta",
+        threadId: T,
+        turnId: U,
+        itemId: "a",
+        delta: { type: "text", text: "lo" },
+      },
+      { seq: before.seq + 1, ts: "2026-11-07T10:00:05.000Z" },
+    );
+    expect(after.threads).toBe(before.threads);
+    expect(after.turns).toBe(before.turns);
+    expect(after.items.b).toBe(before.items.b);
+    expect(after.items.a).not.toBe(before.items.a);
+    expect(after.items.a?.item).toMatchObject({ kind: "assistant_message", text: "Hello" });
+
+    const sameNoop = applyAgentEvent(
+      after,
+      {
+        type: "item.delta",
+        threadId: T,
+        turnId: U,
+        itemId: "a",
+        delta: { type: "tool_input", partialJson: "{}" },
+      },
+      { seq: after.seq, ts: "2026-11-07T10:00:06.000Z" },
+    );
+    expect(sameNoop).toBe(after);
+
+    const bumpedNoop = applyAgentEvent(
+      after,
+      {
+        type: "item.delta",
+        threadId: T,
+        turnId: U,
+        itemId: "a",
+        delta: { type: "tool_input", partialJson: "{}" },
+      },
+      { seq: after.seq + 1, ts: "2026-11-07T10:00:07.000Z" },
+    );
+    expect(bumpedNoop.seq).toBe(after.seq + 1);
+    expect(bumpedNoop.threads).toBe(after.threads);
+    expect(bumpedNoop.turns).toBe(after.turns);
+    expect(bumpedNoop.items).toBe(after.items);
+  });
 });
 
 describe("turn order", () => {

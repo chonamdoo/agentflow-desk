@@ -217,7 +217,7 @@ export function DeliverableFlow({
             </span>
           )}
           <span
-            className={cn("n", current === step && "ring-1 ring-fg/35")}
+            className={cn("n", current === step && "bg-[var(--sel)] text-[var(--fg)]")}
             data-t={step === "SEALED" ? "end" : step === "INVALID" ? "bad" : undefined}
             aria-current={current === step ? "step" : undefined}
           >

@@ -249,7 +249,7 @@ struct StderrTailBuffer {
 }
 
 impl StderrTailBuffer {
-    fn new(max_chars: usize) -> Self {
+    pub fn new(max_chars: usize) -> Self {
         Self {
             buf: String::new(),
             max_chars,
@@ -276,7 +276,7 @@ impl StderrTailBuffer {
         }
     }
 
-    fn snapshot(&self) -> Option<String> {
+    pub fn snapshot(&self) -> Option<String> {
         let trimmed = self.buf.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -2087,6 +2087,12 @@ impl AfAttachSupervisor {
 
     fn is_stopping(&self, shutdown_rx: &watch::Receiver<bool>) -> bool {
         self.shutting_down.load(Ordering::SeqCst) || *shutdown_rx.borrow()
+    }
+}
+
+impl crate::session_extensions::AfAttachNotifier for AfAttachSupervisor {
+    fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
+        AfAttachSupervisor::notify_start(self, cwd, host_id);
     }
 }
 

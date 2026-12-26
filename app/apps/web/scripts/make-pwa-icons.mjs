@@ -28,6 +28,9 @@ const outputs = [
   ["web/favicon.svg", "public/favicon.svg"],
   ["web/apple-touch-icon.png", "public/apple-touch-icon.png"],
 ];
+for (const size of [16, 32, 48, 180]) {
+  outputs.push([`web/favicon-${size}x${size}.png`, `public/favicon-${size}x${size}.png`]);
+}
 for (const size of [192, 512]) {
   outputs.push(
     [`web/icon-${size}x${size}.png`, `public/icons/icon-${size}.png`],

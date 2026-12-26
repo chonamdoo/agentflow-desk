@@ -11,9 +11,13 @@ import {
   type ReviewAnchors,
   rangeLabel,
 } from "@/lib/diff-review";
+import { useI18n } from "@/lib/i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { sendToSession } from "@/lib/send-to-session";
 import { formatCombo, matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 import {
   currentRange,
   hasUnsavedEdit,
@@ -27,7 +31,7 @@ import {
 
 const busyStatuses: SessionStatus[] = ["starting", "running", "waiting"];
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const noAnchors: ReviewAnchors = { byPath: new Map(), ranges: new Map(), outdated: [] };
+const noAnchors: ReviewAnchors = { byFile: new Map(), ranges: new Map(), outdated: [] };
 
 /**
  * Where one view's comments go in its diff as it is now: under the lines they quote, wherever
@@ -54,7 +58,13 @@ export function useReviewAnchors(
     const wanted = new Set(ids.split(" "));
     const comments = sessionComments(useDiffReviewStore.getState(), sessionId)
       .filter((c) => wanted.has(c.id))
-      .map((c) => ({ id: c.id, path: c.path, range: currentRange(c), quote: c.quote }));
+      .map((c) => ({
+        id: c.id,
+        path: c.path,
+        range: currentRange(c),
+        quote: c.quote,
+        entry: c.entry,
+      }));
     return anchorComments(comments, files);
   }, [ids, files, sessionId]);
   useEffect(() => {
@@ -90,14 +100,22 @@ export function useCommentButtonLabels() {
  * The comments under one diff line, by the ids its anchor carries: open editors and saved
  * comments, in the order started.
  */
-export function LineComments({ sessionId, ids }: { sessionId: string; ids: string[] }) {
+export function LineComments({
+  sessionId,
+  ids,
+  readOnly = false,
+}: {
+  sessionId: string;
+  ids: string[];
+  readOnly?: boolean;
+}) {
   const all = useDiffReviewStore((s) => sessionComments(s, sessionId));
   const here = all.filter((c) => ids.includes(c.id));
   if (here.length === 0) return null;
   return (
     <div className="space-y-1.5 px-2 py-1.5 font-sans whitespace-normal">
       {here.map((c) => (
-        <CommentCard key={c.id} sessionId={sessionId} comment={c} />
+        <CommentCard key={c.id} sessionId={sessionId} comment={c} readOnly={readOnly} />
       ))}
     </div>
   );
@@ -108,7 +126,15 @@ export function LineComments({ sessionId, ids }: { sessionId: string; ids: strin
  * them, or they were committed), above the files. Each keeps its quote, is still sent with the
  * lines as they were, and can be edited or deleted on its own.
  */
-export function OutdatedComments({ sessionId, ids }: { sessionId: string; ids: string[] }) {
+export function OutdatedComments({
+  sessionId,
+  ids,
+  readOnly = false,
+}: {
+  sessionId: string;
+  ids: string[];
+  readOnly?: boolean;
+}) {
   const all = useDiffReviewStore((s) => sessionComments(s, sessionId));
   const outdated = all.filter((c) => ids.includes(c.id));
   if (outdated.length === 0) return null;
@@ -122,7 +148,7 @@ export function OutdatedComments({ sessionId, ids }: { sessionId: string; ids: s
         Still sent, quoting the lines as they were.
       </p>
       {outdated.map((c) => (
-        <CommentCard key={c.id} sessionId={sessionId} comment={c} outdated />
+        <CommentCard key={c.id} sessionId={sessionId} comment={c} outdated readOnly={readOnly} />
       ))}
     </section>
   );
@@ -149,11 +175,14 @@ function CommentCard({
   sessionId,
   comment,
   outdated = false,
+  readOnly = false,
 }: {
   sessionId: string;
   comment: ReviewComment;
   outdated?: boolean;
+  readOnly?: boolean;
 }) {
+  const { t } = useI18n();
   const { setDraft, save, cancel, edit, remove } = useDiffReviewStore.getState();
   // A comment on its way to the agent reads as sent: no editing until the review settles.
   const locked = useDiffReviewStore((s) => isSending(s, sessionId, comment.id));
@@ -177,8 +206,9 @@ function CommentCard({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label="Edit comment"
-              title="Edit"
+              disabled={readOnly}
+              aria-label={t("diff.editCommentAria")}
+              title={t("common.edit")}
               onClick={() => edit(sessionId, comment.id)}
             >
               <Pencil />
@@ -186,8 +216,9 @@ function CommentCard({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label="Delete comment"
-              title="Delete"
+              disabled={readOnly}
+              aria-label={t("diff.deleteCommentAria")}
+              title={t("common.delete")}
               onClick={() => remove(sessionId, [comment.id])}
             >
               <Trash2 />
@@ -207,8 +238,10 @@ function CommentCard({
             aria-label={`Comment on ${label}`}
             placeholder="What should the agent change here?"
             value={comment.draft}
+            disabled={readOnly}
             onChange={(e) => setDraft(sessionId, comment.id, e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
@@ -216,7 +249,7 @@ function CommentCard({
               }
               if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
-                if (e.repeat) return;
+                if (e.repeat || readOnly) return;
                 save(sessionId, comment.id);
               }
             }}
@@ -226,14 +259,14 @@ function CommentCard({
             <Button
               size="xs"
               className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-              disabled={!comment.draft?.trim()}
+              disabled={readOnly || !comment.draft?.trim()}
               onClick={() => save(sessionId, comment.id)}
               title={`Save the comment (${formatCombo("mod+enter")})`}
             >
               Comment
             </Button>
             <Button size="xs" variant="ghost" onClick={() => cancel(sessionId, comment.id)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
           </div>
         </div>
@@ -264,7 +297,20 @@ export function ReviewBar({
   diffShown?: boolean;
   onShow?: (comment: ReviewComment) => void;
 }) {
+  const { lang, t } = useI18n();
   const client = useClient();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+  const archived = Boolean(session.archivedAt);
+  const sendBlockedReason = archived
+    ? lang === "ko"
+      ? "보관한 대화라 의견을 보낼 수 없어요."
+      : "This conversation is archived, so review comments cannot be sent."
+    : viewOnly
+      ? VIEW_ONLY_SEND_REASON
+      : disconnected
+        ? offlineActionErrorMessage(lang)
+        : null;
   const all = useDiffReviewStore((s) => sessionComments(s, session.id));
   // In the store, not this component: leaving the panel mid-send keeps Send disabled.
   const sending = useDiffReviewStore((s) => s.sending[session.id] !== undefined);
@@ -274,15 +320,21 @@ export function ReviewBar({
   const hidden = all.filter((c) => isUnsavedEdit(c) && !(diffShown && c.scopeKey === scopeKey));
   const otherView = hidden.find((c) => c.scopeKey !== scopeKey);
   const cancelHidden = () => {
-    const what = hidden.length === 1 ? "the unsaved comment" : `${hidden.length} unsaved comments`;
-    if (!window.confirm(`Cancel ${what}? What you typed is lost.`)) return;
+    const confirmText =
+      hidden.length === 1
+        ? t("diff.cancelUnsavedOne")
+        : t("diff.cancelUnsavedMany", { count: hidden.length });
+    if (!window.confirm(confirmText)) return;
     for (const c of hidden) useDiffReviewStore.getState().cancel(session.id, c.id);
   };
   const send = () => {
+    if (sendBlockedReason) return;
     const busy = busyStatuses.includes(session.status);
     useDiffReviewStore
       .getState()
-      .sendReview(session.id, (text) => sendToSession(client, session, { text }, "queue"))
+      .sendReview(session.id, (text, clientMessageId) =>
+        sendToSession(client, session, { text }, "queue", { clientMessageId }),
+      )
       .then((result) => {
         if (result !== "sent") return;
         if (busy) toast("Review queued", { description: "It's sent when the current turn ends." });
@@ -323,11 +375,12 @@ export function ReviewBar({
             <Button
               size="sm"
               className="bg-[var(--action,var(--foreground))] text-xs text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-              disabled={sending || unsaved}
+              disabled={sending || unsaved || Boolean(sendBlockedReason)}
               title={
-                unsaved
+                sendBlockedReason ??
+                (unsaved
                   ? "Save or cancel the comment you're editing first"
-                  : "Send every comment to the agent as one message"
+                  : "Send every comment to the agent as one message")
               }
               onClick={send}
             >
@@ -335,6 +388,15 @@ export function ReviewBar({
             </Button>
           </div>
         </div>
+      )}
+      {sendBlockedReason && (
+        <p
+          role="status"
+          data-testid="diff-review-blocked-reason"
+          className="px-3 pb-1.5 text-2xs text-muted-foreground"
+        >
+          {sendBlockedReason}
+        </p>
       )}
       {hidden.length > 0 && (
         <div
@@ -358,7 +420,7 @@ export function ReviewBar({
             </Button>
           )}
           <Button size="xs" variant="ghost" onClick={cancelHidden}>
-            {hidden.length === 1 ? "Cancel edit" : "Cancel edits"}
+            {t(hidden.length === 1 ? "diff.cancelEdit" : "diff.cancelEdits")}
           </Button>
         </div>
       )}

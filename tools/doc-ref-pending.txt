@@ -334,7 +334,6 @@ design/SPEC/M1.md apps/server/src/services/sessions/lifecycle.ts:174
 design/SPEC/M1.md apps/server/src/services/sessions/recovery.ts:62-110
 design/SPEC/M1.md auto-retry.ts:230
 design/SPEC/M1.md cd:packages/providers/src/claude/options.ts:59-68
-design/SPEC/M1.md features/af_cli/cli.rs:271-285
 design/SPEC/M1.md packages/providers/src/codex/one-shot.ts:47
 design/SPEC/M1.md packages/providers/src/codex/process.ts:25
 design/SPEC/M1.md packages/providers/src/codex/session.ts:472
@@ -955,8 +954,6 @@ design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui:src/window.rs:500-
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui:src/window.rs:682
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui:src/window.rs:982
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui_ce_macos/src/wgpu_renderer.rs:128
-design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md main.rs:199-209
-design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md main.rs:24
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md rules.rs:1264-1275,2045-2056
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md rules.rs:2058-2068
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md src/main.rs:222-238

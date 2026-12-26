@@ -637,6 +637,15 @@ async fn bot_genui_routes_through_express_and_fails_closed_on_invalid_payloads()
             }),
         ),
         (
+            "blk-bad-title-nara",
+            json!({
+                "blockId": "blk-bad-title-nara",
+                "kind": "form",
+                "title": "Nara 검증 요약",
+                "fields": [{ "id": "memo", "label": "메모" }]
+            }),
+        ),
+        (
             "blk-bad-trust",
             json!({
                 "blockId": "blk-bad-trust",

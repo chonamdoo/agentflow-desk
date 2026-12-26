@@ -39,7 +39,7 @@ fn decode_project_id(
     ctx: &Batch2Context<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
+        .map_err(|_| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
     let trimmed = decoded.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')

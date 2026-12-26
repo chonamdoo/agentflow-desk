@@ -820,6 +820,161 @@ async fn capture_pushes(h: &TestHarness) -> Pushes {
 }
 
 #[tokio::test]
+async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
+    let h = TestHarness::start("push-script").await;
+    let captured = capture_pushes(&h).await;
+
+    let owner = async |method: &str, path: &str, body: Value, expected: StatusCode| {
+        let (st, payload) = send_http(h.port(), method, path, Some(TEST_TOKEN), Some(&body)).await;
+        assert_eq!(st, expected, "{path}: {payload}");
+        payload
+    };
+    let skill_dir = h.root().join("data/skill-sources/script-skill");
+    fs::create_dir_all(skill_dir.join("scripts")).expect("skill dir");
+    fs::write(skill_dir.join("SKILL.md"), "# Script Skill\n").expect("SKILL.md");
+    fs::write(skill_dir.join("scripts/run.sh"), "echo 1\n").expect("run.sh");
+    let (tree_sha256, manifest) =
+        af_desk_db::bot_home_skills::compute_skill_tree_sha256(&skill_dir).expect("tree sha");
+
+    let mut projects = Vec::new();
+    for (bot, in_project) in [
+        ("bot-allowed", true),
+        ("bot-other", true),
+        ("bot-free", false),
+    ] {
+        let project_id = if in_project {
+            let repo = h.root().join(bot);
+            fs::create_dir_all(repo.join(".git")).expect("create repo");
+            let created = owner(
+                "POST",
+                "/api/projects",
+                json!({ "path": repo.to_string_lossy() }),
+                StatusCode::CREATED,
+            )
+            .await;
+            let id = created["project"]["id"].as_str().expect("project id");
+            Some(id.to_string())
+        } else {
+            None
+        };
+        owner(
+            "POST",
+            "/api/bots",
+            json!({
+                "botId": bot, "slug": bot, "displayName": bot, "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" }, "projectId": project_id
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        let installed = h
+            .root()
+            .join("data/bots")
+            .join(bot)
+            .join("skills/sk-script");
+        fs::create_dir_all(installed.join("scripts")).expect("installed skill dir");
+        fs::copy(skill_dir.join("SKILL.md"), installed.join("SKILL.md")).expect("copy SKILL.md");
+        fs::copy(
+            skill_dir.join("scripts/run.sh"),
+            installed.join("scripts/run.sh"),
+        )
+        .expect("copy run.sh");
+        owner(
+            "POST",
+            &format!("/api/bots/{bot}/skills"),
+            json!({
+                "skillId": "sk-script",
+                "gitCommit": "0123456789abcdef0123456789abcdef01234567",
+                "treeSha256": tree_sha256,
+                "name": "Script Skill",
+                "description": "Runs helper",
+                "manifest": manifest,
+                "instructionsBytes": 16,
+                "origin": "owner"
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        projects.extend(project_id);
+    }
+
+    for (device, project_ids) in [("all", vec![]), ("limited", vec![projects[0].clone()])] {
+        let mut request = json!({ "allowLoopback": true, "scope": "mobile:standard" });
+        if !project_ids.is_empty() {
+            request["projectIds"] = json!(project_ids);
+        }
+        let issued = owner("POST", "/api/network/mobile-pair", request, StatusCode::OK).await;
+        let (st, exchanged) = send_http(
+            h.port(),
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            Some(&json!({
+                "code": issued["code"], "deviceId": device, "deviceName": device, "platform": "ios"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        let (st, registered) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            exchanged["sessionToken"].as_str(),
+            Some(&json!({ "platform": "apns", "token": format!("apns-{device}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{registered}");
+    }
+
+    for (bot, expected) in [
+        ("bot-other", vec!["/3/device/apns-all"]),
+        (
+            "bot-allowed",
+            vec!["/3/device/apns-all", "/3/device/apns-limited"],
+        ),
+        ("bot-free", vec!["/3/device/apns-all"]),
+    ] {
+        captured.lock().expect("cap").clear();
+        let run = owner(
+            "POST",
+            &format!("/api/bots/{bot}/runs"),
+            json!({ "domain": "custom" }),
+            StatusCode::CREATED,
+        )
+        .await;
+        let asked = owner(
+            "POST",
+            &format!("/api/bots/{bot}/skills/activate"),
+            json!({
+                "runId": run["runId"],
+                "skillId": "sk-script"
+            }),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let card = format!(
+            "apr:{}",
+            asked["approval"]["approvalId"]
+                .as_str()
+                .expect("approvalId")
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while captured.lock().expect("cap").len() < expected.len() {
+            assert!(tokio::time::Instant::now() < deadline, "{bot}: no push");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pushes = captured.lock().expect("cap").clone();
+        let mut reached: Vec<&str> = pushes.iter().map(|(path, _)| path.as_str()).collect();
+        reached.sort_unstable();
+        assert_eq!(reached, expected, "{bot}");
+        assert!(pushes.iter().all(|(_, push)| push["cardId"] == card));
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
     let h = TestHarness::start("push-live").await;
 

@@ -1416,6 +1416,14 @@ fn pr_ref(number: u64, sha: &str) -> PrRef {
 
 #[tokio::test]
 async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
+    let (af_off, events_off) = run_build_t1(false).await;
+    let (af_on, events_on) = run_build_t1(true).await;
+    assert!(!events_off.is_empty());
+    assert_eq!(af_on, af_off);
+    assert_eq!(events_on, events_off);
+}
+
+async fn run_build_t1(completion_checks: bool) -> (Vec<String>, Vec<String>) {
     let root = unique_temp_dir("build-t1");
     let home = root.join("home");
     fs::create_dir_all(&home).expect("mkdir home");
@@ -1463,6 +1471,21 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
         json!({ "dailyBudgetUsd": 20.0 }),
     )
     .await;
+    let config_dir = env.root.join("repo").join(".codeden");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    let config = json!({ "checks": ["true"] }).to_string();
+    fs::write(config_dir.join("project.json"), config).expect("project config");
+    if completion_checks {
+        env.srv.set_test_completion_checks_enabled(true);
+        let (port, path) = (
+            env.srv.port(),
+            format!("/api/projects/{}/completion-checks", env.pid),
+        );
+        let (_, seen) = http_req(port, &env.token, Method::GET, &path, None).await;
+        let approval = json!({ "enabled": true, "approvedHash": seen["current"]["hash"] });
+        let (st, saved) = http_req(port, &env.token, Method::PUT, &path, Some(approval)).await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+    }
     env.gh.upsert_issue(
         &env.repo,
         issue(701, "maintainer", "Fix flaky build", 1_764_892_810),
@@ -1515,8 +1538,20 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
         .expect("pub");
     assert!(s_idx < p_idx);
 
+    let chains: i64 = env
+        .db()
+        .with_conn(|conn| {
+            let sql = "SELECT COUNT(*) FROM completion_check_chains";
+            Ok(conn.query_row(sql, [], |row| row.get(0))?)
+        })
+        .expect("chains");
+    assert_eq!(chains, 0);
+    let af_calls = lines.iter().map(|l| l.replace(&req_id, "<req>")).collect();
+    let events = env.event_types(&env.item(701).id);
+
     env.finish().await;
     let _ = fs::remove_dir_all(&root);
+    (af_calls, events)
 }
 
 #[tokio::test]
@@ -2496,15 +2531,10 @@ async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
     env.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn merged_large_change_sampling_matrix() {
-    for (mode, percent, expected) in [
-        ("dark_factory", Value::Null, true),
-        ("dark_factory", json!(0), false),
-        ("software_factory", Value::Null, false),
-        ("software_factory", json!(10), true),
-    ] {
-        let (env, af, pr, _) = ready_cli_env("large-public", "maintainer").await;
+    async fn run_case(label: &'static str, mode: &'static str, percent: Value, expected: bool) {
+        let (env, af, pr, _) = ready_cli_env(label, "maintainer").await;
         let port = env.srv.port();
         let token = &env.token;
         let autonomy = format!("/api/projects/{}/autonomy", env.pid);
@@ -2519,18 +2549,41 @@ async fn merged_large_change_sampling_matrix() {
                 )
                 .await
                 .0,
-                StatusCode::BAD_REQUEST
+                StatusCode::BAD_REQUEST,
+                "case {label} bad={bad}"
             );
         }
         let tuning = if percent.is_null() {
-            let (status, ack) = http_req(port, token, Method::PUT, &autonomy, Some(json!({"mode":mode,"tuning":{"spotCheckPercent":if expected {0} else {100}},"limits":{"dailyBudgetUsd":20}}))).await;
-            assert_eq!(status, StatusCode::OK, "{ack}");
+            let (status, ack) = http_req(
+                port,
+                token,
+                Method::PUT,
+                &autonomy,
+                Some(json!({
+                    "mode": mode,
+                    "tuning": { "spotCheckPercent": if expected { 0 } else { 100 } },
+                    "limits": { "dailyBudgetUsd": 20 }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "case {label}: {ack}");
             Value::Null
         } else {
             json!({"spotCheckPercent":percent})
         };
-        let (status,ack) = http_req(port,token,Method::PUT,&autonomy,Some(json!({"mode":mode,"tuning":tuning,"limits":{"dailyBudgetUsd":20,"maxReviewableLines":1}}))).await;
-        assert_eq!(status, StatusCode::OK, "{ack}");
+        let (status, ack) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &autonomy,
+            Some(json!({
+                "mode": mode,
+                "tuning": tuning,
+                "limits": { "dailyBudgetUsd": 20, "maxReviewableLines": 1 }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "case {label}: {ack}");
         let factory = format!("/api/projects/{}/factory", env.pid);
         let tick = format!("{factory}/tick");
         env.post_ok(&tick, json!({})).await;
@@ -2538,20 +2591,52 @@ async fn merged_large_change_sampling_matrix() {
         env.post_ok(&tick, json!({})).await;
         env.post_ok(&tick, json!({})).await;
         let (_, state) = http_req(port, token, Method::GET, &factory, None).await;
-        assert_eq!(state["items"][0]["stage"], "held", "{state}");
+        assert_eq!(state["items"][0]["stage"], "held", "case {label}: {state}");
         fs::write(pr, "merged").unwrap();
         env.post_ok(&tick, json!({})).await;
         let (_, state) = http_req(port, token, Method::GET, &factory, None).await;
         let row = &state["items"][0];
-        assert_eq!(row["stage"], "merged");
+        assert_eq!(row["stage"], "merged", "case {label}: {row}");
         if expected {
-            assert_eq!(row["item"]["spotCheck"]["reason"], "large_change");
-            assert_eq!(row["item"]["spotCheck"]["state"], "pending");
+            assert_eq!(
+                row["item"]["spotCheck"]["reason"], "large_change",
+                "case {label}: {row}"
+            );
+            assert_eq!(
+                row["item"]["spotCheck"]["state"], "pending",
+                "case {label}: {row}"
+            );
         } else {
-            assert!(row["item"].get("spotCheck").is_none(), "{row}");
+            assert!(
+                row["item"].get("spotCheck").is_none(),
+                "case {label}: {row}"
+            );
         }
         env.finish().await;
     }
+
+    let cases = [
+        ("large-p-d-n", "dark_factory", Value::Null, true),
+        ("large-p-d-0", "dark_factory", json!(0), false),
+        ("large-p-s-n", "software_factory", Value::Null, false),
+        ("large-p-s-10", "software_factory", json!(10), true),
+    ];
+    let handles: Vec<(&'static str, tokio::task::JoinHandle<()>)> = cases
+        .into_iter()
+        .map(|(label, mode, percent, expected)| {
+            (
+                label,
+                tokio::spawn(run_case(label, mode, percent, expected)),
+            )
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for (label, handle) in handles {
+        if let Err(err) = handle.await {
+            failures.push(format!("{label}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[tokio::test]

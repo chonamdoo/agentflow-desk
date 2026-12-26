@@ -19,15 +19,15 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::auth::IngressMode;
+use crate::batch2_state::Batch2State;
 use crate::capability::{Capability, Reason, State, unavailable_response};
 use crate::event_hub::Batch4State;
 use crate::personal_release::{ReleaseGate, unavailable};
-use crate::routes_batch2::Batch2State;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
 
-const LOCAL: &str = "desktop_owner:local-human";
+pub const LOCAL: &str = "desktop_owner:local-human";
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -95,18 +95,18 @@ impl Principal {
 }
 
 #[derive(Default)]
-pub(crate) struct PersonalAccess {
-    pub(crate) attach: OnceLock<Weak<SshAttachManager>>,
-    pub(crate) realtime: OnceLock<Weak<Batch4State>>,
+pub struct PersonalAccess {
+    pub attach: OnceLock<Weak<SshAttachManager>>,
+    pub realtime: OnceLock<Weak<Batch4State>>,
     listeners: Mutex<Vec<Listener>>,
     binding: Mutex<Option<String>>,
     feature: Mutex<Option<Uuid>>,
-    enabled: AtomicBool,
-    release: ReleaseGate,
+    pub enabled: AtomicBool,
+    pub release: ReleaseGate,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PersonalConnection(pub Uuid);
+pub struct PersonalConnection(pub Uuid);
 
 #[derive(Clone)]
 pub struct PersonalAssistGrant {
@@ -116,12 +116,12 @@ pub struct PersonalAssistGrant {
     binding: String,
     feature: Uuid,
     connection: Option<PersonalConnection>,
-    b2: Arc<Batch2State>,
-    db: Arc<DeskDb>,
+    pub b2: Arc<Batch2State>,
+    pub db: Arc<DeskDb>,
 }
 
 tokio::task_local! {
-    pub(crate) static REQUEST_GRANT: Option<PersonalAssistGrant>;
+    pub static REQUEST_GRANT: Option<PersonalAssistGrant>;
 }
 
 fn denied() -> DbError {
@@ -230,15 +230,22 @@ impl PersonalAssistGrant {
     }
 }
 
-pub(crate) fn is_install_owner(ctx: &crate::routes_batch2::Batch2Context<'_>) -> bool {
-    match Principal::from_session(ctx.state, ctx.ingress_mode, ctx.actor, None, None) {
+pub trait InstallOwnerContext {
+    fn personal_state(&self) -> &Arc<Batch2State>;
+    fn ingress_mode(&self) -> &crate::auth::IngressMode;
+    fn actor(&self) -> &str;
+}
+
+pub fn is_install_owner(ctx: &impl InstallOwnerContext) -> bool {
+    let state = ctx.personal_state();
+    match Principal::from_session(state, ctx.ingress_mode(), ctx.actor(), None, None) {
         Some(Principal::Local) => true,
-        Some(principal @ Principal::Attach(_)) => principal.generation(ctx.state, "").is_some(),
+        Some(principal @ Principal::Attach(_)) => principal.generation(state, "").is_some(),
         _ => false,
     }
 }
 
-pub(crate) fn change_owner_settings(
+pub fn change_owner_settings(
     db: &DeskDb,
     b2: &Batch2State,
     data_dir: &Path,
@@ -356,7 +363,7 @@ pub(crate) fn change_owner_settings(
     })
 }
 
-pub(crate) fn capture(
+pub fn capture(
     db: &Arc<DeskDb>,
     b2: &Arc<Batch2State>,
     mode: &IngressMode,
@@ -414,7 +421,7 @@ fn invalid() -> DbError {
     }
 }
 
-fn resolve(
+pub fn resolve(
     grant: &PersonalAssistGrant,
     method: &Method,
     device: Option<&str>,
@@ -480,7 +487,7 @@ pub(crate) fn handle(method: &Method, path: &str, ctx: &Batch3Context<'_>) -> Op
     Some(reply)
 }
 
-pub(crate) fn admit(
+pub fn admit(
     grant: Result<PersonalAssistGrant, DbError>,
     parts: &mut http::request::Parts,
     path: &str,
@@ -518,7 +525,7 @@ struct Listener {
     tx: mpsc::Sender<Notice>,
 }
 
-pub(crate) enum Notice {
+pub enum Notice {
     Revoked,
     Changed(String, Uuid),
 }
@@ -531,11 +538,11 @@ pub struct PersonalSocket {
 
 impl PersonalAccess {
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_release_manifest_for_test(&mut self, raw: &str) {
+    pub fn set_release_manifest_for_test(&mut self, raw: &str) {
         self.release = ReleaseGate::from_manifest(raw);
     }
 
-    pub(crate) fn initialize_on_boot(&self, db: &DeskDb, data_dir: &Path) {
+    pub fn initialize_on_boot(&self, db: &DeskDb, data_dir: &Path) {
         match db.consume_personal_boot_state(
             data_dir,
             self.release.evidence(),
@@ -557,7 +564,7 @@ impl PersonalAccess {
         }
     }
 
-    pub(crate) fn reply_style_state(&self, db: &DeskDb, b2: &Batch2State) -> State {
+    pub fn reply_style_state(&self, db: &DeskDb, b2: &Batch2State) -> State {
         if !self.enabled.load(Ordering::Acquire) {
             return State::Unavailable(Reason::Disabled);
         }
@@ -668,7 +675,7 @@ impl PersonalAccess {
         result
     }
 
-    pub(crate) fn finish(&self, b2: &Batch2State, db: &DeskDb, data_dir: Option<&Path>) {
+    pub fn finish(&self, b2: &Batch2State, db: &DeskDb, data_dir: Option<&Path>) {
         b2.with_remote_access_lock(|| {
             let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
             let plan = self.release.begin_shutdown_with_state(was_enabled);
@@ -728,7 +735,7 @@ impl PersonalAccess {
 }
 
 impl PersonalSocket {
-    pub(crate) fn register(
+    pub fn register(
         b2: &Arc<Batch2State>,
         mode: &IngressMode,
         actor: &str,
@@ -755,14 +762,14 @@ impl PersonalSocket {
         })
     }
 
-    pub(crate) async fn receive(socket: &mut Option<Self>) -> Option<Notice> {
+    pub async fn receive(socket: &mut Option<Self>) -> Option<Notice> {
         match socket {
             Some(socket) => socket.rx.recv().await,
             None => std::future::pending().await,
         }
     }
 
-    pub(crate) fn deliver<T>(
+    pub fn deliver<T>(
         &self,
         db: &DeskDb,
         notice: Notice,

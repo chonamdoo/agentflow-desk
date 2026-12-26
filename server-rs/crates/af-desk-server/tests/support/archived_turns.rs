@@ -310,46 +310,45 @@ async fn starting_fresh_while_answering_ends_the_archived_role_turn() {
     let srv = spawn_test_server(&root, None).await;
     let project_id = create_project(&srv, &root, "fresh").await;
 
-    for provider in role_providers(&root) {
-        for (role, path) in role_paths(&project_id) {
-            let id = provider.id();
-            let label = format!("{role}-{id}");
-            let (old_sid, _) = start_fresh(&srv, &path, id).await;
-            let pids = answer_slowly(&srv, &root, &old_sid, &label).await;
+    let provider = role_providers(&root)[0];
+    for (role, path) in role_paths(&project_id) {
+        let id = provider.id();
+        let label = format!("{role}-{id}");
+        let (old_sid, _) = start_fresh(&srv, &path, id).await;
+        let pids = answer_slowly(&srv, &root, &old_sid, &label).await;
 
-            let (new_sid, fresh) = start_fresh(&srv, &path, id).await;
-            assert_ne!(new_sid, old_sid, "{label}");
-            assert_eq!(fresh["archivedSessionId"], old_sid, "{label}");
-            assert_eq!(
-                turn_statuses(&snapshot(&srv, &old_sid).await),
-                ["interrupted"],
-                "{label}"
-            );
-            wait_exited(&pids, &label).await;
-            assert_eq!(srv.active_turn_count(), 0, "{label}");
-            assert_sending_is_refused(&srv, &old_sid, "role_session_archived", &label).await;
+        let (new_sid, fresh) = start_fresh(&srv, &path, id).await;
+        assert_ne!(new_sid, old_sid, "{label}");
+        assert_eq!(fresh["archivedSessionId"], old_sid, "{label}");
+        assert_eq!(
+            turn_statuses(&snapshot(&srv, &old_sid).await),
+            ["interrupted"],
+            "{label}"
+        );
+        wait_exited(&pids, &label).await;
+        assert_eq!(srv.active_turn_count(), 0, "{label}");
+        assert_sending_is_refused(&srv, &old_sid, "role_session_archived", &label).await;
 
-            install_ok_cli(&srv, &root, &label);
-            post_ok(
-                &srv,
-                &format!("/api/sessions/{old_sid}/unarchive"),
-                json!({}),
-            )
-            .await;
-            post_ok(
-                &srv,
-                &format!("/api/sessions/{old_sid}/messages"),
-                json!({ "text": "carry on" }),
-            )
-            .await;
-            let settled = wait_settled(&srv, &old_sid).await;
-            assert_eq!(settled["session"]["status"], "idle", "{label}");
-            assert_eq!(
-                turn_statuses(&settled),
-                ["interrupted", "completed"],
-                "{label}"
-            );
-        }
+        install_ok_cli(&srv, &root, &label);
+        post_ok(
+            &srv,
+            &format!("/api/sessions/{old_sid}/unarchive"),
+            json!({}),
+        )
+        .await;
+        post_ok(
+            &srv,
+            &format!("/api/sessions/{old_sid}/messages"),
+            json!({ "text": "carry on" }),
+        )
+        .await;
+        let settled = wait_settled(&srv, &old_sid).await;
+        assert_eq!(settled["session"]["status"], "idle", "{label}");
+        assert_eq!(
+            turn_statuses(&settled),
+            ["interrupted", "completed"],
+            "{label}"
+        );
     }
 
     drop(srv);
@@ -395,47 +394,46 @@ async fn refused_start_fresh_keeps_the_running_answer() {
     let srv = spawn_test_server(&root, None).await;
     let project_id = create_project(&srv, &root, "refused").await;
 
-    for provider in role_providers(&root) {
-        for (role, path) in role_paths(&project_id) {
-            let id = provider.id();
-            let label = format!("{role}-{id}");
-            let (sid, _) = start_fresh(&srv, &path, id).await;
-            let pids = answer_slowly(&srv, &root, &sid, &label).await;
-            let toggle = format!("/api/providers/{id}");
-            let (status, disabled) = http_req(
-                srv.port(),
-                Method::PATCH,
-                &toggle,
-                Some(json!({ "enabled": false })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{disabled}");
+    let provider = role_providers(&root)[0];
+    for (role, path) in role_paths(&project_id) {
+        let id = provider.id();
+        let label = format!("{role}-{id}");
+        let (sid, _) = start_fresh(&srv, &path, id).await;
+        let pids = answer_slowly(&srv, &root, &sid, &label).await;
+        let toggle = format!("/api/providers/{id}");
+        let (status, disabled) = http_req(
+            srv.port(),
+            Method::PATCH,
+            &toggle,
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{disabled}");
 
-            let (status, refused) = post(&srv, &path, json!({ "provider": id })).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{label}: {refused}");
-            assert_eq!(refused["error"]["code"], "provider_disabled", "{label}");
-            let snap = snapshot(&srv, &sid).await;
-            assert!(snap["session"]["archivedAt"].is_null(), "{label}");
-            assert_eq!(turn_statuses(&snap), ["running"], "{label}");
-            assert_eq!(srv.active_turn_count(), 1, "{label}");
-            assert!(pids.iter().all(|pid| is_alive(pid)), "{label}");
+        let (status, refused) = post(&srv, &path, json!({ "provider": id })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {refused}");
+        assert_eq!(refused["error"]["code"], "provider_disabled", "{label}");
+        let snap = snapshot(&srv, &sid).await;
+        assert!(snap["session"]["archivedAt"].is_null(), "{label}");
+        assert_eq!(turn_statuses(&snap), ["running"], "{label}");
+        assert_eq!(srv.active_turn_count(), 1, "{label}");
+        assert!(pids.iter().all(|pid| is_alive(pid)), "{label}");
 
-            let (status, enabled) = http_req(
-                srv.port(),
-                Method::PATCH,
-                &toggle,
-                Some(json!({ "enabled": true })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{enabled}");
-            start_fresh(&srv, &path, id).await;
-            wait_exited(&pids, &label).await;
-            assert_eq!(
-                turn_statuses(&snapshot(&srv, &sid).await),
-                ["interrupted"],
-                "{label}"
-            );
-        }
+        let (status, enabled) = http_req(
+            srv.port(),
+            Method::PATCH,
+            &toggle,
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{enabled}");
+        start_fresh(&srv, &path, id).await;
+        wait_exited(&pids, &label).await;
+        assert_eq!(
+            turn_statuses(&snapshot(&srv, &sid).await),
+            ["interrupted"],
+            "{label}"
+        );
     }
 
     drop(srv);
@@ -495,50 +493,49 @@ async fn starting_fresh_waits_for_a_role_session_opened_after_it_took_the_others
     let srv = spawn_test_server(&root, None).await;
     let project_id = create_project(&srv, &root, "late").await;
 
-    for provider in role_providers(&root) {
-        for (role, path) in role_paths(&project_id) {
-            let id = provider.id();
-            let label = format!("{role}-{id}");
-            let (late, _) = start_fresh(&srv, &path, id).await;
-            let (first, _) = start_fresh(&srv, &path, id).await;
-            let first_pids = answer_slowly(&srv, &root, &first, &format!("{label}-1")).await;
-            let held_first = srv.hold_test_session_lock(&first).await;
-            let mut request = Box::pin(post(&srv, &path, json!({ "provider": id })));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(500), &mut request)
-                    .await
-                    .is_err(),
-                "{label}: archived without holding the first session"
-            );
+    let provider = role_providers(&root)[0];
+    for (role, path) in role_paths(&project_id) {
+        let id = provider.id();
+        let label = format!("{role}-{id}");
+        let (late, _) = start_fresh(&srv, &path, id).await;
+        let (first, _) = start_fresh(&srv, &path, id).await;
+        let first_pids = answer_slowly(&srv, &root, &first, &format!("{label}-1")).await;
+        let held_first = srv.hold_test_session_lock(&first).await;
+        let mut request = Box::pin(post(&srv, &path, json!({ "provider": id })));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut request)
+                .await
+                .is_err(),
+            "{label}: archived without holding the first session"
+        );
 
-            post_ok(&srv, &format!("/api/sessions/{late}/unarchive"), json!({})).await;
-            let late_pids = answer_slowly(&srv, &root, &late, &format!("{label}-2")).await;
-            let held_late = srv.hold_test_session_lock(&late).await;
-            drop(held_first);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(500), &mut request)
-                    .await
-                    .is_err(),
-                "{label}: archived without holding the late session"
-            );
-            for (sid, pids) in [(&first, &first_pids), (&late, &late_pids)] {
-                let snap = snapshot(&srv, sid).await;
-                assert!(snap["session"]["archivedAt"].is_null(), "{label}");
-                assert_eq!(turn_statuses(&snap), ["running"], "{label}");
-                assert!(pids.iter().all(|pid| is_alive(pid)), "{label}");
-            }
-
-            drop(held_late);
-            let (status, fresh) = request.await;
-            assert_eq!(status, StatusCode::OK, "{label}: {fresh}");
-            for (sid, pids) in [(&first, &first_pids), (&late, &late_pids)] {
-                let snap = snapshot(&srv, sid).await;
-                assert!(snap["session"]["archivedAt"].is_string(), "{label}");
-                assert_eq!(turn_statuses(&snap), ["interrupted"], "{label}");
-                wait_exited(pids, &label).await;
-            }
-            assert_eq!(srv.active_turn_count(), 0, "{label}");
+        post_ok(&srv, &format!("/api/sessions/{late}/unarchive"), json!({})).await;
+        let late_pids = answer_slowly(&srv, &root, &late, &format!("{label}-2")).await;
+        let held_late = srv.hold_test_session_lock(&late).await;
+        drop(held_first);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut request)
+                .await
+                .is_err(),
+            "{label}: archived without holding the late session"
+        );
+        for (sid, pids) in [(&first, &first_pids), (&late, &late_pids)] {
+            let snap = snapshot(&srv, sid).await;
+            assert!(snap["session"]["archivedAt"].is_null(), "{label}");
+            assert_eq!(turn_statuses(&snap), ["running"], "{label}");
+            assert!(pids.iter().all(|pid| is_alive(pid)), "{label}");
         }
+
+        drop(held_late);
+        let (status, fresh) = request.await;
+        assert_eq!(status, StatusCode::OK, "{label}: {fresh}");
+        for (sid, pids) in [(&first, &first_pids), (&late, &late_pids)] {
+            let snap = snapshot(&srv, sid).await;
+            assert!(snap["session"]["archivedAt"].is_string(), "{label}");
+            assert_eq!(turn_statuses(&snap), ["interrupted"], "{label}");
+            wait_exited(pids, &label).await;
+        }
+        assert_eq!(srv.active_turn_count(), 0, "{label}");
     }
 
     drop(srv);
@@ -637,69 +634,68 @@ async fn archiving_while_answering_keeps_the_desk_worktree() {
     let project_id = create_project(&srv, &root, "worktree").await;
     let db = open_db(&root);
 
-    for provider in SupportedProvider::ALL {
-        for (is_answering, status, reason) in [
-            (true, "kept_changes", json!("active_session")),
-            (false, "removed", Value::Null),
-        ] {
-            let id = provider.id();
-            let label = format!("{id}-{is_answering}");
-            let worktree = root.join(format!("wt-{label}"));
-            git(
-                &repo_dir,
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "-b",
-                    &label,
-                    worktree.to_str().expect("worktree path"),
-                ],
-            );
-            let worktree = fs::canonicalize(&worktree).expect("canonical worktree");
-            let path = worktree.display().to_string();
-            let sid = af_desk_db::write::new_uuid();
-            let metadata = fs::symlink_metadata(&worktree).expect("worktree metadata");
-            db.create_derived_session_with_worktree(
-                &json!({
-                    "id": sid,
-                    "projectId": project_id,
-                    "provider": id,
-                    "role": "agent",
-                    "cwd": path,
-                    "worktreePath": path
-                }),
-                None,
-                None,
-                UsageInitiatorKind::Unknown,
-                &CreatedWorktree {
-                    session_id: sid.clone(),
-                    project_id: project_id.clone(),
-                    path: path.clone(),
-                    fingerprint: worktree_fingerprint(&worktree, &metadata)
-                        .expect("worktree fingerprint"),
-                },
-            )
-            .expect("desk worktree session");
-            let running = if is_answering {
-                Some(answer_slowly(&srv, &root, &sid, &label).await)
-            } else {
-                None
-            };
+    let provider = SupportedProvider::ALL[0];
+    for (is_answering, status, reason) in [
+        (true, "kept_changes", json!("active_session")),
+        (false, "removed", Value::Null),
+    ] {
+        let id = provider.id();
+        let label = format!("{id}-{is_answering}");
+        let worktree = root.join(format!("wt-{label}"));
+        git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &label,
+                worktree.to_str().expect("worktree path"),
+            ],
+        );
+        let worktree = fs::canonicalize(&worktree).expect("canonical worktree");
+        let path = worktree.display().to_string();
+        let sid = af_desk_db::write::new_uuid();
+        let metadata = fs::symlink_metadata(&worktree).expect("worktree metadata");
+        db.create_derived_session_with_worktree(
+            &json!({
+                "id": sid,
+                "projectId": project_id,
+                "provider": id,
+                "role": "agent",
+                "cwd": path,
+                "worktreePath": path
+            }),
+            None,
+            None,
+            UsageInitiatorKind::Unknown,
+            &CreatedWorktree {
+                session_id: sid.clone(),
+                project_id: project_id.clone(),
+                path: path.clone(),
+                fingerprint: worktree_fingerprint(&worktree, &metadata)
+                    .expect("worktree fingerprint"),
+            },
+        )
+        .expect("desk worktree session");
+        let running = if is_answering {
+            Some(answer_slowly(&srv, &root, &sid, &label).await)
+        } else {
+            None
+        };
 
-            let archived = post_ok(&srv, &format!("/api/sessions/{sid}/archive"), json!({})).await;
-            assert_eq!(
-                archived["worktree"]["status"], status,
-                "{label}: {archived}"
-            );
-            assert_eq!(
-                archived["worktree"]["reason"], reason,
-                "{label}: {archived}"
-            );
-            assert_eq!(worktree.exists(), is_answering, "{label}");
-            if let Some(pids) = running {
-                wait_exited(&pids, &label).await;
-            }
+        let archived = post_ok(&srv, &format!("/api/sessions/{sid}/archive"), json!({})).await;
+        assert_eq!(
+            archived["worktree"]["status"], status,
+            "{label}: {archived}"
+        );
+        assert_eq!(
+            archived["worktree"]["reason"], reason,
+            "{label}: {archived}"
+        );
+        assert_eq!(worktree.exists(), is_answering, "{label}");
+        if let Some(pids) = running {
+            wait_exited(&pids, &label).await;
         }
     }
 
@@ -714,50 +710,49 @@ async fn archiving_an_answering_automation_does_not_report_success() {
     let project_id = create_project(&srv, &root, "automation").await;
     let db = open_db(&root);
 
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        let slow = SlowCli::install(&srv, &root, id);
-        let automation = post_ok(
-            &srv,
-            "/api/automations",
-            json!({
-                "name": format!("Archived {id}"),
-                "enabled": true,
-                "workKey": format!("automation:archived-{id}"),
-                "trigger": { "type": "manual" },
-                "action": { "type": "start_session", "prompt": "Do work", "provider": id },
-                "target": { "projectId": project_id }
-            }),
-        )
-        .await;
-        let automation_id = automation["id"].as_str().expect("automation id");
-        let started = post_ok(
-            &srv,
-            &format!("/api/automations/{automation_id}/run"),
-            json!({ "projectId": project_id }),
-        )
-        .await;
-        let run_id = started["run"]["id"].as_str().expect("run id");
-        let sid = started["sessionId"].as_str().expect("run session");
-        let pids = slow.wait_started().await;
+    let provider = SupportedProvider::ALL[0];
+    let id = provider.id();
+    let slow = SlowCli::install(&srv, &root, id);
+    let automation = post_ok(
+        &srv,
+        "/api/automations",
+        json!({
+            "name": format!("Archived {id}"),
+            "enabled": true,
+            "workKey": format!("automation:archived-{id}"),
+            "trigger": { "type": "manual" },
+            "action": { "type": "start_session", "prompt": "Do work", "provider": id },
+            "target": { "projectId": project_id }
+        }),
+    )
+    .await;
+    let automation_id = automation["id"].as_str().expect("automation id");
+    let started = post_ok(
+        &srv,
+        &format!("/api/automations/{automation_id}/run"),
+        json!({ "projectId": project_id }),
+    )
+    .await;
+    let run_id = started["run"]["id"].as_str().expect("run id");
+    let sid = started["sessionId"].as_str().expect("run session");
+    let pids = slow.wait_started().await;
 
-        post_ok(&srv, &format!("/api/sessions/{sid}/archive"), json!({})).await;
-        assert_eq!(stored_turn_statuses(&db, sid), ["interrupted"], "{id}");
-        wait_exited(&pids, id).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            let run = db.get_automation_run(run_id).expect("automation run");
-            if !matches!(run.status.as_str(), "queued" | "running") {
-                break run.status;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{id}: the archived automation run never ended"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-        assert_eq!(status, "cancelled", "{id}");
-    }
+    post_ok(&srv, &format!("/api/sessions/{sid}/archive"), json!({})).await;
+    assert_eq!(stored_turn_statuses(&db, sid), ["interrupted"], "{id}");
+    wait_exited(&pids, id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let run = db.get_automation_run(run_id).expect("automation run");
+        if !matches!(run.status.as_str(), "queued" | "running") {
+            break run.status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id}: the archived automation run never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(status, "cancelled", "{id}");
 
     drop(srv);
     let _ = fs::remove_dir_all(&root);

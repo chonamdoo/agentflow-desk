@@ -193,6 +193,7 @@ export function CommandPalette() {
   const open = useUiStore((s) => s.paletteOpen);
   const setOpen = useUiStore((s) => s.setPaletteOpen);
   const clearPaletteReturnFocus = useUiStore((s) => s.clearPaletteReturnFocus);
+  const { t } = useI18n();
   const skipReturnFocusRef = useRef(false);
   const [search, setSearch] = useState("");
   // Each opening starts from an empty search.
@@ -203,6 +204,49 @@ export function CommandPalette() {
       setSearch("");
     }
   }, [open]);
+
+  const closeForAction = () => {
+    skipReturnFocusRef.current = true;
+    setOpen(false);
+  };
+  const handleCloseAutoFocus = (event: Event) => {
+    const skip = skipReturnFocusRef.current;
+    skipReturnFocusRef.current = false;
+    const target = useUiStore.getState().paletteReturnFocus;
+    clearPaletteReturnFocus();
+    if (skip) return;
+    if (isFocusableReturnTarget(target)) {
+      event.preventDefault();
+      target.focus({ preventScroll: true });
+    }
+  };
+
+  return (
+    <CommandDialog
+      open={open}
+      onOpenChange={(nextOpen) => setOpen(nextOpen)}
+      onCloseAutoFocus={handleCloseAutoFocus}
+      title={t("palette.title")}
+      className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-xl"
+    >
+      <CommandPaletteContent
+        closeForAction={closeForAction}
+        search={search}
+        onSearchChange={setSearch}
+      />
+    </CommandDialog>
+  );
+}
+
+function CommandPaletteContent({
+  closeForAction,
+  search,
+  onSearchChange,
+}: {
+  closeForAction: () => void;
+  search: string;
+  onSearchChange: (search: string) => void;
+}) {
   const { data } = useSnapshot();
   const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
   const visibleSettings = utilityModelAvailable
@@ -220,24 +264,9 @@ export function CommandPalette() {
   const current = sessionId ? data?.sessions.find((s) => s.id === sessionId) : undefined;
   const automationSource = current && canMakeAutomation(current) ? current : undefined;
 
-  const closeForAction = () => {
-    skipReturnFocusRef.current = true;
-    setOpen(false);
-  };
   const run = (fn: () => void) => () => {
     closeForAction();
     fn();
-  };
-  const handleCloseAutoFocus = (event: Event) => {
-    const skip = skipReturnFocusRef.current;
-    skipReturnFocusRef.current = false;
-    const target = useUiStore.getState().paletteReturnFocus;
-    clearPaletteReturnFocus();
-    if (skip) return;
-    if (isFocusableReturnTarget(target)) {
-      event.preventDefault();
-      target.focus({ preventScroll: true });
-    }
   };
   const switchLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
@@ -251,226 +280,219 @@ export function CommandPalette() {
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
 
   return (
-    <CommandDialog
-      open={open}
-      onOpenChange={(nextOpen) => setOpen(nextOpen)}
-      onCloseAutoFocus={handleCloseAutoFocus}
-      title={t("palette.title")}
-      className="border-[var(--line-2,var(--border))] bg-[var(--s1,var(--popover))] shadow-[var(--lift-3,0_22px_54px_-16px_oklch(0_0_0/68%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))] sm:max-w-xl"
-    >
-      <Command filter={paletteFilter}>
-        <CommandInput
-          placeholder={t("palette.placeholder")}
-          value={search}
-          onValueChange={setSearch}
-        />
-        <CommandList className="max-h-[min(440px,60dvh)]">
-          <CommandEmpty>{t("palette.empty")}</CommandEmpty>
-          {oldestWaiting && (
-            <CommandGroup heading={t("palette.groupNeedsYou")}>
-              <Row
-                testId="palette-next-waiting"
-                icon={<AlertCircle className="text-[var(--needs,var(--status-waiting))]" />}
-                label={t("palette.nextWaiting")}
-                hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt, lang)}`}
-                value={`next item needing attention waiting inbox ${oldestWaiting.title}`}
-                keys="inbox"
-                onSelect={run(() => navigate({ to: "/inbox", search: { item: oldestWaiting.id } }))}
-              />
-            </CommandGroup>
-          )}
-          <CommandGroup heading={t("palette.groupGoTo")}>
+    <Command filter={paletteFilter}>
+      <CommandInput
+        placeholder={t("palette.placeholder")}
+        value={search}
+        onValueChange={onSearchChange}
+      />
+      <CommandList className="max-h-[min(440px,60dvh)]">
+        <CommandEmpty>{t("palette.empty")}</CommandEmpty>
+        {oldestWaiting && (
+          <CommandGroup heading={t("palette.groupNeedsYou")}>
             <Row
-              icon={<ShieldCheck />}
-              label={t("nav.inbox")}
+              testId="palette-next-waiting"
+              icon={<AlertCircle className="text-[var(--needs,var(--status-waiting))]" />}
+              label={t("palette.nextWaiting")}
+              hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt, lang)}`}
+              value={`next item needing attention waiting inbox ${oldestWaiting.title}`}
               keys="inbox"
-              onSelect={run(() => navigate({ to: "/inbox" }))}
+              onSelect={run(() => navigate({ to: "/inbox", search: { item: oldestWaiting.id } }))}
             />
+          </CommandGroup>
+        )}
+        <CommandGroup heading={t("palette.groupGoTo")}>
+          <Row
+            icon={<ShieldCheck />}
+            label={t("nav.inbox")}
+            keys="inbox"
+            onSelect={run(() => navigate({ to: "/inbox" }))}
+          />
+          <Row
+            icon={<Cpu />}
+            label={t("nav.bots")}
+            hint={t("palette.botsHint")}
+            value="bots workspace needs you approvals estop"
+            onSelect={run(() => navigate({ to: "/bots" }))}
+          />
+          <Row
+            icon={<Layers />}
+            label={t("nav.studios")}
+            value="studios backup verify bot command recipes vault"
+            onSelect={run(() => navigate({ to: "/studios" }))}
+          />
+          <Row
+            icon={<Activity />}
+            label={t("nav.healthStudio")}
+            value="health studio bot skill oncall repro hill climb"
+            onSelect={run(() => navigate({ to: "/health-studio" }))}
+          />
+          <Row
+            icon={<MessageSquare />}
+            label={t("nav.channels")}
+            hint={t("palette.channelsHint")}
+            value="channels telegram slack discord whatsapp webhooks pairings"
+            onSelect={run(() => navigate({ to: "/channels" }))}
+          />
+          <Row
+            icon={<TextSearch />}
+            label={t("palette.searchTranscripts")}
+            hint={t("palette.searchTranscriptsHint")}
+            value="search transcripts find messages commands"
+            onSelect={run(() => navigate({ to: "/search" }))}
+          />
+          {data?.projects.map((p) => (
             <Row
-              icon={<Cpu />}
-              label={t("nav.bots")}
-              hint={t("palette.botsHint")}
-              value="bots workspace needs you approvals estop"
-              onSelect={run(() => navigate({ to: "/bots" }))}
+              key={p.id}
+              icon={<ProjectTile project={p} />}
+              label={p.name}
+              hint={t("palette.projectHome")}
+              onSelect={run(() =>
+                navigate({ to: "/projects/$projectId", params: { projectId: p.id } }),
+              )}
             />
-            <Row
-              icon={<Layers />}
-              label={t("nav.studios")}
-              value="studios backup verify bot command recipes vault"
-              onSelect={run(() => navigate({ to: "/studios" }))}
-            />
-            <Row
-              icon={<Activity />}
-              label={t("nav.healthStudio")}
-              value="health studio bot skill oncall repro hill climb"
-              onSelect={run(() => navigate({ to: "/health-studio" }))}
-            />
-            <Row
-              icon={<MessageSquare />}
-              label={t("nav.channels")}
-              hint={t("palette.channelsHint")}
-              value="channels telegram slack discord whatsapp webhooks pairings"
-              onSelect={run(() => navigate({ to: "/channels" }))}
-            />
-            <Row
-              icon={<TextSearch />}
-              label={t("palette.searchTranscripts")}
-              hint={t("palette.searchTranscriptsHint")}
-              value="search transcripts find messages commands"
-              onSelect={run(() => navigate({ to: "/search" }))}
-            />
-            {data?.projects.map((p) => (
+          ))}
+          {data?.projects
+            .filter((p) => isFactoryMode(p.autonomyMode))
+            .map((p) => (
               <Row
-                key={p.id}
-                icon={<ProjectTile project={p} />}
-                label={p.name}
-                hint={t("palette.projectHome")}
+                key={`factory-view:${p.id}`}
+                icon={<MonitorPlay />}
+                label={t("palette.factoryView", { name: p.name })}
+                hint={t("palette.factoryViewHint")}
+                value={`factory view ${p.name} pipeline full screen`}
                 onSelect={run(() =>
-                  navigate({ to: "/projects/$projectId", params: { projectId: p.id } }),
+                  navigate({
+                    to: "/projects/$projectId/factory/view",
+                    params: { projectId: p.id },
+                  }),
                 )}
               />
             ))}
-            {data?.projects
-              .filter((p) => isFactoryMode(p.autonomyMode))
-              .map((p) => (
-                <Row
-                  key={`factory-view:${p.id}`}
-                  icon={<MonitorPlay />}
-                  label={t("palette.factoryView", { name: p.name })}
-                  hint={t("palette.factoryViewHint")}
-                  value={`factory view ${p.name} pipeline full screen`}
-                  onSelect={run(() =>
-                    navigate({
-                      to: "/projects/$projectId/factory/view",
-                      params: { projectId: p.id },
-                    }),
-                  )}
-                />
-              ))}
-          </CommandGroup>
-          <CommandGroup heading={t("palette.groupSessions")}>
-            {data?.sessions
-              .filter((s) => s.role === "agent")
-              .map((s) => (
-                <Row
-                  key={s.id}
-                  value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""}`}
-                  icon={<StatusDot status={s.status} />}
-                  label={s.title ?? s.purpose}
-                  hint={projectName(s.projectId)}
-                  badge={s.archivedAt ? t("palette.archived") : undefined}
-                  onSelect={run(() =>
-                    navigate({ to: "/sessions/$sessionId", params: { sessionId: s.id } }),
-                  )}
-                />
-              ))}
-          </CommandGroup>
-          <PaletteTranscripts search={search} close={closeForAction} />
-          <CommandSeparator />
-          <CommandGroup heading={t("palette.groupActions")}>
-            {current && <ForkCurrentSession session={current} close={closeForAction} />}
-            {current && <HandoffCurrentSession session={current} close={closeForAction} />}
-            {current && <ReviewCurrentSession session={current} close={closeForAction} />}
-            {automationSource?.projectId && (
+        </CommandGroup>
+        <CommandGroup heading={t("palette.groupSessions")}>
+          {data?.sessions
+            .filter((s) => s.role === "agent")
+            .map((s) => (
               <Row
-                icon={<Workflow />}
-                label={t("palette.makeAutomation")}
-                hint={automationSource.title ?? automationSource.purpose}
-                onSelect={run(
-                  () =>
-                    automationSource.projectId &&
-                    navigate({
-                      to: "/projects/$projectId/automations/new",
-                      params: { projectId: automationSource.projectId },
-                      search: { session: automationSource.id },
-                    }),
+                key={s.id}
+                value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""}`}
+                icon={<StatusDot status={s.status} />}
+                label={s.title ?? s.purpose}
+                hint={projectName(s.projectId)}
+                badge={s.archivedAt ? t("palette.archived") : undefined}
+                onSelect={run(() =>
+                  navigate({ to: "/sessions/$sessionId", params: { sessionId: s.id } }),
                 )}
               />
-            )}
+            ))}
+        </CommandGroup>
+        <PaletteTranscripts search={search} close={closeForAction} />
+        <CommandSeparator />
+        <CommandGroup heading={t("palette.groupActions")}>
+          {current && <ForkCurrentSession session={current} close={closeForAction} />}
+          {current && <HandoffCurrentSession session={current} close={closeForAction} />}
+          {current && <ReviewCurrentSession session={current} close={closeForAction} />}
+          {automationSource?.projectId && (
             <Row
-              icon={<MessageSquarePlus />}
-              label={t("palette.newSession")}
+              icon={<Workflow />}
+              label={t("palette.makeAutomation")}
+              hint={automationSource.title ?? automationSource.purpose}
               onSelect={run(
                 () =>
-                  data?.projects[0] &&
+                  automationSource.projectId &&
                   navigate({
-                    to: "/projects/$projectId/new",
-                    params: { projectId: data.projects[0].id },
+                    to: "/projects/$projectId/automations/new",
+                    params: { projectId: automationSource.projectId },
+                    search: { session: automationSource.id },
                   }),
               )}
             />
+          )}
+          <Row
+            icon={<MessageSquarePlus />}
+            label={t("palette.newSession")}
+            onSelect={run(
+              () =>
+                data?.projects[0] &&
+                navigate({
+                  to: "/projects/$projectId/new",
+                  params: { projectId: data.projects[0].id },
+                }),
+            )}
+          />
+          <Row
+            testId="palette-global-estop"
+            icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
+            label={t("palette.globalEstop")}
+            hint={t("palette.globalEstopHint")}
+            value="global estop emergency stop halt all bots"
+            onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
+          />
+          <Row
+            icon={<FolderPlus />}
+            label={t("palette.addProject")}
+            onSelect={run(() => useUiStore.getState().setAddProjectOpen(true))}
+          />
+          <Row
+            icon={<PanelLeft />}
+            label={t("palette.toggleSidebar")}
+            keys="sidebar"
+            onSelect={run(layout.toggleSidebar)}
+          />
+          <Row
+            icon={<PanelRight />}
+            label={t("palette.toggleRightPanel")}
+            keys="rightPanel"
+            onSelect={run(() => togglePanel())}
+          />
+          <Row
+            icon={<Moon />}
+            label={t("palette.toggleTheme")}
+            keys="theme"
+            onSelect={run(toggleTheme)}
+          />
+          <Row
+            testId="palette-switch-language"
+            icon={<Languages />}
+            label={t("palette.switchLanguage")}
+            value="switch language english korean 한국어 언어 locale i18n"
+            onSelect={run(switchLanguage)}
+          />
+          <Row
+            icon={<Keyboard />}
+            label={t("palette.shortcuts")}
+            keys="help"
+            onSelect={run(() => useUiStore.getState().setShortcutsOpen(true))}
+          />
+          <Row
+            icon={<SlidersHorizontal />}
+            label={t("palette.agentConfig")}
+            hint={t("palette.agentConfigHint")}
+            onSelect={run(() => navigate({ to: "/agents" }))}
+          />
+          <Row
+            icon={<Rocket />}
+            label={t("palette.firstRunSetup")}
+            onSelect={run(() => navigate({ to: "/setup" }))}
+          />
+        </CommandGroup>
+        <CommandGroup heading={t("palette.groupSettings")}>
+          {visibleSettings.map((section) => (
             <Row
-              icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
-              label={t("palette.globalEstop")}
-              hint={t("palette.globalEstopHint")}
-              value="global estop emergency stop halt all bots"
-              onSelect={run(() => navigate({ to: "/bots" }))}
+              key={section}
+              icon={<Settings />}
+              label={t("palette.settingsPrefix", {
+                section:
+                  lang === "en"
+                    ? `${section[0]?.toUpperCase()}${section.slice(1)}`
+                    : t(`settings.nav.${section}`),
+              })}
+              onSelect={run(() => navigate({ to: "/settings/$section", params: { section } }))}
             />
-            <Row
-              icon={<FolderPlus />}
-              label={t("palette.addProject")}
-              onSelect={run(() => useUiStore.getState().setAddProjectOpen(true))}
-            />
-            <Row
-              icon={<PanelLeft />}
-              label={t("palette.toggleSidebar")}
-              keys="sidebar"
-              onSelect={run(layout.toggleSidebar)}
-            />
-            <Row
-              icon={<PanelRight />}
-              label={t("palette.toggleRightPanel")}
-              keys="rightPanel"
-              onSelect={run(() => togglePanel())}
-            />
-            <Row
-              icon={<Moon />}
-              label={t("palette.toggleTheme")}
-              keys="theme"
-              onSelect={run(toggleTheme)}
-            />
-            <Row
-              testId="palette-switch-language"
-              icon={<Languages />}
-              label={t("palette.switchLanguage")}
-              value="switch language english korean 한국어 언어 locale i18n"
-              onSelect={run(switchLanguage)}
-            />
-            <Row
-              icon={<Keyboard />}
-              label={t("palette.shortcuts")}
-              keys="help"
-              onSelect={run(() => useUiStore.getState().setShortcutsOpen(true))}
-            />
-            <Row
-              icon={<SlidersHorizontal />}
-              label={t("palette.agentConfig")}
-              hint={t("palette.agentConfigHint")}
-              onSelect={run(() => navigate({ to: "/agents" }))}
-            />
-            <Row
-              icon={<Rocket />}
-              label={t("palette.firstRunSetup")}
-              onSelect={run(() => navigate({ to: "/setup" }))}
-            />
-          </CommandGroup>
-          <CommandGroup heading={t("palette.groupSettings")}>
-            {visibleSettings.map((section) => (
-              <Row
-                key={section}
-                icon={<Settings />}
-                label={t("palette.settingsPrefix", {
-                  section:
-                    lang === "en"
-                      ? `${section[0]?.toUpperCase()}${section.slice(1)}`
-                      : t(`settings.nav.${section}`),
-                })}
-                onSelect={run(() => navigate({ to: "/settings/$section", params: { section } }))}
-              />
-            ))}
-          </CommandGroup>
-        </CommandList>
-      </Command>
-    </CommandDialog>
+          ))}
+        </CommandGroup>
+      </CommandList>
+    </Command>
   );
 }

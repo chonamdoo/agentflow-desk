@@ -487,10 +487,10 @@ fun SettingsScreen(
         item { SectionLabel("정보") }
         item {
             DsCard {
-                KeyValueRow("Android 앱", "AgentFlow Mobile ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
+                KeyValueRow("Android 앱", "Nara ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
                 KeyValueRow("앱 업데이트", effectiveUpdatesState.androidApp.channelLabel)
                 KeyValueRow(
-                    "원격 Desk 서버",
+                    "원격 Nara 서버",
                     UpdateAccessPolicy.serverDiagnosticsSummary(
                         fallbackServerVersion = serverVersion,
                         status = effectiveUpdatesState.overview.serverUpdate,
@@ -525,7 +525,7 @@ fun SettingsScreen(
                     host?.let { add(AuthorityEntry("권한", PrimaryUiLabels.mobileScopeLabelKo(it.scope))) }
                     add(
                         AuthorityEntry(
-                            "Desk 서버",
+                            "Nara 서버",
                             UpdateAccessPolicy.serverDiagnosticsSummary(
                                 fallbackServerVersion = serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) },
                                 status = effectiveUpdatesState.overview.serverUpdate,

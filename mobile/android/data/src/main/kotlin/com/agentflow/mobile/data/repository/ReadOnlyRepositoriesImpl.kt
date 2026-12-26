@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SessionDetailFetchException
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
@@ -616,6 +617,56 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         body.status
     }
 
+    override suspend fun sendQueuedMessageNow(sessionId: String, messageId: String): Result<Unit> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 대기 말을 바로 보낼 수 없어요.")
+        }
+        val response = api.sendQueuedMessageNow(sessionId, messageId, EmptyJsonBodyDto())
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val err = parseApiError(response.errorBody()?.string())
+            val serverMessage = err?.message?.trim()?.takeIf { it.isNotEmpty() }
+            val message = when {
+                response.code() == 409 && err?.code == "already_sent" -> "이미 보냈거나 지운 말이에요."
+                serverMessage != null -> serverMessage
+                response.code() == 403 -> "이 대기 말을 바로 보낼 권한이 없어요."
+                response.code() == 404 -> "대기 말이나 대화를 찾을 수 없어요."
+                else -> "대기 말을 바로 보내지 못했어요 (HTTP ${response.code()})"
+            }
+            throw SessionDetailFetchException(
+                httpStatus = response.code(),
+                errorCode = err?.code,
+                message = message,
+            )
+        }
+    }
+
+    override suspend fun cancelQueuedMessage(sessionId: String, messageId: String): Result<Unit> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 대기 말을 취소할 수 없어요.")
+        }
+        val response = api.deleteQueuedMessage(sessionId, messageId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val err = parseApiError(response.errorBody()?.string())
+            val serverMessage = err?.message?.trim()?.takeIf { it.isNotEmpty() }
+            val message = when {
+                response.code() == 409 && err?.code == "already_sent" -> "이미 보냈거나 지운 말이에요."
+                serverMessage != null -> serverMessage
+                response.code() == 403 -> "이 대기 말을 취소할 권한이 없어요."
+                response.code() == 404 -> "대기 말이나 대화를 찾을 수 없어요."
+                else -> "대기 말을 취소하지 못했어요 (HTTP ${response.code()})"
+            }
+            throw SessionDetailFetchException(
+                httpStatus = response.code(),
+                errorCode = err?.code,
+                message = message,
+            )
+        }
+    }
+
     override suspend fun stopSubagent(
         sessionId: String,
         itemId: String,
@@ -705,8 +756,10 @@ private suspend fun fetchSessionDetailWithSnapshot(
     val body = response.body()
     if (!response.isSuccessful || body == null) {
         val err = parseApiError(response.errorBody()?.string())
-        throw IllegalStateException(
-            err?.message?.takeIf { it.isNotBlank() }
+        throw com.agentflow.mobile.core.model.SessionDetailFetchException(
+            httpStatus = response.code(),
+            errorCode = err?.code,
+            message = err?.message?.takeIf { it.isNotBlank() }
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
         )
     }
@@ -841,7 +894,7 @@ private suspend fun dispatchSessionTurn(
     if (response.code() == 401) throw UnauthorizedSessionException()
     if (!response.isSuccessful) {
         val err = parseApiError(response.errorBody()?.string())
-        if (classifyRecallSend &&
+        if ((classifyRecallSend || err?.code == "idempotency_key_conflict") &&
             com.agentflow.mobile.core.model.ConversationRecallPolicy.isRecallSpecificErrorCode(
                 code = err?.code,
                 capability = err?.capability,

@@ -2197,13 +2197,7 @@ pub fn render_centered_block_scroll_viewport(
 
 /// Returns a UTF-8 safe prefix slice containing at most `max_chars` scalar values.
 pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
-    if max_chars == 0 {
-        return "";
-    }
-    match input.char_indices().nth(max_chars) {
-        Some((idx, _)) => &input[..idx],
-        None => input,
-    }
+    desk_ui_kit::truncate_utf8_chars(input, max_chars)
 }
 
 /// Truncates `input` at a UTF-8 character boundary and appends `ellipsis` when shortened.

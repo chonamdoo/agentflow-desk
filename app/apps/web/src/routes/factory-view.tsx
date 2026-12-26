@@ -32,7 +32,9 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { Skeleton } from "@/components/ui/skeleton";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { useFactoryStatus } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { useProject, useSessionLookups, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { keepOpenOnToast } from "@/lib/side-chat";
 
 const CHAT_KEY = "codeden.factoryView.chat";
 const noSessions: Session[] = [];
@@ -77,6 +79,7 @@ function Frame({ children }: { children: ReactNode }) {
  * WebSocket, as on the factory panel.
  */
 export function FactoryViewPage({ projectId }: { projectId: string }) {
+  const { t } = useI18n();
   const { data: snapshot } = useSnapshot();
   const project = useProject(projectId);
   const factory = project ? isFactoryMode(project.autonomyMode) : false;
@@ -122,7 +125,11 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
     );
   }, [sessionList, itemSessions, providers]);
   const now = useNow();
-  const pipeline = useMemo(() => (f ? viewPipeline(f, sessions, now) : null), [f, sessions, now]);
+  const { lang } = useI18n();
+  const pipeline = useMemo(
+    () => (f && lang ? viewPipeline(f, sessions, now) : null),
+    [f, sessions, now, lang],
+  );
   // A dark factory's Floor has two storeys: the Workshop and the Lookout above it. Phones show
   // one at a time.
   const pm = useRoleSession("pm", projectId);
@@ -173,7 +180,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       <Frame>
         <EmptyState icon={<Factory />} title="Project not found" className="flex-1">
           <Link to="/" className="text-primary hover:underline">
-            Back to AgentFlow
+            {t("nav.lastConversation")}
           </Link>
         </EmptyState>
       </Frame>
@@ -342,11 +349,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               side={wide ? "right" : "bottom"}
               showCloseButton={false}
               className="gap-0 p-0 data-[side=bottom]:h-[85dvh] data-[side=bottom]:rounded-t-2xl data-[side=right]:w-[min(26rem,90vw)] data-[side=right]:sm:max-w-none"
-              onInteractOutside={(event) => {
-                const target = event.target;
-                if (target instanceof Element && target.closest("[data-sonner-toaster]"))
-                  event.preventDefault();
-              }}
+              onInteractOutside={keepOpenOnToast}
             >
               <SheetTitle className="sr-only">Project manager chat</SheetTitle>
               <SheetDescription className="sr-only">

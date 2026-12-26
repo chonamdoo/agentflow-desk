@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_home_skills::{
-    compute_script_execution_binding_sha256, compute_skill_promote_binding_sha256,
-    compute_skill_tree_sha256,
+    ActivateBotSkillForSessionInput, SkillActivation, compute_script_execution_binding_sha256,
+    compute_skill_promote_binding_sha256, compute_skill_tree_sha256,
 };
 use af_desk_db::bot_policy::{ActionClass, ToolRoute};
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::write_bots::{
-    AppendMemoryNoteInput, CreateBotApprovalBoundInput, ProposeMemoryNoteInput,
-    RecordToolIntentInput, RecordToolReceiptInput,
+    AppendMemoryNoteInput, ConsumeBotApprovalInput, CreateBotApprovalBoundInput, PinBotSkillInput,
+    ProposeMemoryNoteInput, RecordToolIntentInput, RecordToolReceiptInput,
 };
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DenyBotApprovalInput, DeskDb};
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -55,6 +55,20 @@ fn seed_run_step(db: &DeskDb, bot_id: &str, run_id: &str, step_id: &str, seq: i6
         Ok(())
     })
     .expect("seed run and step");
+}
+
+fn active_payload(activation: SkillActivation) -> Value {
+    match activation {
+        SkillActivation::Activated(payload) => payload,
+        SkillActivation::ApprovalRequired(approval) => panic!("approval required: {approval}"),
+    }
+}
+
+fn approval_required(activation: SkillActivation) -> Value {
+    match activation {
+        SkillActivation::ApprovalRequired(approval) => approval,
+        SkillActivation::Activated(payload) => panic!("activated without approval: {payload}"),
+    }
 }
 
 struct ToolCallSpec<'a> {
@@ -735,7 +749,7 @@ fn detect_preserves_multi_turn_created_at_turn_key_slot_order() {
 #[test]
 fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_conflict() {
     let dir = unique_temp_dir("activate");
-    let skill_dir = dir.join("skill-src");
+    let skill_dir = dir.join("bots/bot-act/skills/sk-safe");
     let outside_dir = dir.join("outside");
     fs::create_dir_all(skill_dir.join("references")).expect("create skill refs");
     fs::create_dir_all(&outside_dir).expect("create outside");
@@ -789,14 +803,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
 
     fs::write(skill_dir.join("references/guide.md"), "Guide v2\n").expect("1-byte tamper");
     let tamper_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .expect_err("1-byte tamper must fail");
     assert!(matches!(
         tamper_err,
@@ -809,14 +823,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
 
     fs::write(skill_dir.join("extra.txt"), "rogue").expect("add extra file");
     let extra_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .expect_err("extra file must fail");
     assert!(matches!(
         extra_err,
@@ -833,14 +847,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
         std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &sym_path)
             .expect("create symlink");
         let sym_err = db
-            .activate_bot_skill_for_run(
-                "bot-act",
-                &json!({
-                    "runId": run_id,
-                    "skillId": "sk-safe",
-                    "skillDir": skill_dir.to_string_lossy()
-                }),
-            )
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &dir,
+                bot_id: "bot-act",
+                skill_id: "sk-safe",
+                run_id: Some(&run_id),
+                script_approval_id: None,
+                scripts_in_scope: true,
+            })
             .expect_err("symlink escape must fail");
         assert!(matches!(
             sym_err,
@@ -862,14 +876,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     })
     .expect("inject pin/catalog conflict");
     let conflict_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .expect_err("bot_skills/bot_skill_catalog conflict must fail");
     assert!(matches!(
         conflict_err,
@@ -888,20 +902,42 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     .expect("restore catalog pin");
 
     let activated = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
+        .map(active_payload)
         .expect("valid skill activates");
     assert_eq!(activated["ok"], true);
     assert_eq!(activated["alreadyActive"], false);
     assert_eq!(activated["seq"], 1);
 
-    let script_dir = dir.join("skill-script");
+    #[cfg(unix)]
+    {
+        let link_parent = unique_temp_dir("activate-link");
+        let data_link = link_parent.join("data");
+        std::os::unix::fs::symlink(&dir, &data_link).expect("create data_dir symlink");
+        let via_link = db
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &data_link,
+                bot_id: "bot-act",
+                skill_id: "sk-safe",
+                run_id: Some(&run_id),
+                script_approval_id: None,
+                scripts_in_scope: true,
+            })
+            .map(active_payload)
+            .expect("symlinked data_dir activates");
+        assert_eq!(via_link["ok"], true);
+        assert_eq!(via_link["alreadyActive"], true);
+        let _ = fs::remove_dir_all(&link_parent);
+    }
+
+    let script_dir = dir.join("bots/bot-act/skills/sk-script");
     fs::create_dir_all(script_dir.join("scripts")).expect("create scripts dir");
     fs::write(
         script_dir.join("SKILL.md"),
@@ -929,62 +965,45 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     })
     .expect("pin script skill");
 
-    let inert_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-script",
-                "skillDir": script_dir.to_string_lossy()
-            }),
-        )
-        .expect_err("unapproved script/mjs must be rejected");
-    assert!(matches!(
-        inert_err,
-        DbError::Forbidden {
-            code: "script_execution_not_approved",
-            ..
-        }
-    ));
-
+    let request = db
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-script",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
+        .map(approval_required)
+        .expect("unapproved script/mjs asks for approval");
     let script_pairs: Vec<(String, String)> = script_files
         .iter()
         .filter(|f| f.executable)
         .map(|f| (f.rel_path.clone(), f.sha256.clone()))
         .collect();
-    let script_bind_sha = compute_script_execution_binding_sha256(
-        "bot-act",
-        "sk-script",
-        &script_tree_sha,
-        &script_pairs,
+    assert_eq!(
+        request["payloadSha256"],
+        compute_script_execution_binding_sha256(
+            "bot-act",
+            "sk-script",
+            &script_tree_sha,
+            &script_pairs,
+        )
     );
-    let script_apr = db
-        .create_bot_approval_bound(CreateBotApprovalBoundInput {
-            bot_id: "bot-act",
-            run_id: &run_id,
-            action_id: "sk-script",
-            action_class: "write_scoped",
-            reversible: false,
-            tainted: false,
-            payload_sha256: &script_bind_sha,
-            ttl_sec: 300,
-            channel: Some("desktop"),
-        })
-        .expect("create script approval");
-    let script_apr_id = script_apr["approvalId"]
-        .as_str()
-        .expect("script approvalId");
+    let script_apr_id = request["approvalId"].as_str().expect("script approvalId");
+    db.approve_bot_approval_only("bot-act", script_apr_id, "desktop_owner:local-human")
+        .expect("owner approves the scripts");
 
     let script_ok = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-script",
-                "skillDir": script_dir.to_string_lossy(),
-                "scriptApprovalId": script_apr_id
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-script",
+            run_id: Some(&run_id),
+            script_approval_id: Some(script_apr_id),
+            scripts_in_scope: true,
+        })
+        .map(active_payload)
         .expect("approved script skill activates");
     assert_eq!(script_ok["scriptsApproved"], true);
     assert_eq!(script_ok["seq"], 2);
@@ -1004,7 +1023,7 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let exec_bit_dir = dir.join("skill-exec-bit");
+        let exec_bit_dir = dir.join("bots/bot-act/skills/sk-exec-bit");
         fs::create_dir_all(&exec_bit_dir).expect("create exec bit dir");
         fs::write(
             exec_bit_dir.join("SKILL.md"),
@@ -1025,26 +1044,408 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
             Ok(())
         })
         .expect("pin exec bit skill");
-        let exec_err = db
-            .activate_bot_skill_for_run(
-                "bot-act",
-                &json!({
-                    "runId": run_id,
-                    "skillId": "sk-exec-bit",
-                    "skillDir": exec_bit_dir.to_string_lossy()
-                }),
-            )
-            .expect_err("executable bit on non-script extension must be rejected");
-        assert!(matches!(
-            exec_err,
-            DbError::Forbidden {
-                code: "script_execution_not_approved",
-                ..
-            }
-        ));
+        let exec_request = db
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &dir,
+                bot_id: "bot-act",
+                skill_id: "sk-exec-bit",
+                run_id: Some(&run_id),
+                script_approval_id: None,
+                scripts_in_scope: true,
+            })
+            .map(approval_required)
+            .expect("executable bit on non-script extension asks for approval");
+        assert_eq!(
+            exec_request["skillScript"]["files"][0]["relPath"],
+            "runner.txt"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+struct ScriptSkill {
+    db: DeskDb,
+    data_dir: PathBuf,
+    dir: PathBuf,
+}
+
+impl ScriptSkill {
+    fn new(label: &str, bots: &[&str]) -> Self {
+        let data_dir = unique_temp_dir(label);
+        let dir = data_dir.join("bots").join(bots[0]).join("skills/sk-script");
+        fs::create_dir_all(dir.join("scripts")).expect("create scripts dir");
+        fs::write(dir.join("SKILL.md"), "# Script Skill\n\nRuns helper.\n").expect("SKILL.md");
+        fs::write(dir.join("scripts/run.sh"), "echo 1\n").expect("run.sh");
+        let skill = Self {
+            db: DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"),
+            data_dir,
+            dir,
+        };
+        for bot in bots {
+            skill
+                .db
+                .create_bot(&json!({
+                    "botId": bot, "slug": bot, "displayName": bot, "kind": "specialist", "role": "ops"
+                }))
+                .expect("create bot");
+            skill.pin(bot);
+        }
+        skill
+    }
+
+    fn pin(&self, bot: &str) {
+        let dest = self
+            .data_dir
+            .join("bots")
+            .join(bot)
+            .join("skills/sk-script");
+        if dest != self.dir {
+            fs::create_dir_all(dest.join("scripts")).expect("create bot scripts dir");
+            fs::copy(self.dir.join("SKILL.md"), dest.join("SKILL.md")).expect("copy SKILL.md");
+            fs::copy(self.dir.join("scripts/run.sh"), dest.join("scripts/run.sh"))
+                .expect("copy run.sh");
+        }
+        let (tree_sha256, files) = compute_skill_tree_sha256(&self.dir).expect("tree sha");
+        self.db
+            .pin_bot_skill(PinBotSkillInput {
+                bot_id: bot,
+                skill_id: "sk-script",
+                git_commit: "1111111111111111111111111111111111111111",
+                tree_sha256: &tree_sha256,
+                name: "Script Skill",
+                description: "Runs helper",
+                triggers: &[],
+                allowed_tools: &[],
+                version: None,
+                manifest: &json!(files),
+                instructions_bytes: 32,
+                origin: "owner",
+            })
+            .expect("pin skill");
+    }
+
+    fn run(&self, bot: &str) -> String {
+        let run = self
+            .db
+            .create_bot_run(
+                bot,
+                &json!({ "domain": "custom" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create run");
+        run["runId"].as_str().expect("runId").to_string()
+    }
+
+    fn activate(
+        &self,
+        bot: &str,
+        run: &str,
+        approval: Option<&str>,
+    ) -> Result<SkillActivation, DbError> {
+        self.db
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &self.data_dir,
+                bot_id: bot,
+                skill_id: "sk-script",
+                run_id: Some(run),
+                script_approval_id: approval,
+                scripts_in_scope: true,
+            })
+    }
+
+    fn request(&self, bot: &str, run: &str) -> String {
+        let approval = self
+            .activate(bot, run, None)
+            .map(approval_required)
+            .expect("asks for approval");
+        approval["approvalId"]
+            .as_str()
+            .expect("approvalId")
+            .to_string()
+    }
+
+    fn assert_rejected(&self, bot: &str, run: &str, approval: &str) {
+        assert!(matches!(
+            self.activate(bot, run, Some(approval)),
+            Err(DbError::Conflict {
+                code: "script_approval_rejected",
+                ..
+            })
+        ));
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.db
+            .with_conn(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
+            .expect("count rows")
+    }
+
+    fn recorded(&self) -> (i64, i64) {
+        (
+            self.count("SELECT COUNT(*) FROM bot_skill_script_approvals"),
+            self.count("SELECT COUNT(*) FROM bot_run_skill_activations"),
+        )
+    }
+
+    fn expire(&self, approval: &str) {
+        self.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
+                    [approval],
+                )?;
+                Ok(())
+            })
+            .expect("expire approval");
+    }
+}
+
+impl Drop for ScriptSkill {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.data_dir);
+    }
+}
+
+#[test]
+fn script_approval_is_kept_until_the_content_or_the_policy_changes() {
+    let skill = ScriptSkill::new("script-kept", &["bot-a"]);
+    let first_run = skill.run("bot-a");
+    let approval = skill.request("bot-a", &first_run);
+    assert_eq!(skill.request("bot-a", &first_run), approval);
+    assert_eq!(
+        skill.request("bot-a", &skill.run("bot-a")),
+        approval,
+        "the same content waits on one card"
+    );
+
+    let cards = skill
+        .db
+        .list_bot_approval_cards(None, None, true, None)
+        .expect("cards")
+        .cards;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["actionId"], "skill_script:sk-script");
+    assert_eq!(cards[0]["descriptor"]["tool"], "skill_script");
+    assert_eq!(cards[0]["descriptor"]["target"], "Script Skill");
+    assert_eq!(cards[0]["skillScript"]["skillId"], "sk-script");
+    assert_eq!(
+        cards[0]["skillScript"]["files"],
+        json!([{
+            "relPath": "scripts/run.sh",
+            "sha256": sha256_lower_hex(b"echo 1\n"),
+            "bytes": 7
+        }])
+    );
+
+    skill
+        .db
+        .approve_bot_approval_only_unsigned("bot-a", &approval, "mobile:standard")
+        .expect("a phone approves like the owner");
+    skill.expire(&approval);
+    for run in [first_run, skill.run("bot-a"), skill.run("bot-a")] {
+        let payload = skill
+            .activate("bot-a", &run, None)
+            .map(active_payload)
+            .expect("the approval is kept");
+        assert_eq!(payload["scriptApprovalId"], approval);
+    }
+    assert_eq!(skill.recorded(), (1, 3));
+    assert_eq!(
+        skill.count(
+            "SELECT COUNT(*) FROM bot_approvals WHERE status = 'approved' \
+             AND approved_by = 'mobile:standard' AND consumed_at IS NULL"
+        ),
+        1
+    );
+
+    fs::write(skill.dir.join("scripts/run.sh"), "echo 2\n").expect("change one character");
+    let run = skill.run("bot-a");
+    assert!(matches!(
+        skill.activate("bot-a", &run, None),
+        Err(DbError::Conflict {
+            code: "skill_tree_tampered",
+            ..
+        })
+    ));
+    skill.pin("bot-a");
+    let changed = skill.request("bot-a", &run);
+    assert_ne!(changed, approval);
+    skill.assert_rejected("bot-a", &run, &approval);
+    skill
+        .db
+        .approve_bot_approval_only("bot-a", &changed, "desktop_owner:local-human")
+        .expect("approve the new content");
+    skill
+        .activate("bot-a", &run, None)
+        .map(active_payload)
+        .expect("new content is approved");
+
+    skill
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET policy_epoch = policy_epoch + 1 WHERE bot_id = 'bot-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("change the policy");
+    let run = skill.run("bot-a");
+    assert_ne!(skill.request("bot-a", &run), changed);
+    skill.assert_rejected("bot-a", &run, &changed);
+}
+
+#[test]
+fn unapproved_script_approvals_are_blocked_and_leave_no_record() {
+    let skill = ScriptSkill::new("script-blocked", &["bot-a"]);
+    let run = skill.run("bot-a");
+
+    let pending = skill.request("bot-a", &run);
+    skill.assert_rejected("bot-a", &run, &pending);
+
+    skill.expire(&pending);
+    skill.assert_rejected("bot-a", &run, &pending);
+    assert!(
+        skill
+            .db
+            .approve_bot_approval_only("bot-a", &pending, "desktop_owner:local-human")
+            .is_err()
+    );
+    let denied = skill.request("bot-a", &run);
+    assert_ne!(denied, pending);
+    let joined = skill.run("bot-a");
+    assert_eq!(skill.request("bot-a", &joined), denied);
+    assert_eq!(skill.request("bot-a", &joined), denied);
+    skill
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_runs SET state = 'WAITING_APPROVAL' WHERE run_id = ?1",
+                [&run],
+            )?;
+            Ok(())
+        })
+        .expect("the run waits for another approval");
+
+    skill
+        .db
+        .deny_bot_approval(&DenyBotApprovalInput {
+            bot_id: Some("bot-a"),
+            approval_id: &denied,
+            expected_payload_sha256: None,
+            expected_policy_epoch: None,
+            actor: "desktop_owner:local-human",
+            reason: None,
+        })
+        .expect("deny");
+    skill.assert_rejected("bot-a", &run, &denied);
+    for asked in [&run, &joined] {
+        assert!(matches!(
+            skill.activate("bot-a", asked, None),
+            Err(DbError::Forbidden {
+                code: "script_approval_denied",
+                ..
+            })
+        ));
+    }
+    assert_eq!(
+        skill.count("SELECT COUNT(*) FROM bot_runs WHERE state = 'WAITING_APPROVAL'"),
+        1,
+        "denying a script leaves the run waiting for its other approval"
+    );
+    assert_ne!(skill.request("bot-a", &skill.run("bot-a")), denied);
+    assert_eq!(skill.recorded(), (0, 0));
+}
+
+#[test]
+fn script_approvals_come_only_from_the_server_and_only_for_the_same_bot() {
+    let skill = ScriptSkill::new("script-owner", &["bot-a", "bot-b"]);
+    let run_a = skill.run("bot-a");
+    let run_b = skill.run("bot-b");
+    let approval_a = skill.request("bot-a", &run_a);
+    skill
+        .db
+        .approve_bot_approval_only("bot-a", &approval_a, "desktop_owner:local-human")
+        .expect("approve bot-a");
+    skill.assert_rejected("bot-b", &run_b, &approval_a);
+    assert_ne!(skill.request("bot-b", &run_b), approval_a);
+
+    let (tree_sha256, files) = compute_skill_tree_sha256(&skill.dir).expect("tree sha");
+    let scripts: Vec<(String, String)> = files
+        .iter()
+        .filter(|file| file.executable)
+        .map(|file| (file.rel_path.clone(), file.sha256.clone()))
+        .collect();
+    let payload_sha256 =
+        compute_script_execution_binding_sha256("bot-b", "sk-script", &tree_sha256, &scripts);
+    let create = |action_id: &str| {
+        skill
+            .db
+            .create_bot_approval_bound(CreateBotApprovalBoundInput {
+                bot_id: "bot-b",
+                run_id: &run_b,
+                action_id,
+                action_class: "write_scoped",
+                reversible: false,
+                tainted: false,
+                payload_sha256: &payload_sha256,
+                ttl_sec: 300,
+                channel: None,
+            })
+    };
+    assert!(matches!(
+        create("skill_script:sk-script"),
+        Err(DbError::Forbidden {
+            code: "reserved_approval_action",
+            ..
+        })
+    ));
+    let other = create("harmless").expect("other approvals can still be created");
+    let other_id = other["approvalId"].as_str().expect("approvalId");
+    skill
+        .db
+        .approve_bot_approval_only("bot-b", other_id, "desktop_owner:local-human")
+        .expect("approve the other card");
+    skill.assert_rejected("bot-b", &run_b, other_id);
+    assert_eq!(skill.recorded(), (0, 0));
+}
+
+#[test]
+fn approving_through_the_existing_execute_route_keeps_the_script_approval() {
+    let skill = ScriptSkill::new("script-execute", &["bot-a"]);
+    let run = skill.run("bot-a");
+    let approval = skill.request("bot-a", &run);
+    let decide = |decision: &str| {
+        skill.db.consume_bot_approval_cas(ConsumeBotApprovalInput {
+            bot_id: "bot-a",
+            approval_id: &approval,
+            decision,
+            run_id: None,
+            step_id: None,
+            expected_payload_sha256: None,
+            expected_policy_epoch: None,
+            channel: None,
+            actor: "desktop_owner:local-human",
+        })
+    };
+    for _ in 0..2 {
+        assert_eq!(decide("approve").expect("approve")["status"], "approved");
+    }
+    assert!(matches!(
+        decide("deny"),
+        Err(DbError::Conflict {
+            code: "approval_already_consumed",
+            ..
+        })
+    ));
+    for run in [run, skill.run("bot-a")] {
+        skill
+            .activate("bot-a", &run, None)
+            .map(active_payload)
+            .expect("the approval is kept");
+    }
+    assert_eq!(skill.recorded(), (1, 2));
 }
 
 #[test]

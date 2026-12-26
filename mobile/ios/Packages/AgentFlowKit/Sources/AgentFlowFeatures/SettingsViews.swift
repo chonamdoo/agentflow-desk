@@ -327,6 +327,7 @@ public struct SettingsView: View {
                 if page == nil || page == .device {
                     SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
                     SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
+                    RegisteredHostsSection(connection: connection)
                     SettingsDeviceListGate(connection: connection)
                     if page == .device {
                         HostSetupStatusSectionView(connection: connection).id(DirectoryScope(connection.state))
@@ -671,7 +672,7 @@ private struct SettingsConnectionStatusContent: View {
             .agentFlowCard()
         } else {
             EmptyStateCard(
-                title: "연결된 Desk가 없습니다",
+                title: "연결된 Nara가 없습니다",
                 detail: "기기를 연결하면 호스트와 권한이 여기에 나옵니다.",
                 actionTitle: "기기 연결",
                 action: { actions.onPair() }
@@ -708,8 +709,14 @@ struct SettingsDisconnectGate: View {
     let connection: ConnectionStore
 
     var body: some View {
-        if connection.state.activeProfile != nil {
-            SettingsDisconnectGateView(connection: connection)
+        let state = connection.state
+        if state.activeProfile != nil {
+            SettingsDisconnectGateView(
+                connection: connection,
+                isDisconnecting: state.isDisconnecting,
+                canDisconnect: state.canChangeProfiles,
+                disconnectError: state.disconnectError
+            )
                 .equatable()
                 .id("settings-disconnect-gate")
         }
@@ -718,32 +725,61 @@ struct SettingsDisconnectGate: View {
 
 private struct SettingsDisconnectGateView: View, Equatable {
     let connection: ConnectionStore
+    let isDisconnecting: Bool
+    let canDisconnect: Bool
+    let disconnectError: String?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         ObjectIdentifier(lhs.connection) == ObjectIdentifier(rhs.connection)
+            && lhs.isDisconnecting == rhs.isDisconnecting
+            && lhs.canDisconnect == rhs.canDisconnect
+            && lhs.disconnectError == rhs.disconnectError
     }
 
     var body: some View {
-        SettingsDisconnectContent(onDisconnect: { connection.send(.disconnectThisDevice) })
+        SettingsDisconnectContent(
+            isDisconnecting: isDisconnecting,
+            canDisconnect: canDisconnect,
+            disconnectError: disconnectError,
+            onDisconnect: { connection.send(.disconnectThisDevice) }
+        )
     }
 }
 
 private struct SettingsDisconnectContent: View {
     @Environment(\.colorScheme) private var colorScheme
+    let isDisconnecting: Bool
+    let canDisconnect: Bool
+    let disconnectError: String?
     let onDisconnect: () -> Void
     @State private var confirmingDisconnect = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Button("연결 해제") { confirmingDisconnect = true }
+            if let disconnectError {
+                RefusalNoticeBanner(title: "연결을 해제하지 못했습니다", detail: disconnectError)
+                    .accessibilityIdentifier("settings-disconnect-error")
+            }
+            Button {
+                confirmingDisconnect = true
+            } label: {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if isDisconnecting { ProgressView() }
+                    Text(isDisconnecting ? "연결 해제 중…" : "연결 해제")
+                }
+            }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(!canDisconnect || isDisconnecting)
+                .accessibilityIdentifier("settings-disconnect-button")
             Text("이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
-        .confirmationDialog("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
+        .alert("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect) {
             Button("연결 해제", role: .destructive, action: onDisconnect)
             Button("취소", role: .cancel) {}
+        } message: {
+            Text("이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.")
         }
     }
 }
@@ -1255,7 +1291,7 @@ private struct SettingsAboutSectionContent: View {
             SectionHeading(text: "정보")
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
-                    Text("AgentFlow Mobile")
+                    Text("Nara")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Spacer(minLength: 0)
@@ -1288,6 +1324,7 @@ private struct SettingsValueRow: View {
                 Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                 if let detail { Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
             }
+            .padding(.vertical, AgentFlowSpace.u1_5)
             Spacer(minLength: 0)
             if let tone {
                 let tint = palette.color(for: tone)

@@ -168,7 +168,7 @@ public actor RemoteProfileStore: ConnectionRepository {
         let resolvedScope = MobileScope(rawValue: response.scope) ?? payload.scope
         let canonicalId = RemoteHostProfile.canonicalProfileId(for: payload.primaryURL)
         let label = response.boundHost.isEmpty
-            ? (payload.primaryURL.host ?? "AgentFlow Desk")
+            ? (payload.primaryURL.host ?? "Nara")
             : response.boundHost
         let profile = RemoteHostProfile(
             id: canonicalId,
@@ -1589,7 +1589,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                     decision: decision,
                     acceptedByServer: response.status == "resolved" || response.id != nil,
                     refusalCode: nil,
-                    message: "Resolved on Desk; awaiting next authoritative snapshot."
+                    message: "Resolved on Nara; awaiting next authoritative snapshot."
                 )
             } catch DomainError.serverRefused(let code, let message) {
                 return ApprovalOutcome(
@@ -1690,7 +1690,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 ? "거절했고, 이유를 재작업 지시로 전달했습니다."
                 : "거절은 접수됐지만 이유는 전달되지 않았습니다. 진행 중인 run이 없습니다."
         }
-        return response.domainEffect ?? "Dispatched signed approval ticket to Desk."
+        return response.domainEffect ?? "Dispatched signed approval ticket to Nara."
     }
 
     public func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission {
@@ -1887,7 +1887,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions
             )
         }
         do {
@@ -1902,7 +1903,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1912,7 +1914,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions
             )
         }
     }
@@ -2009,6 +2012,27 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         return response.status ?? "interrupted"
+    }
+
+    public func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 질문에 답할 수 없습니다."
+            )
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let _: SendSessionMessageResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/respond",
+            body: SessionQuestionResponseRequestDTO(requestId: requestId, response: response),
+            bearerToken: token
+        )
     }
 
     public func stopSubagent(

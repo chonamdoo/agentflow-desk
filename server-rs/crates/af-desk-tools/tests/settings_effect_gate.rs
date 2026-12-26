@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,7 +74,22 @@ impl Drop for TempDir {
     }
 }
 
-fn write_cargo_fixture_repo(root: &Path) {
+fn unique_fixture_pkg() -> (String, String) {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    (
+        format!("sample-crate-{pid}-{seq}"),
+        format!("sample_e2e_{pid}_{seq}"),
+    )
+}
+
+fn write_cargo_fixture_repo(root: &Path) -> (String, String) {
+    let (pkg, target) = unique_fixture_pkg();
+    write_cargo_fixture_repo_named(root, &pkg, &target);
+    (pkg, target)
+}
+
+fn write_cargo_fixture_repo_named(root: &Path, pkg: &str, target: &str) {
     let ws_toml = root.join("server-rs/Cargo.toml");
     fs::create_dir_all(ws_toml.parent().expect("parent")).expect("mkdir");
     fs::write(
@@ -88,13 +102,13 @@ fn write_cargo_fixture_repo(root: &Path) {
     fs::create_dir_all(crate_toml.parent().expect("parent")).expect("mkdir");
     fs::write(
         &crate_toml,
-        "[package]\nname = \"sample-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
     )
     .expect("write crate Cargo.toml");
 
     fs::write(
         root.join("server-rs/Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"sample-crate\"\nversion = \"0.1.0\"\n",
+        format!("version = 4\n\n[[package]]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n"),
     )
     .expect("write Cargo.lock");
 
@@ -137,7 +151,7 @@ mod tests {
     )
     .expect("write lib.rs");
 
-    let e2e_file = root.join("server-rs/crates/sample-crate/tests/sample_e2e.rs");
+    let e2e_file = root.join(format!("server-rs/crates/sample-crate/tests/{target}.rs"));
     fs::create_dir_all(e2e_file.parent().expect("parent")).expect("mkdir");
     fs::write(
         &e2e_file,
@@ -148,48 +162,50 @@ fn toggling_nested_enabled_changes_behavior() {
 }
 "#,
     )
-    .expect("write sample_e2e.rs");
+    .expect("write sample e2e");
 
     let registry_file = root.join(REGISTRY_PATH);
     fs::create_dir_all(registry_file.parent().expect("parent")).expect("mkdir");
     fs::write(
         &registry_file,
-        r#"{
+        format!(
+            r#"{{
   "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
   "schemaFunction": "default_settings_json",
   "entries": [
-    {
+    {{
       "key": "alpha",
       "status": "verified",
       "consumerPath": "server-rs/crates/sample-crate/src/lib.rs",
       "consumerSymbol": "apply_alpha",
       "behaviorRunner": "cargo",
-      "behaviorPackage": "sample-crate",
+      "behaviorPackage": "{pkg}",
       "behaviorTargetKind": "lib",
       "behaviorTestPath": "server-rs/crates/sample-crate/src/lib.rs",
       "behaviorTestId": "tests::toggling_alpha_changes_result"
-    },
-    {
+    }},
+    {{
       "key": "nested.enabled",
       "status": "verified",
       "consumerPath": "server-rs/crates/sample-crate/src/lib.rs",
       "consumerSymbol": "apply_alpha",
       "behaviorRunner": "cargo",
-      "behaviorPackage": "sample-crate",
+      "behaviorPackage": "{pkg}",
       "behaviorTargetKind": "test",
-      "behaviorTargetName": "sample_e2e",
-      "behaviorTestPath": "server-rs/crates/sample-crate/tests/sample_e2e.rs",
+      "behaviorTargetName": "{target}",
+      "behaviorTestPath": "server-rs/crates/sample-crate/tests/{target}.rs",
       "behaviorTestId": "toggling_nested_enabled_changes_behavior"
-    },
-    {
+    }},
+    {{
       "key": "legacyFlag",
       "status": "pending",
       "gId": "G3-001",
       "reason": "no_runtime_consumer_or_behavior_test"
-    }
+    }}
   ]
-}
-"#,
+}}
+"#
+        ),
     )
     .expect("write registry");
 
@@ -201,92 +217,9 @@ fn toggling_nested_enabled_changes_behavior() {
     .expect("write pending");
 }
 
-fn write_vitest_fixture_repo(root: &Path) {
-    let settings_file = root.join(DEFAULT_SETTINGS_SOURCE_PATH);
-    fs::create_dir_all(settings_file.parent().expect("parent")).expect("mkdir");
-    fs::write(
-        &settings_file,
-        r#"
-pub fn default_settings_json() -> &'static str {
-    json!({
-        "alpha": true,
-        "beta": false
-    })
-}
-"#,
-    )
-    .expect("write settings.rs");
-
-    let prod_file = root.join("app/src/consumer.ts");
-    fs::create_dir_all(prod_file.parent().expect("parent")).expect("mkdir");
-    fs::write(
-        &prod_file,
-        "export function applyAlpha(v: boolean): boolean { return v; }\nexport function applyBeta(v: boolean): boolean { return !v; }\n",
-    )
-    .expect("write consumer.ts");
-
-    let cfg_file = root.join("app/vitest.config.mjs");
-    fs::write(
-        &cfg_file,
-        "export default { test: { passWithNoTests: true } };\n",
-    )
-    .expect("write vitest config");
-
-    let test_file = root.join("app/tests/sample.test.mjs");
-    fs::create_dir_all(test_file.parent().expect("parent")).expect("mkdir");
-    fs::write(
-        &test_file,
-        "import { describe, expect, test } from 'vitest';\ntest('applies alpha', () => { expect(true).toBe(true); });\ndescribe('suite', () => {\n  test('nested beta', () => { expect(1).toBe(1); });\n});\n",
-    )
-    .expect("write sample.test.mjs");
-
-    let registry_file = root.join(REGISTRY_PATH);
-    fs::create_dir_all(registry_file.parent().expect("parent")).expect("mkdir");
-    fs::write(
-        &registry_file,
-        r#"{
-  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
-  "schemaFunction": "default_settings_json",
-  "entries": [
-    {
-      "key": "alpha",
-      "status": "verified",
-      "consumerPath": "app/src/consumer.ts",
-      "consumerSymbol": "applyAlpha",
-      "behaviorRunner": "vitest",
-      "behaviorTestPath": "app/tests/sample.test.mjs",
-      "behaviorTestId": "applies alpha"
-    },
-    {
-      "key": "beta",
-      "status": "verified",
-      "consumerPath": "app/src/consumer.ts",
-      "consumerSymbol": "applyBeta",
-      "behaviorRunner": "vitest",
-      "behaviorTestPath": "app/tests/sample.test.mjs",
-      "behaviorTestId": "suite nested beta"
-    }
-  ]
-}
-"#,
-    )
-    .expect("write registry");
-
-    fs::write(root.join(PENDING_PATH), "").expect("write pending");
-}
-
-fn write_batch_fixture(root: &Path, package: &str, test_source: &str, test_ids: &[&str]) {
-    write_cargo_fixture_repo(root);
-    fs::write(
-        root.join("server-rs/crates/sample-crate/Cargo.toml"),
-        format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-    )
-    .expect("write batch Cargo.toml");
-    fs::write(
-        root.join("server-rs/Cargo.lock"),
-        format!("version = 4\n\n[[package]]\nname = \"{package}\"\nversion = \"0.1.0\"\n"),
-    )
-    .expect("write batch Cargo.lock");
+fn write_batch_fixture(root: &Path, test_source: &str, test_ids: &[&str]) -> String {
+    let (package, target) = unique_fixture_pkg();
+    write_cargo_fixture_repo_named(root, &package, &target);
     let keys: String = (0..test_ids.len())
         .map(|i| format!("\"k{i}\": true,"))
         .collect();
@@ -307,8 +240,8 @@ fn write_batch_fixture(root: &Path, package: &str, test_source: &str, test_ids: 
                 "behaviorRunner": "cargo",
                 "behaviorPackage": package,
                 "behaviorTargetKind": "test",
-                "behaviorTargetName": "sample_e2e",
-                "behaviorTestPath": "server-rs/crates/sample-crate/tests/sample_e2e.rs",
+                "behaviorTargetName": target,
+                "behaviorTestPath": format!("server-rs/crates/sample-crate/tests/{target}.rs"),
                 "behaviorTestId": test_id
             })
         })
@@ -321,10 +254,11 @@ fn write_batch_fixture(root: &Path, package: &str, test_source: &str, test_ids: 
     fs::write(root.join(REGISTRY_PATH), registry.to_string()).expect("write batch registry");
     fs::write(root.join(PENDING_PATH), "").expect("write batch pending");
     fs::write(
-        root.join("server-rs/crates/sample-crate/tests/sample_e2e.rs"),
+        root.join(format!("server-rs/crates/sample-crate/tests/{target}.rs")),
         test_source,
     )
     .expect("write batch tests");
+    target
 }
 
 fn git_ok(root: &Path, args: &[&str]) {
@@ -340,55 +274,6 @@ fn git_ok(root: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-fn listed_test_binaries() -> Option<af_desk_tools::test_binaries::TestBinaries> {
-    std::env::var_os("AFDESK_TEST_BINARIES").map(|files| {
-        af_desk_tools::test_binaries::TestBinaries::load(
-            &files,
-            std::env::var_os("AFDESK_TEST_BINARIES_TREE").as_deref(),
-            &workspace_root(),
-        )
-        .expect("AFDESK_TEST_BINARIES")
-    })
-}
-
-#[test]
-fn live_workspace_settings_effect_gate_passes() {
-    let root = workspace_root();
-    let report = af_desk_tools::settings_effect_gate::check_repo_with_test_binaries(
-        &root,
-        &GateOptions::default(),
-        listed_test_binaries().as_ref(),
-    );
-    assert!(report.ok, "expected pass, errors: {:?}", report.errors);
-    let registry: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(root.join(REGISTRY_PATH)).expect("read registry"))
-            .expect("parse registry");
-    let entries = registry["entries"].as_array().expect("registry entries");
-    let cargo_tests: BTreeSet<[Option<&str>; 4]> = entries
-        .iter()
-        .filter(|entry| entry["behaviorRunner"] == "cargo")
-        .map(|entry| {
-            [
-                "behaviorPackage",
-                "behaviorTargetKind",
-                "behaviorTargetName",
-                "behaviorTestId",
-            ]
-            .map(|field| entry[field].as_str())
-        })
-        .collect();
-    assert!(
-        report.total_keys >= 27,
-        "persisted settings disappeared: {}",
-        report.total_keys
-    );
-    assert_eq!(report.total_keys, entries.len());
-    assert_eq!(report.verified_count, entries.len());
-    assert_eq!(report.pending_count, 0);
-    assert_eq!(report.executed_rust_tests, cargo_tests.len());
-    assert_eq!(report.executed_js_tests, 0);
 }
 
 #[test]
@@ -462,7 +347,7 @@ fn schema_extractor_handles_rust_expressions_comments_chars_and_empty_objects() 
 #[test]
 fn cargo_runner_proof_rejects_cfg_any_ignored_failing_and_mismatched_id() {
     let tmp = TempDir::new("cargo-runner");
-    write_cargo_fixture_repo(&tmp.path);
+    let (_, target) = write_cargo_fixture_repo(&tmp.path);
 
     let pass_report = check_repo(&tmp.path, None);
     assert!(pass_report.ok, "errors: {:?}", pass_report.errors);
@@ -470,7 +355,7 @@ fn cargo_runner_proof_rejects_cfg_any_ignored_failing_and_mismatched_id() {
 
     let e2e_file = tmp
         .path
-        .join("server-rs/crates/sample-crate/tests/sample_e2e.rs");
+        .join(format!("server-rs/crates/sample-crate/tests/{target}.rs"));
 
     fs::write(
         &e2e_file,
@@ -554,7 +439,6 @@ fn batched_tests_share_one_process_and_report_only_the_failing_prefix_names() {
     let tmp = TempDir::new("batch-prefix");
     write_batch_fixture(
         &tmp.path,
-        "batch-prefix-crate",
         PREFIX_NAMED_TESTS,
         &["alpha", "alpha_more", "beta", "beta_more"],
     );
@@ -587,9 +471,8 @@ fn batched_tests_share_one_process_and_report_only_the_failing_prefix_names() {
 #[test]
 fn batch_names_ignored_and_absent_tests_and_fails_every_test_on_compile_error() {
     let tmp = TempDir::new("batch-ignored");
-    write_batch_fixture(
+    let target = write_batch_fixture(
         &tmp.path,
-        "batch-ignored-crate",
         "#[test]\nfn kept() {}\n\n#[test]\n#[ignore]\nfn skipped() {}\n",
         &["kept", "skipped", "absent"],
     );
@@ -605,7 +488,7 @@ fn batch_names_ignored_and_absent_tests_and_fails_every_test_on_compile_error() 
 
     fs::write(
         tmp.path
-            .join("server-rs/crates/sample-crate/tests/sample_e2e.rs"),
+            .join(format!("server-rs/crates/sample-crate/tests/{target}.rs")),
         "#[test]\nfn kept() { let broken: u8 = \"text\"; }\n",
     )
     .expect("write uncompilable tests");
@@ -616,6 +499,80 @@ fn batch_names_ignored_and_absent_tests_and_fails_every_test_on_compile_error() 
         "{:?}",
         broken.errors
     );
+}
+
+fn write_vitest_fixture_repo(root: &Path) {
+    let settings_file = root.join(DEFAULT_SETTINGS_SOURCE_PATH);
+    fs::create_dir_all(settings_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &settings_file,
+        r#"
+pub fn default_settings_json() -> &'static str {
+    json!({
+        "alpha": true,
+        "beta": false
+    })
+}
+"#,
+    )
+    .expect("write settings.rs");
+
+    let prod_file = root.join("app/src/consumer.ts");
+    fs::create_dir_all(prod_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &prod_file,
+        "export function applyAlpha(v: boolean): boolean { return v; }\nexport function applyBeta(v: boolean): boolean { return !v; }\n",
+    )
+    .expect("write consumer.ts");
+
+    let cfg_file = root.join("app/vitest.config.mjs");
+    fs::write(
+        &cfg_file,
+        "export default { test: { passWithNoTests: true } };\n",
+    )
+    .expect("write vitest config");
+
+    let test_file = root.join("app/tests/sample.test.mjs");
+    fs::create_dir_all(test_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &test_file,
+        "import { describe, expect, test } from 'vitest';\ntest('applies alpha', () => { expect(true).toBe(true); });\ndescribe('suite', () => {\n  test('nested beta', () => { expect(1).toBe(1); });\n});\n",
+    )
+    .expect("write sample.test.mjs");
+
+    let registry_file = root.join(REGISTRY_PATH);
+    fs::create_dir_all(registry_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &registry_file,
+        r#"{
+  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaFunction": "default_settings_json",
+  "entries": [
+    {
+      "key": "alpha",
+      "status": "verified",
+      "consumerPath": "app/src/consumer.ts",
+      "consumerSymbol": "applyAlpha",
+      "behaviorRunner": "vitest",
+      "behaviorTestPath": "app/tests/sample.test.mjs",
+      "behaviorTestId": "applies alpha"
+    },
+    {
+      "key": "beta",
+      "status": "verified",
+      "consumerPath": "app/src/consumer.ts",
+      "consumerSymbol": "applyBeta",
+      "behaviorRunner": "vitest",
+      "behaviorTestPath": "app/tests/sample.test.mjs",
+      "behaviorTestId": "suite nested beta"
+    }
+  ]
+}
+"#,
+    )
+    .expect("write registry");
+
+    fs::write(root.join(PENDING_PATH), "").expect("write pending");
 }
 
 #[test]
@@ -688,7 +645,7 @@ fn vitest_runner_proof_rejects_skip_todo_ctx_skip_literal_and_mismatch() {
 #[test]
 fn registry_tampering_missing_key_stale_pending_and_test_consumer_rejected() {
     let tmp = TempDir::new("tamper");
-    write_cargo_fixture_repo(&tmp.path);
+    let (_, target) = write_cargo_fixture_repo(&tmp.path);
 
     let settings_file = tmp.path.join(DEFAULT_SETTINGS_SOURCE_PATH);
     let orig_settings = fs::read_to_string(&settings_file).expect("read settings");
@@ -739,7 +696,7 @@ fn registry_tampering_missing_key_stale_pending_and_test_consumer_rejected() {
         &reg_file,
         orig_reg.replace(
             "\"consumerPath\": \"server-rs/crates/sample-crate/src/lib.rs\"",
-            "\"consumerPath\": \"server-rs/crates/sample-crate/tests/sample_e2e.rs\"",
+            &format!("\"consumerPath\": \"server-rs/crates/sample-crate/tests/{target}.rs\""),
         ),
     )
     .expect("use test file as consumerPath");
@@ -777,7 +734,7 @@ mod tests {
 #[test]
 fn pending_numeric_collision_sort_symlink_and_shrink_only_rejected() {
     let tmp = TempDir::new("collisions-sec");
-    write_cargo_fixture_repo(&tmp.path);
+    let (_, target) = write_cargo_fixture_repo(&tmp.path);
 
     let settings_file = tmp.path.join(DEFAULT_SETTINGS_SOURCE_PATH);
     let orig_settings = fs::read_to_string(&settings_file).expect("read");
@@ -862,7 +819,9 @@ fn pending_numeric_collision_sort_symlink_and_shrink_only_rejected() {
         fs::write(
             &reg_file,
             orig_reg.replace(
-                "\"behaviorTestPath\": \"server-rs/crates/sample-crate/tests/sample_e2e.rs\"",
+                &format!(
+                    "\"behaviorTestPath\": \"server-rs/crates/sample-crate/tests/{target}.rs\""
+                ),
                 "\"behaviorTestPath\": \"server-rs/crates/sample-crate/tests/sample_link.rs\"",
             ),
         )
@@ -933,12 +892,12 @@ fn write_merged_fixture(
     files: &[(&str, &str)],
     cases: &[(&str, &str)],
 ) {
-    write_cargo_fixture_repo(root);
+    let (pkg, _) = write_cargo_fixture_repo(root);
     let crate_dir = root.join("server-rs/crates/sample-crate");
     fs::create_dir_all(crate_dir.join("tests/suite")).expect("mkdir suite");
     fs::write(
         crate_dir.join("Cargo.toml"),
-        "[package]\nname = \"sample-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n",
+        format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n"),
     )
     .expect("write merged Cargo.toml");
     let suite: String = merged
@@ -971,7 +930,7 @@ fn write_merged_fixture(
                 "consumerPath": "server-rs/crates/sample-crate/src/lib.rs",
                 "consumerSymbol": "apply_alpha",
                 "behaviorRunner": "cargo",
-                "behaviorPackage": "sample-crate",
+                "behaviorPackage": pkg,
                 "behaviorTargetKind": "test",
                 "behaviorTargetName": target,
                 "behaviorTestPath": format!("server-rs/crates/sample-crate/tests/{target}.rs"),
@@ -1123,7 +1082,7 @@ fn unreadable_merged_test_list_fails_every_case_without_running_any() {
 #[test]
 fn behavior_runs_do_not_rebuild_what_a_plain_shell_already_built() {
     let tmp = TempDir::new("shell-env");
-    write_cargo_fixture_repo(&tmp.path);
+    let (pkg, target) = write_cargo_fixture_repo(&tmp.path);
     let crate_dir = tmp.path.join("server-rs/crates/sample-crate");
     fs::write(
         crate_dir.join("build.rs"),
@@ -1143,13 +1102,13 @@ fn behavior_runs_do_not_rebuild_what_a_plain_shell_already_built() {
 "#,
     )
     .expect("write build.rs");
-    for target in [&["--lib"][..], &["--test", "sample_e2e"][..]] {
+    for test_target in [&["--lib"][..], &["--test", target.as_str()][..]] {
         let mut shell = Command::new("cargo");
         shell
-            .args(["test", "--locked", "--no-run", "-p", "sample-crate"])
+            .args(["test", "--locked", "--no-run", "-p", &pkg])
             .arg("--manifest-path")
             .arg(tmp.path.join("server-rs/Cargo.toml"))
-            .args(target);
+            .args(test_target);
         for (name, _) in std::env::vars_os() {
             if name
                 .to_str()

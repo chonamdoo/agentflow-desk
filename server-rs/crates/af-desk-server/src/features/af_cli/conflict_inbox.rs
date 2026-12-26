@@ -407,7 +407,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(runs: &[&str]) -> Self {
+        pub fn new(runs: &[&str]) -> Self {
             let base =
                 std::env::temp_dir().join(format!("af-conflict-inbox-{}", uuid::Uuid::new_v4()));
             let mut fx = Self {

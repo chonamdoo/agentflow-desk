@@ -124,13 +124,16 @@ function ProviderContractCard({
 export function ProviderDiagnosticsSection({
   selectedProvider = "agy",
   selectedAccountId,
+  defaultExpanded = true,
 }: {
   selectedProvider?: string;
   selectedAccountId?: string | null;
+  defaultExpanded?: boolean;
 }) {
   const client = useClient();
   const { t } = useI18n();
   const authEpoch = useComposerDraftAuthEpoch();
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [provider, setProvider] = useState(selectedProvider);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [scopeTracker, setScopeTracker] = useState({
@@ -165,6 +168,7 @@ export function ProviderDiagnosticsSection({
         },
         { signal },
       ),
+    enabled: expanded,
     staleTime: 0,
     gcTime: 0,
     retry: false,
@@ -173,6 +177,7 @@ export function ProviderDiagnosticsSection({
   const contractsQuery = useQuery({
     queryKey: ["diagnostics", "provider-contracts", authEpoch] as const,
     queryFn: ({ signal }) => client.diagnostics.getProviderContracts({ signal }),
+    enabled: expanded,
     staleTime: 30_000,
     retry: false,
   });
@@ -190,6 +195,33 @@ export function ProviderDiagnosticsSection({
     });
   };
 
+  if (!expanded) {
+    return (
+      <div data-testid="provider-diagnostics-root">
+        <SettingsSection
+          testId="settings-diagnostics-collapsed"
+          title={t("settings.diagnostics.contracts")}
+          description={t("settings.diagnostics.activeEnvDesc")}
+        >
+          <div className="p-[var(--s4u)]">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-expanded={false}
+              data-testid="provider-diagnostics-expand"
+              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
+              onClick={() => setExpanded(true)}
+            >
+              <ChevronRight className="mr-1.5 size-3.5" aria-hidden="true" />
+              {t("settings.diagnostics.activeEnv")} · {t("settings.diagnostics.contracts")}
+            </Button>
+          </div>
+        </SettingsSection>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-[var(--s4u)]" data-testid="provider-diagnostics-root">
       <SettingsSection
@@ -205,7 +237,7 @@ export function ProviderDiagnosticsSection({
               data-testid="diagnostics-active-env-provider"
               value={provider}
               onChange={(event) => setProvider(event.target.value)}
-              className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              className="in nara-focus-inset h-8 px-2.5 text-xs outline-none"
             >
               {knownProviders.map((id) => (
                 <option key={id} value={id}>

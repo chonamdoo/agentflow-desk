@@ -786,6 +786,7 @@ done
     );
     *srv.state
         .batch3_state
+        .env
         .test_provider_bin
         .lock()
         .expect("lock") = Some(fake_agy);
@@ -809,7 +810,7 @@ done
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&srv.state.batch3_state),
+        state: Arc::clone(&srv.state.batch3_state.session),
         realtime: Arc::clone(&srv.state.batch4_state),
         data_dir: srv.data_dir.clone(),
         session: sess_err.clone(),
@@ -931,7 +932,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
             claude_capture.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(claude_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(claude_cli);
 
     let (sess_c, _) = db
         .create_session(
@@ -953,7 +954,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_c.clone(),
@@ -1013,7 +1014,7 @@ done
             agy_log.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(agy_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(agy_cli);
     let (sess_a, _) = db
         .create_session(
             &json!({
@@ -1034,7 +1035,7 @@ done
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_a.clone(),
@@ -1078,7 +1079,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             codex_env_log.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(codex_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(codex_cli);
     let (sess_x, _) = db
         .create_session(
             &json!({
@@ -1099,7 +1100,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_x.clone(),

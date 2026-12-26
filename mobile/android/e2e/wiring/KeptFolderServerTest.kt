@@ -91,7 +91,7 @@ class KeptFolderServerTest : WiringServerCase() {
                     selected = project, onSelectProject = {},
                     online = true, scope = owner.host.scope, workspace = workspace,
                     onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
-                    onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                    onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {}, lastReadEpochMs = 0L,
                 )
             }
         }
