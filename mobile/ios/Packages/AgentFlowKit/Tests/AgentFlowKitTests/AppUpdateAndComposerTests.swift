@@ -3,6 +3,7 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
 import Network
+import os
 import SwiftUI
 import XCTest
 @testable import AgentFlowFeatures
@@ -219,28 +220,44 @@ final class AppUpdateAndComposerTests: XCTestCase {
     @MainActor
     func testAppUpdateStoreFactoryWiresCacheBypassLookupCheckerEndToEnd() async throws {
         let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
-        let publishedJSON = Data(#"{"resultCount":1,"results":[{"bundleId":"app.agentflow.ios","version":"1.2.0","releaseNotes":"Fix"}]}"#.utf8)
-        let checker = AppStoreLookupUpdateChecker(
-            bundleId: "app.agentflow.ios",
-            countryCode: "KR",
-            session: stubSession { request in
-                XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
-                return (200, publishedJSON)
-            }
-        )
+        let bundleIdFromMain = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMainBundleId = (bundleIdFromMain?.isEmpty == false)
+        let expectedBundleId = hasMainBundleId ? (bundleIdFromMain ?? "app.agentflow.ios") : "app.agentflow.ios"
+        let publishedJSON = Data("""
+        {"resultCount":1,"results":[{"bundleId":"\(expectedBundleId)","version":"1.2.0","releaseNotes":"Fix"}]}
+        """.utf8)
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        AppUpdateLookupURLProtocol.configure { request in
+            XCTAssertEqual(request.url?.host, "itunes.apple.com")
+            XCTAssertEqual(request.url?.path, "/lookup")
+            XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+            let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertEqual(items.first(where: { $0.name == "bundleId" })?.value, expectedBundleId)
+            requestCount.withLock { $0 += 1 }
+            return (200, publishedJSON)
+        }
+        URLProtocol.registerClass(AppUpdateLookupURLProtocol.self)
+        defer { URLProtocol.unregisterClass(AppUpdateLookupURLProtocol.self) }
+
         let suiteName = "app-update-factory-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let store = AppUpdateStoreFactory.make(
-            installed: installed,
-            checker: checker,
-            defaults: defaults
-        )
+        let store: AppUpdateStore
+        if hasMainBundleId {
+            store = AppUpdateStoreFactory.make(installed: installed, defaults: defaults)
+        } else {
+            store = AppUpdateStoreFactory.make(
+                installed: installed,
+                checker: AppStoreLookupUpdateChecker(bundleId: expectedBundleId, countryCode: "KR"),
+                defaults: defaults
+            )
+        }
         store.send(.check(isOnline: true))
         for _ in 0..<50 {
             if case .available(let snapshot) = store.state.phase {
                 XCTAssertEqual(snapshot.latestVersion, "1.2.0")
+                XCTAssertEqual(requestCount.withLock { $0 }, 1)
                 return
             }
             try await Task.sleep(for: .milliseconds(20))
