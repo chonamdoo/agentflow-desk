@@ -1804,33 +1804,6 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
             "{provider_id}: {snap2}"
         );
 
-        let (status, queued) = send_req(
-            port,
-            TOKEN,
-            "POST",
-            &format!("/api/sessions/{sid}/queue"),
-            Some(
-                &json!({
-                    "input": {
-                        "text": "queued artifact message",
-                        "attachments": [{
-                            "type": "image",
-                            "mediaType": "image/png",
-                            "name": "queued.png",
-                            "source": { "type": "base64", "data": png_b64 }
-                        }]
-                    }
-                })
-                .to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{provider_id}: {queued}");
-        let queued_art_id = queued["message"]["input"]["attachments"][0]["source"]["artifactId"]
-            .as_str()
-            .expect("queued artifactId")
-            .to_string();
-
         let items = db.list_items(&sid).expect("items");
         let initial_item = items
             .iter()
@@ -1842,12 +1815,274 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
             .expect("followup user item");
         let initial_art_id = initial_item.item["input"]["attachments"][0]["source"]["artifactId"]
             .as_str()
-            .expect("initial artifactId");
+            .expect("initial artifactId")
+            .to_string();
         let followup_art_id = followup_item.item["input"]["attachments"][0]["source"]["artifactId"]
             .as_str()
-            .expect("followup artifactId");
-        let initial_item_id = initial_item.item["id"].as_str().expect("initial item id");
-        let followup_item_id = followup_item.item["id"].as_str().expect("followup item id");
+            .expect("followup artifactId")
+            .to_string();
+        let initial_thread_id = initial_item.thread_id.clone();
+        let followup_thread_id = followup_item.thread_id.clone();
+        let initial_item_id = initial_item.item["id"]
+            .as_str()
+            .expect("initial item id")
+            .to_string();
+        let followup_item_id = followup_item.item["id"]
+            .as_str()
+            .expect("followup item id")
+            .to_string();
+
+        let (status, queued) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "queued artifact message",
+                        "attachments": [
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "queued.png",
+                                "source": { "type": "base64", "data": png_b64 }
+                            },
+                            {
+                                "type": "file",
+                                "mediaType": "text/plain",
+                                "name": "legacy.txt",
+                                "source": { "type": "artifact", "artifactId": legacy_art_id }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "initial.png",
+                                "source": { "type": "artifact", "artifactId": initial_art_id }
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{provider_id}: {queued}");
+        let queue_msg_id = queued["message"]["id"]
+            .as_str()
+            .expect("queue message id")
+            .to_string();
+        let queued_att_meta = queued["message"]["input"]["attachments"][0].clone();
+        let queued_art_id = queued_att_meta["source"]["artifactId"]
+            .as_str()
+            .expect("queued artifactId")
+            .to_string();
+
+        let (status_pre, list_pre) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts?sessionId={sid}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_pre, StatusCode::OK, "{provider_id}: {list_pre}");
+        let entries_pre = list_pre.as_array().expect("artifacts array");
+        let find_pre = |id: &str| {
+            entries_pre
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("{provider_id}: missing artifact {id}: {list_pre}"))
+        };
+        assert!(
+            find_pre(&queued_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_pre(&queued_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_pre(&legacy_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_pre(&legacy_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert_eq!(
+            find_pre(&initial_art_id)["threadId"].as_str(),
+            Some(initial_thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            find_pre(&initial_art_id)["itemId"].as_str(),
+            Some(initial_item_id.as_str()),
+            "{provider_id}"
+        );
+
+        let (status, patched) = send_req(
+            port,
+            TOKEN,
+            "PATCH",
+            &format!("/api/sessions/{sid}/queue/{queue_msg_id}"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "patched queued artifact message",
+                        "attachments": [
+                            queued_att_meta,
+                            {
+                                "type": "file",
+                                "mediaType": "text/plain",
+                                "name": "legacy.txt",
+                                "source": { "type": "artifact", "artifactId": legacy_art_id }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "initial.png",
+                                "source": { "type": "artifact", "artifactId": initial_art_id }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "patched.png",
+                                "source": { "type": "base64", "data": png_b64 }
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider_id}: {patched}");
+        let patched_art_id = patched["input"]["attachments"][3]["source"]["artifactId"]
+            .as_str()
+            .expect("patched artifactId")
+            .to_string();
+
+        let (status_patch_list, list_patch) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts?sessionId={sid}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status_patch_list,
+            StatusCode::OK,
+            "{provider_id}: {list_patch}"
+        );
+        let entries_patch = list_patch.as_array().expect("artifacts array");
+        let find_patch = |id: &str| {
+            entries_patch
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("{provider_id}: missing artifact {id}: {list_patch}"))
+        };
+        assert!(
+            find_patch(&queued_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&queued_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&patched_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&patched_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&legacy_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&legacy_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+
+        let (status, sent_now) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue/{queue_msg_id}/send-now"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider_id}: {sent_now}");
+        let snap3 = wait_for_turn_count_idle(port, &sid, 3).await;
+        assert_eq!(
+            snap3["turns"][2]["status"], "completed",
+            "{provider_id}: {snap3}"
+        );
+
+        let items_after = db.list_items(&sid).expect("items after send-now");
+        let promoted_item = items_after
+            .iter()
+            .find(|rec| {
+                rec.item["input"]["text"].as_str() == Some("patched queued artifact message")
+            })
+            .expect("promoted queued user item");
+        let promoted_item_id = promoted_item.item["id"].as_str().expect("promoted item id");
+
+        let (status_drop_q, dropped_q) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "queue message to drop",
+                        "attachments": [{
+                            "type": "image",
+                            "mediaType": "image/png",
+                            "name": "drop.png",
+                            "source": { "type": "base64", "data": png_b64 }
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status_drop_q,
+            StatusCode::CREATED,
+            "{provider_id}: {dropped_q}"
+        );
+        let drop_msg_id = dropped_q["message"]["id"].as_str().expect("drop msg id");
+        let drop_art_id = dropped_q["message"]["input"]["attachments"][0]["source"]["artifactId"]
+            .as_str()
+            .expect("drop artifactId")
+            .to_string();
+        let (status_del_q, deleted_q) = send_req(
+            port,
+            TOKEN,
+            "DELETE",
+            &format!("/api/sessions/{sid}/queue/{drop_msg_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_del_q, StatusCode::OK, "{provider_id}: {deleted_q}");
+        let flag_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                    [format!("queued_msg_artifacts:{sid}:{drop_msg_id}")],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("flag count");
+        assert_eq!(flag_count, 0, "{provider_id}");
 
         let (status1, list1) = send_req(
             port,
@@ -1877,33 +2112,57 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
                 .unwrap_or_else(|| panic!("{provider_id}: missing artifact {id}: {list1}"))
         };
 
-        let initial_art = find_art(initial_art_id);
+        let initial_art = find_art(&initial_art_id);
         assert_eq!(
             initial_art["threadId"].as_str(),
-            Some(initial_item.thread_id.as_str()),
+            Some(initial_thread_id.as_str()),
             "{provider_id}"
         );
         assert_eq!(
             initial_art["itemId"].as_str(),
-            Some(initial_item_id),
+            Some(initial_item_id.as_str()),
             "{provider_id}"
         );
 
-        let followup_art = find_art(followup_art_id);
+        let followup_art = find_art(&followup_art_id);
         assert_eq!(
             followup_art["threadId"].as_str(),
-            Some(followup_item.thread_id.as_str()),
+            Some(followup_thread_id.as_str()),
             "{provider_id}"
         );
         assert_eq!(
             followup_art["itemId"].as_str(),
-            Some(followup_item_id),
+            Some(followup_item_id.as_str()),
             "{provider_id}"
         );
 
         let queued_art = find_art(&queued_art_id);
-        assert!(queued_art["threadId"].is_null(), "{provider_id}");
-        assert!(queued_art["itemId"].is_null(), "{provider_id}");
+        assert_eq!(
+            queued_art["threadId"].as_str(),
+            Some(promoted_item.thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            queued_art["itemId"].as_str(),
+            Some(promoted_item_id),
+            "{provider_id}"
+        );
+
+        let patched_art = find_art(&patched_art_id);
+        assert_eq!(
+            patched_art["threadId"].as_str(),
+            Some(promoted_item.thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            patched_art["itemId"].as_str(),
+            Some(promoted_item_id),
+            "{provider_id}"
+        );
+
+        let dropped_art = find_art(&drop_art_id);
+        assert!(dropped_art["threadId"].is_null(), "{provider_id}");
+        assert!(dropped_art["itemId"].is_null(), "{provider_id}");
 
         let legacy_art = find_art(&legacy_art_id);
         assert!(legacy_art["threadId"].is_null(), "{provider_id}");
@@ -1920,15 +2179,267 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
         assert_eq!(meta_status, StatusCode::OK, "{provider_id}: {meta}");
         assert_eq!(
             meta["threadId"].as_str(),
-            Some(initial_item.thread_id.as_str()),
+            Some(initial_thread_id.as_str()),
             "{provider_id}"
         );
         assert_eq!(
             meta["itemId"].as_str(),
-            Some(initial_item_id),
+            Some(initial_item_id.as_str()),
             "{provider_id}"
         );
     }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_busy_message_artifacts_bind_and_clear_on_delete() {
+    let h = Harness::start("artifact-busy-queue").await;
+    let work_dir = h.root.join("ws");
+    fs::create_dir_all(&work_dir).expect("ws");
+
+    let real_fake_cli = h.root.join("fake-cli.sh");
+    fake_provider::build_universal_fake_cli(&real_fake_cli, &fake_provider::FakeCliSpec::default());
+    let gate_file = h.root.join("gate.hold");
+    fs::write(&gate_file, "hold").expect("gate file");
+    let gated_cli = h.root.join("gated-fake-cli.sh");
+    let wrapper = format!(
+        "#!/bin/sh\ngate=\"{}\"\ni=0\nwhile [ -f \"$gate\" ] && [ \"$i\" -lt 200 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\nexec \"{}\" \"$@\"\n",
+        gate_file.display(),
+        real_fake_cli.display()
+    );
+    fake_provider::write_executable(&gated_cli, &wrapper);
+
+    h.server.set_test_provider_bin(Some(gated_cli));
+    let port = h.port();
+    let db = h.server.state().db.clone().expect("db");
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7,
+    ];
+    let png_b64 = encode_base64(&png_bytes);
+    let provider_id = SupportedProvider::ALL[0].id();
+
+    let (status, created) = send_req(
+        port,
+        TOKEN,
+        "POST",
+        "/api/sessions",
+        Some(
+            &json!({
+                "provider": provider_id,
+                "cwd": work_dir.display().to_string(),
+                "input": {
+                    "text": "blocking initial turn",
+                    "attachments": [{
+                        "type": "image",
+                        "mediaType": "image/png",
+                        "name": "block.png",
+                        "source": { "type": "base64", "data": png_b64 }
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let legacy_art_id = "art-legacy-busy-3224";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, session_id, thread_id, item_id, created_at)
+             VALUES (?1, 'file', 'legacy.txt', 'text/plain', 'artifacts/legacy.txt', 1, ?2, NULL, NULL, '2026-12-01T00:00:00Z')",
+            [legacy_art_id, sid.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy artifact");
+
+    let (keep_status, keep_resp) = send_req(
+        port,
+        TOKEN,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        Some(
+            &json!({
+                "whenBusy": "queue",
+                "input": {
+                    "text": "busy queued keep",
+                    "attachments": [{
+                        "type": "image",
+                        "mediaType": "image/png",
+                        "name": "busy-keep.png",
+                        "source": { "type": "base64", "data": png_b64 }
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(keep_status, StatusCode::OK, "{keep_resp}");
+    assert_eq!(keep_resp["status"], "queued", "{keep_resp}");
+
+    let (del_status, del_resp) = send_req(
+        port,
+        TOKEN,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        Some(
+            &json!({
+                "whenBusy": "queue",
+                "input": {
+                    "text": "busy queued delete",
+                    "attachments": [{
+                        "type": "image",
+                        "mediaType": "image/png",
+                        "name": "busy-del.png",
+                        "source": { "type": "base64", "data": png_b64 }
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK, "{del_resp}");
+    assert_eq!(del_resp["status"], "queued", "{del_resp}");
+    let del_turn_id = del_resp["turnId"].as_str().expect("del turnId").to_string();
+
+    let items_before = db.list_items(&sid).expect("items before delete");
+    let block_item = items_before
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("blocking initial turn"))
+        .expect("block item");
+    let keep_item = items_before
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("busy queued keep"))
+        .expect("keep item");
+    let del_item = items_before
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("busy queued delete"))
+        .expect("del item");
+    let block_art_id = block_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("block art id")
+        .to_string();
+    let keep_art_id = keep_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("keep art id")
+        .to_string();
+    let del_art_id = del_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("del art id")
+        .to_string();
+    let del_item_id = del_item.item["id"]
+        .as_str()
+        .expect("del item id")
+        .to_string();
+
+    let (list_st_before, list_before) = send_req(
+        port,
+        TOKEN,
+        "GET",
+        &format!("/api/artifacts?sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(list_st_before, StatusCode::OK, "{list_before}");
+    let before_entries = list_before.as_array().expect("artifacts array");
+    let find_before = |id: &str| {
+        before_entries
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing artifact {id}: {list_before}"))
+    };
+    assert_eq!(
+        find_before(&keep_art_id)["threadId"].as_str(),
+        Some(keep_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_before(&keep_art_id)["itemId"].as_str(),
+        keep_item.item["id"].as_str()
+    );
+    assert_eq!(
+        find_before(&del_art_id)["threadId"].as_str(),
+        Some(del_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_before(&del_art_id)["itemId"].as_str(),
+        Some(del_item_id.as_str())
+    );
+
+    let (cancel_st, cancel_resp) = send_req(
+        port,
+        TOKEN,
+        "DELETE",
+        &format!("/api/sessions/{sid}/queue/turn-{del_turn_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK, "{cancel_resp}");
+
+    let items_after_del = db.list_items(&sid).expect("items after delete");
+    let cancelled_item = items_after_del
+        .iter()
+        .find(|rec| rec.item["id"].as_str() == Some(del_item_id.as_str()))
+        .expect("cancelled item");
+    assert_eq!(cancelled_item.item["status"], "cancelled");
+    assert_eq!(
+        cancelled_item.item["input"]["attachments"]
+            .as_array()
+            .expect("cancelled attachments")
+            .len(),
+        0
+    );
+
+    let (list_st_after, list_after) = send_req(
+        port,
+        TOKEN,
+        "GET",
+        &format!("/api/artifacts?sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(list_st_after, StatusCode::OK, "{list_after}");
+    let after_entries = list_after.as_array().expect("artifacts array");
+    let find_after = |id: &str| {
+        after_entries
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing artifact {id}: {list_after}"))
+    };
+    assert!(find_after(&del_art_id)["threadId"].is_null());
+    assert!(find_after(&del_art_id)["itemId"].is_null());
+    assert_eq!(
+        find_after(&del_art_id)["sessionId"].as_str(),
+        Some(sid.as_str())
+    );
+    assert_eq!(
+        find_after(&keep_art_id)["threadId"].as_str(),
+        Some(keep_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_after(&keep_art_id)["itemId"].as_str(),
+        keep_item.item["id"].as_str()
+    );
+    assert_eq!(
+        find_after(&block_art_id)["threadId"].as_str(),
+        Some(block_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_after(&block_art_id)["itemId"].as_str(),
+        block_item.item["id"].as_str()
+    );
+    assert!(find_after(legacy_art_id)["threadId"].is_null());
+    assert!(find_after(legacy_art_id)["itemId"].is_null());
+
+    let _ = fs::remove_file(&gate_file);
+    let snap = wait_for_turn_count_idle(port, &sid, 2).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
 
     h.shutdown().await;
 }

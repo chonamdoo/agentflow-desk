@@ -1092,9 +1092,110 @@ fn ensure_session_mutable(
 
 const TURN_QUEUE_PREFIX: &str = "turn-";
 const HOME_BOUND_TURN_FLAG_PREFIX: &str = "home_bound_turn:";
+const QUEUED_MSG_ARTIFACTS_FLAG_PREFIX: &str = "queued_msg_artifacts:";
 
 fn home_bound_turn_flag_key(sid: &str, turn_id: &str) -> String {
     format!("{HOME_BOUND_TURN_FLAG_PREFIX}{sid}:{turn_id}")
+}
+
+fn queued_msg_artifacts_flag_key(sid: &str, message_id: &str) -> String {
+    format!("{QUEUED_MSG_ARTIFACTS_FLAG_PREFIX}{sid}:{message_id}")
+}
+
+fn collect_input_artifact_ids(input: &Value) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let list = input
+        .get("attachments")
+        .or_else(|| input.get("input").and_then(|v| v.get("attachments")))
+        .and_then(Value::as_array);
+    if let Some(items) = list {
+        for item in items {
+            if let Some(aid) = item
+                .pointer("/source/artifactId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(aid.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn load_queued_msg_artifact_ids_on_conn(
+    conn: &Connection,
+    sid: &str,
+    message_id: &str,
+) -> Result<Vec<String>, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [queued_msg_artifacts_flag_key(sid, message_id)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
+}
+
+fn store_queued_msg_artifact_ids_on_tx(
+    tx: &Connection,
+    sid: &str,
+    message_id: &str,
+    ids: &std::collections::BTreeSet<String>,
+) -> Result<(), DbError> {
+    let key = queued_msg_artifacts_flag_key(sid, message_id);
+    if ids.is_empty() {
+        tx.execute("DELETE FROM desk_flags WHERE key = ?1", [key])?;
+    } else {
+        let encoded = serde_json::to_string(ids)?;
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, encoded, crate::write::now_millis()],
+        )?;
+    }
+    Ok(())
+}
+
+fn delete_or_send_queued_message_on_tx(
+    tx: &Connection,
+    sid: &str,
+    mid: &str,
+    send_now: bool,
+) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+    let existing = load_queued_messages_on_conn(tx, sid)?
+        .into_iter()
+        .find(|m| m.id == mid);
+    let Some(popped) = existing else {
+        return Err(DbError::NotFound {
+            code: "queue_item_not_found",
+            message: format!("Queued message {mid} not found"),
+        });
+    };
+    tx.execute(
+        "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+        params![mid, sid],
+    )?;
+    tx.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        [queued_msg_artifacts_flag_key(sid, mid)],
+    )?;
+    append_event_on_conn(
+        tx,
+        Some(sid),
+        if send_now {
+            "session.queue.sent_now"
+        } else {
+            "session.queue.deleted"
+        },
+        &json!({ "sessionId": sid, "messageId": mid }),
+    )?;
+    let remaining = load_queued_messages_on_conn(tx, sid)?;
+    Ok((Some(popped), remaining))
 }
 
 fn clear_home_bound_turn_flag_on_tx(
@@ -1382,6 +1483,11 @@ impl DeskDb {
                     fields.remove(crate::material_refs::MATERIAL_REF_KEY);
                 }
                 item["status"] = json!("cancelled");
+                tx.execute(
+                    "UPDATE artifacts SET thread_id = NULL, item_id = NULL
+                     WHERE session_id = ?1 AND item_id = ?2",
+                    params![sid, item_id],
+                )?;
                 record_turn_dequeue(tx, sid, turn_id, "deleted")?;
                 clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;
             }
@@ -5451,6 +5557,111 @@ impl DeskDb {
         })
     }
 
+    pub fn record_queued_message_new_artifacts(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        new_artifact_ids: &[String],
+        keep_existing_in_message: bool,
+    ) -> Result<(), DbError> {
+        let sid = session_id.to_string();
+        let mid = message_id.to_string();
+        let added_ids: Vec<String> = new_artifact_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        self.with_write_tx(|tx| {
+            let mut ids = std::collections::BTreeSet::new();
+            if keep_existing_in_message {
+                let existing_ids = load_queued_msg_artifact_ids_on_conn(tx, &sid, &mid)?;
+                if !existing_ids.is_empty() {
+                    let raw_input: Option<String> = tx
+                        .query_row(
+                            "SELECT input FROM queued_messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
+                            params![mid, sid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let present = raw_input
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .map(|val| collect_input_artifact_ids(&val))
+                        .unwrap_or_default();
+                    for id in existing_ids {
+                        if present.contains(&id) {
+                            ids.insert(id);
+                        }
+                    }
+                }
+            }
+            for id in added_ids {
+                ids.insert(id);
+            }
+            store_queued_msg_artifact_ids_on_tx(tx, &sid, &mid, &ids)
+        })
+    }
+
+    pub fn finish_send_now_queued_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        bind_target: Option<(&str, &str)>,
+    ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+        if queued_owner_turn_id(message_id).is_some() {
+            return Err(DbError::Conflict {
+                code: "unsupported",
+                message: "A scheduled turn cannot be sent as a second message".to_string(),
+            });
+        }
+        let sid = session_id.to_string();
+        let mid = message_id.to_string();
+        let target = bind_target.and_then(|(tid, iid)| {
+            let tid = tid.trim();
+            let iid = iid.trim();
+            (!tid.is_empty() && !iid.is_empty()).then(|| (tid.to_string(), iid.to_string()))
+        });
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let tracked_ids = load_queued_msg_artifact_ids_on_conn(tx, &sid, &mid)?;
+                let result = delete_or_send_queued_message_on_tx(tx, &sid, &mid, true)?;
+                if let Some((thread_id, item_id)) = &target
+                    && !tracked_ids.is_empty()
+                {
+                    let project_id: Option<String> = tx
+                        .query_row(
+                            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                            [&sid],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    for artifact_id in tracked_ids {
+                        tx.execute(
+                            "UPDATE artifacts
+                             SET thread_id = ?1, item_id = ?2
+                             WHERE id = ?3
+                               AND session_id = ?4
+                               AND project_id IS ?5
+                               AND thread_id IS NULL
+                               AND item_id IS NULL
+                               AND EXISTS (
+                                   SELECT 1 FROM items
+                                   WHERE session_id = ?4
+                                     AND thread_id = ?1
+                                     AND id = ?2
+                                     AND kind = 'user_message'
+                               )",
+                            params![thread_id, item_id, artifact_id, sid, project_id],
+                        )?;
+                    }
+                }
+                Ok(result)
+            })
+        })
+    }
+
     pub fn delete_or_send_queued_message(
         &self,
         session_id: &str,
@@ -5467,31 +5678,7 @@ impl DeskDb {
         let mid = message_id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing = load_queued_messages_on_conn(tx, &sid)?
-                    .into_iter()
-                    .find(|m| m.id == mid);
-                let Some(popped) = existing else {
-                    return Err(DbError::NotFound {
-                        code: "queue_item_not_found",
-                        message: format!("Queued message {mid} not found"),
-                    });
-                };
-                tx.execute(
-                    "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
-                    params![mid, sid],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    if send_now {
-                        "session.queue.sent_now"
-                    } else {
-                        "session.queue.deleted"
-                    },
-                    &json!({ "sessionId": sid, "messageId": mid }),
-                )?;
-                let remaining = load_queued_messages_on_conn(tx, &sid)?;
-                Ok((Some(popped), remaining))
+                delete_or_send_queued_message_on_tx(tx, &sid, &mid, send_now)
             })
         })
     }
