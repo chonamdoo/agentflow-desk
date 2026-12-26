@@ -1,7 +1,13 @@
 import AgentFlowAGUI
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -26,6 +32,7 @@ public struct ProjectSessionView: View {
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
+    private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -46,7 +53,8 @@ public struct ProjectSessionView: View {
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
-        hostResourcesStore: HostResourcesStore? = nil
+        hostResourcesStore: HostResourcesStore? = nil,
+        liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -66,6 +74,7 @@ public struct ProjectSessionView: View {
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.hostResourcesStore = hostResourcesStore
+        self.liveSurfaceClient = liveSurfaceClient
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -79,6 +88,7 @@ public struct ProjectSessionView: View {
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
     @State private var showStopConfirm = false
+    @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
 
     private static let stopConfirmAlertId = "session-stop-confirm"
     private static let recallSearchSheetId = "session-recall-search"
@@ -103,6 +113,25 @@ public struct ProjectSessionView: View {
         let sheetId = activeMaterialSheetId ?? Self.materialPickerSheetId
         activeMaterialSheetId = nil
         sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private func copyLiveSurfaceScreenshot(_ data: Data) {
+        #if os(iOS)
+        guard let image = UIImage(data: data) else {
+            liveSurfaceModel.setCaptureToast("화면을 복사하지 못했어요")
+            return
+        }
+        UIPasteboard.general.image = image
+        liveSurfaceModel.setCaptureToast("화면을 클립보드에 복사했어요")
+        #elseif os(macOS)
+        guard let image = NSImage(data: data) else {
+            liveSurfaceModel.setCaptureToast("화면을 복사하지 못했어요")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+        liveSurfaceModel.setCaptureToast("화면을 클립보드에 복사했어요")
+        #endif
     }
 
     private func requestStopConfirmation(isTurnInFlight: Bool) {
@@ -314,6 +343,7 @@ public struct ProjectSessionView: View {
         .refreshable {
             store.send(.forceRefresh)
             workItemsRefreshToken &+= 1
+            await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -325,9 +355,66 @@ public struct ProjectSessionView: View {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
                 queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                if !liveSurfaceModel.isShowingOverlay, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
+                    NaraNote(
+                        message: notice,
+                        tone: .neutral,
+                        actionTitle: "닫기",
+                        actionIdentifier: "live-surface-session-notice-dismiss",
+                        onAction: { liveSurfaceModel.clearErrorMessage() }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .accessibilityIdentifier("live-surface-session-notice")
+                }
+                if liveSurfaceModel.canDisplayChip {
+                    HStack {
+                        LiveSurfaceMirrorChip(
+                            text: liveSurfaceModel.chipText,
+                            iconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
+                            action: { liveSurfaceModel.openOverlay(client: liveSurfaceClient) }
+                        )
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 composerBar(state: state, palette: palette)
             }
         }
+        .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")-\(projectsStore?.state.serverCapabilities.liveSurface.surface == true)") {
+            await liveSurfaceModel.load(
+                sessionId: sessionId,
+                scope: sessionScope,
+                capabilities: projectsStore?.state.serverCapabilities.liveSurface,
+                client: liveSurfaceClient
+            )
+        }
+        #if os(iOS)
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { liveSurfaceModel.isShowingOverlay },
+                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
+            )
+        ) {
+            LiveSurfaceMirrorView(
+                viewModel: liveSurfaceModel,
+                client: liveSurfaceClient,
+                onCaptureScreenshot: copyLiveSurfaceScreenshot
+            )
+        }
+        #else
+        .sheet(
+            isPresented: Binding(
+                get: { liveSurfaceModel.isShowingOverlay },
+                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
+            )
+        ) {
+            LiveSurfaceMirrorView(
+                viewModel: liveSurfaceModel,
+                client: liveSurfaceClient,
+                onCaptureScreenshot: copyLiveSurfaceScreenshot
+            )
+        }
+        #endif
         .overlay {
             if showStopConfirm, let alert = sheetCoordinator?.activeAlert, alert.id == Self.stopConfirmAlertId {
                 ZStack {
@@ -353,6 +440,7 @@ public struct ProjectSessionView: View {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
         .onDisappear {
+            liveSurfaceModel.disconnect()
             dismissStopConfirmation()
             closeRecallSearch()
             closeMaterialPicker()
@@ -365,6 +453,7 @@ public struct ProjectSessionView: View {
             pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
+            liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
                 workItemsRefreshToken &+= 1
             }
@@ -418,6 +507,9 @@ public struct ProjectSessionView: View {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {
                     workItemsRefreshToken &+= 1
+                    Task {
+                        await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
+                    }
                 }
             }
         }
