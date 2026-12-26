@@ -1479,7 +1479,11 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                 "type": "string",
                 "enum": ["open", "in_progress", "blocked"]
             },
-            "expectedRevision": { "type": "integer", "minimum": 0 }
+            "expectedRevision": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Required as 0 when creating with a caller-chosen id, and as the current revision when updating an existing item. Optional (or 0) when the server assigns the id."
+            }
         },
         "required": ["title"],
         "additionalProperties": false
@@ -1535,7 +1539,11 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                         "type": "string",
                         "enum": ["open", "in_progress", "blocked"]
                     },
-                    "expectedRevision": { "type": "integer", "minimum": 0 },
+                    "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Required as 0 when creating with a caller-chosen id, and as the current revision when updating an existing item. Optional (or 0) when the server assigns the id."
+                    },
                     "idempotencyKey": { "type": "string" },
                     "items": {
                         "type": "array",
@@ -1601,7 +1609,7 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "expectedRevision": { "type": "integer", "minimum": 1 },
                     "idempotencyKey": { "type": "string" }
                 },
-                "required": ["itemId", "status"],
+                "required": ["itemId", "status", "expectedRevision"],
                 "additionalProperties": false
             },
             "outputSchema": {
@@ -2416,6 +2424,11 @@ mod tests {
             .expect("transition status enum");
         assert!(!trans_enum.iter().any(|v| v == "verified_done"));
         assert!(!trans_enum.iter().any(|v| v == "dropped_by_user"));
+        let trans_required = transition
+            .pointer("/inputSchema/required")
+            .and_then(serde_json::Value::as_array)
+            .expect("transition required fields");
+        assert!(trans_required.iter().any(|v| v == "expectedRevision"));
 
         for desc in &descriptors {
             let name = desc["name"].as_str().unwrap_or("unknown");
@@ -2945,7 +2958,8 @@ mod tests {
                     "id": "wi-closed",
                     "title": "Overwrite closed in batch",
                     "status": "open",
-                    "evidenceRef": "tampered"
+                    "evidenceRef": "tampered",
+                    "expectedRevision": 1
                 }]
             }),
             &caller,

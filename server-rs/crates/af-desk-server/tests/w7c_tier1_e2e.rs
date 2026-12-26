@@ -1090,19 +1090,22 @@ async fn w7c_1c_work_items_full_lifecycle_ws_compaction_and_restart_e2e() {
                     "id": "wi-1",
                     "originTurnSeq": 1,
                     "title": "Finish gate",
-                    "verbatimConstraint": "SENTINEL_DONE_ITEM_1"
+                    "verbatimConstraint": "SENTINEL_DONE_ITEM_1",
+                    "expectedRevision": 0
                 },
                 {
                     "id": "wi-2",
                     "originTurnSeq": 1,
                     "title": "Optional cleanup",
-                    "verbatimConstraint": "SENTINEL_DROPPED_ITEM_2"
+                    "verbatimConstraint": "SENTINEL_DROPPED_ITEM_2",
+                    "expectedRevision": 0
                 },
                 {
                     "id": "wi-3",
                     "originTurnSeq": 1,
                     "title": "Keep active constraint",
-                    "verbatimConstraint": "KEEP_ONLY_OPEN_ITEM_3"
+                    "verbatimConstraint": "KEEP_ONLY_OPEN_ITEM_3",
+                    "expectedRevision": 0
                 }
             ]
         })),
@@ -1117,12 +1120,15 @@ async fn w7c_1c_work_items_full_lifecycle_ws_compaction_and_restart_e2e() {
     })
     .await;
 
-    for next in ["in_progress", "blocked", "in_progress"] {
+    for (idx, next) in ["in_progress", "blocked", "in_progress"]
+        .into_iter()
+        .enumerate()
+    {
         let (tr_st, tr_body) = http_req(
             fx.port,
             Method::PATCH,
             &format!("/api/sessions/{sid}/work-items/wi-1"),
-            Some(json!({ "status": next })),
+            Some(json!({ "status": next, "expectedRevision": (idx + 1) as i64 })),
         )
         .await;
         assert_eq!(tr_st, StatusCode::OK, "{tr_body}");
@@ -1133,7 +1139,7 @@ async fn w7c_1c_work_items_full_lifecycle_ws_compaction_and_restart_e2e() {
         fx.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-1"),
-        Some(json!({ "status": "verified_done" })),
+        Some(json!({ "status": "verified_done", "expectedRevision": 4 })),
     )
     .await;
     assert_eq!(no_ev_st, StatusCode::BAD_REQUEST, "{no_ev_body}");
@@ -1146,7 +1152,7 @@ async fn w7c_1c_work_items_full_lifecycle_ws_compaction_and_restart_e2e() {
         fx.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-1"),
-        Some(json!({ "status": "verified_done", "evidenceRef": "cargo:test:pass" })),
+        Some(json!({ "status": "verified_done", "evidenceRef": "cargo:test:pass", "expectedRevision": 4 })),
     )
     .await;
     assert_eq!(done_st, StatusCode::OK, "{done_body}");
@@ -1156,7 +1162,7 @@ async fn w7c_1c_work_items_full_lifecycle_ws_compaction_and_restart_e2e() {
         fx.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-2"),
-        Some(json!({ "status": "dropped_by_user" })),
+        Some(json!({ "status": "dropped_by_user", "expectedRevision": 1 })),
     )
     .await;
     assert_eq!(drop_st, StatusCode::OK, "{drop_body}");
@@ -1166,7 +1172,7 @@ async fn w7c_1c_work_items_full_lifecycle_ws_compaction_and_restart_e2e() {
         fx.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-3"),
-        Some(json!({ "status": "in_progress" })),
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
     )
     .await;
     assert_eq!(prog3_st, StatusCode::OK);
