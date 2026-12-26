@@ -5,7 +5,7 @@ use crate::BotsDb;
 use crate::read_bots::get_bot_on_conn;
 use crate::write_bots::append_bot_run_event_on_conn;
 use af_desk_db_core::DbError;
-use af_desk_db_core::{append_event_on_conn, now_millis, with_write_tx};
+use af_desk_db_core::{append_event_on_conn, now_iso, now_millis, with_write_tx};
 
 #[derive(Debug, Clone)]
 pub struct BotBrowserDbPolicy {
@@ -18,6 +18,16 @@ pub struct BotBrowserDbPolicy {
     pub has_interact_capability: bool,
     pub read_scope_json: Option<String>,
     pub interact_scope_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BotHumanWallDetails<'a> {
+    pub wall_kind: &'a str,
+    pub signal: &'a str,
+    pub url: &'a str,
+    pub origin: &'a str,
+    pub site_etld1: &'a str,
+    pub message: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -209,11 +219,10 @@ impl BotsDb<'_> {
         &self,
         bot_id: &str,
         run_id: &str,
-        wall_kind: &str,
-        signal: &str,
-        url: &str,
+        wall: BotHumanWallDetails<'_>,
     ) -> Result<Value, DbError> {
         let now = now_millis();
+        let at = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let bot = get_bot_on_conn(tx, bot_id)?;
@@ -251,9 +260,13 @@ impl BotsDb<'_> {
                     "runId": run_id,
                     "previousState": state,
                     "state": "WAITING_HUMAN_WALL",
-                    "wallKind": wall_kind,
-                    "signal": signal,
-                    "url": url,
+                    "wallKind": wall.wall_kind,
+                    "signal": wall.signal,
+                    "url": wall.url,
+                    "origin": wall.origin,
+                    "siteEtld1": wall.site_etld1,
+                    "message": wall.message,
+                    "at": at,
                     "updatedAt": now,
                 });
                 append_bot_run_event_on_conn(tx, run_id, "bot.browser.wall", &payload, Some(now))?;

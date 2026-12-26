@@ -260,7 +260,12 @@ async fn dispatch_session_browser(
                     ));
                 }
                 let cdp = manager.workbench_cdp(session_id).await?;
-                let _ = cdp.set_viewport(width, height, dpr).await?;
+                let applied = cdp.set_viewport(width, height, dpr).await?;
+                manager
+                    .workbench_slot(session_id)
+                    .await
+                    .publish_viewport(applied)
+                    .await;
                 Ok(json!({ "ok": true }))
             }
             .await,

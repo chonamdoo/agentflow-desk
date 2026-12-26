@@ -695,6 +695,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
+- **다른 대화와 비교 (`#3383`).** `POST /api/sessions/:id/diff`의 `kind: "compare"`는 `sessionId` 대화의 마지막 체크포인트와 비교하고 `against`를 싣는다. 다른 프로젝트는 `409 different_project`, 다른 실행기는 `409 different_runner`, 체크포인트가 없으면 `409 no_checkpoints`, 볼 수 없는 대화는 `404 session_not_found`다.
+
 - **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
 
 - **보관된 대화의 줄 선 말 (`#3380`).** 보관된 대화의 `PATCH /api/sessions/:id/queue/:messageId`와 `POST /api/sessions/:id/queue/:messageId/send-now`는 `409 session_archived`(역할 대화는 `409 role_session_archived`)이고 쓰기 0이다. `DELETE`는 `queued_messages` 항목은 보관하기 전과 같은 사람이 지울 수 있고, `turn-` 대기 턴 삭제는 역할 대화에서만 허용된다(§7.6, `#3844`). 어느 경우든 대화는 보관된 채로 남는다.
@@ -1804,6 +1806,7 @@ gates:
 - **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** (보류, 2026-12-05: 아래의 Electron 신뢰 경계는 Electron 셸이 `c23a631e8`에서 제거된 뒤에도 문구를 바꾸지 않았다. 봇 브라우저와 Opaque Fill은 1차에 기능 표지로 닫고 `credential_fill`은 계속 거절하며, 경계는 옮길 때 설계 변경 절차로 다시 정한다. `design/SPEC/notes/ts-retirement-gap-closure.md` U6.) AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
 - **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다. 봇 턴 쓰기 권한(`BotWorkspaceWrite`)에서 프로바이더별 집행은 다음과 같다: Claude는 인자에 `--disallowedTools`로 cwd 아래 임의 깊이의 `.git`·`.agent-flow` 항목과 그 하위에 대한 `Edit`·`Write` 거부 규칙을 추가하며, 소문자 철자와 문자 클래스 철자(`.[gG][iI][tT]`, `.[aA][gG][eE][nN][tT]-[fF][lL][oO][wW]`)를 함께 낸다. Claude 매처의 글롭 대소문자 처리와 문자 클래스 지원은 [미확인]이며, 매처가 문자 클래스를 인정하지 않으면 대소문자를 구분하지 않는 파일 시스템(macOS 기본)에서 대소문자만 바꾼 철자(`.GIT`)로 우회하는 위험이 남는다. AGY는 권한 요청 시점에 대상 경로의 `.git`·`.agent-flow` 구성 요소(ASCII 대소문자 무시)를 글자 그대로 정규화한 경로와 심볼릭 링크를 푼 경로(`canonicalize`는 링크를 먼저 풀고 그 뒤에 `..`를 적용한다) 두 쪽 모두에서 검사해 거절하고, 편집·쓰기·삭제·이동 모두 글자 경로와 푼 경로가 모두 작업공간 안에 있어야 허용한다. 삭제·이동 대상은 `*?[{`를 포함한 구성 요소(작업공간 루트 자신의 이름은 제외)가 하나라도 있으면 거절한다. 대상이 디렉터리이면 푼 경로와 글자 경로를 각각 끝까지 풀어(마지막 구성 요소가 링크면 그 대상 디렉터리) 같은 디렉터리는 한 번만, 요청 하나가 공유하는 깊이·항목 수 상한 안에서 훑되 훑는 중에는 심볼릭 링크를 따르지 않고, 보호 이름이 있거나 상한을 넘거나 읽을 수 없거나 존재하지 않는 대상 외의 오류가 나면 거절한다. 이 검사는 요청 시점에만 일어나므로 승인과 실행 사이에 외부 프로세스가 보호 항목을 만드는 경합은 막지 못한다(잔여 위험). **Codex는 이 요청 시점 거부 수단이 없어 잔여 위험이 남는다**: Codex 샌드박스의 쓰기 가능 루트 안에서 중첩 `.git`·`.agent-flow` 쓰기는 프로바이더 수준에서 막지 못하고 OS 샌드박스 계층에 의존한다(위 "전 플랫폼 동등" 문장은 Codex 봇 턴에는 적용되지 않는다).
 - **호스트 읽기 전용 프로젝트 발견 도구 경계(`ADR-0005` `DC3`).** 호스트는 인증된 대화에 최소 등록 카탈로그(`list_registered_projects`)와 별도 열람권 범위 안의 읽기 전용 상태·파일 조회(`inspect_project_status`, `read_project_file`)를 제공할 수 있다. `read_project_file`은 열람권이 부여된 등록 프로젝트 루트 내부만 허용하며 절대경로·상위 디렉터리 탈출(`..`)·심볼릭 링크 탈출·`.git`·`.agent-flow`·시크릿 파일을 차단하고, 읽은 파일 내용은 출처가 있는 데이터(`I4`·`I5`)로 취급한다. 목록 조회·파일 열람·코딩 위임(`af_delegate`)은 독립된 권한이며, 카탈로그 조회나 `PolicySnapshot.allowedRepos`는 설치 capability·파일 열람권·위임권을 부여하지 않는다.
+- **브라우저 벽 알림의 저장 자료 (`#3383`).** 저장하는 `bot.browser.wall`에도 실시간 이벤트와 같이 `origin`, `siteEtld1`, `message`, `at`을 싣는다.
 
 ### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
 
@@ -2280,6 +2283,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **용량 한도와 원장 공간 보호.** 파일당 20MB, 작업당 200MB, QA 증거 전체 5GB(설정값)를 넘거나 데이터 볼륨 빈 공간이 **2GB 아래**면 `507`로 거절해 QA 업로드가 원장·취소 표지 공간을 잠식하지 못하게 한다.
 - **재시작 정리와 보고 검증.** 서버 재시작 시 임시 파일과 DB 행이 없는 1시간 경과 파일을 지운다. 결과 보고 트랜잭션은 참조된 증거가 디스크에 있고 해시가 맞는지 다시 검증하며 없으면 `409`(`evidence_missing`)로 거절한다.
 - **상태별 증거 요건과 `ENOSPC`.** PASS와 FAIL은 `summary_json`과 리포트가 필수이고, BLOCKED는 사유 코드만으로 허용한다. 파일 쓰기·DB·노드 저널 어느 지점에서 `ENOSPC`가 나더라도 PASS 행은 생성되지 않는다.
+- **QA 결과 파일의 종류 (`#3383`).** QA 결과 파일 내려받기는 내용을 확인한 그림에 `image/*`, JSON과 글 파일에 제 종류를 주고 그 밖은 지금처럼 `application/octet-stream`이다. 모두 `X-Content-Sha256`을 싣는다.
 
 ### 27.7 온콜 재현 요청 (`oncall_repro`, #851)
 
@@ -4994,6 +4998,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-25 · #3380 워크플로의 동시 고치기 (`§26.11`)
 
 소유자 승인(2026-12-25)에 따라 봇 워크플로를 고칠 때 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 둘이 함께 고치면 나중 것이 앞의 것을 덮었기 때문이다. 값을 보내지 않는 앱은 전과 같다. 적용 대상은 `af-desk-db-bots`(`af-desk-db`)와 봇 워크플로 화면이다.
+
+### 2026-12-25 · #3383 다른 대화와 비교, 벽 알림, QA 결과 파일 (`§7.4`, `§26.5`, `§27.6`)
+
+소유자 승인(2026-12-25)에 따라 고른 대화의 체크포인트와 비교하고, 저장한 벽 알림에 실시간 이벤트와 같은 값을 싣고, QA 결과 파일에 제 종류와 해시를 줬다. 비교 대화를 무시했고, 다시 연결한 앱이 벽 알림을 못 읽었기 때문이다. 적용 대상은 `af-desk-db-bots`, `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #2854 줄 서 있는 요청에도 낮춘 권한 상한을 적용
 

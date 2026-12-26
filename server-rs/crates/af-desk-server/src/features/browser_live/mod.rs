@@ -195,6 +195,7 @@ pub(crate) struct WorkbenchSessionSlot {
     viewers: Mutex<BTreeMap<String, Option<ViewerViewportEntry>>>,
     viewport_owner: Mutex<Option<String>>,
     watchers: Mutex<BTreeSet<String>>,
+    latest_frame: Mutex<Option<ScreencastFrame>>,
     broadcast: broadcast::Sender<WorkbenchBroadcast>,
 }
 
@@ -206,6 +207,7 @@ impl WorkbenchSessionSlot {
             viewers: Mutex::new(BTreeMap::new()),
             viewport_owner: Mutex::new(None),
             watchers: Mutex::new(BTreeSet::new()),
+            latest_frame: Mutex::new(None),
             broadcast,
         }
     }
@@ -293,6 +295,9 @@ impl WorkbenchSessionSlot {
                 .start_screencast(quality, max_width, max_height, nth)
                 .await;
             let frame = cdp.capture_frame_png().await.ok();
+            if let Some(ref f) = frame {
+                self.set_latest_frame(f.clone()).await;
+            }
             return Ok(frame);
         }
         if self.watchers.lock().await.is_empty() {
@@ -348,6 +353,42 @@ impl WorkbenchSessionSlot {
     pub(crate) async fn current_owner(&self) -> Option<String> {
         self.viewport_owner.lock().await.clone()
     }
+
+    pub(crate) async fn publish_viewport(&self, viewport: AppliedViewport) {
+        let owner_id = self.current_owner().await;
+        let _ = self
+            .broadcast
+            .send(WorkbenchBroadcast::Viewport { viewport, owner_id });
+    }
+
+    pub(crate) async fn publish_frame(&self, frame: ScreencastFrame) {
+        self.set_latest_frame(frame.clone()).await;
+        let _ = self.broadcast.send(WorkbenchBroadcast::Frame(frame));
+    }
+
+    pub(crate) async fn set_latest_frame(&self, frame: ScreencastFrame) {
+        *self.latest_frame.lock().await = Some(frame);
+    }
+
+    pub(crate) async fn latest_frame(&self) -> Option<ScreencastFrame> {
+        self.latest_frame.lock().await.clone()
+    }
+
+    pub(crate) async fn clear_latest_frame(&self) {
+        *self.latest_frame.lock().await = None;
+    }
+
+    pub(crate) async fn has_watchers(&self) -> bool {
+        !self.watchers.lock().await.is_empty()
+    }
+
+    async fn recovery_frame(&self, cdp: &LiveCdpClient) -> Option<ScreencastFrame> {
+        if let Ok(frame) = cdp.capture_frame_png().await {
+            self.set_latest_frame(frame.clone()).await;
+            return Some(frame);
+        }
+        self.latest_frame().await
+    }
 }
 
 pub(crate) struct BotBrowserSession {
@@ -356,6 +397,7 @@ pub(crate) struct BotBrowserSession {
     pub(crate) last_url: String,
     pub(crate) last_origin: String,
     pub(crate) active_wall: Option<WallDetection>,
+    pub(crate) active_wall_run_id: Option<String>,
     pub(crate) latest_artifact_id: Option<String>,
 }
 
@@ -1071,19 +1113,53 @@ impl LiveBrowserManager {
         }
         let mut rx = cdp.subscribe();
         let tx = slot.broadcast.clone();
+        let relay_cdp = Arc::downgrade(&cdp);
+        let relay_slot = Arc::downgrade(&slot);
         let relay_task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(CdpEvent::Frame(frame)) => {
-                        let _ = tx.send(WorkbenchBroadcast::Frame(frame));
+                        if let Some(slot) = relay_slot.upgrade() {
+                            slot.publish_frame(frame).await;
+                        } else {
+                            let _ = tx.send(WorkbenchBroadcast::Frame(frame));
+                        }
                     }
                     Ok(CdpEvent::Tabs(tabs)) => {
+                        if tabs.is_empty()
+                            && let Some(slot) = relay_slot.upgrade()
+                        {
+                            slot.clear_latest_frame().await;
+                        }
                         let _ = tx.send(WorkbenchBroadcast::Tabs(tabs));
                     }
                     Ok(CdpEvent::Dialogs { dialogs, closed }) => {
                         let _ = tx.send(WorkbenchBroadcast::Dialogs { dialogs, closed });
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !drain_lagged_cdp(&mut rx) {
+                            break;
+                        }
+                        if let Some(cdp) = relay_cdp.upgrade() {
+                            let tabs = cdp.list_tabs().await;
+                            let dialogs = cdp.list_dialogs().await;
+                            let tabs_empty = tabs.is_empty();
+                            let _ = tx.send(WorkbenchBroadcast::Tabs(tabs));
+                            let _ = tx.send(WorkbenchBroadcast::Dialogs {
+                                dialogs,
+                                closed: None,
+                            });
+                            if let Some(slot) = relay_slot.upgrade() {
+                                if tabs_empty {
+                                    slot.clear_latest_frame().await;
+                                } else if slot.has_watchers().await
+                                    && let Ok(frame) = cdp.capture_frame_png().await
+                                {
+                                    slot.publish_frame(frame).await;
+                                }
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1099,6 +1175,7 @@ impl LiveBrowserManager {
                 process.stop().await;
                 return Ok(existing_tabs);
             }
+            slot.clear_latest_frame().await;
             *running = Some(WorkbenchSessionInner {
                 process,
                 cdp,
@@ -1120,6 +1197,7 @@ impl LiveBrowserManager {
             inner.cdp.close().await;
             inner.process.stop().await;
         }
+        slot.clear_latest_frame().await;
         let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
         let _ = slot.broadcast.send(WorkbenchBroadcast::State {
             open: false,
@@ -1209,6 +1287,7 @@ impl LiveBrowserManager {
                 last_url: "about:blank".to_string(),
                 last_origin: String::new(),
                 active_wall: None,
+                active_wall_run_id: None,
                 latest_artifact_id: None,
             });
         }
@@ -1309,6 +1388,7 @@ impl LiveBrowserManager {
                 inner.cdp.close().await;
                 inner.process.stop().await;
             }
+            slot.clear_latest_frame().await;
         }
         let bot_slots = std::mem::take(&mut *self.bot_sessions.lock().await);
         for (_, slot) in bot_slots {
@@ -1361,6 +1441,16 @@ pub(crate) fn is_safe_browser_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn drain_lagged_cdp(rx: &mut broadcast::Receiver<CdpEvent>) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => return true,
+            Err(broadcast::error::TryRecvError::Closed) => return false,
+        }
+    }
+}
+
 fn has_url_scheme(raw: &str) -> bool {
     let Some((scheme, _)) = raw.split_once(':') else {
         return false;
@@ -1371,4 +1461,31 @@ fn has_url_scheme(raw: &str) -> bool {
     };
     first.is_ascii_alphabetic()
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publish_viewport_broadcasts_applied_size_with_current_owner() {
+        let slot = WorkbenchSessionSlot::new();
+        let mut rx = slot.subscribe();
+        *slot.viewport_owner.lock().await = Some("ui-owner".to_string());
+        let applied = AppliedViewport {
+            width: 1440,
+            height: 900,
+            device_scale_factor: 2.0,
+        };
+        slot.publish_viewport(applied).await;
+        match rx.recv().await.expect("viewport broadcast") {
+            WorkbenchBroadcast::Viewport { viewport, owner_id } => {
+                assert_eq!(viewport.width, 1440);
+                assert_eq!(viewport.height, 900);
+                assert_eq!(viewport.device_scale_factor, 2.0);
+                assert_eq!(owner_id.as_deref(), Some("ui-owner"));
+            }
+            _ => panic!("expected WorkbenchBroadcast::Viewport"),
+        }
+    }
 }
