@@ -116,6 +116,9 @@ struct A2UiLosslessJson {
     struct StoredEntry {
         var blockId: JsonValue?
         var fenceIndex: JsonValue?
+        var presentation: JsonValue?
+        var a2ui: JsonValue?
+        var topLevelKeys: Set<String> = []
         var block: JsonValue?
         var hasObjectBlock = false
         var hasAmbiguousIdentity = false
@@ -141,12 +144,17 @@ struct A2UiLosslessJson {
         do {
             try reader.members { key, reader in
                 guard names.insert(Array(key.utf8)).inserted else { throw Malformed() }
+                entry.topLevelKeys.insert(key)
                 let source = try reader.skippedRange()
                 let nodes = reader.validNodeCount(at: source, depth: 0)
                 remaining -= nodes ?? 0
                 switch key {
                 case "blockId":
                     entry.blockId = reader.boundedText(at: source)
+                case "presentation":
+                    entry.presentation = reader.boundedText(at: source)
+                case "a2ui":
+                    if nodes != nil { entry.a2ui = try? reader.parse(at: source, scope: .record) }
                 case "block":
                     entry.hasObjectBlock = reader.isObject(at: source)
                     let blockIds = reader.memberStrings("blockId", at: source)

@@ -983,7 +983,8 @@ public struct ProjectSessionView: View {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
+            let partitioned = NaraInlineReportParser.partition(coreBlocks)
+            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text("어")
@@ -1000,6 +1001,9 @@ public struct ProjectSessionView: View {
                         CopyTextButton(text: message.content)
                     }
                 }
+                if !partitioned.reports.isEmpty {
+                    NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
+                }
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .text(let text):
@@ -1011,7 +1015,7 @@ public struct ProjectSessionView: View {
                         )
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
-                        if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                        if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
                         }
                     }
