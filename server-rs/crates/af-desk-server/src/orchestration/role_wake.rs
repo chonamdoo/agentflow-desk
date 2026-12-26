@@ -248,14 +248,18 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
         let resolved_session_id = match session_id {
             Some(sid) => {
                 let session = db.get_session(&sid)?;
-                if session.archived_at.is_some()
-                    || RoleTarget::from_session(&session.role, session.project_id.as_deref())
-                        .as_ref()
-                        != Some(grant.target())
+                if RoleTarget::from_session(&session.role, session.project_id.as_deref()).as_ref()
+                    != Some(grant.target())
                 {
                     return Err(DbError::Conflict {
                         code: "role_session_mismatch",
-                        message: "Target session is not an open session for this role".to_string(),
+                        message: "Target session does not match this role".to_string(),
+                    });
+                }
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "role_session_archived",
+                        message: "Target session is archived".to_string(),
                     });
                 }
                 Some(sid)

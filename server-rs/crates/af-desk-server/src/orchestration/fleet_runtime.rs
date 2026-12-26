@@ -420,27 +420,24 @@ fn plan_notice_deliveries(
         return vec![(None, wake.summary)];
     }
     let mut grouped: BTreeMap<String, Vec<TransitionEvent>> = BTreeMap::new();
-    for event in wake.events {
+    for event in wake.latest_events {
         let recipient = parents
             .get(&event.run_id)
             .cloned()
             .unwrap_or_else(|| active_pm.to_string());
         grouped.entry(recipient).or_default().push(event);
     }
-    let mut iter = grouped.into_iter();
-    match (iter.next(), iter.next()) {
-        (None, _) => vec![(None, wake.summary)],
-        (Some((session_id, _)), None) => vec![(Some(session_id), wake.summary)],
-        (Some(first), Some(second)) => std::iter::once(first)
-            .chain(std::iter::once(second))
-            .chain(iter)
-            .map(|(session_id, events)| {
-                let summary =
-                    format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
-                (Some(session_id), summary)
-            })
-            .collect(),
+    if grouped.is_empty() {
+        return vec![(None, wake.summary)];
     }
+    grouped
+        .into_iter()
+        .map(|(session_id, events)| {
+            let summary =
+                format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
+            (Some(session_id), summary)
+        })
+        .collect()
 }
 
 pub(crate) async fn deliver_transition_notices<P>(
@@ -456,7 +453,7 @@ where
     for wake in wakes {
         let project_id = wake.project_id.clone();
         let run_ids: Vec<String> = wake
-            .events
+            .latest_events
             .iter()
             .map(|event| event.run_id.clone())
             .collect::<BTreeSet<_>>()
@@ -933,6 +930,7 @@ mod tests {
             provenance: CoalesceProvenance::TransitionNotice,
             event_count: 1,
             events: Vec::new(),
+            latest_events: Vec::new(),
             summary: "r-1 -> conflict".to_string(),
             first_observed_at: now,
             last_observed_at: now,
@@ -1070,12 +1068,18 @@ mod tests {
                 observed_at: now,
             })
             .collect();
+        let mut latest_by_run: BTreeMap<String, TransitionEvent> = BTreeMap::new();
+        for ev in &events {
+            latest_by_run.insert(ev.run_id.clone(), ev.clone());
+        }
+        let latest_events: Vec<TransitionEvent> = latest_by_run.into_values().collect();
         let summary = format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
         CoalescedWake {
             project_id: project_id.to_string(),
             provenance: CoalesceProvenance::TransitionNotice,
             event_count: events.len(),
             events,
+            latest_events,
             summary,
             first_observed_at: now,
             last_observed_at: now,
@@ -1203,12 +1207,96 @@ mod tests {
             matches!(
                 err,
                 DbError::Conflict {
-                    code: "role_session_mismatch",
+                    code: "role_session_archived",
                     ..
                 }
             ),
             "{err:?}"
         );
+
+        let (worker, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project_id,
+                    "role": "worker",
+                    "provider": "claude",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("worker session");
+        let role_err = wake_role(
+            &port,
+            &db,
+            RoleWakeRequest {
+                target: RoleTarget::Pm(project_id.clone()),
+                session_id: Some(worker.id),
+                provenance: WakeProvenance::TransitionNotice,
+                binding_id: None,
+                raw_sha256: None,
+                shared_turn: false,
+                body: serde_json::json!({ "input": { "text": "wrong role" } }),
+            },
+        )
+        .await
+        .expect_err("wrong role target session must be rejected");
+        assert!(
+            matches!(
+                role_err,
+                DbError::Conflict {
+                    code: "role_session_mismatch",
+                    ..
+                }
+            ),
+            "{role_err:?}"
+        );
+
+        let other_dir = std::env::temp_dir().join(format!(
+            "af-fleet-notice-other-project-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&other_dir).expect("other dir");
+        let (other_project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "other-project",
+                "path": other_dir.to_string_lossy(),
+            }))
+            .expect("other project");
+        let (other_pm, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": other_project.id,
+                    "role": "pm",
+                    "provider": "claude",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("other pm");
+        let project_err = wake_role(
+            &port,
+            &db,
+            RoleWakeRequest {
+                target: RoleTarget::Pm(project_id.clone()),
+                session_id: Some(other_pm.id),
+                provenance: WakeProvenance::TransitionNotice,
+                binding_id: None,
+                raw_sha256: None,
+                shared_turn: false,
+                body: serde_json::json!({ "input": { "text": "wrong project" } }),
+            },
+        )
+        .await
+        .expect_err("wrong project target session must be rejected");
+        assert!(
+            matches!(
+                project_err,
+                DbError::Conflict {
+                    code: "role_session_mismatch",
+                    ..
+                }
+            ),
+            "{project_err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&other_dir);
 
         drop(db);
         if let Some(dir) = dir {
@@ -1328,6 +1416,106 @@ mod tests {
             merged_deliveries[0].3
         );
         drop(merged_deliveries);
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn burst_over_64_events_routes_from_latest_by_run_without_cross_pm_leak() {
+        let (db, project_id, pm_a) = db_with_pm("notice-burst");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        set_pm_work_tasks_flag(&db, true);
+
+        let a_ids: Vec<String> = (0..63).map(|i| format!("a{i:02}")).collect();
+        let a_slices: Vec<(&str, Option<&str>)> = a_ids
+            .iter()
+            .map(|id| (id.as_str(), Some(id.as_str())))
+            .collect();
+        seed_parent_work_runs(&db, &project_id, &pm_old, "plan-a", &a_slices);
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_new,
+            "plan-b",
+            &[("b00", Some("b00")), ("b01", Some("b01"))],
+        );
+
+        let now = Instant::now();
+        let mut coalescer = super::super::wake_coalesce::WakeCoalescer::new(WakeCoalesceConfig {
+            window: Duration::from_secs(30),
+            ..WakeCoalesceConfig::default()
+        });
+        for id in &a_ids {
+            coalescer.submit(CoalesceRequest {
+                project_id: project_id.clone(),
+                provenance: CoalesceProvenance::TransitionNotice,
+                event: Some(TransitionEvent {
+                    run_id: id.clone(),
+                    from_state: None,
+                    to_state: "b".to_string(),
+                    detail: "b".to_string(),
+                    observed_at: now,
+                }),
+                user_message_id: None,
+                received_at: now,
+            });
+        }
+        coalescer.submit(CoalesceRequest {
+            project_id: project_id.clone(),
+            provenance: CoalesceProvenance::TransitionNotice,
+            event: Some(TransitionEvent {
+                run_id: "b00".to_string(),
+                from_state: None,
+                to_state: "b".to_string(),
+                detail: "b".to_string(),
+                observed_at: now,
+            }),
+            user_message_id: None,
+            received_at: now,
+        });
+        coalescer.submit(CoalesceRequest {
+            project_id: project_id.clone(),
+            provenance: CoalesceProvenance::TransitionNotice,
+            event: Some(TransitionEvent {
+                run_id: "a00".to_string(),
+                from_state: Some("b".to_string()),
+                to_state: "c".to_string(),
+                detail: "c".to_string(),
+                observed_at: now,
+            }),
+            user_message_id: None,
+            received_at: now,
+        });
+        let mut wakes = coalescer.flush_all();
+        assert_eq!(wakes.len(), 1);
+        let wake = wakes.pop().expect("wake");
+        assert_eq!(wake.event_count, 65);
+        assert!(wake.events.iter().all(|ev| ev.run_id != "b00"));
+        assert!(wake.latest_events.iter().any(|ev| ev.run_id == "b00"));
+        assert!(wake.summary.contains("b00"), "{}", wake.summary);
+
+        let port = RecordingPort::new(pm_new.clone());
+        let delivered = deliver_transition_notices(&port, &db, vec![wake]).await;
+        assert_eq!(delivered, 2);
+        let by_session: BTreeMap<String, String> = port
+            .deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, _, _, text)| (sid.clone(), text.clone()))
+            .collect();
+        assert_eq!(by_session.len(), 2);
+        let a_text = by_session.get(&pm_old).expect("pm_old notice");
+        assert!(a_text.contains("a00(b->c)"), "{a_text}");
+        assert!(!a_text.contains("b00"), "{a_text}");
+        let b_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(b_text.contains("b00(->b)"), "{b_text}");
+        assert!(!b_text.contains("a00"), "{b_text}");
+        assert!(a_ids.iter().all(|id| !b_text.contains(id)), "{b_text}");
 
         drop(db);
         if let Some(dir) = dir {

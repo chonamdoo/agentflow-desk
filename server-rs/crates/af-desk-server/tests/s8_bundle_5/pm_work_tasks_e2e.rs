@@ -3601,8 +3601,6 @@ async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
     })
     .await
     .expect("transition notice delivered");
-    fx.release("copy");
-
     assert_eq!(
         old_notices.len(),
         1,
@@ -3613,9 +3611,52 @@ async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
         new_notices.is_empty(),
         "active pm received notice: {new_notices:?}"
     );
+
+    let polls_before = fs::read_to_string(&polled_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == desk.project_id)
+        .count();
+    tokio::time::timeout(TIMEOUT, async {
+        while fs::read_to_string(&polled_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == desk.project_id)
+            .count()
+            < polls_before + 3
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("fleet poller settles after first notice");
+    let settled_old_detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    let settled_new_detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+        .await;
+    let settled_old_notices = transition_notices(&settled_old_detail);
+    let settled_new_notices = transition_notices(&settled_new_detail);
+    fx.release("copy");
+
     assert_eq!(
-        new_detail["turns"].as_array().map(Vec::len),
+        settled_old_notices.len(),
+        1,
+        "settled old pm: {settled_old_detail:#}\nsettled new pm: {settled_new_detail:#}"
+    );
+    assert!(
+        settled_old_notices[0].contains("run-1"),
+        "{}",
+        settled_old_notices[0]
+    );
+    assert!(
+        settled_new_notices.is_empty(),
+        "active pm received delayed duplicate notice: {settled_new_notices:?}"
+    );
+    assert_eq!(
+        settled_new_detail["turns"].as_array().map(Vec::len),
         Some(1),
-        "{new_detail:#}"
+        "{settled_new_detail:#}"
     );
 }

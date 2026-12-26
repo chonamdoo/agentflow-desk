@@ -1245,6 +1245,7 @@ impl SessionsDb<'_> {
                      AND p.role = 'pm' \
                      AND p.deleted_at IS NULL \
                      AND p.archived_at IS NULL \
+                     AND p.status != 'archived' \
                      ORDER BY CASE WHEN s.af_run_id = ?2 THEN 0 ELSE 1 END, s.rowid DESC \
                      LIMIT 1",
                     params![project_id, run_or_request_id],
