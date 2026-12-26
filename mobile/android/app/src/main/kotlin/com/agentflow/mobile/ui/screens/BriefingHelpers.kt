@@ -270,11 +270,11 @@ object HomeBriefingHelpers {
         return when (contentState) {
             HomeContentState.Unpaired -> HomeStatusPill("기기 연결", StatusTone.IDLE, HomeStatusPillAction.OPEN_PAIRING)
             is HomeContentState.AuthExpired -> HomeStatusPill("재연결 필요", StatusTone.NEEDS, HomeStatusPillAction.OPEN_PAIRING)
-            is HomeContentState.Unreachable -> HomeStatusPill("연결 끊김", StatusTone.FAILED, HomeStatusPillAction.RETRY)
-            HomeContentState.Loading -> HomeStatusPill("연결 중", StatusTone.IDLE, HomeStatusPillAction.OPEN_SETTINGS)
+            is HomeContentState.Unreachable -> HomeStatusPill("연결 끊김", StatusTone.IDLE, HomeStatusPillAction.RETRY)
+            HomeContentState.Loading -> HomeStatusPill("연결 중…", StatusTone.IDLE, HomeStatusPillAction.OPEN_SETTINGS)
             is HomeContentState.Loaded -> when {
                 isOffline ->
-                    HomeStatusPill("오프라인", StatusTone.FAILED, HomeStatusPillAction.RETRY)
+                    HomeStatusPill("연결 끊김", StatusTone.IDLE, HomeStatusPillAction.RETRY)
                 hostStatus != null && hostStatus.mode != HostMode.NORMAL ->
                     HomeStatusPill(hostStatus.mode.labelKo, hostStatus.mode.tone, HomeStatusPillAction.OPEN_HOST_DETAIL)
                 pendingConfirmCount > 0 ->
@@ -299,11 +299,11 @@ object HomeBriefingHelpers {
         return when (contentState) {
             HomeContentState.Unpaired -> HomeStatusPill("기기 연결하기", StatusTone.IDLE, HomeStatusPillAction.OPEN_PAIRING)
             is HomeContentState.AuthExpired -> HomeStatusPill("기기 다시 연결", StatusTone.NEEDS, HomeStatusPillAction.OPEN_PAIRING)
-            is HomeContentState.Unreachable -> HomeStatusPill("연결 다시 시도", StatusTone.FAILED, HomeStatusPillAction.RETRY)
+            is HomeContentState.Unreachable -> HomeStatusPill("연결 다시 시도", StatusTone.IDLE, HomeStatusPillAction.RETRY)
             HomeContentState.Loading -> null
             is HomeContentState.Loaded -> when {
                 isOffline ->
-                    HomeStatusPill("연결 다시 시도", StatusTone.FAILED, HomeStatusPillAction.RETRY)
+                    HomeStatusPill("연결 다시 시도", StatusTone.IDLE, HomeStatusPillAction.RETRY)
                 hostStatus != null && hostStatus.mode != HostMode.NORMAL ->
                     HomeStatusPill(hostStatus.mode.labelKo, hostStatus.mode.tone, HomeStatusPillAction.OPEN_HOST_DETAIL)
                 pendingConfirmCount > 0 ->

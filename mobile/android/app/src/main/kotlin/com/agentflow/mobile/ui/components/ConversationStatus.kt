@@ -1,0 +1,186 @@
+package com.agentflow.mobile.ui.components
+
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import kotlinx.coroutines.delay
+
+private const val SKELETON_GROUPS = 3
+private const val SKELETON_HALF_PULSE_MS = 700
+private const val FIRST_CONNECTION_DELAY_MS = 1_000L
+private val SkeletonWidths = listOf(0.25f, 1f, 0.72f)
+
+@Composable
+internal fun ConversationLoadingSkeleton(modifier: Modifier = Modifier) {
+    val tokens = AgentFlowTokens.colors
+    val pulse = rememberInfiniteTransition(label = "conversation-skeleton").animateFloat(
+        initialValue = AgentFlowOpacity.MUTED,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(SKELETON_HALF_PULSE_MS), RepeatMode.Reverse),
+        label = "conversation-skeleton-opacity",
+    )
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("conversation-loading")
+            .clearAndSetSemantics { contentDescription = "이전 대화를 불러오는 중" }
+            .graphicsLayer { alpha = pulse.value },
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s5u),
+    ) {
+        repeat(SKELETON_GROUPS) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                SkeletonWidths.forEach { fraction ->
+                    Box(
+                        Modifier
+                            .fillMaxWidth(fraction)
+                            .height(AgentFlowSpacing.s3u)
+                            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.xs)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusSpinner() {
+    CircularProgressIndicator(
+        modifier = Modifier.size(AgentFlowSpacing.s3_5u),
+        strokeWidth = AgentFlowBorder.thick,
+        color = AgentFlowTokens.colors.fg3,
+    )
+}
+
+@Composable
+internal fun OlderMessagesButton(
+    isLoading: Boolean,
+    hasFailed: Boolean,
+    onLoad: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = AgentFlowComponentSize.controlMd)
+                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                .clickable(enabled = !isLoading, role = Role.Button, onClick = onLoad)
+                .padding(horizontal = AgentFlowSpacing.s3u)
+                .testTag("older-messages"),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isLoading) StatusSpinner()
+            Text(
+                text = when {
+                    isLoading -> "이전 대화 불러오는 중…"
+                    hasFailed -> "불러오지 못했어요 · 다시 시도"
+                    else -> "이전 대화 더 보기"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = AgentFlowTokens.colors.fg3,
+            )
+        }
+    }
+}
+
+internal enum class ConversationConnection { CONNECTED, CONNECTING, RECONNECTING, DISCONNECTED }
+
+internal fun conversationConnection(
+    status: AgUiConnectionStatus,
+    isLiveAttached: Boolean = false,
+): ConversationConnection = when (status) {
+    AgUiConnectionStatus.LIVE -> ConversationConnection.CONNECTED
+    AgUiConnectionStatus.IDLE -> if (isLiveAttached) ConversationConnection.DISCONNECTED else ConversationConnection.CONNECTED
+    AgUiConnectionStatus.CONNECTING -> ConversationConnection.CONNECTING
+    AgUiConnectionStatus.RECONNECTING -> ConversationConnection.RECONNECTING
+    AgUiConnectionStatus.FAILED -> ConversationConnection.DISCONNECTED
+}
+
+@Composable
+internal fun ConversationConnectionLine(connection: ConversationConnection, modifier: Modifier = Modifier) {
+    var takesLong by remember(connection) { mutableStateOf(false) }
+    LaunchedEffect(connection) {
+        if (connection == ConversationConnection.CONNECTING) {
+            delay(FIRST_CONNECTION_DELAY_MS)
+            takesLong = true
+        }
+    }
+    val words = when (connection) {
+        ConversationConnection.CONNECTING -> "연결 중…".takeIf { takesLong }
+        ConversationConnection.RECONNECTING -> "다시 연결하는 중…"
+        ConversationConnection.CONNECTED, ConversationConnection.DISCONNECTED -> null
+    } ?: return
+    Row(
+        modifier = modifier
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+            .testTag("conversation-connection-line"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StatusSpinner()
+        Text(words, style = MaterialTheme.typography.labelMedium, color = AgentFlowTokens.colors.fg3, maxLines = 1)
+    }
+}
+
+@Composable
+internal fun ConversationDisconnectedNote(
+    hasDraft: Boolean,
+    isReconnecting: Boolean,
+    onReconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (isReconnecting) {
+        ConversationConnectionLine(ConversationConnection.RECONNECTING, modifier)
+    } else {
+        NaraNote(
+            title = NaraReconnectionCopy.OFFLINE,
+            reason = "쓰던 글은 그대로 남아 있어요.".takeIf { hasDraft },
+            actionLabel = NaraReconnectionCopy.ACTION_RECONNECT,
+            onAction = onReconnect,
+            modifier = modifier.testTag("conversation-disconnected-note"),
+        )
+    }
+}

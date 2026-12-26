@@ -51,7 +51,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -442,11 +441,7 @@ fun NaraAlert(
             Text(spec.body, style = MaterialTheme.typography.bodyMedium)
         },
         confirmButton = {
-            if (spec.destructive) {
-                DangerActionButton(label = spec.confirmLabel, onClick = onConfirm)
-            } else {
-                PrimaryActionButton(label = spec.confirmLabel, onClick = onConfirm)
-            }
+            PrimaryActionButton(label = spec.confirmLabel, onClick = onConfirm)
         },
         dismissButton = spec.cancelLabel?.let { cancel ->
             {

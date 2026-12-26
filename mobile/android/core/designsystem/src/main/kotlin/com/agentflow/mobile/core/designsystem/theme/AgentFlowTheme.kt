@@ -316,7 +316,7 @@ data class AgentFlowColors(
     val tileFg: Color = ring,
     val action: Color = fg,
     val actionInk: Color = bg,
-    val secondaryAction: Color = s2,
+    val secondaryAction: Color = if (isDark) s3 else s2,
     val accent: Color = needs,
     val accentTint: Color = tileBg,
     val accentTintInk: Color = tileFg,

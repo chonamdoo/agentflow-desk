@@ -10,14 +10,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -67,6 +65,7 @@ import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
@@ -466,15 +465,10 @@ private fun BotBrowserWallCard(
             .innerTopHighlight(
                 highlightColor = tokens.hl,
                 shape = shape,
-                borderColor = tokens.needs.copy(alpha = 0.44f),
-            ),
+                borderColor = tokens.line,
+            )
+            .hidesScrollToEnd(true),
     ) {
-        Box(
-            modifier = Modifier
-                .width(AgentFlowBorder.thick)
-                .fillMaxHeight()
-                .background(tokens.needs),
-        )
         Column(
             modifier = Modifier
                 .weight(1f)

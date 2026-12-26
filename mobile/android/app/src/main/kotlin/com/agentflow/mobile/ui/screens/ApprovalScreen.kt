@@ -35,10 +35,10 @@ import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -120,7 +120,6 @@ fun ApprovalPanel(
     DsCard(
         modifier = modifier,
         contentPadding = 16,
-        borderColorOverride = tokens.line,
     ) {
         if (skillScript != null) {
             if (showSkillScriptTitle) {
@@ -205,7 +204,7 @@ fun ApprovalPanel(
                         modifier = Modifier.fillMaxWidth(),
                         icon = approveIcon,
                     )
-                    DangerActionButton(
+                    SecondaryActionButton(
                         label = "쓰지 않기",
                         onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
                         modifier = Modifier.fillMaxWidth(),
@@ -220,7 +219,7 @@ fun ApprovalPanel(
                         modifier = Modifier.fillMaxWidth(),
                         icon = approveIcon,
                     )
-                    DangerActionButton(
+                    SecondaryActionButton(
                         label = "쓰지 않기",
                         onClick = {},
                         modifier = Modifier.fillMaxWidth(),
@@ -271,7 +270,7 @@ fun ApprovalPanel(
                         keyboardOptions = KeyboardOptions.Default,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    DangerActionButton(
+                    SecondaryActionButton(
                         label = "거절 보내기",
                         onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
                         modifier = Modifier.fillMaxWidth(),
@@ -281,7 +280,7 @@ fun ApprovalPanel(
                 }
             }
             if (decides && !rejecting) {
-                DangerActionButton(
+                SecondaryActionButton(
                     label = "거절",
                     onClick = { rejecting = true },
                     modifier = Modifier.fillMaxWidth(),

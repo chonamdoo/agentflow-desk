@@ -909,7 +909,7 @@ class ProjectSessionStarterViewModelAndUiTest {
             }
         }
 
-        composeRule.onNodeWithText("대화 기록을 불러오는 중…").assertIsDisplayed()
+        composeRule.onNodeWithTag("conversation-loading").assertIsDisplayed()
         composeRule.onAllNodesWithTag("project_session_starter_root").assertCountEquals(0)
 
         uiState = uiState.copy(

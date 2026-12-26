@@ -48,7 +48,6 @@ import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -159,11 +158,10 @@ fun HostModeBanner(
                     )
                     .clip(shape)
                     .background(tokens.s1, shape)
-                    .background(tokens.needs.copy(alpha = 0.09f), shape)
                     .innerTopHighlight(
                         highlightColor = tokens.hl,
                         shape = shape,
-                        borderColor = tokens.needs.copy(alpha = 0.44f),
+                        borderColor = tokens.line,
                     )
                     .clickable(
                         interactionSource = interactionSource,
@@ -299,11 +297,10 @@ fun HostModeDetailScreen(
                             .lift1Shadow(shape = shape, isDark = tokens.isDark)
                             .clip(shape)
                             .background(tokens.s1, shape)
-                            .background(tokens.needs.copy(alpha = 0.09f), shape)
                             .innerTopHighlight(
                                 highlightColor = tokens.hl,
                                 shape = shape,
-                                borderColor = tokens.needs.copy(alpha = 0.44f),
+                                borderColor = tokens.line,
                             )
                             .padding(AgentFlowLegacySpacing.dp15),
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -675,7 +672,6 @@ fun QaListScreen(
                     title = "QA 노드 오프라인",
                     body = "요청은 접수됩니다. 노드가 돌아와야 실행됩니다",
                     tone = NoticeTone.INFO,
-                    emphasized = false,
                 )
             }
         } else if (state.qaNodeOnline == true) {
@@ -685,7 +681,6 @@ fun QaListScreen(
                     body = "Mac QA 노드가 승인된 작업을 당겨갈 수 있습니다.",
                     icon = DsIcons.CheckCircle,
                     tone = NoticeTone.INFO,
-                    emphasized = false,
                 )
             }
         }
@@ -860,7 +855,6 @@ fun QaDetailScreen(
                             title = "QA 노드 오프라인",
                             body = "요청은 접수됩니다. 노드가 돌아와야 실행됩니다",
                             tone = NoticeTone.INFO,
-                            emphasized = false,
                         )
                     }
                 }
@@ -941,7 +935,6 @@ fun QaDetailScreen(
                             title = "버려진 초안입니다",
                             body = "이 QA 요청 초안은 종료되어 승인하거나 다시 실행할 수 없습니다.",
                             tone = NoticeTone.INFO,
-                            emphasized = false,
                         )
                     }
                     item {
@@ -1071,7 +1064,7 @@ fun QaDetailScreen(
                 }
                 item {
                     val manualRow = QaManualCheckPolicy.evaluate(req)
-                    DsCard(borderColorOverride = tokens.needs.copy(alpha = 0.38f)) {
+                    DsCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1179,7 +1172,7 @@ private fun QaPlatformCard(
                 QaBindingChainCard(chain = chain)
             }
             if (attempt != null && QaActionPolicy.canCancel(scope, attempt)) {
-                DangerActionButton(
+                SecondaryActionButton(
                     label = "취소",
                     onClick = { onCancel(attempt) },
                     enabled = !isMutating,
@@ -1206,12 +1199,11 @@ private fun QaBlockedReasonCard(
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.md)
-    val refusalColor = tokens.accessibleToneTextColor(StatusTone.REFUSAL)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(tokens.refusal.copy(alpha = 0.10f), shape)
-            .border(AgentFlowBorder.hairline, tokens.refusal.copy(alpha = 0.34f), shape)
+            .background(tokens.s2, shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
             .padding(AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
@@ -1223,7 +1215,7 @@ private fun QaBlockedReasonCard(
             Text(
                 text = reason?.labelKo ?: rawCode,
                 style = MaterialTheme.typography.labelLarge,
-                color = refusalColor,
+                color = tokens.fg,
             )
             if (rawCode.isNotBlank()) {
                 MonoTag(rawCode)

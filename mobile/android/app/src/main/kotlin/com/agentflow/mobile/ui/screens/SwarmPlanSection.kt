@@ -32,7 +32,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -56,6 +55,7 @@ import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 
@@ -266,7 +266,6 @@ internal fun SwarmPlanSection(
             body = "계획 ${batch.batchId} (${batch.slices.size}개 작업)을 거절하면 실행되지 않습니다.",
             confirmLabel = "거절",
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = { confirmRejectIfLive(batch) },
             onDismiss = {
                 activeRejectAlertSpec = null
@@ -290,7 +289,6 @@ internal fun SwarmPlanSection(
                 body = "계획 ${batch.batchId} (${batch.slices.size}개 작업)을 거절하면 실행되지 않습니다.",
                 confirmLabel = "거절",
                 cancelLabel = "취소",
-                destructive = true,
                 onConfirm = { confirmRejectIfLive(batch) },
                 onDismiss = { rejectingBatch = null },
             )
@@ -441,6 +439,7 @@ private fun SwarmPlanCard(
     DsCard(
         modifier = Modifier
             .fillMaxWidth()
+            .hidesScrollToEnd(batch.state == SwarmBatchState.PROPOSED)
             .testTag("swarm-plan-card-${batch.batchId}"),
     ) {
         Row(
@@ -540,7 +539,7 @@ private fun SwarmPlanCard(
                         .testTag("swarm-plan-edit-${batch.batchId}"),
                 )
             }
-            DangerActionButton(
+            SecondaryActionButton(
                 label = "거절",
                 onClick = onReject,
                 enabled = canReject,

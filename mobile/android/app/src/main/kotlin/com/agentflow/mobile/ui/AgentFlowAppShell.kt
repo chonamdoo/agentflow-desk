@@ -1994,6 +1994,7 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         dispatchInbox = inboxViewModel::dispatch,
                         formStates = formStates,
+                        onReconnect = botLiveViewModel::reconnectIfDisconnected,
                         onSubmitForm = onSubmitForm,
                         onEditChatInput = botLiveViewModel::editChatInput,
                         onAddChatAttachment = botLiveViewModel::addChatAttachment,

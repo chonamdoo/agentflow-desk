@@ -60,6 +60,7 @@
 | Web (하위 작업 중지) | `testid:subagent-stop-button`, `testid:child-thread-stop-button` | 제어 가능한 하위 작업을 두 개 실행한다. | 작업 카드와 하위 대화 패널에서 각각 한 작업만 멈춘다. 선택한 작업에만 중지 요청을 보내고 다른 작업은 유지한다. 관찰 전용이면 버튼을 숨긴다. |
 | Web (대화 최신 이동) | `testid:transcript-latest-btn` | 대화 타임라인을 끝에서 160px 이상 위로 스크롤하고, 답을 기다리는 승인·질문 카드가 화면에 없는 상태(`transcript.tsx`) | 입력창 위에 뜬 `맨 아래로` 버튼(`testid:transcript-latest-btn`)을 클릭하면 자동 스크롤 추적을 복원하고 마지막 메시지로 이동한다. 끝에서 48px 안으로 오면 버튼이 사라진다. |
 | Web (봇 대화 최신 이동) | `testid:bot-chat-latest-btn` | 1:1 봇 대화를 끝에서 160px 이상 위로 스크롤하고, 답을 기다리는 승인 카드가 화면에 없는 상태(`bot-workspace.tsx`) | 입력창 위에 뜬 `맨 아래로` 버튼(`testid:bot-chat-latest-btn`)을 클릭하면 자동 스크롤 추적을 복원하고 마지막 답변으로 이동한다. 끝에서 48px 안으로 오면 버튼이 사라진다. |
+| Android (대화 이동·연결) | `android-tag:scroll-to-end`, `android-tag:conversation-loading`, `android-tag:older-messages`, `android-tag:conversation-disconnected-note` | 페어링된 Android 세션의 프로젝트·봇·그룹·홈 대화 | 끝에서 160dp 이상 위로 올리면 `맨 아래로` 버튼(`android-tag:scroll-to-end`)이 뜨고 48dp 안으로 오면 사라진다. 승인·결정·질문 카드와 겹치면 숨는다. 첫 로딩에는 `android-tag:conversation-loading`이 보인다. 그룹 방에서 이전 대화를 불러오지 못하면 `android-tag:older-messages`에 `불러오지 못했어요 · 다시 시도`가 뜬다. 연결이 끊기면 `android-tag:conversation-disconnected-note`와 `다시 연결`이 뜨고 입력 중인 글은 남는다. |
 | Web (단축키 모달 닫기) | `testid:shortcuts-dialog-close-btn` | 키보드 단축키 모달(`ShortcutsDialog`, `shortcuts.tsx`)이 열린 상태 | 우측 상단 `testid:shortcuts-dialog-close-btn`(`size-11 min-h-11 min-w-11`, `16px`·`20px` 큰 글자 양쪽 `>= 44×44px` 터치 타깃)을 클릭·터치해 단축키 모달을 닫는다. |
 
 ## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)

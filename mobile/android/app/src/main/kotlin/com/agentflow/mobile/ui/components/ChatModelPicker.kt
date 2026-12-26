@@ -715,7 +715,7 @@ private fun ModelOptionCard(
             .background(if (isSelected) tokens.s2 else tokens.s1, cardShape)
             .border(
                 width = AgentFlowBorder.hairline,
-                color = if (isSelected) tokens.ember.copy(alpha = 0.55f) else tokens.line,
+                color = if (isSelected) tokens.edge else tokens.line,
                 shape = cardShape,
             )
             .selectable(

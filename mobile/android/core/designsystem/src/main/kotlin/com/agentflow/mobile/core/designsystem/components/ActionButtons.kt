@@ -29,18 +29,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
-private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
+private val ButtonShape = RoundedCornerShape(AgentFlowRadius.md)
 private val ButtonPadding = PaddingValues(horizontal = AgentFlowLegacySpacing.dp15, vertical = AgentFlowSpacing.s2u)
 
 @Composable
@@ -57,12 +55,6 @@ private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
     }
 }
 
-internal fun primaryDisabledContainerColor(tokens: AgentFlowColors): Color =
-    if (tokens.isDark) tokens.s2 else tokens.sunk
-
-internal fun primaryDisabledContentColor(tokens: AgentFlowColors): Color =
-    if (tokens.isDark) tokens.fg4 else tokens.fg3
-
 @Composable
 fun PrimaryActionButton(
     label: String,
@@ -72,8 +64,6 @@ fun PrimaryActionButton(
     icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val disabledContainer = primaryDisabledContainerColor(tokens)
-    val disabledContent = primaryDisabledContentColor(tokens)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -96,15 +86,12 @@ fun PrimaryActionButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
             contentColor = tokens.actionInk,
-            disabledContainerColor = disabledContainer,
-            disabledContentColor = disabledContent,
+            disabledContainerColor = tokens.s2,
+            disabledContentColor = tokens.fg4,
         ),
         contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else disabledContent) }
+    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else tokens.fg4) }
 }
-
-internal fun secondaryActionContainerColor(tokens: AgentFlowColors): Color =
-    tokens.secondaryAction
 
 @Composable
 fun SecondaryActionButton(
@@ -132,55 +119,17 @@ fun SecondaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = AgentFlowComponentSize.controlLg)
-            .innerTopHighlight(highlightColor = tokens.hl, shape = ButtonShape),
+            .heightIn(min = AgentFlowComponentSize.controlLg),
         shape = ButtonShape,
-        border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
+        border = if (enabled) BorderStroke(AgentFlowBorder.hairline, tokens.line) else null,
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = secondaryActionContainerColor(tokens),
+            containerColor = tokens.secondaryAction,
             contentColor = tokens.fg,
+            disabledContainerColor = tokens.s2,
             disabledContentColor = tokens.fg4,
         ),
         contentPadding = ButtonPadding,
     ) { ButtonLabel(label, icon, if (enabled) tokens.fg else tokens.fg4) }
-}
-
-@Composable
-fun DangerActionButton(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    icon: ImageVector? = null,
-) {
-    val tokens = AgentFlowTokens.colors
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (enabled && pressed) AgentFlowMotion.PRESS_SCALE else 1f,
-        animationSpec = AgentFlowMotion.springSpec(),
-        label = "danger-btn-scale",
-    )
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        interactionSource = interactionSource,
-        modifier = modifier
-            .graphicsLayer {
-                val scale = scaleState.value
-                scaleX = scale
-                scaleY = scale
-            }
-            .heightIn(min = AgentFlowComponentSize.controlLg),
-        shape = ButtonShape,
-        border = BorderStroke(AgentFlowBorder.hairline, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = tokens.failed.copy(alpha = 0.14f),
-            contentColor = tokens.failed,
-            disabledContentColor = tokens.failed.copy(alpha = AgentFlowOpacity.MUTED),
-        ),
-        contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.failed else tokens.failed.copy(alpha = AgentFlowOpacity.MUTED)) }
 }
 
 @Composable
@@ -200,9 +149,9 @@ fun PhasedActionButton(
             enabled = false,
             modifier = modifier.heightIn(min = AgentFlowComponentSize.controlLg),
             shape = ButtonShape,
-            border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
-            colors = ButtonDefaults.outlinedButtonColors(containerColor = tokens.s1, disabledContentColor = tokens.fg3),
+            border = null,
+            colors = ButtonDefaults.outlinedButtonColors(disabledContainerColor = tokens.s2, disabledContentColor = tokens.fg4),
             contentPadding = ButtonPadding,
-        ) { ButtonLabel("다음 스냅샷 대기", DsIcons.Hourglass, tokens.fg3) }
+        ) { ButtonLabel("다음 스냅샷 대기", DsIcons.Hourglass, tokens.fg4) }
     }
 }

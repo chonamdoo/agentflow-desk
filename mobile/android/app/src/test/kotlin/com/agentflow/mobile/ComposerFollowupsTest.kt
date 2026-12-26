@@ -15,8 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -156,22 +156,18 @@ class ComposerFollowupsTest {
             }
         }
 
-        compose.onNodeWithTag("composer-followup-hint").assertIsDisplayed()
-        compose.onNodeWithText("회귀 테스트 실행").assertIsDisplayed()
-        val cycleBounds = compose.onNodeWithTag("composer-followup-cycle").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val insertBounds = compose.onNodeWithTag("composer-followup-insert").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue("cycle height ${cycleBounds.bottom - cycleBounds.top} < 48.dp", (cycleBounds.bottom - cycleBounds.top) >= 48.dp)
-        assertTrue("insert height ${insertBounds.bottom - insertBounds.top} < 48.dp", (insertBounds.bottom - insertBounds.top) >= 48.dp)
-        val insertDesc = compose.onNodeWithTag("composer-followup-insert")
-            .fetchSemanticsNode().config[SemanticsProperties.ContentDescription].joinToString()
-        assertTrue(insertDesc.contains("회귀 테스트를 돌려줘"))
+        compose.onNodeWithText("메시지 보내기").assertIsDisplayed()
+        val bar = compose.onNodeWithTag("composer-followup-bar").assertIsDisplayed()
+        val bounds = bar.getUnclippedBoundsInRoot()
+        assertTrue("row height ${bounds.bottom - bounds.top}", bounds.bottom - bounds.top >= 48.dp)
+        assertTrue("row width ${bounds.right - bounds.left}", bounds.right - bounds.left >= 280.dp)
+        compose.onNodeWithText("회귀 테스트를 돌려줘").assertIsDisplayed()
+        compose.onNodeWithText("1/3").assertDoesNotExist()
+        compose.onNodeWithText("넣기").assertDoesNotExist()
 
-        compose.onNodeWithTag("composer-followup-cycle").performClick()
-        compose.onNodeWithText("2/3").assertIsDisplayed()
-        compose.onNodeWithText("변경 요약해줘").assertIsDisplayed()
-
-        compose.onNodeWithTag("composer-followup-insert").performClick()
-        assertEquals("변경 요약해줘", text)
+        bar.performClick()
+        assertEquals("회귀 테스트를 돌려줘", text)
+        compose.onNodeWithTag("composer-input").assertIsFocused()
         assertEquals(0, sendCount)
         assertEquals(0, followupSendCount)
         compose.onAllNodesWithTag("composer-followup-bar").assertCountEquals(0)
@@ -214,7 +210,7 @@ class ComposerFollowupsTest {
 
         compose.onNodeWithTag("composer-input").performKeyInput { pressKey(Key.DirectionDown) }
         compose.waitForIdle()
-        compose.onNodeWithText("2/3").assertIsDisplayed()
+        compose.onNodeWithTag("composer-followup-bar").assertContentDescriptionContains("변경 요약해줘", substring = true)
 
         compose.onNodeWithTag("composer-input").performKeyInput { pressKey(Key.Tab) }
         compose.waitForIdle()
@@ -229,7 +225,7 @@ class ComposerFollowupsTest {
 
         compose.runOnIdle { text = "" }
         compose.waitForIdle()
-        compose.onNodeWithTag("composer-followup-insert").performClick()
+        compose.onNodeWithTag("composer-followup-bar").performClick()
         assertEquals(listOf("변경 요약해줘"), directSent)
     }
 

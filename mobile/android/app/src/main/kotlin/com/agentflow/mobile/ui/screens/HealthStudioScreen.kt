@@ -198,7 +198,6 @@ private fun LazyListScope.botHealthTabItems(
             title = "봇·스킬 상태 안내",
             body = "최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다.",
             tone = NoticeTone.INFO,
-            emphasized = false,
             modifier = Modifier.testTag("health-studio-bot-intro"),
         )
     }
@@ -347,7 +346,6 @@ private fun LazyListScope.botHealthTabItems(
                     NoticeBox(
                         title = "해당 상태의 봇이 없습니다",
                         body = "다른 상태 필터나 집계 기간을 선택해 확인해 보세요.",
-                        emphasized = false,
                     )
                 }
             } else {
@@ -366,7 +364,6 @@ private fun LazyListScope.botHealthTabItems(
                     NoticeBox(
                         title = "고정된 스킬이 아직 없습니다",
                         body = "봇에 스킬을 고정하면 배포 상태와 정상·실패 분포가 여기에 표시됩니다.",
-                        emphasized = false,
                     )
                 }
             } else {
@@ -711,7 +708,6 @@ private fun FailurePatternCard(report: BotSkillHealthSummary) {
     val skillIssues = report.failingSkills.take(3).joinToString(", ") { it.skillId }
     DsCard(
         modifier = Modifier.testTag("health-failure-patterns-card"),
-        borderColorOverride = tokens.needs.copy(alpha = 0.35f),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1168,7 +1164,7 @@ private fun OncallReproRunCard(
                                 .background(tokens.s2)
                                 .border(
                                     AgentFlowBorder.hairline,
-                                    if (step.readOnly) tokens.line else tokens.failed.copy(alpha = 0.45f),
+                                    tokens.line,
                                     RoundedCornerShape(AgentFlowRadius.md),
                                 )
                                 .padding(AgentFlowSpacing.s2_5u),
@@ -1293,7 +1289,6 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
                 body = "배포 고정 버전 교체는 맥 데스크톱 소유자 세션에서만 확정할 수 있습니다.",
                 tone = NoticeTone.INFO,
                 icon = DsIcons.Lock,
-                emphasized = false,
             )
         }
 

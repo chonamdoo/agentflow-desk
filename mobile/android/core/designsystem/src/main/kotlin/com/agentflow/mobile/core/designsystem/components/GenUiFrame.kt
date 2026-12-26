@@ -253,7 +253,6 @@ private fun AllowedBody(
                         titleContent = { Text(cleanTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
                         claims = option.claims,
                         modifier = Modifier.fillMaxWidth().semantics { selected = option.id == selectedOptionId },
-                        emphasized = isRec || isSplit || option.id == selectedOptionId,
                         onClick = if (optionsEnabled) onSelectOption else null,
                         supportingContent = cleanSub.takeIf(String::isNotEmpty)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
                         trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
@@ -273,7 +272,7 @@ private fun AllowedBody(
                         .heightIn(min = 56.dp)
                         .clip(shape)
                         .background(tokens.s2)
-                        .border(if (isSelected) AgentFlowBorder.thick else AgentFlowBorder.hairline, if (isSelected) tokens.ember else tokens.line, shape)
+                        .border(if (isSelected) AgentFlowBorder.thick else AgentFlowBorder.hairline, if (isSelected) tokens.edge else tokens.line, shape)
                         .semantics { selected = isSelected }
                         .clickable(enabled = optionsEnabled, role = Role.RadioButton) { onOptionSelected(result.id, option.id) }
                         .padding(AgentFlowSpacing.s3u),
@@ -286,7 +285,7 @@ private fun AllowedBody(
                             Text(option.subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                         }
                     }
-                    if (isSelected) Icon(DsIcons.Check, null, tint = tokens.ember, modifier = Modifier.size(20.dp))
+                    if (isSelected) Icon(DsIcons.Check, null, tint = tokens.fg, modifier = Modifier.size(20.dp))
                 }
             }
         }

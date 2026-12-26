@@ -199,7 +199,6 @@ fun AccountFailoverHeader(
             title = noticeTitle,
             body = noticeBody,
             icon = DsIcons.Info,
-            emphasized = false,
             modifier = if (!canStartCliLogin) Modifier.testTag("mobile-login-boundary-notice") else Modifier,
         )
     }
@@ -226,7 +225,7 @@ private fun ProviderConnectedAccountsCard(
             title = "${slice.providerName} (${accounts.size})",
             subtitle = capabilitySubtitle,
         )
-        slice.errorMessage?.let { Text(text = it, style = MaterialTheme.typography.bodyMedium, color = tokens.failed) }
+        slice.errorMessage?.let { NoticeBox(title = it, body = "", tone = NoticeTone.DANGER) }
         HorizontalDivider(color = tokens.line)
         if (accounts.isEmpty()) {
             Text(if (slice.usesLogin) "연결된 컴퓨터에 등록된 계정이 없습니다." else "이 프로바이더는 로그인 계정을 쓰지 않습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -284,7 +283,7 @@ fun FailoverToastBanner(
 ) {
     val tokens = AgentFlowTokens.colors
     val providerName = providers.nameOf(event.fromProvider)
-    DsCard(modifier = modifier.testTag("account-limit-notice-banner"), borderColorOverride = tokens.needs.copy(alpha = 0.4f)) {
+    DsCard(modifier = modifier.testTag("account-limit-notice-banner")) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("$providerName 계정 상태 안내", style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
             StatusPill("확인 필요", StatusTone.NEEDS)

@@ -167,7 +167,6 @@ internal fun LazyListScope.channelPairingsItems(
                     NoticeBox(
                         title = "연결되거나 대기 중인 채널이 없습니다",
                         body = "외부 채널에서 페어링을 요청하면 여기에 표시됩니다. 새 채널 연결과 승인은 연결된 Mac의 Nara에서 진행하세요.",
-                        emphasized = false,
                         modifier = Modifier.testTag("channel-pairings-empty"),
                     )
                 }
@@ -180,7 +179,6 @@ internal fun LazyListScope.channelPairingsItems(
                         NoticeBox(
                             title = "승인 대기 중인 요청이 없습니다",
                             body = "",
-                            emphasized = false,
                             modifier = Modifier.testTag("channel-pairings-pending-empty"),
                         )
                     }
@@ -203,7 +201,6 @@ internal fun LazyListScope.channelPairingsItems(
                         NoticeBox(
                             title = "연결된 채널이 없습니다",
                             body = "",
-                            emphasized = false,
                             modifier = Modifier.testTag("channel-pairings-connected-empty"),
                         )
                     }

@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -194,7 +193,7 @@ private fun SubagentItemCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         strokeWidth = AgentFlowBorder.thick,
-                        color = tokens.failed,
+                        color = tokens.fg3,
                     )
                     Text(
                         text = "중지 요청 중…",
@@ -203,7 +202,7 @@ private fun SubagentItemCard(
                     )
                 }
             } else if (showStopButton) {
-                DangerActionButton(
+                SecondaryActionButton(
                     label = "중지",
                     onClick = onStop,
                     modifier = Modifier.testTag("subagent_stop_btn_${item.itemId}"),

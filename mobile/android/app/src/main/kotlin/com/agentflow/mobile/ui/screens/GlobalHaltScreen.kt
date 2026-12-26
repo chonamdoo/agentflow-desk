@@ -34,7 +34,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
-import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
@@ -67,11 +66,10 @@ fun GlobalHaltScreen(
                         .fillMaxWidth()
                         .clip(activeShape)
                         .background(tokens.s1, activeShape)
-                        .background(tokens.failed.copy(alpha = 0.10f), activeShape)
                         .innerTopHighlight(
                             highlightColor = tokens.hl,
                             shape = activeShape,
-                            borderColor = tokens.failed.copy(alpha = 0.46f),
+                            borderColor = tokens.line,
                         )
                         .padding(AgentFlowLegacySpacing.dp15),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -83,7 +81,7 @@ fun GlobalHaltScreen(
                         Icon(
                             DsIcons.Warning,
                             contentDescription = null,
-                            tint = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                            tint = tokens.failed,
                             modifier = Modifier.size(AgentFlowSpacing.s4u),
                         )
                         Text(
@@ -92,13 +90,13 @@ fun GlobalHaltScreen(
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 0.8.sp,
                             ),
-                            color = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                            color = tokens.fg3,
                         )
                     }
                     Text(
                         "전체 정지 작동 중",
                         style = MaterialTheme.typography.titleMedium,
-                        color = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                        color = tokens.fg,
                     )
                     Text(
                         "전 봇 턴과 브로커 토큰, 루틴 디스패치가 중단됐습니다. 대기 승인과 티켓은 전량 폐기됐습니다.",

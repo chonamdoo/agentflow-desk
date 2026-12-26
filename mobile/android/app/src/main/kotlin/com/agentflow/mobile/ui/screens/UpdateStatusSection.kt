@@ -284,11 +284,7 @@ private fun ServerUpdateCard(
                 )
             }
             s.checkError?.let { err ->
-                Text(
-                    text = "확인 오류: $err",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.failed,
-                )
+                NoticeBox(title = "업데이트를 확인하지 못했어요", body = err, tone = NoticeTone.DANGER)
             }
             s.warning?.let { warn ->
                 NoticeBox(
@@ -314,7 +310,6 @@ private fun ServerUpdateCard(
                 title = "원격 설치 차단 · ${blockReason.labelKo}",
                 body = blockReason.detailKo,
                 icon = DsIcons.Lock,
-                emphasized = false,
                 modifier = Modifier.testTag("update-server-remote-blocked"),
             )
         }

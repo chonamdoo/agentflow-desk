@@ -117,7 +117,7 @@ fun BotParitySection(
             }
         }
         state.noticeMessage?.let { msg ->
-            NoticeBox("알림", msg, emphasized = false)
+            NoticeBox("알림", msg)
         }
         when (selectedTab) {
             BotParityTab.DASHBOARD -> BotDashboardCard(
@@ -222,7 +222,6 @@ private fun BotToneCard(state: BotParityUiState) {
             title = "모바일 변경 제한",
             body = state.tone?.mutationBlockedReason
                 ?: "말투 파일 변경은 데스크톱 소유자 또는 SSH 연결에서만 가능합니다 (owner_approval_required).",
-            emphasized = false,
         )
     }
 }
@@ -272,7 +271,7 @@ private fun BotPagesCard(
                             TextButton(
                                 onClick = { onRevokePage(page.pageId) },
                                 enabled = !busy,
-                            ) { Text("철회", color = tokens.failed) }
+                            ) { Text("철회", color = tokens.fg) }
                         }
                     }
                 }
@@ -366,7 +365,7 @@ private fun BotDashboardCard(
                             onClick = { deleteAlertOpen = true },
                             enabled = canMutate,
                             modifier = Modifier.testTag("bot-dashboard-open-delete"),
-                        ) { Text("삭제", color = if (canMutate) tokens.failed else tokens.fg3) }
+                        ) { Text("삭제", color = if (canMutate) tokens.fg else tokens.fg3) }
                     }
                 }
                 val preview = dash.preview
@@ -503,7 +502,6 @@ private fun BotDashboardCard(
             body = "삭제한 뒤에도 복구할 수 있습니다.",
             confirmLabel = "삭제",
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 deleteAlertOpen = false
                 onDeleteDashboard()
@@ -642,7 +640,7 @@ private fun BotMemoryCard(
                             TextButton(
                                 onClick = { onForgetMemory(note) },
                                 enabled = !state.mutatingMemory,
-                            ) { Text("삭제", color = tokens.failed) }
+                            ) { Text("삭제", color = tokens.fg) }
                         }
                     }
                 }

@@ -6,11 +6,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActiveTodoPlan
 import com.agentflow.mobile.core.model.AutomaticReturn
@@ -133,7 +135,7 @@ class SearchHitFocusScreenTest {
     @Test
     fun aRestoredScreenThatWentBackToTheEndKeepsFollowing() {
         val restorer = showRestorable("m2")
-        compose.onNodeWithContentDescription("맨 아래로 이동").performClick()
+        compose.onNodeWithText("맨 아래로").performClick()
         compose.waitForIdle()
         restorer.emulateSavedInstanceStateRestore()
         compose.waitForIdle()
@@ -166,8 +168,10 @@ class SearchHitFocusScreenTest {
     fun aWindowedConversationSaysWhatWasLeftOut() {
         shown = conversation(4).copy(hasEarlierTurns = true, resumesAtMessageId = "m3")
         show("m2")
-        compose.onNodeWithText("찾은 메시지와 최근 대화만 불러왔어요.").assertIsDisplayed()
         compose.onNodeWithText("중간 대화는 생략했어요").assertIsDisplayed()
+        val left = "찾은 메시지와 최근 대화만 불러왔어요."
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(left))
+        compose.onNodeWithText(left).assertIsDisplayed()
     }
 
     @Test

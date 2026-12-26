@@ -459,7 +459,6 @@ fun SettingsScreen(
                                     body = "이 기기에서 작업 상태와 확인 요청을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.",
                                     confirmLabel = "연결 해제",
                                     cancelLabel = "취소",
-                                    destructive = true,
                                     onConfirm = onSignOut,
                                 )
                                 if (sheetController != null) {
@@ -718,7 +717,6 @@ fun SettingsScreen(
             body = "이 기기에서 작업 상태와 확인 요청을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.",
             confirmLabel = "연결 해제",
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 confirmSignOut = false
                 onSignOut()
@@ -989,10 +987,10 @@ fun IncidentsScreen(
                     item { NoticeBox("외부 전송이 꺼져 있습니다", "이 기기에서는 초안 확인과 저장소 지정만 할 수 있습니다. 승인과 외부 공개는 데스크톱에서 하세요.", tone = NoticeTone.WARN) }
                 }
                 item { SectionLabel("공유 가능 초안") }
-                if (o.shareable.isEmpty()) item { NoticeBox("공유할 초안이 없습니다", "", emphasized = false) }
+                if (o.shareable.isEmpty()) item { NoticeBox("공유할 초안이 없습니다", "") }
                 items(o.shareable.size) { IncidentCard(o.shareable[it]) }
                 item { SectionLabel("민감 · 비공개") }
-                if (o.privateDrafts.isEmpty()) item { NoticeBox("비공개 초안이 없습니다", "", emphasized = false) }
+                if (o.privateDrafts.isEmpty()) item { NoticeBox("비공개 초안이 없습니다", "") }
                 items(o.privateDrafts.size) { IncidentCard(o.privateDrafts[it]) }
                 item { SectionLabel("미관측 / 환경 오류") }
                 item {
@@ -1372,11 +1370,7 @@ internal fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
             StatusPill(connector.state.labelKo, connector.state.tone)
         }
         connector.lastError?.let { err ->
-            Text(
-                text = err,
-                style = MaterialTheme.typography.labelMedium,
-                color = tokens.failed,
-            )
+            NoticeBox(title = err, body = "", tone = NoticeTone.DANGER)
         }
     }
 }

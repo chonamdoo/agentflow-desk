@@ -45,7 +45,6 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -214,7 +213,7 @@ fun CopyTextButton(
         Row(
             modifier = Modifier
                 .background(tokens.s2, chipShape)
-                .border(AgentFlowBorder.hairline, if (copied) tokens.done.copy(alpha = AgentFlowOpacity.MUTED) else tokens.line, chipShape)
+                .border(AgentFlowBorder.hairline, tokens.line, chipShape)
                 .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,

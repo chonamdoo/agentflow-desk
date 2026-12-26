@@ -28,7 +28,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -441,7 +440,6 @@ private fun ConsentPreviewCard(
             .fillMaxWidth()
             .testTag("personal_consent_preview_card"),
         contentPadding = 16,
-        borderColorOverride = tokens.needs.copy(alpha = 0.5f),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             Text(
@@ -562,7 +560,7 @@ private fun PendingDeviceQueryCard(
                     icon = DsIcons.Person,
                 )
             }
-            DangerActionButton(
+            SecondaryActionButton(
                 label = "조회 거절",
                 onClick = onDeny,
                 enabled = canShare && !busy,
@@ -669,7 +667,7 @@ private fun PersonalActionCard(
                         .testTag("personal_approve_action_${action.actionId}"),
                     icon = DsIcons.Fingerprint,
                 )
-                DangerActionButton(
+                SecondaryActionButton(
                     label = "거절",
                     onClick = onReject,
                     enabled = canDecide && !busy,

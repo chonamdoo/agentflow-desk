@@ -148,7 +148,7 @@ class UnpairedHomeTest {
         compose.onNodeWithText("연결한 뒤에 보낼 수 있어요.").assertDoesNotExist()
         compose.onNodeWithTag("home-status-pill").performClick()
         compose.runOnIdle { home = home.copy(connectionLost = true) }
-        compose.onNodeWithText("오프라인").assertIsDisplayed()
+        compose.onNodeWithText("연결 끊김").assertIsDisplayed()
         compose.onNodeWithTag("home-status-pill").performClick()
         compose.runOnIdle { home = home.copy(authExpired = true) }
         compose.onNodeWithText("재연결 필요").assertIsDisplayed()

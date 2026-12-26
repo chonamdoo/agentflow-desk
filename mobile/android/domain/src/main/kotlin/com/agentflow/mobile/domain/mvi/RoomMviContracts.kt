@@ -63,11 +63,13 @@ data class RoomThreadUiState(
     val stoppingRoomIds: ImmutableSet<String> = persistentSetOf(),
     val pendingCommitHandoff: RoomCardCommitExecution? = null,
     val errorMessage: String? = null,
+    val isConnectionLost: Boolean = false,
     val activeProgress: RoomProgressState? = null,
     val awaitingReplySinceMs: Long? = null,
     val hasMoreMessages: Boolean = false,
     val nextBeforeSeq: String? = null,
     val isLoadingOlderMessages: Boolean = false,
+    val olderMessagesLoadFailed: Boolean = false,
     val draftsByRoomId: ImmutableMap<String, RoomComposerDraft> = persistentMapOf(),
     val terminalChainIds: ImmutableSet<String> = persistentSetOf(),
     val terminalMessageIds: ImmutableSet<String> = persistentSetOf(),
@@ -199,11 +201,13 @@ object RoomThreadReducer {
             isUpdating = room.roomId in state.updatingRoomIds,
             isStopping = room.roomId in state.stoppingRoomIds,
             isLoadingOlderMessages = false,
+            olderMessagesLoadFailed = false,
             hasMoreMessages = nextHasMore,
             nextBeforeSeq = nextCursor,
             replyTarget = reconciledReplyTarget,
             draftsByRoomId = updatedDrafts,
             errorMessage = null,
+            isConnectionLost = false,
             activeProgress = keepProgress,
             awaitingReplySinceMs = if (room.isRunning && !hasReplyAfterLastUserMessage(mergedMessages)) {
                 state.awaitingReplySinceMs
@@ -216,7 +220,7 @@ object RoomThreadReducer {
     }
 
     fun loadingOlderMessagesStarted(state: RoomThreadUiState): RoomThreadUiState =
-        state.copy(isLoadingOlderMessages = true, errorMessage = null)
+        state.copy(isLoadingOlderMessages = true, olderMessagesLoadFailed = false)
 
     fun olderMessagesLoaded(
         state: RoomThreadUiState,
@@ -232,18 +236,11 @@ object RoomThreadReducer {
             hasMoreMessages = page.hasMore,
             nextBeforeSeq = page.nextBeforeSeq,
             isLoadingOlderMessages = false,
-            errorMessage = null,
         )
     }
 
-    fun olderMessagesLoadFailed(
-        state: RoomThreadUiState,
-        message: String,
-        roomId: String? = state.roomId,
-    ): RoomThreadUiState {
-        if (roomId != null && state.roomId != roomId) return state
-        return state.copy(isLoadingOlderMessages = false, errorMessage = message)
-    }
+    fun olderMessagesLoadFailed(state: RoomThreadUiState, roomId: String): RoomThreadUiState =
+        if (state.roomId != roomId) state else state.copy(isLoadingOlderMessages = false, olderMessagesLoadFailed = true)
 
     fun refreshedAfterSend(state: RoomThreadUiState, room: RoomSummary): RoomThreadUiState {
         if (state.roomId != null && state.roomId != room.roomId) return state
@@ -269,9 +266,15 @@ object RoomThreadReducer {
         state: RoomThreadUiState,
         message: String,
         roomId: String? = state.roomId,
+        isConnectionLost: Boolean = isConnectivityErrorMessage(message),
     ): RoomThreadUiState {
         if (roomId != null && state.roomId != roomId) return state
-        return state.copy(isLoading = false, errorMessage = message, room = state.room?.copy(replyProgress = null))
+        return state.copy(
+            isLoading = false,
+            errorMessage = message,
+            isConnectionLost = isConnectionLost,
+            room = state.room?.copy(replyProgress = null),
+        )
     }
 
     fun editInput(state: RoomThreadUiState, input: String): RoomThreadUiState =
@@ -393,6 +396,7 @@ object RoomThreadReducer {
         cardId: String,
         message: String,
         roomId: String? = state.roomId,
+        isConnectionLost: Boolean = state.isConnectionLost || isConnectivityErrorMessage(message),
     ): RoomThreadUiState {
         val cleanId = cardId.trim()
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
@@ -407,6 +411,7 @@ object RoomThreadReducer {
             committingCardIds = state.roomId?.let { nextByRoom[it] } ?: persistentSetOf(),
             committingCardIdsByRoom = nextByRoom,
             errorMessage = message,
+            isConnectionLost = isConnectionLost,
         )
     }
 
@@ -583,6 +588,7 @@ object RoomThreadReducer {
             draftsByRoomId = nextDrafts,
             attachments = remainingAttachments,
             errorMessage = null,
+            isConnectionLost = false,
             awaitingReplySinceMs = if (updatedRoom != null && (updatedRoom.isHalted || updatedRoom.isArchived)) {
                 null
             } else {
@@ -596,6 +602,7 @@ object RoomThreadReducer {
         state: RoomThreadUiState,
         message: String,
         roomId: String? = state.roomId,
+        isConnectionLost: Boolean = state.isConnectionLost || isConnectivityErrorMessage(message),
     ): RoomThreadUiState {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
         val nextSendingIds = if (targetRoomId != null) {
@@ -620,6 +627,7 @@ object RoomThreadReducer {
             sendingRoomIds = nextSendingIds,
             sendingAttachmentCountByRoom = nextCounts,
             errorMessage = message,
+            isConnectionLost = isConnectionLost,
             awaitingReplySinceMs = null,
         )
     }
@@ -661,6 +669,7 @@ object RoomThreadReducer {
         state: RoomThreadUiState,
         message: String,
         roomId: String? = state.roomId,
+        isConnectionLost: Boolean = state.isConnectionLost || isConnectivityErrorMessage(message),
     ): RoomThreadUiState {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
         val nextUpdatingIds = if (targetRoomId != null) {
@@ -678,6 +687,7 @@ object RoomThreadReducer {
             isUpdating = false,
             updatingRoomIds = nextUpdatingIds,
             errorMessage = message,
+            isConnectionLost = isConnectionLost,
         )
     }
 
@@ -722,6 +732,7 @@ object RoomThreadReducer {
         state: RoomThreadUiState,
         message: String,
         roomId: String? = state.roomId,
+        isConnectionLost: Boolean = state.isConnectionLost || isConnectivityErrorMessage(message),
     ): RoomThreadUiState {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
         val nextStoppingIds = if (targetRoomId != null) {
@@ -739,6 +750,7 @@ object RoomThreadReducer {
             isStopping = false,
             stoppingRoomIds = nextStoppingIds,
             errorMessage = message,
+            isConnectionLost = isConnectionLost,
         )
     }
 
@@ -747,7 +759,10 @@ object RoomThreadReducer {
         val targetRoomId = state.roomId ?: currentRoom?.roomId ?: return state
 
         return when (event) {
-            is DeskRealtimeEvent.Reconnected -> state.copy(room = currentRoom?.copy(replyProgress = null))
+            is DeskRealtimeEvent.Reconnected -> state.copy(
+                isConnectionLost = false,
+                room = currentRoom?.copy(replyProgress = null),
+            )
             is DeskRealtimeEvent.RoomMessageReceived -> {
                 if (event.roomId != targetRoomId) return state
                 val base = currentRoom ?: return state

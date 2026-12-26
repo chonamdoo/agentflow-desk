@@ -1,32 +1,21 @@
 package com.agentflow.mobile.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,18 +24,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.BotCharacter
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -109,10 +98,15 @@ fun ChatScreenList(
     val state = rememberLazyListState()
     val follow = remember(conversationKey) { ChatFollowState() }
     val scope = rememberCoroutineScope()
-    val awayFromEnd by remember(state, follow) {
-        derivedStateOf {
-            !follow.followLatest && state.canScrollForward &&
-                state.layoutInfo.visibleItemsInfo.lastOrNull()?.key != "chat-end"
+    val density = LocalDensity.current
+    val scrollToEnd = remember(conversationKey, density) {
+        with(density) {
+            ScrollToEndTracker(
+                revealDistance = ScrollToEndMetrics.revealDistance.toPx(),
+                hideDistance = ScrollToEndMetrics.hideDistance.toPx(),
+                minimumViewport = ScrollToEndMetrics.minimumViewport.toPx(),
+                coveredHeight = (ScrollToEndMetrics.touchHeight + ScrollToEndMetrics.bottomInset).toPx(),
+            )
         }
     }
     val gestures = remember(conversationKey, state) {
@@ -145,50 +139,38 @@ fun ChatScreenList(
             }
         }
     }
-    val jumpSize = AgentFlowSpacing.s8u
-    val jumpBottomInset = AgentFlowSpacing.s3u
-    val jumpArea = AgentFlowSpacing.s1u + jumpSize + jumpBottomInset
-    BoxWithConstraints(modifier = modifier.fillMaxSize().background(tokens.bg).nestedScroll(gestures)) {
-        val showJumpToBottom = awayFromEnd && maxHeight >= jumpArea * 2
-        ScreenList(
-            modifier = Modifier.padding(bottom = if (showJumpToBottom) jumpArea else 0.dp),
-            state = state,
-            spacing = spacing,
-            bottomPadding = bottomPadding,
-            applyImePadding = false,
+    LaunchedEffect(scrollToEnd, state) {
+        val fromEnd = DistanceFromEnd()
+        snapshotFlow { state.layoutInfo }.collect { scrollToEnd.scrolled(fromEnd.measure(it)) }
+    }
+    LaunchedEffect(scrollToEnd, hasMessages, follow.followLatest) {
+        scrollToEnd.setEnabled(hasMessages && !follow.followLatest)
+    }
+    CompositionLocalProvider(LocalScrollToEndTracker provides scrollToEnd) {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(tokens.bg)
+                .nestedScroll(gestures)
+                .onGloballyPositioned { scrollToEnd.viewportMoved(it.boundsInWindow()) },
         ) {
-            content()
-            item(key = "chat-end") { Spacer(Modifier.height(AgentFlowLegacySpacing.dp1)) }
-        }
-        if (showJumpToBottom) {
-            Spacer(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(jumpArea)
-                    .scrollable(state, Orientation.Vertical, reverseDirection = true),
-            )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = AgentFlowSpacing.s4u, bottom = jumpBottomInset)
-                    .size(jumpSize)
-                    .clip(CircleShape)
-                    .background(tokens.s2, CircleShape)
-                    .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
-                    .clickable(role = Role.Button, onClickLabel = "맨 아래로 이동") {
-                        follow.requestFollow()
-                        val last = state.layoutInfo.totalItemsCount - 1
-                        if (last >= 0) {
-                            scope.launch { state.animateScrollToItem(last) }
-                        }
-                    },
-                contentAlignment = Alignment.Center,
+            ScreenList(
+                state = state,
+                spacing = spacing,
+                bottomPadding = bottomPadding,
+                applyImePadding = false,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = "맨 아래로 이동",
-                    tint = tokens.fg,
-                    modifier = Modifier.size(22.dp),
-                )
+                content()
+                item(key = "chat-end") { Spacer(Modifier.height(AgentFlowLegacySpacing.dp1)) }
             }
+            ScrollToEndPill(
+                visible = scrollToEnd.isShown,
+                onClick = {
+                    follow.requestFollow()
+                    scope.launch { state.moveToEnd() }
+                },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
     }
 }

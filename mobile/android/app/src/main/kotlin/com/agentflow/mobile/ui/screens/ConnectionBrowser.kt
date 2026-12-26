@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.components.ChoiceStrip
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -366,7 +367,7 @@ internal fun ConnectionBrowser(
                     }
                 }
                 sources.forEach { (name, result) ->
-                    if (result?.isFailure == true) item { NoticeBox(name, connectionFailure(result.exceptionOrNull())) }
+                    if (result?.isFailure == true) item { NoticeBox(name, connectionFailure(result.exceptionOrNull()), tone = NoticeTone.DANGER) }
                 }
                 item { SectionLabel(filter.group.title + " 연결 · " + results.size) }
                 if (sources.any { it.second == null }) item { ConnectionLabel("불러오는 중") }

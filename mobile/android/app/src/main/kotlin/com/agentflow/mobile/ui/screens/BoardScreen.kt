@@ -108,9 +108,6 @@ fun BoardHeader(
                     label = "정지 중",
                     contentDescription = "전체 봇 멈춤 열기",
                     onClick = onOpenHalt,
-                    tint = tokens.fg,
-                    container = tokens.failed,
-                    border = tokens.failed.copy(alpha = 0.42f),
                 )
             }
         },

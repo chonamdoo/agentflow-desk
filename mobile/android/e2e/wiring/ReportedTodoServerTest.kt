@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -293,9 +294,8 @@ class ReportedTodoServerTest : WiringServerCase() {
         }
         await { vm.state.value.followups?.itemId == "fu-live" }
         compose.onNodeWithTag("composer-followup-bar").assertIsDisplayed()
-        compose.onNodeWithText("다음 단계").assertIsDisplayed()
-        compose.onNodeWithText("1/2").assertIsDisplayed()
-        compose.onNodeWithTag("composer-followup-insert").performClick()
+        compose.onNodeWithText("다음 단계 실행").assertIsDisplayed()
+        compose.onNodeWithTag("composer-followup-bar").performClick()
         assertEquals("다음 단계 실행", vm.state.value.inputText)
         assertEquals("1", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$sessionId';"))
     }
@@ -391,5 +391,44 @@ class ReportedTodoServerTest : WiringServerCase() {
         compose.onNodeWithTag("work_item_row_${created.id}").performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithTag("reported_todo_card").assertCountEquals(0)
         compose.onAllNodesWithTag("active_todo_plan_cleared").assertCountEquals(0)
+    }
+
+    @Test
+    fun aDraftSurvivesAServerOutageAndReconnect() {
+        val sessionId = createSession("초안 보존")
+        val vm = Phone().viewModel()
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = vm::editInput,
+                    onSendMessage = vm::sendMessage,
+                    onLoadModels = vm::loadModels,
+                    onSelectModel = vm::selectModel,
+                    onRetry = vm::refresh,
+                    onBack = {},
+                )
+            }
+        }
+        compose.runOnIdle { vm.openSession(sessionId) }
+        await { vm.state.value.session != null }
+        compose.onNodeWithTag("composer-input").performTextInput("끊겨도 남을 글")
+
+        desks.first().process.destroyForcibly().waitFor()
+        compose.runOnIdle { vm.refresh() }
+        await { vm.state.value.isConnectionLost && !vm.state.value.isReconnecting }
+        compose.onNodeWithTag("conversation-disconnected-note").assertIsDisplayed()
+        compose.onNodeWithTag("composer-input").assertIsDisplayed().assertTextContains("끊겨도 남을 글")
+
+        restartDesk()
+        compose.onNodeWithText("다시 연결").performClick()
+        await { !vm.state.value.isConnectionLost && vm.state.value.session != null }
+        compose.onNodeWithTag("conversation-disconnected-note").assertDoesNotExist()
+        compose.onNodeWithTag("composer-input").assertIsDisplayed().assertTextContains("끊겨도 남을 글")
+        assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$sessionId';"))
     }
 }

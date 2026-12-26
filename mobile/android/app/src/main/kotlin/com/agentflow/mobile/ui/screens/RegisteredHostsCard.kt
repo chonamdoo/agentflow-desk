@@ -82,7 +82,6 @@ internal fun RegisteredHostsCard(
                                 body = body,
                                 confirmLabel = "지우기",
                                 cancelLabel = "취소",
-                                destructive = true,
                                 onConfirm = { onRemoveHost(profile.id) },
                             )
                             if (sheetController != null) {
@@ -93,7 +92,7 @@ internal fun RegisteredHostsCard(
                         },
                         enabled = !busy,
                         modifier = Modifier.testTag("settings-host-remove-${profile.id}"),
-                    ) { Text("목록에서 지우기", color = if (busy) tokens.fg4 else tokens.failed) }
+                    ) { Text("목록에서 지우기", color = if (busy) tokens.fg4 else tokens.fg) }
                 }
             }
         }
@@ -114,7 +113,6 @@ internal fun RegisteredHostsCard(
             body = body,
             confirmLabel = "지우기",
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 removingId = null
                 onRemoveHost(target.id)

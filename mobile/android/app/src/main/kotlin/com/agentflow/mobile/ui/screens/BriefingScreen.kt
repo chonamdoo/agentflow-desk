@@ -137,6 +137,8 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
+import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileActionRow
 import com.agentflow.mobile.ui.components.MobileDrawerActions
@@ -377,7 +379,8 @@ fun BriefingScreen(
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
         )
 
-        val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
+        val isConversationLoading = contentState == HomeContentState.Loading || (state.isLoading && state.messages.isEmpty())
+        val showStarters = !hasConversation && !isConversationLoading && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (showConnectionGuide) {
                 HomeConnectionGuide(onOpenPairing, onOpenBots)
@@ -406,7 +409,7 @@ fun BriefingScreen(
                     projects = projects,
                     heroStatusPill = heroStatusPill,
                     attentionSection = attentionSection,
-                    isLoading = contentState == HomeContentState.Loading,
+                    isLoading = isConversationLoading,
                     showStarters = showStarters,
                     hostStatus = hostStatus,
                     activeScope = activeScope,
@@ -503,6 +506,15 @@ fun BriefingScreen(
                 color = tokens.fg2,
             )
         }
+        val showDisconnected = hostOffline && hasConversation && !home.authExpired
+        if (showDisconnected) {
+            ConversationDisconnectedNote(
+                hasDraft = state.input.isNotBlank() || state.attachments.isNotEmpty(),
+                isReconnecting = home.isLoading,
+                onReconnect = onRetry,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+        }
         UnifiedChatComposer(
             modifier = if (showStarters) {
                 Modifier
@@ -595,7 +607,9 @@ fun BriefingScreen(
             },
             errorBanner = if (botUnavailable) {
                 { NoticeBox(title = "선택한 봇을 사용할 수 없습니다. 멘션을 다시 선택하세요.", body = "", tone = NoticeTone.DANGER) }
-            } else if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
+            } else if (state.resultIsError && !state.resultMessage.isNullOrBlank() &&
+                !(showDisconnected && HomeBriefingHelpers.isConnectivityError(state.resultMessage))
+            ) {
                 {
                     NoticeBox(
                         title = HomeBriefingHelpers.formatUserFacingError(state.resultMessage.orEmpty()),
@@ -999,26 +1013,10 @@ private fun HomeIdleCanvas(
                     .padding(vertical = AgentFlowSpacing.s7u)
                     .testTag("home-loading-state"),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s6u),
             ) {
-                BrandLogo(
-                    size = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u,
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                        strokeWidth = AgentFlowBorder.thick,
-                        color = tokens.fg3,
-                    )
-                    Text(
-                        text = "현재 상태를 불러오는 중입니다",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
-                }
+                BrandLogo(size = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u)
+                ConversationLoadingSkeleton()
             }
         } else {
             if (selectedProject != null) {
@@ -1751,7 +1749,7 @@ private fun HomeSendingIndicator(isSending: Boolean) {
         CircularProgressIndicator(
             modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             strokeWidth = AgentFlowBorder.thick,
-            color = tokens.ember,
+            color = tokens.fg3,
         )
         Text(
             text = if (isSending) "전달하는 중…" else "응답을 기다리는 중…",
@@ -2346,7 +2344,7 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(AgentFlowBorder.hairline, tokens.needs.copy(alpha = 0.45f), cardShape)
+                    .border(AgentFlowBorder.hairline, tokens.line, cardShape)
                     .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u)
                     .testTag("home-project-ambiguity-card"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -2446,7 +2444,7 @@ private fun HomeProjectRequestCard(
                     Text(
                         text = errorText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = tokens.failed,
+                        color = tokens.fg2,
                         modifier = Modifier.testTag("home-project-ambiguity-error"),
                     )
                 }
@@ -2459,7 +2457,7 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(AgentFlowBorder.hairline, tokens.done.copy(alpha = 0.40f), cardShape)
+                    .border(AgentFlowBorder.hairline, tokens.line, cardShape)
                     .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u)
                     .testTag("home-project-request-delivered"),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2530,7 +2528,7 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(AgentFlowBorder.hairline, tokens.failed.copy(alpha = 0.42f), cardShape)
+                    .border(AgentFlowBorder.hairline, tokens.line, cardShape)
                     .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u)
                     .testTag("home-project-request-error"),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2543,7 +2541,7 @@ private fun HomeProjectRequestCard(
                     Text(
                         text = "${state.targetLabel} 요청을 전달하지 못했어요",
                         style = MaterialTheme.typography.labelLarge,
-                        color = tokens.failed,
+                        color = tokens.fg,
                     )
                     Text(
                         text = state.message,

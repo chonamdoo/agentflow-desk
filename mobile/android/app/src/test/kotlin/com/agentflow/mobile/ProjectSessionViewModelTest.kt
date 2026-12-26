@@ -1388,4 +1388,95 @@ class ProjectSessionViewModelTest {
         vm.closeSession("s-arch")
         runCurrent()
     }
+
+    @Test
+    fun supersededManualReconnectClearsReconnectingWhenPollingFetchFailsOrSucceeds() = runTest(testDispatcher) {
+        val loadedDetail = ProjectSessionDetail(
+            session = ProjectSessionSummary(
+                sessionId = "sess-race",
+                projectId = "proj-desk",
+                title = "재연결 경합",
+                status = "idle",
+            ),
+            messages = listOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "기존 메시지")).toImmutableList(),
+        )
+        val gates = ArrayDeque<CompletableDeferred<Result<ProjectSessionDetail>>>()
+        var callCount = 0
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                callCount += 1
+                val gate = gates.removeFirstOrNull()
+                return gate?.await() ?: Result.success(loadedDetail)
+            }
+
+            override suspend fun sendMessage(
+                sessionId: String,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<String> = Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            activePollIntervalMs = 500L,
+            idlePollIntervalMs = 500L,
+        )
+        vm.openSession("sess-race", projectName = "proj")
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+        assertFalse(vm.state.value.isReconnecting)
+
+        val failFirst = CompletableDeferred<Result<ProjectSessionDetail>>()
+        gates.addLast(failFirst)
+        vm.refresh()
+        runCurrent()
+        failFirst.complete(Result.failure(IOException("Failed to connect")))
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+        assertFalse(vm.state.value.isReconnecting)
+
+        val manualReconnectGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        val supersedingPollFailGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        gates.addLast(manualReconnectGate)
+        gates.addLast(supersedingPollFailGate)
+
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.isReconnecting)
+
+        advanceTimeBy(500L)
+        runCurrent()
+        assertTrue(callCount >= 4)
+
+        manualReconnectGate.complete(Result.failure(IOException("Failed to connect")))
+        runCurrent()
+        assertTrue(vm.state.value.isReconnecting)
+
+        supersedingPollFailGate.complete(Result.failure(IOException("Failed to connect")))
+        runCurrent()
+        assertFalse(vm.state.value.isReconnecting)
+        assertTrue(vm.state.value.isConnectionLost)
+
+        val secondManualGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        val supersedingPollSuccessGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        gates.addLast(secondManualGate)
+        gates.addLast(supersedingPollSuccessGate)
+
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.isReconnecting)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        secondManualGate.complete(Result.failure(IOException("Failed to connect")))
+        runCurrent()
+        supersedingPollSuccessGate.complete(Result.success(loadedDetail))
+        runCurrent()
+        assertFalse(vm.state.value.isReconnecting)
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.closeSession("sess-race")
+        runCurrent()
+    }
 }
