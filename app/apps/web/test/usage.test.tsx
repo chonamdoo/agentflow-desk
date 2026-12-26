@@ -153,6 +153,37 @@ describe("usage components", () => {
     expect(screen.queryByText("42%")).toBeNull();
     expect(screen.getByText("12%")).toBeTruthy();
     expect(screen.queryByText("12% used")).toBeNull();
+    const restrictedCard = screen
+      .getAllByTestId("limit-window")
+      .find((el) => el.textContent?.includes("Restricted"));
+    expect(restrictedCard?.getAttribute("data-tone")).toBe("limited");
+    expect(restrictedCard?.querySelector("svg")).not.toBeNull();
+    expect(restrictedCard?.querySelector("[data-part='num']")?.className).toContain(
+      "text-[var(--failed)]",
+    );
+  });
+
+  it("does not duplicate 'Close to the limit' when warning window has null percentage", () => {
+    const now = new Date().toISOString();
+    const parsed = RateLimitsResponse.parse({
+      windows: [
+        {
+          provider: "claude",
+          windowId: "5h",
+          label: "5-hour window",
+          status: "warning",
+          usedPercent: null,
+          usedPercentAt: null,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+      ],
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    });
+    renderWithClient(<RateLimitMeters data={parsed} />);
+    expect(screen.getAllByText("Close to the limit")).toHaveLength(1);
   });
 
   it("distinguishes measured 0% from unmeasured limited, restricted, stale, and expired windows", () => {

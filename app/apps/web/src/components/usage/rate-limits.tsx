@@ -63,14 +63,14 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
   const meterValue = used === null ? 0 : tone === "stale" ? 0 : Math.max(used, used > 0 ? 2 : 0);
   const showMeasuredValue = used !== null && tone !== "stale";
   const displayValue = showMeasuredValue ? usedText(used) : headline(w, tone);
-  const statusBadge =
-    tone === "limited" && showMeasuredValue
+  const showAlertBadge = tone === "limited" || (tone === "warning" && showMeasuredValue);
+  const badgeText = !showMeasuredValue
+    ? null
+    : tone === "limited"
       ? w.status === "restricted"
         ? "Restricted"
         : "Limit reached"
-      : tone === "warning"
-        ? "Close to the limit"
-        : null;
+      : "Close to the limit";
   return (
     <div className="space-y-1.5" data-testid="limit-window" data-tone={tone}>
       <div className="flex items-start justify-between gap-2">
@@ -87,10 +87,16 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
             }
             measuredAt={t("time.asOf", { ago: ago(asOf, lang) })}
             state={tone === "stale" ? "offline" : "ready"}
-            className={tone === "stale" ? "opacity-65" : undefined}
+            className={
+              tone === "stale"
+                ? "opacity-65"
+                : tone === "limited" && !showMeasuredValue
+                  ? "[&_b]:text-[var(--failed)]"
+                  : undefined
+            }
           />
         </div>
-        {statusBadge && (
+        {showAlertBadge && (
           <span
             className={cn(
               "inline-flex shrink-0 items-center gap-1 pt-0.5 font-mono text-[length:var(--t-2xs)] font-semibold tabular-nums",
@@ -99,7 +105,7 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
           >
             {tone === "warning" && <AlertTriangle className="size-3 text-[var(--needs)]" />}
             {tone === "limited" && <OctagonX className="size-3 text-[var(--failed)]" />}
-            {statusBadge}
+            {badgeText}
           </span>
         )}
       </div>

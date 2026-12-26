@@ -259,8 +259,10 @@ export function FactoryPanel({ project }: { project: Project }) {
             display={
               spendUnverified
                 ? budgetUsd
-                  ? `${SPEND_UNVERIFIED} / ${usd(budgetUsd)}`
-                  : SPEND_UNVERIFIED
+                  ? `${isKo ? SPEND_UNVERIFIED : "Unverified"} / ${usd(budgetUsd)}`
+                  : isKo
+                    ? SPEND_UNVERIFIED
+                    : "Unverified"
                 : budgetUsd
                   ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
                   : useTokenSpend

@@ -302,7 +302,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         className="group rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] shadow-[var(--lift-1)]"
         data-testid="details-diagnostics"
       >
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-2xs font-medium text-[var(--fg2,var(--foreground))] [&::-webkit-details-marker]:hidden">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-2xs font-medium text-[var(--fg2,var(--foreground))] pointer-coarse:min-h-[var(--sz-control-lg)]! [&::-webkit-details-marker]:hidden">
           <span className="inline-flex items-center gap-1.5">
             <ChevronDown className="size-3.5 text-[var(--fg3,var(--muted-foreground))] transition-transform group-open:rotate-180" />
             {t("details.diagnostics.title")}
