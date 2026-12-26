@@ -94,7 +94,30 @@ impl Rig {
             .await;
     }
 
+    async fn add_phone_with_quiet_hours(
+        &self,
+        platform: &str,
+        token: &str,
+        projects: &[&str],
+        quiet_hours: Option<Value>,
+    ) {
+        self.link_with_quiet_hours("mobile:standard", platform, token, projects, quiet_hours)
+            .await;
+    }
+
     async fn link(&self, scope: &str, platform: &str, token: &str, projects: &[&str]) {
+        self.link_with_quiet_hours(scope, platform, token, projects, None)
+            .await;
+    }
+
+    async fn link_with_quiet_hours(
+        &self,
+        scope: &str,
+        platform: &str,
+        token: &str,
+        projects: &[&str],
+        quiet_hours: Option<Value>,
+    ) {
         let pair = self
             .call(
                 Method::POST,
@@ -120,12 +143,16 @@ impl Rig {
                 }),
             )
             .await;
-        self.call(
-            Method::POST,
-            "/api/mobile/push-token",
-            json!({ "deviceId": phone["sessionId"], "platform": platform, "token": token }),
-        )
-        .await;
+        let mut body = json!({
+            "deviceId": phone["sessionId"],
+            "platform": platform,
+            "token": token
+        });
+        if let Some(quiet_hours) = quiet_hours {
+            body["quietHours"] = quiet_hours;
+        }
+        self.call(Method::POST, "/api/mobile/push-token", body)
+            .await;
     }
 
     async fn set_categories(&self, categories: Value) {
@@ -455,6 +482,45 @@ async fn the_newest_link_of_a_phone_decides_what_it_hears() {
             &sid
         )]
     );
+    rig.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_relinked_phone_keeps_silent_wins_only_when_newest_link_allows() {
+    let now = chrono::Utc::now();
+    let quiet = json!({
+        "enabled": true,
+        "start": (now - chrono::Duration::hours(2)).format("%H:%M").to_string(),
+        "end": (now + chrono::Duration::hours(2)).format("%H:%M").to_string(),
+        "timezone": "UTC",
+    });
+    let rig = Rig::start("push-relink-quiet").await;
+    let (other, _) =
+        crate::setup_git_project_with_autonomy(&rig.harness, "다른 프로젝트", "repo-other", "auto")
+            .await;
+
+    rig.add_phone_with_quiet_hours("apns", "apns-relink-blocked", &[], Some(quiet.clone()))
+        .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rig.add_phone("apns", "apns-relink-blocked", &[&other])
+        .await;
+
+    rig.add_phone_with_quiet_hours("apns", "apns-relink-silent", &[], Some(quiet))
+        .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rig.add_phone("apns", "apns-relink-silent", &[&other]).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rig.add_phone("apns", "apns-relink-silent", &[]).await;
+
+    let sid = rig.say(SupportedProvider::ALL[0], FakeCliMode::Ok).await;
+    rig.wait_for(1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pushes = std::mem::take(&mut *rig.pushes.lock().expect("pushes"));
+    assert_eq!(pushes.len(), 1, "{pushes:?}");
+    let (path, push) = &pushes[0];
+    assert_eq!(path, "/3/device/apns-relink-silent");
+    assert_eq!(push["sessionId"].as_str(), Some(sid.as_str()));
+    assert!(push["aps"].get("sound").is_none(), "{push}");
     rig.harness.shutdown().await;
 }
 

@@ -127,13 +127,17 @@ fn plan(
         return Ok(None);
     }
     let aliases = Registry::aliases(db).unwrap_or_default();
+    let mut newest_allowed = HashMap::new();
     let targets: Vec<_> = db
         .list_mobile_push_tokens()?
         .into_iter()
-        .filter(|entry| {
-            phones
-                .get(&entry.device_id)
-                .is_some_and(|scope| scope.allows(notice.project_id.as_deref(), &aliases))
+        .filter_map(|entry| {
+            let scope = phones.get(&entry.device_id)?;
+            let allowed = scope.allows(notice.project_id.as_deref(), &aliases);
+            let token_allowed = *newest_allowed
+                .entry((entry.platform.clone(), entry.token.clone()))
+                .or_insert(allowed);
+            (token_allowed && allowed).then_some(entry)
         })
         .collect();
     if targets.is_empty() {
@@ -433,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_token_keeps_the_connection_that_can_see_the_project() {
+    fn shared_token_uses_newest_link_for_project_scope() {
         let event = RealtimeEvent {
             seq: 1,
             event_type: "inbox.created".to_string(),
@@ -458,16 +462,15 @@ mod tests {
                 RecallProjectScope::from_allowed(Some(vec!["proj-other".to_string()])),
             ),
         ]);
-        for (first, second) in [
-            ("conn-allowed", "conn-restricted"),
-            ("conn-restricted", "conn-allowed"),
-        ] {
-            let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db");
-            for (device_id, updated_at) in [(first, 1_i64), (second, 2_i64)] {
-                db.upsert_mobile_push_token(device_id, "apns", "shared-token")
-                    .expect("push token");
-                db.with_conn(|conn| {
+
+        let blocked_db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        for (device_id, updated_at) in [("conn-allowed", 1_i64), ("conn-restricted", 2_i64)] {
+            blocked_db
+                .upsert_mobile_push_token(device_id, "apns", "shared-token")
+                .expect("push token");
+            blocked_db
+                .with_conn(|conn| {
                     conn.execute(
                         "UPDATE mobile_push_tokens SET updated_at = ?1 WHERE device_id = ?2",
                         af_desk_db::rusqlite::params![updated_at, device_id],
@@ -475,16 +478,33 @@ mod tests {
                     Ok(())
                 })
                 .expect("set updated_at");
-            }
-            let (targets, _) = plan(&db, &event, &phones)
-                .expect("plan")
-                .expect("visible target");
-            let device_ids: Vec<&str> = targets
-                .iter()
-                .map(|entry| entry.device_id.as_str())
-                .collect();
-            assert_eq!(device_ids, ["conn-allowed"]);
         }
+        assert!(plan(&blocked_db, &event, &phones).expect("plan").is_none());
+
+        let allowed_db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        for (device_id, updated_at) in [("conn-restricted", 1_i64), ("conn-allowed", 2_i64)] {
+            allowed_db
+                .upsert_mobile_push_token(device_id, "apns", "shared-token")
+                .expect("push token");
+            allowed_db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mobile_push_tokens SET updated_at = ?1 WHERE device_id = ?2",
+                        af_desk_db::rusqlite::params![updated_at, device_id],
+                    )?;
+                    Ok(())
+                })
+                .expect("set updated_at");
+        }
+        let (targets, _) = plan(&allowed_db, &event, &phones)
+            .expect("plan")
+            .expect("visible target");
+        let device_ids: Vec<&str> = targets
+            .iter()
+            .map(|entry| entry.device_id.as_str())
+            .collect();
+        assert_eq!(device_ids, ["conn-allowed"]);
 
         let both_allowed = HashMap::from([
             (
@@ -525,6 +545,159 @@ mod tests {
                 .iter()
                 .all(|entry| entry.platform == "apns" && entry.token == "shared-token")
         );
+    }
+
+    #[tokio::test]
+    async fn shared_token_newest_link_scope_and_quiet_hours_silent_wins() {
+        let quiet = af_desk_db::mobile_push::MobilePushQuietHours {
+            enabled: true,
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            timezone: "Asia/Seoul".to_string(),
+        };
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-01-15T23:00:00+09:00")
+            .expect("rfc3339")
+            .timestamp_millis();
+        let make_event = |db: &DeskDb, id: &str| {
+            let payload = json!({
+                "item": {
+                    "id": id,
+                    "kind": "message",
+                    "notify": "needs_you",
+                    "projectId": "proj-allowed",
+                }
+            });
+            let seq = db
+                .append_event(None, "inbox.created", &payload)
+                .expect("append event");
+            RealtimeEvent {
+                seq,
+                event_type: "inbox.created".to_string(),
+                bot_id: None,
+                session_id: None,
+                payload,
+            }
+        };
+        let set_updated_at = |db: &DeskDb, device_id: &str, updated_at: i64| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mobile_push_tokens SET updated_at = ?1 WHERE device_id = ?2",
+                    af_desk_db::rusqlite::params![updated_at, device_id],
+                )?;
+                Ok(())
+            })
+            .expect("set updated_at");
+        };
+
+        let blocked_rig = Rig::new();
+        blocked_rig
+            .db
+            .upsert_mobile_push_token_with_quiet_hours(
+                "dev-allowed-old",
+                "apns",
+                "shared-scoped-tok",
+                Some(quiet.clone()),
+            )
+            .expect("register old allowed");
+        blocked_rig
+            .db
+            .upsert_mobile_push_token("dev-restricted-new", "apns", "shared-scoped-tok")
+            .expect("register new restricted");
+        set_updated_at(&blocked_rig.db, "dev-allowed-old", 1000);
+        set_updated_at(&blocked_rig.db, "dev-restricted-new", 2000);
+        let blocked_phones = HashMap::from([
+            (
+                "dev-allowed-old".to_string(),
+                RecallProjectScope::from_allowed(None),
+            ),
+            (
+                "dev-restricted-new".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-other".to_string()])),
+            ),
+        ]);
+        let blocked_event = make_event(&blocked_rig.db, "scoped-blocked");
+        assert!(
+            plan(&blocked_rig.db, &blocked_event, &blocked_phones)
+                .expect("plan")
+                .is_none()
+        );
+
+        for (label, rows) in [
+            (
+                "quiet_oldest_loud_newest_with_middle_denied",
+                [
+                    ("dev-quiet", Some(quiet.clone()), 1000_i64),
+                    ("dev-denied", None, 2000_i64),
+                    ("dev-loud", None, 3000_i64),
+                ],
+            ),
+            (
+                "denied_oldest_loud_middle_quiet_newest",
+                [
+                    ("dev-denied", None, 1000_i64),
+                    ("dev-loud", None, 2000_i64),
+                    ("dev-quiet", Some(quiet.clone()), 3000_i64),
+                ],
+            ),
+        ] {
+            let rig = Rig::new();
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let dispatcher = PushDispatcher::new(Arc::new(CapturePush(Arc::clone(&captured))));
+            let cfg = rig.parity.push_config();
+            for (device_id, qh, updated_at) in rows {
+                rig.db
+                    .upsert_mobile_push_token_with_quiet_hours(
+                        device_id,
+                        "apns",
+                        "shared-scoped-tok",
+                        qh,
+                    )
+                    .expect("register token");
+                set_updated_at(&rig.db, device_id, updated_at);
+            }
+            let phones = HashMap::from([
+                (
+                    "dev-quiet".to_string(),
+                    RecallProjectScope::from_allowed(None),
+                ),
+                (
+                    "dev-loud".to_string(),
+                    RecallProjectScope::from_allowed(None),
+                ),
+                (
+                    "dev-denied".to_string(),
+                    RecallProjectScope::from_allowed(Some(vec!["proj-other".to_string()])),
+                ),
+            ]);
+            let event = make_event(&rig.db, label);
+            let (targets, message) = plan(&rig.db, &event, &phones)
+                .expect("plan")
+                .expect("planned notice");
+            let ids: Vec<&str> = targets
+                .iter()
+                .map(|entry| entry.device_id.as_str())
+                .collect();
+            assert_eq!(ids.len(), 2, "{label}: {ids:?}");
+            assert!(ids.contains(&"dev-quiet"), "{label}: {ids:?}");
+            assert!(ids.contains(&"dev-loud"), "{label}: {ids:?}");
+            assert!(!ids.contains(&"dev-denied"), "{label}: {ids:?}");
+            assert_eq!(
+                dispatcher
+                    .deliver_with_clock(&rig.db, &cfg, targets, &message, || now_ms)
+                    .await,
+                1,
+                "{label}"
+            );
+            let sent = captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(sent.len(), 1, "{label}: {sent:?}");
+            assert!(
+                sent[0].0.ends_with("/3/device/shared-scoped-tok"),
+                "{label}: {sent:?}"
+            );
+            assert!(sent[0].1["aps"].get("sound").is_none(), "{label}: {sent:?}");
+        }
     }
 
     struct CapturePush(Arc<std::sync::Mutex<Vec<(String, Value)>>>);
