@@ -1,7 +1,12 @@
 import { z } from "zod";
 import { AutonomyLevel, Id, ProviderId, ReasoningEffort, Timestamp } from "../common";
 import { ProjectExecution } from "../execution";
-import { AutonomyMode, DEFAULT_VISION_PATH, FactoryLimits, fromServerLimitNames } from "../factory";
+import {
+  AutonomyMode,
+  DEFAULT_VISION_PATH,
+  FactoryLimits,
+  fromServerLimitsPayload,
+} from "../factory";
 
 /**
  * Something re-detecting a project's folder found that CodeDen does not apply on its own (§9).
@@ -53,7 +58,7 @@ const projectBase = {
   autonomyMode: AutonomyMode.default("assisted"),
   /** Vision file, relative to the repo root; required for the software and dark factory. */
   visionPath: z.string().min(1).default(DEFAULT_VISION_PATH),
-  factoryLimits: z.preprocess(fromServerLimitNames, FactoryLimits.prefault({})),
+  factoryLimits: z.preprocess(fromServerLimitsPayload, FactoryLimits.prefault({})),
   /** Stops this project's factory loop and all its sessions. */
   killSwitch: z.boolean().default(false),
   /** IANA timezone for cron automations; machine timezone when null. */

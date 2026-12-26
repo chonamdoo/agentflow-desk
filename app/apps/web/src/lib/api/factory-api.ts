@@ -27,7 +27,7 @@ import {
   FactoryTuning,
   FactoryWorkerRefusal,
   FactoryWorkItem,
-  fromServerLimitNames,
+  fromServerLimitsPayload,
   GitHubPrRef,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
@@ -51,6 +51,7 @@ import {
   type SpotCheckEntry,
   specHeld,
   spotCheckShare,
+  stripBudgetUsd,
   Timestamp,
   VisionResponse,
   WorkType,
@@ -208,7 +209,7 @@ function factoryWip(openPrs: number, { maxOpenPrs }: FactoryLimits) {
 }
 
 function adaptFactoryLimits(raw: unknown): FactoryLimits {
-  const parsed = FactoryLimits.safeParse(fromServerLimitNames(raw));
+  const parsed = FactoryLimits.safeParse(fromServerLimitsPayload(raw));
   return parsed.success ? parsed.data : FactoryLimits.parse({});
 }
 
@@ -600,7 +601,7 @@ const serverLimits = z.looseObject({
 const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).extend({
   ok: z.literal(true),
   autonomyMode: AutonomyMode,
-  factoryLimits: serverLimits.transform(fromServerLimitNames).pipe(FactoryLimits).nullable(),
+  factoryLimits: serverLimits.transform(fromServerLimitsPayload).pipe(FactoryLimits).nullable(),
 });
 
 function parseSavedMode(value: unknown): SetAutonomyModeResponse {
@@ -691,6 +692,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
             ...req,
             limits: {
               ...limits,
+              dailyBudget: stripBudgetUsd(limits.dailyBudget),
+              itemBudget: stripBudgetUsd(limits.itemBudget),
               dailyBudgetUsd: limits.dailyBudget?.usd,
               itemBudgetUsd: limits.itemBudget?.usd,
               maxConcurrentBuilds: limits.maxConcurrentSessions,
