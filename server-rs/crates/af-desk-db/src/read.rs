@@ -2489,6 +2489,7 @@ impl DeskDb {
         }
 
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
+        let overrides = load_price_overrides(self.data_dir());
         self.with_search_conn(|conn| {
             let (where_sql, args) = build_usage_where(&range, project_id, allowed_project_ids);
             let sql = format!(
@@ -2524,7 +2525,6 @@ impl DeskDb {
                     started_at: r.get(23)?,
                 })
             })?;
-            let overrides = load_price_overrides(self.data_dir());
             let mut out = String::from(
                 "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt\n",
             );
