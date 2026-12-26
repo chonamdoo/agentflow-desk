@@ -1541,7 +1541,8 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
         {
             let pid_bind = project_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                bind_verified_synced_project_prs(&db, &pid_bind, &prs)
+                bind_verified_synced_project_prs(&db, &pid_bind, &prs)?;
+                db.upsert_github_prs(&pid_bind, &prs)
             })
             .await;
         }
@@ -2249,6 +2250,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         }
 
         let mut created: Vec<(String, Option<String>, String)> = Vec::new();
+        let mut updated = false;
         for sid in elig.eligible_session_ids {
             let db_rec = Arc::clone(runtime.db());
             let repo_c = repo_slug.clone();
@@ -2286,6 +2288,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
                     }
                     SessionPrFeedbackOutcome::UpdatedExistingHead { .. } => {
                         report.updated += 1;
+                        updated = true;
                     }
                     SessionPrFeedbackOutcome::UnchangedExistingHead { .. } => {
                         report.unchanged += 1;
@@ -2299,6 +2302,9 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         }
 
         if created.is_empty() {
+            if updated {
+                sync_db_events_and_notify(runtime.db(), runtime.realtime()).await;
+            }
             continue;
         }
 

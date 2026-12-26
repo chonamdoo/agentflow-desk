@@ -3396,6 +3396,13 @@ async fn workbench_git_push(
     if force_with_lease {
         args.push("--force-with-lease".to_string());
     }
+    if !remote.contains('/')
+        && !remote.contains('\\')
+        && !remote.contains(':')
+        && branch.as_deref().is_none_or(|b| !b.starts_with(':'))
+    {
+        args.push("-u".to_string());
+    }
     args.push(remote.clone());
     if let Some(ref b) = branch {
         args.push(b.clone());
