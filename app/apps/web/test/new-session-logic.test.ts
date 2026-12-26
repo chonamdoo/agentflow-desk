@@ -294,6 +294,22 @@ describe("buildStartRequest", () => {
       ),
     ).toBe(true);
 
+    const aliasReq = buildStartRequest(
+      "p1",
+      input,
+      {
+        ...resolvedPlain,
+        provider: { ...plain, id: "future-provider-x" },
+      },
+      "",
+      null,
+      null,
+      undefined,
+      { ...headroomSelection, provider: "future-alias" },
+      descriptors,
+    );
+    expect(aliasReq.headroomSelection).toEqual({ ...headroomSelection, provider: "future-alias" });
+
     const store = useNewSessionStore.getState();
     store.setChoice("p-switch", {
       provider: "planner",

@@ -487,6 +487,7 @@ export function useStartDraft(
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
         replaced ? null : attempt.origin.headroomSelection,
+        queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
       );
       recallSent(submitted, request);
       const result = await client.startSession(

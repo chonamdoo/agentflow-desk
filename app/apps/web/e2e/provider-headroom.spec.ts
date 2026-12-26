@@ -211,6 +211,31 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
     await expect(claudeReason).toBeVisible();
     await expect(claudeReason).toContainText("사용량을 추적하지 않아 비교에서 제외했습니다.");
 
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    if (evidenceDir) {
+      const { mkdirSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      mkdirSync(evidenceDir, { recursive: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await panel.scrollIntoViewIfNeeded();
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: join(evidenceDir, "headroom-light-1440.png") });
+      await page.evaluate(() => {
+        document.documentElement.classList.add("dark");
+        document.documentElement.dataset.theme = "dark";
+      });
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: join(evidenceDir, "headroom-dark-1440.png") });
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+    }
+
     await page.setViewportSize({ width: 390, height: 844 });
     const panelOverflow = await panel.evaluate((el) => el.scrollWidth - el.clientWidth);
     expect(panelOverflow).toBeLessThanOrEqual(1);

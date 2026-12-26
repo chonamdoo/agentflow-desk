@@ -269,14 +269,15 @@ export function buildStartRequest(
   materialRef?: MaterialRef | null,
   recall?: StartRecall,
   headroomSelection?: NewTaskHeadroomSelection | null,
+  providers?: readonly HeadroomProviderDescriptor[],
 ): StartSessionRequestInit {
   const key = workKey.trim();
   const validHeadroom =
     !key &&
     headroomSelection &&
     resolved.provider &&
-    normalizeHeadroomProvider(headroomSelection.provider) ===
-      normalizeHeadroomProvider(resolved.provider.id)
+    normalizeHeadroomProvider(headroomSelection.provider, providers) ===
+      normalizeHeadroomProvider(resolved.provider.id, providers)
       ? headroomSelection
       : undefined;
   return {
