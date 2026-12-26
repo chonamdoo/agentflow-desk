@@ -10,6 +10,7 @@ public struct SwarmPlanSection: View {
     private let canMutate: Bool
     private let refreshTrigger: UInt64
     private let repository: (any SwarmBatchRepository)?
+    private let onProposedChange: ((Bool) -> Void)?
     @State private var viewModel: SwarmPlanViewModel
     @State private var expandedBatchIds: Set<String> = []
     @State private var pendingRejectBatch: SwarmPlanBatch?
@@ -37,7 +38,8 @@ public struct SwarmPlanSection: View {
         canMutate: Bool,
         refreshTrigger: UInt64 = 0,
         repository: (any SwarmBatchRepository)?,
-        viewModel: SwarmPlanViewModel = SwarmPlanViewModel()
+        viewModel: SwarmPlanViewModel = SwarmPlanViewModel(),
+        onProposedChange: ((Bool) -> Void)? = nil
     ) {
         self.projectId = projectId
         self.authContextKey = authContextKey
@@ -45,6 +47,7 @@ public struct SwarmPlanSection: View {
         self.refreshTrigger = refreshTrigger
         self.repository = repository
         self._viewModel = State(initialValue: viewModel)
+        self.onProposedChange = onProposedChange
     }
 
     private var loadTaskKey: String {
@@ -95,6 +98,12 @@ public struct SwarmPlanSection: View {
                 authContextKey: authContextKey,
                 repository: repository
             )
+        }
+        .onChange(of: viewModel.batches.contains(where: \.isProposed), initial: true) { _, hasProposed in
+            onProposedChange?(hasProposed)
+        }
+        .onDisappear {
+            onProposedChange?(false)
         }
         .sheet(isPresented: Binding(
             get: { editingBatch != nil },

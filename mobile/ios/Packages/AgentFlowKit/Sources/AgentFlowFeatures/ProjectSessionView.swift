@@ -106,6 +106,7 @@ public struct ProjectSessionView: View {
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
     @State private var loadedFollowupsSettings: FollowupsSettings?
+    @State private var hasProposedSwarmBatch = false
     @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
@@ -323,7 +324,8 @@ public struct ProjectSessionView: View {
                             isOffline: disconnected
                         ),
                         refreshTrigger: workItemsRefreshToken,
-                        repository: swarmBatchRepository
+                        repository: swarmBatchRepository,
+                        onProposedChange: { hasProposedSwarmBatch = $0 }
                     )
                 }
 
@@ -1177,7 +1179,7 @@ public struct ProjectSessionView: View {
                     settings: effectiveFollowupsSettings,
                     canCompose: canCompose && !disconnected,
                     hasPendingApproval: hasPendingApproval,
-                    hasPendingDecisionCard: hasPendingDecisionCard
+                    hasPendingDecisionCard: hasPendingDecisionCard || hasProposedSwarmBatch
                 ).map { visible in
                     ComposerFollowupSuggestionConfig(
                         suggestion: visible.suggestion,

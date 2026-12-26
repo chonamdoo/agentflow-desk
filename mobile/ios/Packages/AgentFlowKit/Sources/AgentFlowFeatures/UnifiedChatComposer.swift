@@ -248,56 +248,6 @@ struct ComposerFollowupSuggestionConfig {
     let onDismiss: () -> Void
 }
 
-struct ComposerFollowupSuggestionBar: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let config: ComposerFollowupSuggestionConfig
-    var onInsertCursor: () -> Void = {}
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let actionTitle = config.sendOnClick ? "보내기" : "넣기"
-        HStack(spacing: AgentFlowSpace.u1_5) {
-            Spacer(minLength: 0)
-            if config.total > 1 {
-                Button {
-                    config.onCycle(1)
-                } label: {
-                    Text("\(config.index + 1)/\(config.total)")
-                        .font(AgentFlowFont.xxs.monospacedDigit().weight(.medium))
-                        .foregroundStyle(palette.fg3)
-                        .padding(.horizontal, AgentFlowSpace.u2_5)
-                        .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
-                        .background(Capsule(style: .continuous).fill(palette.hov))
-                        .contentShape(Capsule(style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("추천 문구 바꾸기 \(config.index + 1)/\(config.total)")
-                .accessibilityIdentifier("composer-followup-cycle")
-            }
-            Button {
-                config.onApply(false)
-                if !config.sendOnClick {
-                    onInsertCursor()
-                }
-            } label: {
-                Text(actionTitle)
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.fg2)
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
-                    .background(Capsule(style: .continuous).fill(palette.hov))
-                    .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(config.sendOnClick && config.busy)
-            .accessibilityLabel("\(actionTitle): \(config.suggestion.label ?? config.suggestion.prompt)")
-            .accessibilityIdentifier("composer-followup-apply")
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("composer-followup-suggestion")
-    }
-}
-
 struct UnifiedChatComposer: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
@@ -327,14 +277,17 @@ struct UnifiedChatComposer: View {
     let voiceContext: [String?]
     let placeholder: String
     let compactPlaceholder: String?
+    private var isDictating: Bool {
+        voiceController.state.isListening || voiceController.pendingSend != nil
+    }
     private var displayedPlaceholder: String {
-        if let suggestion = followupSuggestion, text.isEmpty, !voiceController.state.isListening {
+        if let suggestion = followupSuggestion, text.isEmpty, !isDictating {
             return suggestion.suggestion.prompt
         }
         return placeholder
     }
     private var prompt: String {
-        if let suggestion = followupSuggestion, text.isEmpty, !voiceController.state.isListening {
+        if let suggestion = followupSuggestion, text.isEmpty, !isDictating {
             return suggestion.suggestion.prompt
         }
         return dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder
@@ -621,15 +574,10 @@ struct UnifiedChatComposer: View {
 
                 HStack(spacing: AgentFlowSpace.u1) {
                     composerInputField(palette: palette, hasFiles: hasFiles, ink: colors?.fg ?? palette.fg)
-                        .padding(.horizontal, hasFiles ? AgentFlowSpace.u1_5 : 0)
+                        .padding(.horizontal, hasFiles ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
+                        .padding(.top, AgentFlowSpace.u1_5)
+                        .padding(.bottom, AgentFlowSpace.u1)
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
-                }
-
-                if let followupSuggestion, text.isEmpty, !dictating {
-                    ComposerFollowupSuggestionBar(config: followupSuggestion) {
-                        suggestionCursorToken += 1
-                    }
-                    .padding(.horizontal, AgentFlowSpace.u1)
                 }
 
                 if dictating {
@@ -812,6 +760,7 @@ struct UnifiedChatComposer: View {
 
     @ViewBuilder
     private func composerTextField(palette: AgentFlowPalette, ink: Color) -> some View {
+        let placeholderTint = palette.fg3.opacity(0.68)
         let baseField: AnyView = {
             if #available(iOS 18.0, macOS 15.0, *) {
                 return AnyView(
@@ -825,7 +774,7 @@ struct UnifiedChatComposer: View {
                         cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
                         textFieldIdentifier: textFieldIdentifier,
                         foregroundColor: ink,
-                        placeholderColor: palette.fg3,
+                        placeholderColor: placeholderTint,
                         onTextEdited: { updated in
                             voiceController.handleManualEdit(updatedText: updated)
                         },
@@ -837,7 +786,7 @@ struct UnifiedChatComposer: View {
                     TextField(
                         displayedPlaceholder,
                         text: SafeTextInput.binding($text, isLocked: isInputDisabled),
-                        prompt: Text(prompt).foregroundColor(palette.fg3),
+                        prompt: Text(prompt).foregroundColor(placeholderTint),
                         axis: .vertical
                     )
                         .textFieldStyle(.plain)
@@ -870,23 +819,23 @@ struct UnifiedChatComposer: View {
         if #available(iOS 17.0, macOS 14.0, *) {
             baseField
                 .onKeyPress(keys: [.tab], phases: .down) { press in
-                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty else { return .ignored }
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty else { return .ignored }
                     followupSuggestion.onApply(true)
                     suggestionCursorToken += 1
                     return .handled
                 }
                 .onKeyPress(keys: [.upArrow], phases: .down) { press in
-                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
                     followupSuggestion.onCycle(-1)
                     return .handled
                 }
                 .onKeyPress(keys: [.downArrow], phases: .down) { press in
-                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
                     followupSuggestion.onCycle(1)
                     return .handled
                 }
                 .onKeyPress(keys: [.escape], phases: .down) { press in
-                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty else { return .ignored }
+                    guard press.modifiers.isEmpty, !isDictating, let followupSuggestion, text.isEmpty else { return .ignored }
                     followupSuggestion.onDismiss()
                     return .handled
                 }
@@ -897,7 +846,9 @@ struct UnifiedChatComposer: View {
 
     @ViewBuilder
     private func composerInputField(palette: AgentFlowPalette, hasFiles: Bool, ink: Color) -> some View {
-        let sizingText = text.isEmpty ? (followupSuggestion != nil && !voiceController.state.isListening ? prompt : " ") : text
+        let showingSuggestion = followupSuggestion != nil && text.isEmpty && !isDictating
+        let sizingText = text.isEmpty ? (showingSuggestion ? prompt : " ") : text
+        let placeholderTint = palette.fg3.opacity(0.68)
         Text(sizingText)
             .lineLimit(textMetrics.lineCount)
             .modifier(ComposerTypography(metrics: textMetrics))
@@ -913,7 +864,32 @@ struct UnifiedChatComposer: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .overlay(alignment: .topLeading) {
-                composerTextField(palette: palette, ink: ink)
+                if let followupSuggestion, showingSuggestion, !isFocused.wrappedValue {
+                    Button {
+                        followupSuggestion.onApply(false)
+                        if !followupSuggestion.sendOnClick {
+                            suggestionCursorToken += 1
+                        }
+                    } label: {
+                        Text(followupSuggestion.suggestion.prompt)
+                            .lineLimit(textMetrics.lineCount)
+                            .modifier(ComposerTypography(metrics: textMetrics))
+                            .foregroundStyle(placeholderTint)
+                            .multilineTextAlignment(.leading)
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: AgentFlowComponentSize.controlMd,
+                                alignment: .topLeading
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(followupSuggestion.sendOnClick && followupSuggestion.busy)
+                    .accessibilityLabel("\(followupSuggestion.sendOnClick ? "보내기" : "넣기"): \(followupSuggestion.suggestion.label ?? followupSuggestion.suggestion.prompt)")
+                    .accessibilityIdentifier("composer-followup-apply")
+                } else {
+                    composerTextField(palette: palette, ink: ink)
+                }
             }
             .padding(.horizontal, hasFiles ? 0 : AgentFlowSpace.u1)
             .background(

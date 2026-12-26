@@ -3274,6 +3274,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         guard settings.enabled,
               canCompose,
               !isOffline,
+              isRealtimeConnected,
               !accessState.isUnavailable,
               !isTurnInFlight,
               !isSendBusy,
