@@ -8,9 +8,10 @@ import type {
   InvestigationOutcome,
   MergeCheckName,
   PipelineStep,
-  WorkType,
 } from "@codeden/contracts";
+import { WorkType } from "@codeden/contracts";
 import type { Tone } from "@/lib/format";
+import { type MessageKey, t } from "@/lib/i18n";
 
 /** The autonomy ladder (§10.1), climbed one step at a time. */
 export const MODES: readonly AutonomyMode[] = [
@@ -140,12 +141,14 @@ export function stepLabel(step: PipelineStep, type: WorkType | null): string {
     case "analyze":
       return "Analyze feature";
     case "implement":
+      if (type === null) return t("factory.step.work");
       return type === "bug"
         ? "Create fix"
         : type === "docs"
           ? "Implement docs change"
           : "Implement feature";
     case "review":
+      if (type === null) return t("factory.step.checks");
       return type === "bug" ? "Review fix" : type === "docs" ? "Checks" : "Review feature";
     case "merge":
       return "Merge";
@@ -178,7 +181,7 @@ export function issueHelp(dark: boolean): string {
 export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: boolean): string {
   switch (step) {
     case "intake":
-      return "One quick model call reads each new issue and sorts it into the Bug, Feature or Documentation lane (a type label on the issue decides it instead). It then waits for a free agent.";
+      return t("factory.stepHelp.intake");
     case "queued":
       return "Waiting for a build to start. Items let in by hand go first, then items from trusted authors, oldest issue first. No new build starts while Agents at once or PRs open at most is full.";
     case "reproduce":
@@ -186,13 +189,14 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
     case "analyze":
       return "An agent checks whether the feature exists already and fits the vision, then posts a spec with acceptance criteria on the issue. An accepted spec moves it on to Implement; otherwise the work stops with the reason.";
     case "implement":
+      if (type === null) return t("factory.stepHelp.work");
       return type === "bug"
         ? "The same agent fixes the bug in its own worktree and opens a pull request with its test results. The pull request moves it on to review."
         : type === "docs"
           ? "An agent makes the documentation change in its own worktree and opens a pull request. The pull request moves it on to the checks."
           : "The same agent builds the feature to the spec in its own worktree and opens a pull request with test results, and screenshots for UI changes. The pull request moves it on to review.";
     case "review":
-      return "The merge checks run on the pull request, then CI. It moves on to Merge when both pass and, in a project with local verification turned on, that approval is in too. If either fails, the item stops and waits for you.";
+      return t("factory.stepHelp.checks");
     case "merge":
       return autoMerge
         ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
@@ -204,6 +208,54 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
     case "stopped":
       return "The work stopped: not reproduced, declined, failed or closed. Retry runs it again: with its pull request still open, that pull request goes back to a fresh review; otherwise the work starts over. A failed pull request that gets new commits is re-reviewed by itself.";
   }
+}
+
+const WORK_TYPE_KEYS: Record<string, MessageKey> = {
+  chore: "factory.type.chore",
+  refactor: "factory.type.refactor",
+  security: "factory.type.security",
+};
+
+export function workTypeName(workType: string | null | undefined): string {
+  if (!workType) return t("factory.type.none");
+  const own = WorkType.safeParse(workType);
+  if (own.success) return TYPE_LABEL[own.data];
+  const key = Object.hasOwn(WORK_TYPE_KEYS, workType) ? WORK_TYPE_KEYS[workType] : undefined;
+  return key ? t(key) : workType;
+}
+
+const STOP_REASON_KEYS: Partial<Record<FactoryItemStage, Record<string, MessageKey>>> = {
+  failed: {
+    aborted_by_human: "factory.reason.stoppedByPerson",
+    aborted: "factory.reason.runStopped",
+    run_aborted: "factory.reason.runStopped",
+    run_failed: "factory.reason.runFailed",
+  },
+  rejected: {
+    pr_closed: "factory.reason.prClosed",
+    issue_closed: "factory.reason.issueClosed",
+    dismissed: "factory.reason.dismissed",
+  },
+  escalated: {
+    protected_path: "factory.held.protectedPath",
+    too_large: "factory.held.tooLarge",
+    diff_incomplete: "factory.held.diffIncomplete",
+    comment_policy: "factory.held.commentPolicy",
+    ci_red: "factory.held.ciRed",
+    item_budget: "factory.held.itemBudget",
+    needs_human: "factory.held.needsHuman",
+    publish_failed: "factory.held.publishFailed",
+    issue_closed: "factory.held.issueClosed",
+  },
+};
+
+export function stopReasonText(stage: FactoryItemStage, reason: string | null): string | null {
+  if (!reason) return null;
+  if (/\s/.test(reason)) return reason;
+  const keys = STOP_REASON_KEYS[stage];
+  const key = keys && Object.hasOwn(keys, reason) ? keys[reason] : undefined;
+  if (key) return t(key);
+  return stage === "failed" ? t("factory.reason.startRefused", { code: reason }) : reason;
 }
 
 /** The revise loop under each review node. */

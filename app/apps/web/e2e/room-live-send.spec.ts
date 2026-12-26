@@ -582,7 +582,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               });
               const form = await page.getByTestId("room-composer-form").boundingBox();
               if (!form) throw new Error("Missing room composer");
-              expect(form.width).toBeCloseTo(Math.min(760, screenWidth - 28), 0);
+              expect(form.width).toBeCloseTo(Math.min(680, screenWidth - 28), 0);
               expect(height - form.y - form.height).toBeLessThanOrEqual(72);
               await captureLayout(
                 page.getByTestId("room-thread-view"),

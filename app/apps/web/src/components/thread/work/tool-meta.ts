@@ -14,7 +14,7 @@ import {
 import { t } from "@/lib/i18n";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import {
-  clipText,
+  clip,
   errorSummaryFromOutput,
   hidesWholeOutput,
   isHiddenMarker,
@@ -131,7 +131,7 @@ export function toolErrorSummary(e: WorkEntry): string | null {
       code && !cleanMsg.toLowerCase().includes(code.toLowerCase())
         ? `${code}: ${cleanMsg}`
         : cleanMsg;
-    return clipText(combined, TOOL_ERROR_SUMMARY_MAX);
+    return clip(combined, TOOL_ERROR_SUMMARY_MAX);
   }
 
   if (hidden) return t("thread.work.outputHidden");

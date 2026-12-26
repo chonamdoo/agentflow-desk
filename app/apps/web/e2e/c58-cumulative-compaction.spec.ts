@@ -723,7 +723,16 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
 
     await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
     await expect(page.getByTestId("global-compaction-setting")).toBeVisible();
-    await expect(page.getByTestId("idle-compaction-setting")).toBeHidden();
+    const defaultSettings = await fetchJson<{
+      compaction?: { idleCompactEnabled?: boolean | null };
+    }>(server.url, "GET", "/settings", server.token);
+    expect(defaultSettings.compaction?.idleCompactEnabled).toBe(false);
+    await expect(page.getByTestId("idle-compaction-setting")).toBeVisible();
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page.getByTestId("idle-compaction-switch")).toBeEnabled();
     await expect(page.getByTestId("idle-compaction-min-input")).toBeHidden();
     for (const invalidVal of ["0", "101", "65.9", ""]) {
       await page.getByTestId("global-compaction-input").fill(invalidVal);

@@ -132,10 +132,12 @@ export function InboxActions({ item }: { item: InboxItem }) {
     mutationFn: async () => {
       if (!prId) throw new Error("This item has no pull request");
       const cached = queryClient.getQueryData<GithubPrDetails>(["github", "pr", prId]);
-      const pr = cached?.headSha ? cached : await client.github.pr(prId);
+      const pr = cached?.headSha?.trim() ? cached : await client.github.pr(prId);
+      const headSha = pr.headSha?.trim();
+      if (!headSha) throw new Error("Couldn't verify the pull request head commit");
       const res = await client.github.merge(prId, {
         method: "squash",
-        ...(pr.headSha ? { sha: pr.headSha } : {}),
+        sha: headSha,
       });
       if (!res.merged) throw new Error("GitHub did not merge the pull request");
       let resolveError: Error | null = null;
@@ -148,7 +150,11 @@ export function InboxActions({ item }: { item: InboxItem }) {
     },
     onError: (e) => {
       toast.error("Couldn't merge", { description: e.message });
-      if (prId && e instanceof ApiRequestError && e.code === "head_sha_mismatch") {
+      if (
+        prId &&
+        e instanceof ApiRequestError &&
+        (e.code === "head_sha_mismatch" || e.code === "missing_head_sha")
+      ) {
         void queryClient.invalidateQueries({ queryKey: ["github", "pr", prId] });
       }
     },

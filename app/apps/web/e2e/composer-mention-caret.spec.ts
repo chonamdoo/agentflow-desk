@@ -303,8 +303,11 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     const lowerName = alphaIndex > betaIndex ? "Alpha Mention Bot" : "Beta Mention Bot";
     const lowerSlug = alphaIndex > betaIndex ? "mention-alpha-bot" : "mention-beta-bot";
     expect(lowerIndex).toBeGreaterThan(0);
-    for (let step = 0; step < lowerIndex; step += 1) await page.keyboard.press("ArrowDown");
     const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
+    const move = lowerIndex - Number(await selectedOption.getAttribute("data-index"));
+    for (let step = 0; step < Math.abs(move); step += 1) {
+      await page.keyboard.press(move > 0 ? "ArrowDown" : "ArrowUp");
+    }
     await expect(selectedOption).toContainText(lowerName);
     await page.keyboard.press("Enter");
     await expect(sessionTextarea).toHaveValue(`@${lowerSlug} `);

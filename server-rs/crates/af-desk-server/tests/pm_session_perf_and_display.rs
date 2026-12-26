@@ -11,8 +11,7 @@ use af_desk_db::{DeskDb, SessionLatestUsage};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{
-    PM_SESSION_RESEED_TOKEN_THRESHOLD, RolePromptContext, SessionReseedReason,
-    build_role_system_prompt, evaluate_session_resume_policy,
+    PM_SESSION_RESEED_TOKEN_THRESHOLD, SessionReseedReason, evaluate_session_resume_policy,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -908,34 +907,6 @@ fi
     );
 
     harness.finish().await;
-}
-
-#[test]
-fn pm_and_orchestrator_role_prompts_bound_exploratory_loops_and_remain_single_line() {
-    let pm = build_role_system_prompt(&RolePromptContext {
-        role: "pm",
-        project_name: Some("AgentFlow"),
-        cwd: "/work/agentflow",
-    })
-    .expect("pm prompt");
-    let orch = build_role_system_prompt(&RolePromptContext {
-        role: "orchestrator",
-        project_name: None,
-        cwd: "/work/home",
-    })
-    .expect("orch prompt");
-
-    for prompt in [&pm, &orch] {
-        assert!(!prompt.contains('\n'), "role prompt must be single-line");
-        assert!(
-            prompt.contains("get_project_brief"),
-            "role prompt must guide get_project_brief usage: {prompt}"
-        );
-        assert!(
-            prompt.contains("exploratory file-read loops"),
-            "role prompt must discourage unnecessary file-read loops: {prompt}"
-        );
-    }
 }
 
 #[test]

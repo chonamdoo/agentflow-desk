@@ -1000,9 +1000,7 @@ pub fn apply_manual_session_switch_on_db(
             account["id"].as_str() == Some(target_account_id.as_str())
                 && account["authMode"].as_str() != Some("subscription_cli")
                 && account["archivedAt"].is_null()
-                && crate::routes_batch2::providers_secrets::account_matches_enabled_provider(
-                    account, &norm,
-                )
+                && crate::account_selection::account_matches_enabled_provider(account, &norm)
         });
     if !needs_login && !usable_without_login {
         return Err(DbError::InvalidInput {

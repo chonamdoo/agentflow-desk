@@ -1,61 +1,94 @@
 import { BellRing, Check, Info, RotateCw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 
-const BLOCKED_HELP =
-  "Blocked for this site. To allow them, open the site settings (the icon left of the address bar), allow notifications, then check again.";
-
 export function NotificationsRow() {
+  const { t } = useI18n();
+  const { updateAsync } = useSettings();
   const [permission, setPermission] = useState(platform.notificationPermission());
+  const [requesting, setRequesting] = useState(false);
   const insecure = typeof window !== "undefined" && window.isSecureContext === false;
   const unavailable = permission !== "granted" && insecure;
   const blocked = !unavailable && permission === "denied";
-  const checkAgain = () => {
-    const next = platform.notificationPermission();
+  const applyPermission = async (next: NotificationPermission | "unsupported") => {
     setPermission(next);
-    if (next === "denied") {
-      toast("Notifications are still blocked", {
-        description: "If you just allowed them, reload the page.",
-      });
+    if (next === "granted") {
+      await updateAsync({ notifications: { browser: true } }).catch(() => undefined);
+    }
+  };
+  const checkAgain = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    try {
+      const next = platform.notificationPermission();
+      await applyPermission(next);
+      if (next === "denied") {
+        toast(t("setup.notifications.stillBlocked"), {
+          description: t("setup.notifications.reloadHint"),
+        });
+      }
+    } finally {
+      setRequesting(false);
+    }
+  };
+  const requestPermission = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    try {
+      await applyPermission(await platform.requestNotificationPermission());
+    } finally {
+      setRequesting(false);
     }
   };
   return (
     <div data-testid="setup-notifications">
-      <div className="wrow !shadow-none">
+      <div className="wrow !shadow-none max-[420px]:!flex max-[420px]:!flex-wrap max-[420px]:!items-start">
         <BellRing className="ic size-5 shrink-0" aria-hidden="true" />
-        <div className="min-w-0">
-          <div className="t-ui font-medium text-foreground">Browser notifications</div>
+        <div className="min-w-0 max-[420px]:flex-1">
+          <div className="t-ui font-medium text-foreground">{t("setup.notifications.title")}</div>
           <div className="t-2xs ink3 mt-0.5">
             {unavailable
-              ? "Browsers only allow notifications on secure pages, and this one is plain http. Open AgentFlow on the computer that runs it to get them."
+              ? t("setup.notifications.insecureHint")
               : blocked
-                ? BLOCKED_HELP
-                : "Know when an agent needs you, even in another tab."}
+                ? t("setup.notifications.blockedHelp")
+                : t("setup.notifications.defaultHint")}
           </div>
         </div>
         {permission === "granted" ? (
-          <span className="t-2xs inline-flex items-center gap-1.5 font-medium text-[var(--done)]">
-            <Check className="size-3.5" aria-hidden="true" /> Allowed
+          <span className="t-2xs inline-flex shrink-0 items-center gap-1.5 font-medium text-[var(--done)] max-[420px]:w-full max-[420px]:justify-end">
+            <Check className="size-3.5" aria-hidden="true" /> {t("setup.notifications.allowed")}
           </span>
         ) : unavailable ? (
-          <span className="t-2xs ink4 font-medium">Unavailable</span>
+          <span className="t-2xs ink4 shrink-0 font-medium max-[420px]:w-full max-[420px]:text-right">
+            {t("setup.notifications.unavailable")}
+          </span>
         ) : blocked ? (
-          <div className="flex items-center gap-2.5">
-            <span className="t-2xs font-medium text-[var(--failed)]">Blocked</span>
-            <Button size="sm" variant="outline" onClick={checkAgain}>
-              <RotateCw /> Check again
+          <div className="flex shrink-0 items-center gap-2.5 max-[420px]:w-full max-[420px]:justify-end">
+            <span className="t-2xs font-medium text-[var(--failed)]">
+              {t("setup.notifications.blocked")}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={requesting}
+              onClick={() => void checkAgain()}
+            >
+              <RotateCw /> {t("setup.notifications.checkAgain")}
             </Button>
           </div>
         ) : (
           <Button
             size="sm"
             variant="outline"
-            disabled={permission === "unsupported"}
-            onClick={async () => setPermission(await platform.requestNotificationPermission())}
+            className="shrink-0 max-[420px]:ml-auto"
+            disabled={permission === "unsupported" || requesting}
+            onClick={() => void requestPermission()}
           >
-            Allow
+            {t("setup.notifications.allow")}
           </Button>
         )}
       </div>
@@ -68,10 +101,7 @@ export function NotificationsRow() {
           data-testid="setup-notifications-blocked-note"
         >
           <Info className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" aria-hidden="true" />
-          <p className="t-2xs ink2 leading-relaxed">
-            AgentFlow cannot lift a browser or OS block automatically. While notifications stay off,
-            the inbox counter still alerts you.
-          </p>
+          <p className="t-2xs ink2 leading-relaxed">{t("setup.notifications.blockedNote")}</p>
         </div>
       )}
     </div>

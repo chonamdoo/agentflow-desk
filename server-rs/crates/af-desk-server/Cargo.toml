@@ -9,11 +9,12 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
-test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
-synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider"]
-skills-sync = ["dep:af-skills-sync"]
+test-support = ["af-test-support-guard/enabled-by-af-desk-server", "af-desk-routes/test-support"]
+synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider", "af-desk-routes/synthetic-provider"]
+skills-sync = ["dep:af-skills-sync", "af-desk-routes/skills-sync"]
 
 [dependencies]
+af-desk-routes = { path = "../af-desk-routes" }
 af-journey-runner = { path = "../af-journey-runner" }
 af-review-gate = { path = "../af-review-gate" }
 af-policy = { path = "../af-policy" }
@@ -57,6 +58,7 @@ chrono-tz = "0.10"
 pty-process = { version = "0.5", features = ["async"] }
 
 [dev-dependencies]
+af-desk-routes = { path = "../af-desk-routes", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }
 af-test-support-guard = { path = "../af-test-support-guard" }

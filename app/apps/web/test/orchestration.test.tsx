@@ -66,6 +66,10 @@ describe("http orchestration api", () => {
       ["POST", "http://127.0.0.1:1/api/orchestration/projects/p1/pm/messages"],
       ["GET", "http://127.0.0.1:1/api/conflicts?projectId=p1"],
     ]);
-    expect(calls[1]?.body).toEqual({ input: { text: "hey" }, whenBusy: "steer" });
+    expect(calls[1]?.body).toEqual({
+      input: { text: "hey" },
+      whenBusy: "steer",
+      clientMessageId: expect.any(String),
+    });
   });
 });

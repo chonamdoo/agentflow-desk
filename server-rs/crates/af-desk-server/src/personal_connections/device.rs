@@ -1,4 +1,6 @@
 use super::identifier;
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::run_db;
 use crate::{
     auth::IngressMode,
     bot_chat_runner::{
@@ -6,9 +8,8 @@ use crate::{
     },
     capability::{Capability, Reason, unavailable_response_with_message},
     event_hub::sync_db_events_and_notify,
+    http_primitives::SCOPE_MOBILE_STANDARD,
     providers::capability_error_response,
-    routes_batch1::{db_error_response, run_db},
-    routes_batch2::SCOPE_MOBILE_STANDARD,
     routes_batch3::{Batch3Context, connectors_runtime::with_no_store},
     routes_wave0::json_response_opts,
 };
@@ -41,7 +42,7 @@ pub(crate) const PERMISSION: &str = "/api/personal-connections/device-permission
 pub(crate) const PRESENCE: &str = "/api/personal-connections/device-presence";
 pub(crate) const QUERY: &str = "/api/personal-connections/device/query";
 pub(crate) const DISCOVERY: &str = "/api/personal-connections/device/discovery";
-pub(crate) const PENDING: &str = "/api/personal-connections/device/pending";
+pub const PENDING: &str = "/api/personal-connections/device/pending";
 pub(crate) const RESPOND: &str = "/api/personal-connections/device/respond";
 pub(crate) const INSERT: &str = "/api/personal-connections/device/insert";
 
@@ -68,7 +69,7 @@ pub enum QueryKind {
 }
 
 impl QueryKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::CalendarBusy => QUERY_KIND_CALENDAR_BUSY,
             Self::ContactSelected => QUERY_KIND_CONTACT_SELECTED,
@@ -93,7 +94,7 @@ enum ContactField {
 }
 
 impl ContactField {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::DisplayName => "displayName",
             Self::Phone => "phone",
@@ -379,7 +380,7 @@ struct CleanupGuard<'a> {
 }
 
 impl<'a> CleanupGuard<'a> {
-    fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
+    pub fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
         Self {
             service,
             request_id,
@@ -387,7 +388,7 @@ impl<'a> CleanupGuard<'a> {
         }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -1881,7 +1882,7 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         );
     };
     let input = std::sync::Arc::new(input);
-    let standard_device = |b2: &crate::routes_batch2::Batch2State, device_id: &str| {
+    let standard_device = |b2: &crate::batch2_state::Batch2State, device_id: &str| {
         b2.verified_mobile_session_by_id(device_id)
             .is_some_and(|s| s.scope == SCOPE_MOBILE_STANDARD)
     };
@@ -1928,7 +1929,7 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         Ok(text) => text,
         Err(err) => return respond_error_response(ctx, err),
     };
-    let direct_api = std::sync::Arc::clone(&ctx.state.direct_api);
+    let direct_api = std::sync::Arc::clone(&ctx.state.bot.direct_api);
     let data_dir = ctx.data_dir.to_path_buf();
     let checked = std::sync::Arc::clone(&input);
     match run_db(ctx.db, move |db| {
@@ -1979,7 +1980,7 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     spawn_bot_chat_turn(
         BotChatRuntime {
             db: ctx.db.clone(),
-            state: ctx.state.clone(),
+            state: ctx.state.bot.clone(),
             realtime: ctx.realtime.clone(),
             data_dir: ctx.data_dir.to_path_buf(),
         },

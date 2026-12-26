@@ -766,6 +766,11 @@ async fn compacted_turn_without_usage_is_not_counted_as_a_provider_drop_later() 
 #[tokio::test]
 async fn compacted_turn_resends_summary_open_work_and_skills_that_a_kept_turn_omits() {
     let desk = Desk::start("handoff", false);
+    fs::write(
+        desk.root.join("ws/Cargo.toml"),
+        "[package]\nname = \"handoff-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.toml");
     desk.set_compaction(json!({ "idleCompactEnabled": true }))
         .await;
     let sid = desk.new_session().await;

@@ -954,8 +954,6 @@ design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui:src/window.rs:500-
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui:src/window.rs:682
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui:src/window.rs:982
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md gpui_ce_macos/src/wgpu_renderer.rs:128
-design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md main.rs:199-209
-design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md main.rs:24
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md rules.rs:1264-1275,2045-2056
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md rules.rs:2058-2068
 design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md src/main.rs:222-238

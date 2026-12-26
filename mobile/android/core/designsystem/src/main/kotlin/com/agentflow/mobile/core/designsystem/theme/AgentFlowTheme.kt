@@ -254,19 +254,19 @@ data class VoiceComposerColors(
 )
 
 private val lightVoiceComposer = VoiceComposerColors(
-    fg = Color(0xFF17243E),
-    sub = Color(0xFF586880),
-    chip = Color(0xFFEDF1F7),
-    panel = Color.White,
-    line = Color(0xFFCCD6E6),
+    fg = GeneratedAgentFlowLightColors.fg,
+    sub = GeneratedAgentFlowLightColors.fg3,
+    chip = GeneratedAgentFlowLightColors.s2,
+    panel = GeneratedAgentFlowLightColors.s1,
+    line = GeneratedAgentFlowLightColors.line,
 )
 
 private val darkVoiceComposer = VoiceComposerColors(
-    fg = Color(0xFFF2F5FB),
-    sub = Color(0xFFADBAD1),
-    chip = Color(0xFF343B4A),
-    panel = Color(0xFF242B37),
-    line = Color(0xFF455167),
+    fg = GeneratedAgentFlowDarkColors.fg,
+    sub = GeneratedAgentFlowDarkColors.fg3,
+    chip = GeneratedAgentFlowDarkColors.s2,
+    panel = GeneratedAgentFlowDarkColors.s1,
+    line = GeneratedAgentFlowDarkColors.line,
 )
 
 @Immutable

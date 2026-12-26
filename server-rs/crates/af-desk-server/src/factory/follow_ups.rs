@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Registry, project_response};
+use crate::factory::FactoryRouteContext;
 use crate::factory::github_gh::GhCli;
 use crate::factory::ports::{PortError, RepoRef};
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::http_primitives::run_db;
 
 const FOLLOW_UP_LABEL: &str = "codeden-follow-up";
 const MAX_SET_TYPE_REASON_CHARS: usize = 500;
@@ -32,7 +32,7 @@ fn work_type_wire_str(wt: WorkType) -> &'static str {
 }
 
 fn parse_required_json_object(
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Result<Value, Box<Response<Full<Bytes>>>> {
     let body = ctx.parse_json()?;
     if !body.is_object() {
@@ -47,7 +47,7 @@ fn parse_required_json_object(
 
 fn parse_follow_up_index(
     body: &Value,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Result<usize, Box<Response<Full<Bytes>>>> {
     let Some(idx_u64) = body.get("index").and_then(Value::as_u64) else {
         return Err(Box::new(ctx.err(
@@ -84,7 +84,7 @@ fn map_port_error_status_and_code(err: PortError) -> (StatusCode, &'static str, 
     }
 }
 
-fn map_port_error_response(err: PortError, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+fn map_port_error_response(err: PortError, ctx: &FactoryRouteContext<'_>) -> Response<Full<Bytes>> {
     let (status, code, msg) = map_port_error_status_and_code(err);
     ctx.err(status, code, &msg)
 }
@@ -201,9 +201,8 @@ fn extract_follow_ups_vec(
 pub(super) async fn handle_set_type(
     project_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match parse_required_json_object(ctx) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -297,7 +296,7 @@ pub(super) async fn handle_set_type(
             }
             project_response(aliases, ctx, StatusCode::OK, updated)
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
@@ -305,9 +304,8 @@ pub(super) async fn handle_follow_up_file(
     project_id: String,
     item_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match parse_required_json_object(ctx) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -327,13 +325,13 @@ pub(super) async fn handle_follow_up_file(
     .await;
     let (project, item_row) = match loaded {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
 
     let item_obj = item_row.get("item").cloned().unwrap_or_else(|| json!({}));
     let list = match extract_follow_ups_vec(&item_obj, &item_id, index) {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let entry = &list[index];
     if entry.get("issue").is_some_and(|v| !v.is_null()) {
@@ -403,7 +401,7 @@ pub(super) async fn handle_follow_up_file(
 
     match res {
         Ok(updated) => project_response(aliases, ctx, StatusCode::OK, updated),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
@@ -411,9 +409,8 @@ pub(super) async fn handle_follow_up_dismiss(
     project_id: String,
     item_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match parse_required_json_object(ctx) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -457,7 +454,7 @@ pub(super) async fn handle_follow_up_dismiss(
 
     match res {
         Ok(updated) => project_response(aliases, ctx, StatusCode::OK, updated),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
@@ -465,9 +462,8 @@ pub(super) async fn handle_spot_check_file_issue(
     project_id: String,
     item_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -497,7 +493,7 @@ pub(super) async fn handle_spot_check_file_issue(
     .await
     {
         Ok(repo) => repo,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let pid_check = project_id.clone();
     let iid_check = item_id.clone();
@@ -508,7 +504,7 @@ pub(super) async fn handle_spot_check_file_issue(
     .await
     {
         Ok(fresh) => fresh,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let mut label_checked = false;
     if let (Some(repo), true) = (repo.as_ref(), fresh) {
@@ -519,7 +515,7 @@ pub(super) async fn handle_spot_check_file_issue(
                 Ok(current) => {
                     spot_check_response(&current["item"], Some(&issue_error), aliases, ctx)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             };
         }
         label_checked = true;
@@ -532,7 +528,7 @@ pub(super) async fn handle_spot_check_file_issue(
     .await
     {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let Some(repo) = repo else {
         return ctx.err(
@@ -591,7 +587,7 @@ pub(super) fn spot_check_response(
     item: &Value,
     issue_error: Option<&str>,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
     project_response(
         aliases,
@@ -608,7 +604,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
     reservation: SpotCheckFilingReservation,
     label_checked: bool,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
     let marker_id = format!(
         "{:x}",
@@ -684,7 +680,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
                 })
                 .await;
                 if let Err(err) = released {
-                    return db_error_response(err, &ctx.as_batch1());
+                    return ctx.db_error(err);
                 }
                 let user_error = if definite_failure {
                     err_text
@@ -713,7 +709,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
 
     match res {
         Ok(updated_item) => spot_check_response(&updated_item, None, aliases, ctx),
-        Err(err) => db_error_response(err, &ctx.as_batch1()),
+        Err(err) => ctx.db_error(err),
     }
 }
 

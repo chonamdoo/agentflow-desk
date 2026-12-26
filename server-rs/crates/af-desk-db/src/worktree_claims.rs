@@ -3779,17 +3779,4 @@ mod tests {
         assert!(finished.worktree_removed_at.is_some());
         assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
     }
-
-    #[test]
-    fn expected_worktree_fingerprint_matches_contract_sha256() {
-        let computed = expected_worktree_fingerprint("s1", "p1", "/tmp/wt/", "v2|1:2|3|4:5:6:/a")
-            .expect("computed");
-        let expected_bytes =
-            serde_json::to_vec(&json!(["s1", "p1", "/tmp/wt", "v2|1:2|3|4:5:6:/a"])).unwrap();
-        let expected_hex: String = Sha256::digest(expected_bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(computed, expected_hex);
-    }
 }

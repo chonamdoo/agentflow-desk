@@ -29,6 +29,10 @@ import {
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
+import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -278,6 +282,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     onError: (e) => toast.error(t("setup.recheckError"), { description: e.message }),
   });
   const sending = useRef(false);
+  const retryClientMessageIdRef = useRef<string | null>(null);
   const retry = useMutation({
     networkMode: "always",
     retry: false,
@@ -314,11 +319,19 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (splitSender(text, from).from !== "user" || relayedForUser || checksRound !== undefined)
         throw new Error(t("authRetry.changed"));
       if (isClientDisconnected()) throw createOfflineApiError(lang);
-      await client.sendMessage(sessionId, { text, attachments }, "send");
+      const clientMessageId = retryClientMessageIdRef.current ?? createClientMessageId();
+      retryClientMessageIdRef.current = clientMessageId;
+      await client.sendMessage(sessionId, { text, attachments }, "send", { clientMessageId });
     },
-    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
+    onSuccess: () => {
+      retryClientMessageIdRef.current = null;
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+    },
     onError: (error) => {
       sending.current = false;
+      if (!shouldPreserveClientMessageIdOnError(error)) {
+        retryClientMessageIdRef.current = null;
+      }
       if (
         reportAccountUnavailable(queryClient, sessionId, verifiedSession?.accountId ?? null, error)
       )
@@ -437,6 +450,7 @@ function PlainErrorCard({
   pending: boolean;
   onRetry: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
       <div className="flex items-start gap-2.5">
@@ -453,7 +467,7 @@ function PlainErrorCard({
         </div>
         {item.error.retryable && (
           <Button size="xs" variant="outline" onClick={onRetry} disabled={pending}>
-            <RotateCcw /> Retry
+            <RotateCcw /> {t("update.retry")}
           </Button>
         )}
       </div>
@@ -492,17 +506,28 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
   const session = useSession(sessionId);
   const { lang, t } = useI18n();
   const retryInFlightRef = useRef(false);
+  const retryClientMessageIdRef = useRef<{ sessionId: string; id: string } | null>(null);
   const retry = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: () => {
+    mutationFn: (clientMessageId: string) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send");
+      return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send", {
+        clientMessageId,
+      });
     },
-    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
-    onError: (e) => {
+    onSuccess: () => {
+      retryClientMessageIdRef.current = null;
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+    },
+    onError: (e, clientMessageId) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        retryClientMessageIdRef.current = { sessionId, id: clientMessageId };
+      } else {
+        retryClientMessageIdRef.current = null;
+      }
       if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
@@ -516,8 +541,12 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const existing = retryClientMessageIdRef.current;
+    const clientMessageId =
+      existing?.sessionId === sessionId ? existing.id : createClientMessageId();
+    retryClientMessageIdRef.current = null;
     retryInFlightRef.current = true;
-    retry.mutate();
+    retry.mutate(clientMessageId);
   };
   if (item.error.code === "auth_required") {
     return (

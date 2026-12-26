@@ -72,6 +72,7 @@ import {
 } from "@codeden/contracts";
 import { BotAnswerChangeSchema, ProviderBindingSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
+import { resolveClientMessageId } from "@/lib/client-message-id";
 import { parseCommentPolicyBoundary } from "@/lib/decision-queries";
 import {
   parseClaudeSdkStatus,
@@ -324,6 +325,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       const body: SendMessageRequestInit = {
         input,
         whenBusy: whenBusy[mode],
+        clientMessageId: resolveClientMessageId(opts?.clientMessageId),
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
         ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
       };

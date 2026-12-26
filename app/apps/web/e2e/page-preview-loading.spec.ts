@@ -290,7 +290,7 @@ test("Stored page viewer renders loading status with cancel control while real s
         expect(m?.textClipped).toBe(false);
         expect(m?.outsideViewport).toBe(false);
         expect(m?.symmetricPaddingDiffPx).toBeLessThanOrEqual(1.5);
-        expect(m?.borderRadius).toBe("12px");
+        expect(m?.borderRadius).toBe("16px");
         measurements[`loading-${theme}-${vp.name}`] = m;
         if (evidenceDir) {
           await page.screenshot({

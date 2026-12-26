@@ -1,5 +1,10 @@
 import { type BrowserClientMessage, BrowserServerMessage } from "@codeden/contracts";
-import type { BrowserChannel, BrowserChannelOptions, BrowserConnection } from "./feature-apis";
+import type {
+  BrowserChannel,
+  BrowserChannelOptions,
+  BrowserConnection,
+  BrowserFatalError,
+} from "./feature-apis";
 
 const RECONNECT_MS = [500, 1_000, 2_000, 4_000];
 const MAX_REFUSED_CONNECTIONS = 3;
@@ -66,6 +71,7 @@ export function openBrowserSocket(
   const httpBase = wsBase.replace(/^ws/, "http");
   const probeUrl = `${httpBase}/api/sessions/${encodeURIComponent(sessionId)}/browser/tabs`;
   const messages = new Set<(m: BrowserServerMessage) => void>();
+  const fatalListeners = new Set<(error: BrowserFatalError) => void>();
   const states = new Set<(s: BrowserConnection) => void>();
   let pending: BrowserClientMessage[] = [];
   /** Latest panel size: the server forgets it with the socket, so it is sent on every open. */
@@ -83,7 +89,7 @@ export function openBrowserSocket(
     for (const l of states) l(next);
   };
 
-  const stopWithError = (code: string, message: string) => {
+  const stopWithError = (code: string, message: string, status?: number) => {
     if (closed) return;
     closed = true;
     if (reconnectTimer !== undefined) {
@@ -92,6 +98,9 @@ export function openBrowserSocket(
     }
     probeAbort?.abort();
     probeAbort = null;
+    const fatal: BrowserFatalError =
+      status === undefined ? { code, message } : { code, message, status };
+    for (const l of fatalListeners) l(fatal);
     for (const l of messages) l({ type: "error", code, message });
     setState("closed");
   };
@@ -134,6 +143,7 @@ export function openBrowserSocket(
         stopWithError(
           body.code ?? defaultFatalCode(res.status),
           body.message ?? defaultFatalMessage(res.status),
+          res.status,
         );
         return;
       }
@@ -171,7 +181,6 @@ export function openBrowserSocket(
       } catch {
         return;
       }
-      for (const l of messages) l(parsed);
       if (parsed.type === "error" && PERMANENT_WS_ERROR_CODES.has(parsed.code)) {
         closed = true;
         if (reconnectTimer !== undefined) {
@@ -180,7 +189,13 @@ export function openBrowserSocket(
         }
         probeAbort?.abort();
         probeAbort = null;
+        const fatal: BrowserFatalError =
+          parsed.code === "unauthorized"
+            ? { code: parsed.code, message: parsed.message, status: 401 }
+            : { code: parsed.code, message: parsed.message };
+        for (const l of fatalListeners) l(fatal);
       }
+      for (const l of messages) l(parsed);
     };
     socket.onclose = () => {
       if (ws !== socket) return;
@@ -210,6 +225,10 @@ export function openBrowserSocket(
     onMessage(listener) {
       messages.add(listener);
       return () => messages.delete(listener);
+    },
+    onFatalError(listener) {
+      fatalListeners.add(listener);
+      return () => fatalListeners.delete(listener);
     },
     onConnection(listener) {
       states.add(listener);
@@ -243,6 +262,7 @@ export function openBrowserSocket(
       ws = null;
       socket?.close(1000);
       messages.clear();
+      fatalListeners.clear();
       states.clear();
     },
   };
