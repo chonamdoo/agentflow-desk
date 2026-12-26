@@ -72,6 +72,7 @@ pub mod self_improvement;
 pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
+pub mod session_todos;
 pub mod session_tool_approvals;
 #[path = "settings_facade.rs"]
 pub mod settings;
@@ -253,6 +254,13 @@ pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
+pub use session_todos::{
+    ERR_TODO_IDEMPOTENCY_MISMATCH, ERR_TODO_INVALID_INTEGER, ERR_TODO_INVALID_PERSISTED_STATE,
+    ERR_TODO_PARENT_NOT_FOUND, ERR_TODO_REVISION_CONFLICT, ERR_TODO_SESSION_ARCHIVED,
+    ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
+    ERR_TODO_TOO_MANY_ENTRIES, ERR_TODO_WRITE_DISABLED, SessionTodoEntryTimestamps,
+    SessionTodoHistoryEntry, SessionTodoState, SessionTodosStore, TodoPlanApplyOutcome,
+};
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
     DecideSessionToolApprovalInput, SessionToolApprovalRecord, TOOL_APPROVAL_DECISION_APPROVE,
