@@ -5,7 +5,9 @@ use af_factory_core::{
     REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
     next as next_factory_item_state, shas_match,
 };
-use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
+use af_protocol::factory::{
+    SpotCheckVerdict, filter_known_factory_limit_keys, pending_spot_check_sample,
+};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -393,6 +395,17 @@ fn prepare_item_for_api(item: &mut Value) {
     expose_post_merge(item);
 }
 
+fn filter_loop_limits_for_response(loop_obj: &Value) -> Value {
+    let mut filtered = loop_obj.clone();
+    if let Some(limits) = filtered
+        .as_object_mut()
+        .and_then(|map| map.get_mut("limits"))
+    {
+        *limits = filter_known_factory_limit_keys(limits);
+    }
+    filtered
+}
+
 fn is_held_factory_item(stage: &str, item: &Value) -> bool {
     stage.trim().eq_ignore_ascii_case("held")
         || item.get("held").and_then(Value::as_bool) == Some(true)
@@ -553,7 +566,7 @@ fn write_factory_control_record_on_conn(
         "buildsStarted": outcome.builds_started,
         "reason": reason,
         "worker": outcome.worker,
-        "loop": loop_obj,
+        "loop": filter_loop_limits_for_response(&loop_obj),
         "updatedAt": now
     }))
 }
@@ -1154,9 +1167,9 @@ impl crate::DeliveryDb<'_> {
                     "projectId": pid,
                     "mode": canonical_mode,
                     "autonomyMode": canonical_mode,
-                    "factoryLimits": updated_project.factory_limits,
+                    "factoryLimits": updated_project.factory_limits.as_ref().map(filter_known_factory_limit_keys),
                     "state": loop_state,
-                    "loop": loop_obj,
+                    "loop": filter_loop_limits_for_response(&loop_obj),
                     "updatedAt": now,
                     "project": updated_project
                 }))
@@ -1220,7 +1233,7 @@ impl crate::DeliveryDb<'_> {
                     "projectId": pid,
                     "killSwitch": active,
                     "state": loop_state,
-                    "loop": loop_obj,
+                    "loop": filter_loop_limits_for_response(&loop_obj),
                     "updatedAt": now,
                     "project": updated_project
                 }))
@@ -1348,7 +1361,7 @@ impl crate::DeliveryDb<'_> {
                     "killSwitch": false,
                     "state": next_loop_state,
                     "resumedItems": resumed_items,
-                    "loop": loop_obj,
+                    "loop": filter_loop_limits_for_response(&loop_obj),
                     "updatedAt": now,
                     "project": updated_project
                 }))
@@ -1992,6 +2005,7 @@ impl crate::DeliveryDb<'_> {
                 let mut parsed =
                     serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
                 filter_closed_unmerged_merge_checks(&mut parsed);
+                let parsed = filter_loop_limits_for_response(&parsed);
                 json!({
                     "projectId": pid,
                     "state": state,
@@ -3661,5 +3675,47 @@ fn work_key_conflict(err: rusqlite::Error, work_key: &str) -> DbError {
             }
         }
         other => other.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_factory_limit_keys_match_factory_limits_serialized_fields() {
+        let serialized = serde_json::to_value(af_factory_core::FactoryLimits::default())
+            .expect("serialize FactoryLimits");
+        let actual: BTreeSet<&str> = serialized
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: BTreeSet<&str> = af_protocol::factory::KNOWN_FACTORY_LIMIT_KEYS
+            .into_iter()
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn filter_loop_limits_for_response_strips_unknown_and_auto_merge_true() {
+        let raw = json!({
+            "mode": "software_factory",
+            "limits": {
+                "dailyBudgetUsd": 25.0,
+                "maxConcurrent": 2,
+                "autoMerge": true
+            }
+        });
+        assert_eq!(
+            filter_loop_limits_for_response(&raw),
+            json!({
+                "mode": "software_factory",
+                "limits": {
+                    "dailyBudgetUsd": 25.0
+                }
+            })
+        );
     }
 }

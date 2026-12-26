@@ -19,6 +19,22 @@ use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
+const KNOWN_PROJECT_PATCH_KEYS: [&str; 13] = [
+    "name",
+    "pinned",
+    "killSwitch",
+    "noCommentPolicy",
+    "agentCiEnv",
+    "defaultBranch",
+    "defaultProvider",
+    "defaultModel",
+    "defaultEffort",
+    "defaultAccounts",
+    "autonomy",
+    "factoryLimits",
+    "execution",
+];
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -304,6 +320,15 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    let Some(body_obj) = body.as_object() else {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "request body must be an object",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    };
                     if body.get("autonomyMode").is_some() || body.get("autonomy_mode").is_some() {
                         return Some(json_error_opts(
                             StatusCode::BAD_REQUEST,
@@ -312,6 +337,35 @@ pub async fn handle(
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
+                    }
+                    if body.get("tuning").is_some() {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Use PUT /api/projects/:id/autonomy to change factory tuning",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if body.get("limits").is_some() {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Use factoryLimits on PATCH /api/projects/:id or limits on PUT /api/projects/:id/autonomy",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    for key in body_obj.keys() {
+                        if !KNOWN_PROJECT_PATCH_KEYS.contains(&key.as_str()) {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request",
+                                &format!("Unknown project setting key: {key}"),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
                     }
                     if let Some(val) = body.get("autonomy") {
                         if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
@@ -351,13 +405,16 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
-                    if let Some(reason) =
-                        crate::factory::refused_health_address(body.get("factoryLimits"))
+                    if let Err((status, code, msg)) =
+                        crate::factory::validate_factory_settings_write(
+                            body.get("factoryLimits"),
+                            None,
+                        )
                     {
                         return Some(json_error_opts(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request",
-                            &reason,
+                            status,
+                            code,
+                            &msg,
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
