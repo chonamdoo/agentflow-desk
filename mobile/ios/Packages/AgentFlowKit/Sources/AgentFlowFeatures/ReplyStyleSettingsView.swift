@@ -46,27 +46,48 @@ struct ReplyStyleSettingsView: View {
     private func examples(_ grant: PersonalAssistGrant) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "개인 답장 예문")
-            Text("저장한 예문 \(grant.settings.count)개 · 허용한 내 기기에서 함께 사용해요.").font(.footnote)
-            TextField(
-                "민감한 정보를 빼고 답장 예문을 입력하세요",
-                text: Binding(get: { authority.exampleText }, set: { authority.typeExample($0, as: grant) }),
-                axis: .vertical
-            )
-            .textFieldStyle(.roundedBorder)
-            if let notice = authority.exampleNotice { Text(notice).font(.footnote) }
-            Button { authority.save(grant) } label: { Text("예문 저장").frame(minHeight: 44) }
-                .buttonStyle(.borderedProminent)
-                .disabled(!grant.settings.canSave(authority.exampleText))
+            Text("저장한 예문 \(grant.settings.count)개 · 허용한 내 기기에서 함께 사용해요.")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            NaraForm(
+                saveTitle: "예문 저장",
+                isSaveDisabled: !grant.settings.canSave(authority.exampleText),
+                onSave: { authority.save(grant) }
+            ) {
+                TextField(
+                    "민감한 정보를 빼고 답장 예문을 입력하세요",
+                    text: Binding(get: { authority.exampleText }, set: { authority.typeExample($0, as: grant) }),
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                if let notice = authority.exampleNotice {
+                    NaraNote(message: notice, tone: .neutral)
+                }
+            }
             if grant.settings.count > 0 {
-                Button(role: .destructive) { confirming = true } label: { Text("모두 삭제하고 철회").frame(minHeight: 44) }
-                    .alert("연결된 내 모든 기기에서 예문을 삭제할까요?", isPresented: $confirming) {
-                        Button("모두 삭제하고 철회", role: .destructive) { authority.revokeExamples(grant) }
-                        Button("취소", role: .cancel) {}
-                    }
+                Button("모두 삭제하고 철회", role: .destructive) { confirming = true }
+                    .buttonStyle(DangerButtonStyle())
             }
         }
         .disabled(!authority.canChangeExamples)
-        .padding()
-        .agentFlowCard()
+        .naraManagedAlert(
+            model: confirming ? NaraAlertModel(
+                id: "reply-style-revoke-all",
+                title: "연결된 내 모든 기기에서 예문을 삭제할까요?",
+                message: "저장한 답장 예문이 모두 지워지고 철회됩니다.",
+                primaryLabel: "모두 삭제하고 철회",
+                secondaryLabel: "취소",
+                isDestructive: true
+            ) : nil,
+            onPrimary: {
+                confirming = false
+                authority.revokeExamples(grant)
+            },
+            onSecondary: {
+                confirming = false
+            }
+        )
     }
 }

@@ -41,33 +41,55 @@ public struct BoardView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = board.state
         VStack(spacing: 0) {
-            AgentFlowMobileHeader(
+            NaraHead(
                 title: "\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)",
-                leading: {
-                    AgentFlowCircleIconButton(systemName: "gearshape", accessibilityLabel: "설정", action: onOpenSettings)
-                },
-                trailing: {
-                    HStack(spacing: AgentFlowSpace.u1_5) {
-                        notificationsButton(palette: palette)
-                        haltButton(palette: palette)
-                    }
-                }
+                leading: NaraHeadAction(
+                    id: "board-open-settings",
+                    systemImage: "gearshape",
+                    label: "설정",
+                    action: onOpenSettings
+                ),
+                actions: [
+                    NaraHeadAction(
+                        id: "board-open-notifications",
+                        systemImage: unreadCount > 0 ? "bell.badge" : "bell",
+                        label: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
+                        action: onOpenNotifications
+                    )
+                ]
             )
+            .overlay(alignment: .trailing) {
+                haltButton(palette: palette)
+                    .padding(.trailing, AgentFlowSpace.u3)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     chips(state: state)
 
                     if connection.state.activeProfile == nil {
-                        EmptyStateCard(
-                            title: "연결된 Nara가 없습니다",
-                            detail: "같은 Tailnet의 Nara 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                        NaraNote(
+                            message: "연결된 Nara가 없습니다",
+                            reason: "같은 Tailnet의 Nara 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                            tone: .neutral,
                             actionTitle: "기기 연결",
-                            action: onPair
+                            actionIdentifier: "board-pair-button",
+                            onAction: onPair
                         )
                     } else if let error = state.errorMessage {
-                        RefusalNoticeBanner(title: "확인 목록을 불러오지 못했습니다", detail: error)
+                        NaraNote(
+                            message: "확인 목록을 불러오지 못했습니다",
+                            reason: error,
+                            tone: .failed,
+                            actionTitle: NaraCopy.retryAction,
+                            actionIdentifier: "board-retry-button",
+                            onAction: { board.send(.load) }
+                        )
                     } else if state.hasLoaded && state.cards.isEmpty {
-                        EmptyStateCard(title: "처리할 항목이 없습니다", detail: "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.")
+                        NaraNote(
+                            message: "처리할 항목이 없습니다",
+                            reason: "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.",
+                            tone: .neutral
+                        )
                     }
 
                     if !state.visibleAttention.isEmpty {
@@ -109,44 +131,20 @@ public struct BoardView: View {
         #endif
     }
 
-    private func notificationsButton(palette: AgentFlowPalette) -> some View {
-        AgentFlowCircleIconButton(
-            systemName: "bell",
-            accessibilityLabel: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
-            action: onOpenNotifications
-        )
-        .overlay(alignment: .topTrailing) {
-            if unreadCount > 0 {
-                Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, AgentFlowSpace.u1)
-                    .frame(minWidth: 18, minHeight: 18)
-                    .background(Capsule(style: .continuous).fill(palette.failed))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: AgentFlowBorder.badgeCutout))
-                    .offset(x: 2, y: -2)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-    }
-
     private func haltButton(palette: AgentFlowPalette) -> some View {
         Button(action: onOpenHalt) {
             HStack(spacing: AgentFlowSpace.u1) {
-                Image(systemName: "stop.fill").font(.system(size: AgentFlowLegacyTypeSize.v11))
+                Image(systemName: "stop.fill").font(.system(size: AgentFlowTypeSize.xxxs))
                 Text(estopActive ? "전체 정지 중" : "전체 정지")
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
-            .foregroundStyle(estopActive ? Color.white : palette.stopFg)
+            .foregroundStyle(estopActive ? palette.actionInk : palette.stopFg)
             .padding(.horizontal, estopActive ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-            .frame(minHeight: 34)
+            .frame(minHeight: AgentFlowComponentSize.controlMd)
             .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.stopBg))
-            .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
-            .frame(minHeight: 44)
+            .overlay(Capsule(style: .continuous).strokeBorder(estopActive ? palette.failed : palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePillButtonStyle())

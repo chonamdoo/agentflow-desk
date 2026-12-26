@@ -198,7 +198,13 @@ struct SettingsHub: View {
                     if matches.count == 1, let first = matches.first { select(first) }
                 }
                 if matches.isEmpty {
-                    EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
+                    NaraNote(
+                        message: "검색 결과가 없습니다",
+                        reason: "다른 설정 이름을 입력하세요.",
+                        tone: .neutral,
+                        actionTitle: "검색어 지우기",
+                        onAction: { query = "" }
+                    )
                 }
                 ForEach(DeskPreference.Group.allCases, id: \.self) { group in
                     let rows = matches.filter { $0.group == group }
@@ -206,11 +212,16 @@ struct SettingsHub: View {
                         SectionHeading(text: group.rawValue)
                         VStack(spacing: 0) {
                             ForEach(rows) { item in
-                                Button { select(item) } label: {
-                                    NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
+                                NaraRow(
+                                    title: item.title(utilityModelAvailable: images.utilityModelAvailable),
+                                    subtitle: item.detail,
+                                    action: { select(item) }
+                                ) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                                        .foregroundStyle(palette.fg4)
                                 }
-                                .buttonStyle(TactileCardButtonStyle())
-                                if item != rows.last { Divider() }
+                                if item != rows.last { Divider().overlay(palette.line) }
                             }
                         }
                         .agentFlowCard()
@@ -276,16 +287,28 @@ struct PreferenceControls: View {
     @ViewBuilder var body: some View {
         switch page {
         case .general:
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Picker("테마", selection: $appearance) {
-                    Text("시스템").tag("system")
-                    Text("밝게").tag("light")
-                    Text("어둡게").tag("dark")
-                }.pickerStyle(.segmented)
-                LabeledContent("표시 언어", value: "한국어")
-                Toggle("후속 제안 표시", isOn: $suggestions)
-                Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
-            }.padding().agentFlowCard()
+            NaraForm(
+                summaryLine: "예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.",
+                saveTitle: nil
+            ) {
+                NaraFormRow(label: "테마") {
+                    Picker("테마", selection: $appearance) {
+                        Text("시스템").tag("system")
+                        Text("밝게").tag("light")
+                        Text("어둡게").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                NaraFormRow(label: "표시 언어") {
+                    Text("한국어")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(.secondary)
+                }
+                NaraFormRow(label: "후속 제안 표시") {
+                    Toggle("후속 제안 표시", isOn: $suggestions)
+                        .labelsHidden()
+                }
+            }
         case .accounts:
             Picker("모델 및 계정 탭", selection: $accountsSubTab) {
                 Text("연결 계정").tag("accounts")

@@ -39,6 +39,7 @@ struct AccountFailoverSettingsContainer: View {
 
 struct AccountFailoverSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     let state: AccountFailoverSettingsSlice
     var hostName: String? = nil
     var canSwitchConversationAccount: Bool = false
@@ -46,6 +47,7 @@ struct AccountFailoverSectionView: View {
     let onRetryLoad: () -> Void
 
     @State private var selectedAccount: ProviderAccountItem?
+    @State private var openedAccountSheetId: String?
     @State private var showTroubleshoot = false
 
     var body: some View {
@@ -57,7 +59,11 @@ struct AccountFailoverSectionView: View {
                 title: FailoverNoticeCopy.sectionTitle,
                 noticeTitle: "\(displayHost) · \(effectiveSwitchEnabled ? "새 대화 계정 선택 허용됨" : "조회 전용")",
                 noticeBody: FailoverNoticeCopy.hostManagedBody,
-                onTroubleshoot: { showTroubleshoot = true }
+                onTroubleshoot: {
+                    if NaraSheetSlotHelper.acquire(id: "account-troubleshoot", coordinator: sheetCoordinator) {
+                        showTroubleshoot = true
+                    }
+                }
             )
             .equatable()
             .id("account-failover-header")
@@ -65,18 +71,38 @@ struct AccountFailoverSectionView: View {
                 Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             }
             if let errorMessage = state.errorMessage {
-                InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: "연결 계정 정보를 불러오지 못했습니다", detail: errorMessage)
-                Button("다시 확인", action: onRetryLoad).buttonStyle(SurfaceSecondaryButtonStyle()).accessibilityIdentifier("accounts-retry")
+                NaraNote(
+                    message: "연결 계정 정보를 불러오지 못했습니다",
+                    reason: errorMessage,
+                    tone: .failed,
+                    actionTitle: "다시 확인",
+                    actionIdentifier: "accounts-retry",
+                    onAction: onRetryLoad
+                )
             }
             ForEach(state.slices) { slice in
                 ProviderConnectedAccountsCardView(
                     slice: slice,
                     selectedAccountId: state.selectedNewChatAccounts[slice.provider],
-                    onSelectAccount: { selectedAccount = $0 }
+                    onSelectAccount: { account in
+                        let id = "account-detail-\(account.id)"
+                        if NaraSheetSlotHelper.acquire(id: id, coordinator: sheetCoordinator) {
+                            openedAccountSheetId = id
+                            selectedAccount = account
+                        }
+                    }
                 ).equatable()
             }
         }
-        .sheet(item: $selectedAccount) { account in
+        .sheet(
+            item: $selectedAccount,
+            onDismiss: {
+                if let openedAccountSheetId {
+                    NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+                }
+                openedAccountSheetId = nil
+            }
+        ) { account in
             ConnectedAccountDetailSheet(
                 account: account,
                 hostName: displayHost,
@@ -84,24 +110,57 @@ struct AccountFailoverSectionView: View {
                 canSwitch: effectiveSwitchEnabled && account.isVerified,
                 onSelect: {
                     onSelectConversationAccount?(account)
+                    if let openedAccountSheetId {
+                        NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+                    }
+                    openedAccountSheetId = nil
                     selectedAccount = nil
                 },
                 onRecheck: {
                     onRetryLoad()
+                    if let openedAccountSheetId {
+                        NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+                    }
+                    openedAccountSheetId = nil
                     selectedAccount = nil
                 },
-                onDismiss: { selectedAccount = nil }
+                onDismiss: {
+                    if let openedAccountSheetId {
+                        NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+                    }
+                    openedAccountSheetId = nil
+                    selectedAccount = nil
+                }
             )
+            .onDisappear {
+                if let openedAccountSheetId {
+                    NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+                }
+            }
         }
-        .sheet(isPresented: $showTroubleshoot) {
+        .sheet(
+            isPresented: $showTroubleshoot,
+            onDismiss: { NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator) }
+        ) {
             ConnectedAccountsTroubleshootSheet(
                 slices: state.slices,
                 onRecheck: {
                     onRetryLoad()
+                    NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator)
                     showTroubleshoot = false
                 },
-                onDismiss: { showTroubleshoot = false }
+                onDismiss: {
+                    NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator)
+                    showTroubleshoot = false
+                }
             )
+        }
+        .onDisappear {
+            NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator)
+            if let openedAccountSheetId {
+                NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+            }
+            openedAccountSheetId = nil
         }
     }
 }
@@ -206,15 +265,22 @@ private struct ConnectedAccountDetailSheet: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let recovery = AccountRecoveryClassifier.classify(account)
-        NavigationStack {
+        NaraSheet(
+            title: "계정 상세",
+            onClose: onDismiss,
+            footerTitle: canSwitch ? (isSelectedForNewChat ? "새 대화 계정 선택됨" : "이번 새 대화에 선택") : "다시 확인",
+            onFooterAction: canSwitch ? onSelect : onRecheck
+        ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 Text("\(account.provider.displayName) · \(account.displayLabel)")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
+                    .fixedSize(horizontal: false, vertical: true)
                 if account.isApiKeyBilling {
                     Text("API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.")
                         .font(AgentFlowFont.body)
                         .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if !account.quotaWindows.isEmpty {
                     ForEach(account.quotaWindows) { win in
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
@@ -241,30 +307,15 @@ private struct ConnectedAccountDetailSheet: View {
                     Text("인증 상태 확인: \(authChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
                 if let recovery {
-                    InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: recovery.title, detail: recovery.detail)
+                    NaraNote(message: recovery.title, reason: recovery.detail, tone: .failed)
                 }
                 Text("\(hostName)의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
-                Spacer(minLength: 0)
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
-                    Spacer(minLength: 0)
-                    if canSwitch {
-                        Button(isSelectedForNewChat ? "새 대화 계정 선택됨" : "이번 새 대화에 선택", action: onSelect)
-                            .buttonStyle(AchromaticPrimaryButtonStyle())
-                            .accessibilityIdentifier("mobile-pick-conversation-account")
-                    } else {
-                        Button("다시 확인", action: onRecheck).buttonStyle(AchromaticPrimaryButtonStyle())
-                    }
-                }
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(AgentFlowSpace.u4)
-            .navigationTitle("계정 상세")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
         }
+        .accessibilityIdentifier(canSwitch ? "mobile-pick-conversation-account" : "connected-account-detail-sheet")
     }
 }
 
@@ -277,34 +328,28 @@ private struct ConnectedAccountsTroubleshootSheet: View {
         let issues: [(ProviderAccountItem, AccountRecoveryBanner)] = slices.flatMap(\.allAccounts).compactMap { acct in
             AccountRecoveryClassifier.classify(acct).map { (acct, $0) }
         }
-        NavigationStack {
+        NaraSheet(
+            title: "연결 문제 확인",
+            onClose: onDismiss,
+            footerTitle: "상태 다시 확인",
+            onFooterAction: onRecheck
+        ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if issues.isEmpty {
                     Text("현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다.")
                         .font(AgentFlowFont.body)
                         .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     ForEach(issues, id: \.0.id) { acct, guide in
-                        InlineNotice(
-                            tone: .needs,
-                            icon: "exclamationmark.triangle",
-                            title: "\(acct.provider.displayName) · \(acct.displayLabel): \(guide.title)",
-                            detail: guide.detail
+                        NaraNote(
+                            message: "\(acct.provider.displayName) · \(acct.displayLabel): \(guide.title)",
+                            reason: guide.detail,
+                            tone: .failed
                         )
                     }
                 }
-                Spacer(minLength: 0)
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
-                    Spacer(minLength: 0)
-                    Button("상태 다시 확인", action: onRecheck).buttonStyle(AchromaticPrimaryButtonStyle())
-                }
             }
-            .padding(AgentFlowSpace.u4)
-            .navigationTitle("연결 문제 확인")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
         }
     }
 }
@@ -336,16 +381,58 @@ struct AccountFailoverToastHost: View {
 }
 
 struct AccountFailoverLimitSheetHost: View {
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     let store: AccountFailoverStore
     let onOpenSettings: () -> Void
+
+    private var presentedNotice: Binding<ProviderLimitReachedNotice?> {
+        Binding(
+            get: {
+                guard let notice = store.state.activeLimitNotice else { return nil }
+                if let sheetCoordinator,
+                   let activeId = sheetCoordinator.activeSheetId,
+                   activeId != "account-limit-notice-\(notice.id)" {
+                    return nil
+                }
+                return notice
+            },
+            set: { next in
+                if next == nil {
+                    if let current = store.state.activeLimitNotice {
+                        NaraSheetSlotHelper.release(id: "account-limit-notice-\(current.id)", coordinator: sheetCoordinator)
+                    }
+                    store.send(.dismissLimitNotice)
+                }
+            }
+        )
+    }
+
     var body: some View {
-        Color.clear.frame(width: 0, height: 0).sheet(item: Binding(get: { store.state.activeLimitNotice }, set: { if $0 == nil { store.send(.dismissLimitNotice) } })) { notice in
-            LimitReachedNoticeSheet(
-                notice: notice,
-                onOpenSettings: { store.send(.dismissLimitNotice); onOpenSettings() },
-                onDismiss: { store.send(.dismissLimitNotice) }
-            ).id(notice.id)
-        }
+        Color.clear.frame(width: 0, height: 0)
+            .onChange(of: store.state.activeLimitNotice?.id) { _, nextId in
+                guard let nextId else { return }
+                if !NaraSheetSlotHelper.acquire(id: "account-limit-notice-\(nextId)", coordinator: sheetCoordinator) {
+                    return
+                }
+            }
+            .sheet(item: presentedNotice) { notice in
+                LimitReachedNoticeSheet(
+                    notice: notice,
+                    onOpenSettings: {
+                        NaraSheetSlotHelper.release(id: "account-limit-notice-\(notice.id)", coordinator: sheetCoordinator)
+                        store.send(.dismissLimitNotice)
+                        onOpenSettings()
+                    },
+                    onDismiss: {
+                        NaraSheetSlotHelper.release(id: "account-limit-notice-\(notice.id)", coordinator: sheetCoordinator)
+                        store.send(.dismissLimitNotice)
+                    }
+                )
+                .id(notice.id)
+                .onDisappear {
+                    NaraSheetSlotHelper.release(id: "account-limit-notice-\(notice.id)", coordinator: sheetCoordinator)
+                }
+            }
     }
 }
 
@@ -385,24 +472,22 @@ struct LimitReachedNoticeSheet: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let providerDisplay = AccountFailoverProvider(wire: notice.provider)?.displayName ?? notice.provider
-        NavigationStack {
+        NaraSheet(
+            title: "구독 한도 안내",
+            onClose: onDismiss,
+            footerTitle: FailoverNoticeCopy.openSettingsLabel,
+            onFooterAction: onOpenSettings
+        ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("\(providerDisplay) 구독 한도에 도달했습니다").font(AgentFlowFont.title).foregroundStyle(palette.fg)
+                Text("\(providerDisplay) 구독 한도에 도달했습니다")
+                    .font(AgentFlowFont.title)
+                    .foregroundStyle(palette.fg)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(FailoverNoticeCopy.limitReachedBody(provider: providerDisplay, resetsAt: notice.resetsAt))
                     .font(AgentFlowFont.body)
                     .foregroundStyle(palette.fg2)
-                Spacer(minLength: 0)
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
-                    Spacer(minLength: 0)
-                    Button(FailoverNoticeCopy.openSettingsLabel, action: onOpenSettings).buttonStyle(AchromaticPrimaryButtonStyle())
-                }
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(AgentFlowSpace.u4)
-            .navigationTitle("구독 한도 안내")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
         }
     }
 }
