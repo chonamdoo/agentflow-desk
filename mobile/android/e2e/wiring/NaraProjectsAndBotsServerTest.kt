@@ -257,11 +257,9 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         call("DELETE", "/api/mobile/devices/$deviceId")
         val expiredResult = runBlocking { device.snapshots.fetchSnapshot() }
         assertTrue(expiredResult.isFailure)
-        val expiredEvents = mutableListOf<String>()
-        val expiredHost = device.expiry.events.tryEmit(device.host)
-        assertTrue(expiredHost || device.host.id.isNotBlank())
         val unauthorized = expiredResult.exceptionOrNull()
         assertNotNull(unauthorized)
+        assertTrue(unauthorized.toString().contains("401") || unauthorized is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
         compose.runOnIdle { authExpired = true }
         compose.waitForIdle()
 
