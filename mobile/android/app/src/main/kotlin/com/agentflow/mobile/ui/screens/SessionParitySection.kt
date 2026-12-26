@@ -4,9 +4,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,6 +24,8 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
@@ -65,21 +64,24 @@ fun SessionCompactAction(
         }
     }
     if (confirming) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text("이 세션을 압축할까요?") },
-            text = {
-                Text("실행 중인 턴을 중단하고 재개 토큰을 제거합니다. 실행 중이었다면 줄 선 말을 압축한 뒤 차례로 보냅니다.")
+        val spec = NaraAlertSpec(
+            title = "이 세션을 압축할까요?",
+            body = "실행 중인 턴을 중단하고 재개 토큰을 제거합니다. 실행 중이었다면 줄 선 말을 압축한 뒤 차례로 보냅니다.",
+            confirmLabel = "압축 실행",
+            cancelLabel = "취소",
+            onConfirm = {
+                confirming = false
+                onCompact()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirming = false
-                    onCompact()
-                }) { Text("압축 실행") }
+            onDismiss = { confirming = false },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = {
+                confirming = false
+                onCompact()
             },
-            dismissButton = {
-                TextButton(onClick = { confirming = false }) { Text("취소") }
-            },
+            onDismiss = { confirming = false },
         )
     }
 }
@@ -210,33 +212,25 @@ fun SessionToolApprovalsSection(
     pendingDecision?.takeIf { (asked, _) -> state.toolApprovals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
-        AlertDialog(
-            onDismissRequest = { pendingDecision = null },
-            title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                ) {
-                    KeyValueRow("도구", approval.toolName)
-                    KeyValueRow("제공자", approval.provider)
-                    KeyValueRow("위험 등급", approval.riskLevel.wire)
-                    Text(
-                        inputText,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg2,
-                    )
-                }
+        val spec = NaraAlertSpec(
+            title = if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
+            body = "도구: ${approval.toolName}\n제공자: ${approval.provider}\n위험 등급: ${approval.riskLevel.wire}\n$inputText",
+            confirmLabel = if (isApprove) "승인 실행" else "거절 실행",
+            cancelLabel = "취소",
+            destructive = !isApprove,
+            onConfirm = {
+                pendingDecision = null
+                onDecide(approval, decision)
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDecision = null
-                    onDecide(approval, decision)
-                }) { Text(if (isApprove) "승인 실행" else "거절 실행") }
+            onDismiss = { pendingDecision = null },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = {
+                pendingDecision = null
+                onDecide(approval, decision)
             },
-            dismissButton = {
-                TextButton(onClick = { pendingDecision = null }) { Text("취소") }
-            },
+            onDismiss = { pendingDecision = null },
         )
     }
 }

@@ -14,12 +14,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,13 +34,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -52,9 +56,10 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -149,6 +154,7 @@ fun ProjectSessionScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
     val session = state.session
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
@@ -169,34 +175,39 @@ fun ProjectSessionScreen(
     var confirmingInterrupt by remember(state.sessionId, state.turnStartedAtEpochMs, canInterrupt) {
         mutableStateOf(false)
     }
+    val openInterruptAlert: () -> Unit = {
+        val spec = NaraAlertSpec(
+            title = NaraStoppedWorkCopy.INTERRUPT_TITLE,
+            body = NaraStoppedWorkCopy.INTERRUPT_BODY,
+            confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = { onInterrupt?.invoke() },
+        )
+        if (sheetController == null || !sheetController.openAlert(spec)) {
+            confirmingInterrupt = true
+        }
+    }
     if (canInterrupt && confirmingInterrupt) {
-        AlertDialog(
-            onDismissRequest = { confirmingInterrupt = false },
-            title = { Text("이 대화의 작업을 모두 중단할까요?") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    Text(
-                        text = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 2,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                    Text("이 대화에서 실행 중이거나 대기 중인 요청과 하위 작업을 모두 멈춥니다. 이미 바뀐 파일은 되돌리지 않습니다.")
-                }
+        val spec = NaraAlertSpec(
+            title = NaraStoppedWorkCopy.INTERRUPT_TITLE,
+            body = NaraStoppedWorkCopy.INTERRUPT_BODY,
+            confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                confirmingInterrupt = false
+                onInterrupt?.invoke()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (confirmingInterrupt) {
-                        confirmingInterrupt = false
-                        onInterrupt?.invoke()
-                    }
-                }) {
-                    Text("이 대화 작업 중단", color = tokens.failed)
-                }
+            onDismiss = { confirmingInterrupt = false },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = {
+                confirmingInterrupt = false
+                onInterrupt?.invoke()
             },
-            dismissButton = {
-                TextButton(onClick = { confirmingInterrupt = false }) { Text("취소") }
-            },
+            onDismiss = { confirmingInterrupt = false },
         )
     }
     val hasApprovalNotice = parityState.approvalNotice != null || parityState.approvalsError != null
@@ -223,6 +234,24 @@ fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
+        NaraHead(
+            title = session?.title ?: "프로젝트 대화",
+            subtitle = state.projectName.takeIf { it.isNotBlank() },
+            state = if (state.isLoading && state.messages.isEmpty()) NaraLoadState.LOADING else NaraLoadState.READY,
+            onBack = onBack,
+            actions = if (state.sessionId.isNotBlank()) {
+                listOf(
+                    NaraHeadAction(
+                        contentDescription = "이전 지시 찾기",
+                        icon = DsIcons.Search,
+                        onClick = recallActions.onOpenSearchSheet,
+                    ),
+                )
+            } else {
+                emptyList()
+            },
+        )
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -230,14 +259,7 @@ fun ProjectSessionScreen(
             modifier = Modifier.weight(1f),
         ) {
             item {
-                BackHeader(onBack = onBack, label = "프로젝트")
-            }
-            item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    ScreenTitle(
-                        text = session?.title ?: "프로젝트 대화",
-                        subtitle = state.projectName.takeIf { it.isNotBlank() },
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(
                             text = session?.statusLabelKo ?: "대기",
@@ -255,6 +277,18 @@ fun ProjectSessionScreen(
                         )
                         compactAction?.invoke()
                     }
+                }
+            }
+            if (state.errorMessage != null && isInaccessibleSessionError(state.errorMessage)) {
+                item(key = "nara-inaccessible-session-note") {
+                    NaraNote(
+                        title = NaraStoppedWorkCopy.INACCESSIBLE_TITLE,
+                        reason = NaraStoppedWorkCopy.INACCESSIBLE_BODY,
+                        actionLabel = "목록으로",
+                        onAction = onBack,
+                        isError = true,
+                        modifier = Modifier.testTag("nara-inaccessible-session-note"),
+                    )
                 }
             }
             if (state.sessionId.isNotBlank()) {
@@ -286,18 +320,15 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null) {
+            if (state.errorMessage != null && !isInaccessibleSessionError(state.errorMessage)) {
                 item {
-                    NoticeBox(
-                        title = "대화를 불러오지 못했습니다",
-                        body = formatUserFacingNetworkError(state.errorMessage),
-                        tone = NoticeTone.DANGER,
+                    NaraNote(
+                        title = "대화를 불러오지 못했어요",
+                        reason = formatUserFacingNetworkError(state.errorMessage),
+                        actionLabel = if (state.messages.isEmpty()) "다시 시도" else null,
+                        onAction = if (state.messages.isEmpty()) onRetry else null,
+                        isError = true,
                     )
-                }
-                if (state.messages.isEmpty()) {
-                    item {
-                        PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth())
-                    }
                 }
             }
             if (state.isLoading && state.messages.isEmpty()) {
@@ -396,8 +427,8 @@ fun ProjectSessionScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                strokeWidth = AgentFlowBorder.thick,
                                 color = tokens.running,
                             )
                             Text(
@@ -425,35 +456,84 @@ fun ProjectSessionScreen(
                     }
                     val elapsedSeconds = ((nowMs - turnStartMs) / 1_000L).coerceAtLeast(0L)
                     val baseLabel = if (state.isInterrupting) {
-                        "이 대화의 작업 중단 요청 중…"
+                        NaraStoppedWorkCopy.INTERRUPTING
                     } else {
-                        state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
+                        state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "답을 만드는 중…"
                     }
                     val elapsedText = when {
-                        elapsedSeconds <= 0L -> ""
-                        elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
-                        else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
+                        elapsedSeconds <= 0L -> "방금"
+                        elapsedSeconds < 60L -> "${elapsedSeconds}초"
+                        else -> "${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
                     }
-                    DsCard {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = tokens.running,
-                            )
-                            Text(
-                                text = "$baseLabel$elapsedText",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg2,
-                            )
-                        }
-                    }
+                    NaraRun(
+                        summary = baseLabel,
+                        timeLabel = elapsedText,
+                        state = if (state.isInterrupting) NaraLoadState.WAITING else NaraLoadState.RUNNING,
+                    )
                 }
             }
         }
+        val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
+        val deckEntries = buildList {
+            if (isTurnActive) {
+                add(
+                    NaraDeckEntry(
+                        id = "turn",
+                        title = if (state.isInterrupting) {
+                            NaraStoppedWorkCopy.INTERRUPTING
+                        } else {
+                            state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "답을 만드는 중"
+                        },
+                        detail = session?.provider,
+                        icon = DsIcons.Spinner,
+                    ),
+                )
+            }
+            val todoList = state.reportedTodo
+            if (todoList != null && todoList.todos.isNotEmpty()) {
+                add(
+                    NaraDeckEntry(
+                        id = "todo",
+                        title = "진행 현황 · ${todoList.completedCount}건 끝남",
+                        detail = "전체 ${todoList.activeCount}건 · 목록 열기",
+                        icon = DsIcons.CheckCircle,
+                        onClick = { todoSheetOpen = true },
+                    ),
+                )
+            }
+            if (state.subagents.items.isNotEmpty()) {
+                val runningSubagents = state.subagents.items.count {
+                    it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
+                }
+                add(
+                    NaraDeckEntry(
+                        id = "subagents",
+                        title = "하위 분담 ${state.subagents.items.size}건",
+                        detail = if (runningSubagents > 0) "도는 중 ${runningSubagents}건" else "끝난 작업 포함",
+                        icon = DsIcons.TabBots,
+                    ),
+                )
+            }
+            val openWorkItems = state.workItems.items.count { !it.status.isTerminal }
+            if (openWorkItems > 0) {
+                add(
+                    NaraDeckEntry(
+                        id = "work-items",
+                        title = "체크리스트 남은 항목 ${openWorkItems}건",
+                        detail = "목록 열어 확인",
+                        icon = DsIcons.TabProjects,
+                        onClick = { todoSheetOpen = true },
+                    ),
+                )
+            }
+        }
+        NaraConversationCardDeck(
+            entries = deckEntries,
+            offline = effectiveOffline,
+            hasBlockingAsk = hasPendingQuestion,
+            deckKey = state.sessionId,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+        )
         if (lockReason != null) {
             Column(
                 modifier = Modifier
@@ -483,7 +563,7 @@ fun ProjectSessionScreen(
                             .testTag("recall-send-block-notice"),
                     )
                 }
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 if (lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED) {
                     NaraReconnectionNote(
                         draftCleared = true,
@@ -544,7 +624,7 @@ fun ProjectSessionScreen(
                 onSend = onSendMessage,
                 isRunning = isTurnActive,
                 isStopping = state.isInterrupting,
-                onStop = if (canInterrupt) ({ confirmingInterrupt = true }) else null,
+                onStop = if (canInterrupt) openInterruptAlert else null,
                 onOpenPlus = { showAttachmentSheet = true },
                 modelTargetId = state.sessionId,
                 voiceContext = listOf(session?.projectId, scope),
@@ -559,12 +639,50 @@ fun ProjectSessionScreen(
                 errorBanner = starterNoticeBanner,
                 focusRequester = composerFocusRequester,
                 cursorToEndRevision = state.starter.cursorToEndRevision,
-                headerContextSlot = selectedIssueRef?.let { ref ->
-                    {
-                        SelectedStarterIssueBanner(
-                            ref = ref,
-                            onClear = starterActions.onClearSelectedIssue,
-                        )
+                headerContextSlot = {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                        val recipientLabel = state.projectName.takeIf { it.isNotBlank() } ?: session?.title
+                        val modelLabel = state.selectedModel?.label ?: session?.model
+                        if (!recipientLabel.isNullOrBlank() || !modelLabel.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().testTag("nara-input-meta"),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (!recipientLabel.isNullOrBlank()) {
+                                    Text(
+                                        text = recipientLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg2,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                            .background(tokens.s2)
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
+                                    )
+                                }
+                                if (!modelLabel.isNullOrBlank()) {
+                                    Text(
+                                        text = modelLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg3,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                            .background(tokens.s2)
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
+                                    )
+                                }
+                            }
+                        }
+                        selectedIssueRef?.let { ref ->
+                            SelectedStarterIssueBanner(
+                                ref = ref,
+                                onClear = starterActions.onClearSelectedIssue,
+                            )
+                        }
                     }
                 },
                 recallContextSlot = if (showRecallBanner) {
@@ -630,14 +748,9 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
             ) {
                 Box(
                     modifier = Modifier
-                        .widthIn(max = 312.dp)
+                        .widthIn(max = AgentFlowComponentSize.composerPanel)
                         .clip(bubbleShape)
                         .background(tokens.s2, bubbleShape)
-                        .innerTopHighlight(
-                            highlightColor = tokens.hl,
-                            shape = bubbleShape,
-                            borderColor = tokens.line2,
-                        )
                         .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
@@ -651,14 +764,20 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
             }
         }
         message.isError -> {
-            NoticeBox(
+            NaraNote(
                 title = "실행 오류",
-                body = message.content,
-                tone = NoticeTone.DANGER,
+                reason = message.content,
+                isError = true,
             )
         }
         else -> {
-            DsCard {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = AgentFlowSpacing.s1u)
+                    .testTag("nara-assistant-msg"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

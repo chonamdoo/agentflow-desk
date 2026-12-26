@@ -81,7 +81,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
@@ -887,7 +886,7 @@ private fun FloatingConnectionStatusPill(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
+                Box(Modifier.size(AgentFlowLegacySpacing.dp7).clip(CircleShape).background(toneColor, CircleShape))
                 Text(
                     text = pill.label,
                     style = MaterialTheme.typography.labelLarge,
@@ -993,7 +992,7 @@ private fun HomeIdleCanvas(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 BrandLogo(
-                    size = 40.dp,
+                    size = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u,
                     withTileBackground = false,
                     tint = tokens.ember.copy(alpha = 0.90f),
                 )
@@ -1002,8 +1001,8 @@ private fun HomeIdleCanvas(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        strokeWidth = AgentFlowBorder.thick,
                         color = tokens.fg3,
                     )
                     Text(
@@ -1158,7 +1157,7 @@ private fun HomeIdleCanvas(
                         imageVector = DsIcons.Chevron,
                         contentDescription = null,
                         tint = tokens.fg3,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                 }
             }
@@ -1397,7 +1396,7 @@ private fun HomeStarterUndoBanner(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = "되돌리기 안내 닫기",
                 tint = tokens.fg3,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             )
         }
     }
@@ -1568,7 +1567,7 @@ private fun HeroActionPill(
             imageVector = DsIcons.Chevron,
             contentDescription = null,
             tint = textColor,
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(AgentFlowSpacing.s3_5u),
         )
     }
 }
@@ -1669,7 +1668,7 @@ private fun HomeUserBubble(text: String) {
     ) {
         Box(
             modifier = Modifier
-                .widthIn(max = 312.dp)
+                .widthIn(max = AgentFlowComponentSize.composerPanel)
                 .clip(bubbleShape)
                 .background(tokens.s2, bubbleShape)
                 .innerTopHighlight(
@@ -1697,7 +1696,7 @@ private fun HomeAssistantProse(text: String) {
         verticalAlignment = Alignment.Top,
     ) {
         BrandLogo(
-            size = 18.dp,
+            size = AgentFlowLegacySpacing.dp18,
             withTileBackground = false,
             tint = tokens.ember,
             modifier = Modifier.padding(top = AgentFlowSpacing.s0_5u),
@@ -1719,8 +1718,8 @@ private fun HomeSendingIndicator(isSending: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CircularProgressIndicator(
-            modifier = Modifier.size(16.dp),
-            strokeWidth = 2.dp,
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            strokeWidth = AgentFlowBorder.thick,
             color = tokens.ember,
         )
         Text(
@@ -1752,7 +1751,7 @@ private fun HomeAttentionSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = AgentFlowComponentSize.controlMd)
                 .clickable(role = Role.Button) { expanded = !expanded }
                 .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1776,7 +1775,7 @@ private fun HomeAttentionSection(
                 imageVector = if (expanded) DsIcons.ChevronUp else DsIcons.ChevronDown,
                 contentDescription = if (expanded) "접기" else "펼치기",
                 tint = tokens.fg3,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
             )
         }
 
@@ -1789,7 +1788,7 @@ private fun HomeAttentionSection(
                 modifier = Modifier.fillMaxWidth().padding(start = AgentFlowSpacing.s3_5u, end = AgentFlowSpacing.s3_5u, bottom = AgentFlowSpacing.s3_5u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             ) {
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 model.summaryLines.forEach { line ->
                     Text(line, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
                 }
@@ -2022,7 +2021,7 @@ private fun QuickMenuSheetRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = AgentFlowLegacySpacing.dp56)
             .clip(rowShape)
             .background(tokens.s2, rowShape)
             .border(AgentFlowBorder.hairline, tokens.line, rowShape)
@@ -2031,7 +2030,7 @@ private fun QuickMenuSheetRow(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp1)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             Text(subtitle, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
@@ -2039,7 +2038,7 @@ private fun QuickMenuSheetRow(
         if (badgeText != null) {
             StatusPill(text = badgeText, tone = badgeTone)
         } else {
-            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
         }
     }
 }
@@ -2216,7 +2215,7 @@ private fun HomeComposerContextRow(
                                 imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
                                 contentDescription = null,
                                 tint = tokens.accent,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
                             )
                             Text(
                                 text = permissionMode.label,
@@ -2288,8 +2287,8 @@ private fun HomeProjectRequestCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    strokeWidth = AgentFlowBorder.thick,
                     color = tokens.running,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
@@ -2351,7 +2350,7 @@ private fun HomeProjectRequestCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(AgentFlowComponentSize.controlMd)
                             .clip(CircleShape)
                             .clickable(enabled = !busy, role = Role.Button, onClickLabel = "선택 취소", onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -2360,7 +2359,7 @@ private fun HomeProjectRequestCard(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "선택 취소",
                             tint = tokens.fg3,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         )
                     }
                 }
@@ -2376,7 +2375,7 @@ private fun HomeProjectRequestCard(
                             val btnShape = RoundedCornerShape(AgentFlowRadius.md)
                             Row(
                                 modifier = Modifier
-                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .defaultMinSize(minWidth = AgentFlowComponentSize.controlMd, minHeight = AgentFlowComponentSize.controlMd)
                                     .clip(btnShape)
                                     .background(tokens.s2, btnShape)
                                     .border(AgentFlowBorder.hairline, tokens.line2, btnShape)
@@ -2390,8 +2389,8 @@ private fun HomeProjectRequestCard(
                             ) {
                                 if (isSelected) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(12.dp),
-                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(AgentFlowSpacing.s3u),
+                                        strokeWidth = AgentFlowBorder.thick,
                                         color = tokens.fg,
                                     )
                                 }
@@ -2459,7 +2458,7 @@ private fun HomeProjectRequestCard(
                     val actionShape = RoundedCornerShape(AgentFlowRadius.md)
                     Box(
                         modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .defaultMinSize(minWidth = AgentFlowComponentSize.controlMd, minHeight = AgentFlowComponentSize.controlMd)
                             .clip(actionShape)
                             .background(tokens.s2, actionShape)
                             .border(AgentFlowBorder.hairline, tokens.line, actionShape)
@@ -2478,7 +2477,7 @@ private fun HomeProjectRequestCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(AgentFlowComponentSize.controlMd)
                             .clip(CircleShape)
                             .clickable(role = Role.Button, onClickLabel = "결과 닫기", onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -2487,7 +2486,7 @@ private fun HomeProjectRequestCard(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "결과 닫기",
                             tint = tokens.fg3,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         )
                     }
                 }
@@ -2523,7 +2522,7 @@ private fun HomeProjectRequestCard(
                 }
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(AgentFlowComponentSize.controlMd)
                         .clip(CircleShape)
                         .clickable(role = Role.Button, onClickLabel = "오류 닫기", onClick = onDismiss),
                     contentAlignment = Alignment.Center,
@@ -2532,7 +2531,7 @@ private fun HomeProjectRequestCard(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "오류 닫기",
                         tint = tokens.fg3,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                 }
             }
