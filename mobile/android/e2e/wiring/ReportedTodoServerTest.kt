@@ -158,4 +158,50 @@ class ReportedTodoServerTest : WiringServerCase() {
         compose.onNodeWithTag("session_todo_row_$id").performScrollTo().assertIsDisplayed()
         assertEquals("1", sqlite("SELECT COUNT(*) FROM session_work_items WHERE session_id='$sessionId';"))
     }
+
+    @Test
+    fun savingFromTodoSheetKeepsTheChecklistDraftIntact() {
+        installTodoProvider()
+        val sessionId = createSession("할 일 초안")
+        val phone = Phone()
+        val vm = phone.viewModel()
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    workItemsActions = vm.workItemsActions,
+                )
+            }
+        }
+        compose.runOnIdle { vm.openSession(sessionId) }
+        await { vm.state.value.session != null }
+        call("POST", "/api/sessions/$sessionId/messages", """{"text":"시작해 줘"}""")
+        await { vm.state.value.reportedTodo?.completedCount == 1 }
+        File(root, "second.gate").writeText("go")
+        File(root, "finish.gate").writeText("go")
+        await { sqlite("SELECT status FROM turns WHERE session_id='$sessionId';") == "completed" }
+
+        compose.onNodeWithTag("work_items_open_add_btn").performScrollTo().performClick()
+        compose.onNodeWithTag("work_items_title_input").performScrollTo().performTextReplacement("체크리스트 초안")
+
+        compose.onNodeWithTag("reported_todo_open_list").performScrollTo().performClick()
+        compose.onNodeWithTag("session_todo_add_btn").performScrollTo().performClick()
+        compose.onNodeWithTag("session_todo_title_input").performScrollTo().performTextReplacement("시트에서 저장한 일")
+        compose.onNodeWithTag("session_todo_save_btn").performScrollTo().performClick()
+        await { vm.state.value.workItems.items.any { it.title == "시트에서 저장한 일" } }
+        assertEquals("1", sqlite("SELECT COUNT(*) FROM session_work_items WHERE session_id='$sessionId';"))
+
+        compose.onNodeWithTag("session_todo_close").performClick()
+        compose.onNodeWithTag("work_items_title_input").performScrollTo().assertTextContains("체크리스트 초안")
+    }
 }
