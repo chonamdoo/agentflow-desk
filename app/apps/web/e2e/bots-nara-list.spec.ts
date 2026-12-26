@@ -42,6 +42,49 @@ async function expectNoHorizontalOverflow(page: Page, label: string) {
   }
 }
 
+async function expectHeaderHealthy(page: Page, label: string, checkBotTitle: boolean) {
+  for (const width of [768, 1024, 1280, 1440] as const) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(80);
+    const metrics = await page.evaluate((withTitle) => {
+      const actions = document.querySelector('[data-testid="ambient-actions"]');
+      const statusBar = document.querySelector('[data-testid="bots-status-bar"]');
+      const title = withTitle
+        ? document.querySelector('[data-testid="bots-page"] header h2')
+        : null;
+      const ar = actions ? actions.getBoundingClientRect() : null;
+      const sr = statusBar ? statusBar.getBoundingClientRect() : null;
+      const overlaps =
+        ar && sr
+          ? ar.left < sr.right - 1 &&
+            ar.right > sr.left + 1 &&
+            ar.top < sr.bottom - 1 &&
+            ar.bottom > sr.top + 1
+          : false;
+      return {
+        hasActions: Boolean(ar && ar.width > 0 && ar.height > 0),
+        hasStatusBar: Boolean(sr && sr.width > 0 && sr.height > 0),
+        overlaps,
+        titleClientWidth: title ? title.clientWidth : null,
+        titleScrollWidth: title ? title.scrollWidth : null,
+      };
+    }, checkBotTitle);
+    expect(metrics.hasActions, `${label} actions visible @${width}`).toBe(true);
+    expect(metrics.hasStatusBar, `${label} statusBar visible @${width}`).toBe(true);
+    expect(metrics.overlaps, `${label} actions/statusBar overlap @${width}`).toBe(false);
+    if (checkBotTitle) {
+      expect(
+        metrics.titleScrollWidth,
+        `${label} bot title truncated @${width} (${metrics.titleScrollWidth}/${metrics.titleClientWidth})`,
+      ).toBeLessThanOrEqual(metrics.titleClientWidth ?? 0);
+    }
+    await page.getByTestId("ambient-actions").click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+  }
+}
+
 test.beforeAll(async () => {
   test.setTimeout(120_000);
   server = await startE2eServer({ pinPath: true });
@@ -104,6 +147,7 @@ test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to l
     .first()
     .getAttribute("d");
   await expectNoHorizontalOverflow(page, "bots list");
+  await expectHeaderHealthy(page, "bots list normal", false);
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByTestId(`bot-list-row-${primaryBotId}`).click();
@@ -154,10 +198,21 @@ test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to l
   await expect(page.getByTestId("bot-thread-view")).toContainText("위험할 때만 확인 ·");
 
   await expectNoHorizontalOverflow(page, "bot detail");
+  await expectHeaderHealthy(page, "bot detail normal", true);
+
+  await api(page, "POST", "/bots/estop", { active: true, reason: "e2e-header-check" });
+  await expect(page.getByTestId("ambient-estop-latched")).toBeVisible();
+  await expectHeaderHealthy(page, "bot detail estop", true);
+  await api(page, "POST", "/bots/estop", { active: false, reason: "e2e-header-check-done" });
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByTestId("bot-back-to-list-btn").click();
   await expect(page).toHaveURL(/\/bots$/);
   await expect(page.getByTestId("bots-roster-list")).toBeVisible();
   await expect(page.getByTestId("bot-thread-view")).toHaveCount(0);
+
+  await api(page, "POST", "/bots/estop", { active: true, reason: "e2e-list-estop-check" });
+  await expect(page.getByTestId("ambient-estop-latched")).toBeVisible();
+  await expectHeaderHealthy(page, "bots list estop", false);
+  await api(page, "POST", "/bots/estop", { active: false, reason: "e2e-list-estop-check-done" });
 });

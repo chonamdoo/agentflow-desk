@@ -255,7 +255,7 @@ export function BotListOverview({
                     variant="outline"
                     size="sm"
                     data-testid="empty-create-bot-btn"
-                    disabled={estopActive}
+                    disabled={estopActive || viewOnly}
                     onClick={onOpenCreateBot}
                     className="px-[var(--s3u)] max-md:min-h-[var(--sz-control-lg)]"
                   >

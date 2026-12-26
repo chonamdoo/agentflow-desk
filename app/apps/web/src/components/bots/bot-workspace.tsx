@@ -595,6 +595,7 @@ export interface BotWorkspaceProps {
   readonly loadError?: string | null;
   readonly retrying?: boolean;
   readonly onRetryLoad?: () => void;
+  readonly onBeforeOpenOverlay?: () => void;
   readonly renderBotChrome?: (args: {
     readonly header: ReactNode;
     readonly botMenuItems: ReactNode;
@@ -1400,6 +1401,7 @@ export function BotWorkspace({
   loadError = null,
   retrying = false,
   onRetryLoad,
+  onBeforeOpenOverlay,
   renderBotChrome,
   onOpenCodingSessionPrefill,
 }: BotWorkspaceProps) {
@@ -3924,7 +3926,13 @@ export function BotWorkspace({
           </span>
         </DropdownMenuLabel>
         <DropdownMenuSeparator className="min-[1400px]:hidden" />
-        <DropdownMenuItem className="md:hidden" onSelect={() => messageSearchRef.current?.open()}>
+        <DropdownMenuItem
+          className="md:hidden"
+          onSelect={() => {
+            onBeforeOpenOverlay?.();
+            messageSearchRef.current?.open();
+          }}
+        >
           대화에서 찾기
         </DropdownMenuItem>
         {!renderBotChrome ? (

@@ -55,6 +55,7 @@ export interface BotsUnifiedHeaderProps {
   readonly statusMenuRef: (menu: HTMLDetailsElement | null) => void;
   readonly openCreateRoomTriggerRef: RefObject<HTMLButtonElement | null>;
   readonly actionsTriggerRef?: RefObject<HTMLButtonElement | null>;
+  readonly openingDialogRef?: RefObject<boolean>;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenCreateBot: () => void;
   readonly onBackToList: () => void;
@@ -76,6 +77,7 @@ export function BotsUnifiedHeader({
   statusMenuRef,
   openCreateRoomTriggerRef,
   actionsTriggerRef: externalActionsTriggerRef,
+  openingDialogRef: externalOpeningDialogRef,
   onOpenCreateRoom,
   onOpenCreateBot,
   onBackToList,
@@ -96,7 +98,8 @@ export function BotsUnifiedHeader({
   const [actionsOpen, setActionsOpen] = useState(false);
   const internalActionsTriggerRef = useRef<HTMLButtonElement>(null);
   const actionsTriggerRef = externalActionsTriggerRef ?? internalActionsTriggerRef;
-  const openingDialogRef = useRef(false);
+  const internalOpeningDialogRef = useRef(false);
+  const openingDialogRef = externalOpeningDialogRef ?? internalOpeningDialogRef;
   const roomReasonId = useId();
 
   const {
@@ -143,18 +146,27 @@ export function BotsUnifiedHeader({
     openStopAll(true);
   };
 
+  const stackHeaderRows = estopActive || view === "bot";
+
   return (
     <div
       data-keep-focus
       data-testid={viewport.phone ? undefined : "ambient-bar"}
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
-        "flex max-h-[50%] shrink-0 items-center gap-x-[var(--s2u)] gap-y-[var(--s1_5u)] overflow-y-auto scroll-thin border-b px-[var(--s2u)] py-[var(--s2u)] md:gap-x-[var(--s3u)] md:px-[var(--s4u)]",
-        estopActive ? "flex-wrap" : "flex-wrap md:flex-nowrap [&:has(search)]:flex-wrap",
+        "flex max-h-[50%] shrink-0 gap-x-[var(--s2u)] gap-y-[var(--s1_5u)] overflow-y-auto scroll-thin border-b px-[var(--s2u)] py-[var(--s2u)] md:gap-x-[var(--s3u)] md:px-[var(--s4u)]",
+        stackHeaderRows
+          ? "flex-col items-stretch"
+          : "flex-wrap items-center xl:flex-nowrap [&:has(search)]:flex-wrap",
         estopActive ? "border-[var(--halt-line)] bg-[var(--halt-bg)]" : "border-line bg-bg",
       )}
     >
-      <header className="flex min-w-0 flex-1 flex-nowrap items-center gap-x-[var(--s1u)] gap-y-[var(--s1_5u)] max-md:basis-full md:gap-x-[var(--s2u)] [&:has(search)]:flex-wrap">
+      <header
+        className={cn(
+          "flex min-w-0 flex-nowrap items-center gap-x-[var(--s1u)] gap-y-[var(--s1_5u)] md:gap-x-[var(--s2u)] [&:has(search)]:flex-wrap",
+          stackHeaderRows ? "w-full" : "max-xl:basis-full xl:flex-1",
+        )}
+      >
         <MobileNavButton />
         {view !== "list" ? (
           hasRouter ? (
@@ -488,7 +500,8 @@ export function BotsUnifiedHeader({
 
       <div
         className={cn(
-          "flex min-w-0 shrink-0 flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-2xs)] max-md:w-full max-md:pl-[var(--s2u)]",
+          "flex min-w-0 shrink-0 flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-2xs)]",
+          stackHeaderRows ? "w-full" : "max-xl:w-full",
           status?.estop ? "text-failed" : "text-fg3",
         )}
         data-testid="bots-status-bar"
