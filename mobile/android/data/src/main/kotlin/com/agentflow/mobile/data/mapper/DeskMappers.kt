@@ -1025,6 +1025,7 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
+            archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
         )
     }
 
