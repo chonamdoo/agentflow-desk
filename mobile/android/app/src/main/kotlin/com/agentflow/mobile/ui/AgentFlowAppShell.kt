@@ -210,6 +210,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -1046,11 +1047,42 @@ fun AgentFlowAppShell(
                         projectSessionViewModel.toolApprovalChanges,
                         sessionParityViewModel,
                     )
+                    val liveSurfaceState by liveSurfaceViewModel.state.collectAsStateWithLifecycle()
+                    val liveSurfaceFrame by liveSurfaceViewModel.frameBytes.collectAsStateWithLifecycle()
+                    val liveSurfaceAvailable = snapshot?.liveSurfaceAvailable == true
+                    var liveSurfaceInitialSyncSkipped by remember(key.sessionId) { mutableStateOf(true) }
+                    LaunchedEffect(key.sessionId, liveSurfaceAvailable, allowEdit) {
+                        liveSurfaceViewModel.attachSession(
+                            sessionId = key.sessionId,
+                            available = liveSurfaceAvailable,
+                            isReadOnly = !allowEdit,
+                        )
+                    }
+                    LaunchedEffect(
+                        key.sessionId,
+                        liveSurfaceAvailable,
+                        projectSessionState.messages.size,
+                        projectSessionState.session?.updatedAt,
+                    ) {
+                        if (liveSurfaceInitialSyncSkipped) {
+                            liveSurfaceInitialSyncSkipped = false
+                            return@LaunchedEffect
+                        }
+                        if (liveSurfaceAvailable && liveSurfaceState.sessionId == key.sessionId) {
+                            liveSurfaceViewModel.refreshSurfaces()
+                        }
+                    }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
-                                Lifecycle.Event.ON_START -> projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
-                                Lifecycle.Event.ON_STOP -> projectSessionViewModel.setVisible(key.sessionId, false)
+                                Lifecycle.Event.ON_START -> {
+                                    projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
+                                    liveSurfaceViewModel.onAppForegrounded()
+                                }
+                                Lifecycle.Event.ON_STOP -> {
+                                    projectSessionViewModel.setVisible(key.sessionId, false)
+                                    liveSurfaceViewModel.onAppBackgrounded()
+                                }
                                 else -> Unit
                             }
                         }
@@ -1058,6 +1090,7 @@ fun AgentFlowAppShell(
                         onDispose {
                             lifecycle.removeObserver(observer)
                             projectSessionViewModel.closeSession(key.sessionId)
+                            liveSurfaceViewModel.detachSession(key.sessionId)
                         }
                     }
                     FollowNewSession(projectSessionState, key.sessionId, backStack) { homeViewModel.refresh() }
@@ -1092,6 +1125,7 @@ fun AgentFlowAppShell(
                         onRetry = {
                             homeViewModel.refresh()
                             projectSessionViewModel.refresh()
+                            liveSurfaceViewModel.refreshSurfaces()
                         },
                         onBack = ::pop,
                         onReconnect = { push(AppDestination.Pairing) },
@@ -1158,6 +1192,76 @@ fun AgentFlowAppShell(
                         onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                             { requestId, answers ->
                                 sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                            }
+                        } else {
+                            null
+                        },
+                        liveSurfaceChipSlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceAvailable) {
+                            {
+                                com.agentflow.mobile.ui.components.LiveSurfaceChip(
+                                    state = liveSurfaceState,
+                                    onOpen = { liveSurfaceViewModel.openOverlay() },
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
+                            {
+                                val captureScope = androidx.compose.runtime.rememberCoroutineScope()
+                                com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
+                                    state = liveSurfaceState,
+                                    frameBytes = liveSurfaceFrame,
+                                    onClose = liveSurfaceViewModel::closeOverlay,
+                                    onSwitchSurface = liveSurfaceViewModel::switchSurface,
+                                    onReconnect = liveSurfaceViewModel::reconnect,
+                                    onClaimControl = liveSurfaceViewModel::claimControl,
+                                    onReleaseControl = liveSurfaceViewModel::releaseControl,
+                                    onTap = liveSurfaceViewModel::sendTap,
+                                    onSwipe = liveSurfaceViewModel::sendSwipe,
+                                    onKey = liveSurfaceViewModel::sendKey,
+                                    onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
+                                    onEditTextDraft = liveSurfaceViewModel::editTextDraft,
+                                    onSubmitText = { composing -> liveSurfaceViewModel.submitTextInput(composing) },
+                                    onCaptureScreenshot = {
+                                        val bytes = liveSurfaceFrame
+                                        val activeId = liveSurfaceState.activeSurfaceId ?: "screen"
+                                        val isJpeg = liveSurfaceState.latestFrameHeader?.codec ==
+                                            com.agentflow.mobile.core.model.LiveSurfaceFrameCodec.JPEG
+                                        val extension = if (isJpeg) "jpg" else "png"
+                                        val mimeType = if (isJpeg) "image/jpeg" else "image/png"
+                                        val currentAttachments = projectSessionState.attachments
+                                        val maxAttachments = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_ATTACHMENTS
+                                        val maxSingle = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_SINGLE_BYTES
+                                        val maxTotal = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_TOTAL_BYTES
+                                        when {
+                                            bytes == null || bytes.isEmpty() ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "첨부할 화면이 아직 없어요.")
+                                            bytes.size.toLong() > maxSingle ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "화면 크기가 8MB를 넘어 첨부할 수 없어요.")
+                                            currentAttachments.size >= maxAttachments ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "첨부 파일은 최대 ${maxAttachments}개까지 넣을 수 있어요.")
+                                            currentAttachments.sumOf { it.sizeBytes } + bytes.size.toLong() > maxTotal ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "전체 첨부 용량이 12MB를 넘어 넣을 수 없어요.")
+                                            else -> captureScope.launch {
+                                                val encoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                                                }
+                                                projectSessionViewModel.addAttachment(
+                                                    com.agentflow.mobile.core.model.ChatAttachmentDraft(
+                                                        id = "live-cap-${System.currentTimeMillis()}",
+                                                        name = "live-surface-$activeId.$extension",
+                                                        mimeType = mimeType,
+                                                        dataBase64 = encoded,
+                                                        sizeBytes = bytes.size.toLong(),
+                                                    ),
+                                                )
+                                                liveSurfaceViewModel.reportScreenshotResult(true, "현재 화면을 대화 첨부에 넣었어요.")
+                                            }
+                                        }
+                                    },
+                                    onFrameRendered = liveSurfaceViewModel::acknowledgeFrame,
+                                )
                             }
                         } else {
                             null

@@ -256,6 +256,9 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sideChatAvailable = sideChatAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    liveSurfaceAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get(com.agentflow.mobile.core.model.LiveSurfaceConstants.CAPABILITY_SURFACE)
+                        ?.state == "available",
                     providers = mapProviderDirectory(snapBody.providers),
                 ),
             )
