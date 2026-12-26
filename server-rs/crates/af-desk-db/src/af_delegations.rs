@@ -85,6 +85,16 @@ impl DeskDb {
             .record_af_abort_outcome(delegation_id, outcome, reason)
     }
 
+    pub fn mark_cancelled_af_delegation_abort_pending(
+        &self,
+        delegation_id: &str,
+        af_run_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .mark_cancelled_af_delegation_abort_pending(delegation_id, af_run_id, reason)
+    }
+
     pub fn get_af_run_seal(&self, delegation_id: &str) -> Result<Option<AfRunSeal>, DbError> {
         self.with_conn(|conn| {
             Ok(conn
@@ -114,6 +124,14 @@ impl DeskDb {
 
     pub fn get_af_delegation(&self, delegation_id: &str) -> Result<AfDelegationRecord, DbError> {
         self.bots().get_af_delegation(delegation_id)
+    }
+
+    pub fn list_active_workflow_af_delegations_for_run(
+        &self,
+        workflow_run_id: &str,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.bots()
+            .list_active_workflow_af_delegations_for_run(workflow_run_id)
     }
 
     pub fn list_recoverable_workflow_af_delegations(

@@ -793,7 +793,7 @@ async fn cancel_with_abort_exit(abort_exit: i32) -> Rig {
     let mut fake = FakeAf::new(&rig.repo.base, Some(&rig.repo.base));
     fake.abort_exit = abort_exit;
     fake.install(&rig.root);
-    abort_af_delegation_best_effort(
+    let _ = abort_af_delegation_best_effort(
         &rig.db,
         &Arc::new(Batch4State::default()),
         &rig.root.join("data"),
@@ -846,7 +846,7 @@ async fn af_abort_is_not_called_when_the_row_was_already_terminal() {
     let mut fake = FakeAf::new(&rig.repo.base, Some(&rig.repo.base));
     fake.abort_exit = 0;
     fake.install(&rig.root);
-    abort_af_delegation_best_effort(
+    let _ = abort_af_delegation_best_effort(
         &rig.db,
         &Arc::new(Batch4State::default()),
         &rig.root.join("data"),
@@ -1293,7 +1293,7 @@ async fn user_cancel_still_sends_af_abort_when_the_db_update_fails() {
              BEGIN SELECT RAISE(ABORT, 'cancel injected failure'); END;",
         )
         .expect("install trigger");
-    abort_af_delegation_best_effort(
+    let err = abort_af_delegation_best_effort(
         &rig.db,
         &Arc::new(Batch4State::default()),
         &rig.root.join("data"),
@@ -1302,7 +1302,9 @@ async fn user_cancel_still_sends_af_abort_when_the_db_update_fails() {
         AF_RUN,
         "user_cancelled",
     )
-    .await;
+    .await
+    .expect_err("DB update failure must propagate from abort_af_delegation_best_effort");
+    assert!(err.to_string().contains("cancel injected failure"), "{err}");
     assert_eq!(rig.record().status, AF_DELEGATION_STATUS_RUNNING);
     assert_eq!(abort_calls(&rig.root), 1);
 }

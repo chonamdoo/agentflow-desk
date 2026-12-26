@@ -2530,8 +2530,10 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 ### 30.6 거절, 보호 경로, 자동화 (`P6`, `P7`, `P8`)
 
 - **봇 워크플로의 사람 승인 단계.** 본문 `{"approved": false}`는 그 단계를 `rejected`로 기록하고 다음 단계를 실행하지 않는다(다음 단계의 실행 기록 0행). `approved`가 없는 본문은 400이다.
+- **보관된 봇의 쓰기 (`#3381`).** 보관된 봇에 스킬 등록·고정·해제, 기억 추가·제안·수정·승인, 1:1 카드 만들기를 부르면 `409 bot_archived`이고 쓰기 0이다. 기억 삭제와 만료는 된다.
 - **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`, `DELETE /api/agent-config/file`, `PUT /api/files`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일·백업을 만들거나 바꾸지 않는다(`DELETE /api/agent-config/file`도 같은 쓰기 판정을 따른다). 단, `agent-config`가 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상)을 쓰는 것은 허용하며, 이 허용 예외 판정은 정책 모듈 한 곳(`af-protocol`)에만 둔다(호출 쪽에 별도 예외 매개변수를 두지 않는다). `.git`·`.ssh`·`.aws`·프로바이더 로그인 토큰과 자격 증명 파일은 어느 루트에서도 계속 금지한다. 설정 파일 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`, `POST /api/agent-config/diff`)도 `..`과 심볼릭 링크를 해소한 전체 경로에서 `.git`·`.agent-flow`·`.ssh`·`.aws`와 자격 증명 파일 읽기를 `403 forbidden_file`로 거부하되(`root=agentflow`의 비심볼릭 `INSTRUCTIONS.md` 예외는 쓰기와 동일하게 유지하며 상위 경로가 `.git`·`.ssh`·`.aws`인 경우는 거부), 로그인 디렉터리 안 프로젝트의 일반 설정 파일 읽기는 자격 증명 파일 외 기존 규칙을 유지한다(`#677` R1·R3). 산출물 읽기(`GET /api/artifacts`)의 상위 경로 탈출(`..`)은 기존 `400 invalid_path`를 유지한다(`#677` R2). 원격 범위에서 `/api/agent-config`와 `/api/sessions/:id/agent-config/loaded`는 모바일 범위(`cds_`, `is_cds_denied_path`)에서 전면 차단하고, SSH 연결(`is_ssh_attach_denied_path`)은 GPUI 원격 설정 편집을 위해 허용을 유지한다(`#677` R4).
 - **자동화.** 자동화 실행은 실행 지점이다. 수동 실행(`run`)과 일정·이벤트 실행 모두 §30.2의 판정을 거치고, 요청 모델을 §30.4대로 해석해 프로바이더에 넘긴다. 무인 실행이므로 §30.5의 무인 층을 적용한다.
+- **보관된 봇의 예약 (`#3381`).** `PATCH /api/bots/:botId/routines/:routineId`는 보관된 봇이면 `409 bot_archived`이고 쓰기 0이다.
 
 
 ### 30.7 `af start` 모델 선택 (ADR-0035 §5.3, #708)
@@ -4926,6 +4928,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-25 · #3381 봇이 목표·결정을 읽는 길 (`§30.5`)
 
 소유자 승인(2026-12-25)에 따라 봇이 읽기 전용 도구로 자기 목표·결정 화면의 확정된 내용을 읽는다. 봇이 이 내용을 몰랐기 때문이다. 턴마다 넣으면 토큰이 늘어 필요할 때만 읽게 했다. 적용 대상은 `af-desk-server`다.
+
+### 2026-12-25 · #3381 보관된 봇의 쓰기 (`§30.6`)
+
+소유자 승인(2026-12-25)에 따라 보관된 봇의 스킬, 기억, 카드, 예약 쓰기를 `409 bot_archived`로 거절했다. 보관한 뒤에도 저장됐기 때문이다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3382 읽기 전용 휴대폰의 알림 등록 (`§7.6`)
 

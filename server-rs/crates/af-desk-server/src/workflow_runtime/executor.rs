@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use af_desk_db::{
     FinishWorkflowModelHandoffOutcome, ModelHandoffKind, WorkflowModelHandoffClaimRecord,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, BotTurnOutcome, apply_workflow_turn_options,
@@ -23,6 +24,7 @@ use crate::bot_chat_runner::{
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3State;
+use crate::runtime_state::WorkflowRunCancelMap;
 use crate::workflow_runtime::skills::{
     build_workflow_skill_audit_records, format_workflow_step_prompt,
     resolve_and_verify_workflow_skills,
@@ -451,12 +453,90 @@ pub fn approve_review_handoff_for_execution(
     })
 }
 
+static NEXT_WORKFLOW_RUN_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
+
+struct WorkflowRunCancelGuard {
+    cancels: Arc<Mutex<WorkflowRunCancelMap>>,
+    workflow_run_id: String,
+    token_id: u64,
+}
+
+impl Drop for WorkflowRunCancelGuard {
+    fn drop(&mut self) {
+        let mut map = self.cancels.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entries) = map.get_mut(&self.workflow_run_id) {
+            entries.retain(|(id, _)| *id != self.token_id);
+            if entries.is_empty() {
+                map.remove(&self.workflow_run_id);
+            }
+        }
+    }
+}
+
+fn register_workflow_run_cancel(
+    cancels: &Arc<Mutex<WorkflowRunCancelMap>>,
+    workflow_run_id: String,
+) -> (WorkflowRunCancelGuard, oneshot::Receiver<()>) {
+    let token_id = NEXT_WORKFLOW_RUN_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    {
+        let mut map = cancels.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(workflow_run_id.clone())
+            .or_default()
+            .push((token_id, cancel_tx));
+    }
+    (
+        WorkflowRunCancelGuard {
+            cancels: Arc::clone(cancels),
+            workflow_run_id,
+            token_id,
+        },
+        cancel_rx,
+    )
+}
+
+pub fn cancel_active_workflow_runs(
+    cancels: &Mutex<WorkflowRunCancelMap>,
+    workflow_run_id: &str,
+) -> usize {
+    let senders = {
+        let mut map = cancels.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(workflow_run_id).unwrap_or_default()
+    };
+    let count = senders.len();
+    for (_, tx) in senders {
+        let _ = tx.send(());
+    }
+    count
+}
+
+fn workflow_run_status_cancel_error(
+    status_check: Result<Option<String>, DbError>,
+) -> Option<WorkflowStepRunError> {
+    match status_check {
+        Ok(Some(status)) if status == "CANCELLED" => Some(WorkflowStepRunError::deterministic(
+            "workflow_run_cancelled",
+            "Workflow run was cancelled",
+        )),
+        Ok(Some(_)) => None,
+        Ok(None) => Some(WorkflowStepRunError::deterministic(
+            "workflow_run_cancelled",
+            "Workflow run was not found",
+        )),
+        Err(_) => Some(WorkflowStepRunError::uncertain(
+            "workflow_cancel_check_failed",
+            "Failed to verify workflow run status before execution",
+        )),
+    }
+}
+
 pub struct WorkflowExecutor {
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     bots_root: PathBuf,
     runner: Arc<dyn WorkflowStepRunner>,
     lease_owner: String,
+    active_run_cancels: Arc<Mutex<WorkflowRunCancelMap>>,
 }
 
 impl WorkflowExecutor {
@@ -473,7 +553,13 @@ impl WorkflowExecutor {
             bots_root,
             runner,
             lease_owner: lease_owner.into(),
+            active_run_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_cancel_registry(mut self, cancels: Arc<Mutex<WorkflowRunCancelMap>>) -> Self {
+        self.active_run_cancels = cancels;
+        self
     }
 
     pub async fn execute_handoff(
@@ -566,29 +652,55 @@ impl WorkflowExecutor {
             pinned_skill_audit: skill_audit.clone(),
         };
 
+        let (_cancel_guard, mut cancel_rx) = register_workflow_run_cancel(
+            &self.active_run_cancels,
+            claimed.claim.workflow_run_id.clone(),
+        );
+        let db_cancelled = Arc::clone(&self.db);
+        let rid_cancelled = claimed.claim.workflow_run_id.clone();
+        let status_check = run_db(&db_cancelled, move |db| {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
+                    [&rid_cancelled],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+            })
+        })
+        .await;
+
         let remaining_ms = claimed
             .claim
             .lease_expires_at
             .saturating_sub(now_millis().max(req.now_ms));
-        let runner_res = if remaining_ms <= 0 {
+        let runner_res = if let Some(cancel_err) = workflow_run_status_cancel_error(status_check) {
+            Err(cancel_err)
+        } else if remaining_ms <= 0 {
             Err(WorkflowStepRunError::deterministic(
                 "workflow_lease_expired_before_exec",
                 "Claimed workflow handoff lease expired before model execution started",
             ))
         } else {
-            match tokio::time::timeout(
-                Duration::from_millis(remaining_ms as u64),
-                self.runner.execute_step(&step_req),
-            )
-            .await
-            {
-                Ok(res) => res.and_then(|out| {
-                    out.validate_for_claim(expected_kind, claimed.claim.generation)
-                }),
-                Err(_) => Err(WorkflowStepRunError::uncertain(
-                    "turn_timeout",
-                    "Workflow step execution exceeded remaining claim lease",
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => Err(WorkflowStepRunError::deterministic(
+                    "workflow_run_cancelled",
+                    "Workflow run was cancelled",
                 )),
+                timed = tokio::time::timeout(
+                    Duration::from_millis(remaining_ms as u64),
+                    self.runner.execute_step(&step_req),
+                ) => match timed {
+                    Ok(res) => res.and_then(|out| {
+                        out.validate_for_claim(expected_kind, claimed.claim.generation)
+                    }),
+                    Err(_) => Err(WorkflowStepRunError::uncertain(
+                        "turn_timeout",
+                        "Workflow step execution exceeded remaining claim lease",
+                    )),
+                },
             }
         };
 
@@ -864,13 +976,16 @@ pub fn spawn_workflow_runtime(
             make_real_runner()
         }
     };
-    let executor = Arc::new(WorkflowExecutor::new(
-        Arc::clone(&db),
-        Arc::clone(&realtime),
-        bots_root,
-        runner,
-        format!("wf-exec-{}", new_uuid()),
-    ));
+    let executor = Arc::new(
+        WorkflowExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&realtime),
+            bots_root,
+            runner,
+            format!("wf-exec-{}", new_uuid()),
+        )
+        .with_cancel_registry(Arc::clone(&state.bot.workflow_run_cancels)),
+    );
     let notify = Arc::clone(&state.bot.workflow_notify);
     let mut event_rx = realtime.subscribe();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOW_STEPS));
@@ -1034,4 +1149,31 @@ pub fn spawn_workflow_runtime(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_run_status_check_fails_closed_on_missing_row_and_db_error() {
+        assert!(workflow_run_status_cancel_error(Ok(Some("RUNNING".to_string()))).is_none());
+        let cancelled = workflow_run_status_cancel_error(Ok(Some("CANCELLED".to_string())))
+            .expect("cancelled status must block execution");
+        assert_eq!(cancelled.code, "workflow_run_cancelled");
+        assert!(!cancelled.uncertain_dispatch);
+
+        let missing = workflow_run_status_cancel_error(Ok(None))
+            .expect("missing workflow_run row must block execution");
+        assert_eq!(missing.code, "workflow_run_cancelled");
+        assert!(!missing.uncertain_dispatch);
+
+        let db_err = workflow_run_status_cancel_error(Err(DbError::InvalidInput {
+            code: "db_failed",
+            message: "forced".to_string(),
+        }))
+        .expect("db error must block execution fail-closed");
+        assert_eq!(db_err.code, "workflow_cancel_check_failed");
+        assert!(db_err.uncertain_dispatch);
+    }
 }
