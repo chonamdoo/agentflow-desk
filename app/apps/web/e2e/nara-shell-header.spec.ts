@@ -209,7 +209,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.locator('[data-chat-header="true"]')).toBeVisible();
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
-  await expect(page.getByTestId("ambient-actions")).toHaveCount(1);
+  await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
   const chatTabsBox = await page.getByTestId("project-tabs").boundingBox();
 
@@ -217,7 +217,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("project-tabs")).toBeVisible();
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
-  await expect(page.getByTestId("ambient-actions")).toHaveCount(1);
+  await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
   const workTabsBox = await page.getByTestId("project-tabs").boundingBox();
   expect(chatTabsBox?.y).toBe(workTabsBox?.y);
