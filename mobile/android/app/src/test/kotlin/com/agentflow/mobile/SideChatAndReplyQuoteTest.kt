@@ -52,6 +52,7 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -193,6 +194,94 @@ class SideChatAndReplyQuoteTest {
                 vm.openSideChat()
                 runCurrent()
                 assertEquals("타임아웃입니다.", vm.state.value.sideChat.messages.last().content)
+                vm.closeSession("p-sess")
+                vm.resetConnection()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun sideChatPollsUntilChildIdleCancelsOnCloseAndMergesPrefillWithExistingDraft() {
+        val dispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        try {
+            runTest(dispatcher) {
+                var childPolls = 0
+                val parentSummary = ProjectSessionSummary("p-sess", "proj-1", "원래 대화", "idle")
+                val childRunning = ProjectSessionSummary(
+                    sessionId = "c-poll",
+                    projectId = "proj-1",
+                    title = "폴링 질문",
+                    status = "running",
+                    parentSessionId = "p-sess",
+                    forkKind = "side_chat",
+                )
+                val repo = object : ProjectSessionRepository {
+                    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                        if (sessionId == "p-sess") {
+                            Result.success(ProjectSessionDetail(session = parentSummary))
+                        } else {
+                            childPolls += 1
+                            val done = childPolls >= 2
+                            Result.success(
+                                ProjectSessionDetail(
+                                    session = childRunning.copy(status = if (done) "idle" else "running"),
+                                    messages = if (done) {
+                                        persistentListOf(
+                                            ProjectSessionMessage("u1", BotChatRole.USER, "폴링 질문"),
+                                            ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "비동기 답변 도착"),
+                                        )
+                                    } else {
+                                        persistentListOf(ProjectSessionMessage("u1", BotChatRole.USER, "폴링 질문"))
+                                    },
+                                ),
+                            )
+                        }
+
+                    override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?) = Result.success("ok")
+                    override suspend fun sendMessage(
+                        sessionId: String,
+                        text: String,
+                        selection: ChatModelOption?,
+                        attachments: List<ChatAttachmentDraft>,
+                        quoteRefs: List<QuoteRef>,
+                        excludeMemoryIds: List<String>,
+                        clientMessageId: String?,
+                    ) = Result.success("ok")
+
+                    override suspend fun interruptSession(sessionId: String) = Result.success("ok")
+                    override suspend fun stopSubagent(sessionId: String, itemId: String, controlId: String): Result<SubagentStopResult> =
+                        Result.failure(UnsupportedOperationException())
+
+                    override suspend fun createSideChat(parentSessionId: String, question: String) = Result.success(childRunning)
+                }
+
+                val vm = ProjectSessionViewModel(repo, activePollIntervalMs = 500L)
+                vm.openSession("p-sess")
+                runCurrent()
+
+                vm.openSideChat("쓰던 질문")
+                vm.openSideChat("> 인용 문장")
+                assertEquals("쓰던 질문\n\n> 인용 문장", vm.state.value.sideChat.draft)
+
+                vm.sendSideChatQuestion()
+                runCurrent()
+                assertEquals(1, childPolls)
+                assertEquals(1, vm.state.value.sideChat.messages.size)
+
+                advanceTimeBy(500L)
+                runCurrent()
+                assertEquals(2, childPolls)
+                assertEquals("비동기 답변 도착", vm.state.value.sideChat.messages.last().content)
+
+                val pollsAfterDone = childPolls
+                advanceTimeBy(2_000L)
+                runCurrent()
+                assertEquals(pollsAfterDone, childPolls)
+
+                vm.closeSideChat()
                 vm.closeSession("p-sess")
                 vm.resetConnection()
             }

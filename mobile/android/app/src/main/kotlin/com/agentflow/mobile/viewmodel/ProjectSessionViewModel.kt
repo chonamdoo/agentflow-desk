@@ -301,6 +301,7 @@ class ProjectSessionViewModel internal constructor(
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
+    private var sideChatPollJob: Job? = null
     private var expectActivePollsRemaining: Int = 0
     private var realtimeJob: Job? = null
     private var workItemsJob: Job? = null
@@ -416,7 +417,13 @@ class ProjectSessionViewModel internal constructor(
 
     fun openSideChat(prefill: String = "") {
         val current = mutableState.value
-        val nextDraft = if (prefill.isNotBlank() && current.sideChat.draft.isBlank()) prefill else current.sideChat.draft
+        val existingDraft = current.sideChat.draft
+        val nextDraft = when {
+            prefill.isBlank() -> existingDraft
+            existingDraft.isBlank() -> prefill
+            existingDraft.contains(prefill.trim()) -> existingDraft
+            else -> "${existingDraft.trimEnd()}\n\n$prefill"
+        }
         mutableState.value = current.copy(
             sideChat = current.sideChat.copy(
                 isOpen = true,
@@ -426,11 +433,12 @@ class ProjectSessionViewModel internal constructor(
         )
         val activeChild = current.sideChat.activeChildSessionId
         if (!activeChild.isNullOrBlank()) {
-            loadSideChatMessages(activeChild)
+            loadSideChatMessages(activeChild, pollUntilIdle = true)
         }
     }
 
     fun closeSideChat() {
+        cancelSideChatPoll()
         mutableState.value = mutableState.value.copy(
             sideChat = mutableState.value.sideChat.copy(isOpen = false, errorMessage = null),
         )
@@ -443,6 +451,7 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun startNewSideChatQuestion() {
+        cancelSideChatPoll()
         mutableState.value = mutableState.value.copy(
             sideChat = mutableState.value.sideChat.copy(
                 activeChildSessionId = null,
@@ -453,31 +462,57 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun selectSideChat(childSessionId: String) {
+        cancelSideChatPoll()
         mutableState.value = mutableState.value.copy(
             sideChat = mutableState.value.sideChat.copy(
                 activeChildSessionId = childSessionId,
                 errorMessage = null,
             ),
         )
-        loadSideChatMessages(childSessionId)
+        loadSideChatMessages(childSessionId, pollUntilIdle = true)
     }
 
-    private fun loadSideChatMessages(childSessionId: String) {
+    private fun cancelSideChatPoll() {
+        sideChatPollJob?.cancel()
+        sideChatPollJob = null
+    }
+
+    private fun loadSideChatMessages(childSessionId: String, pollUntilIdle: Boolean = false) {
+        cancelSideChatPoll()
         val parentGen = loadGeneration
-        viewModelScope.launch {
-            repository.loadSession(childSessionId).onSuccess { detail ->
-                if (loadGeneration != parentGen) return@onSuccess
-                val side = mutableState.value.sideChat
-                if (side.activeChildSessionId == childSessionId) {
+        val job = viewModelScope.launch {
+            var attempt = 0
+            while (attempt < SIDE_CHAT_MAX_POLLS) {
+                attempt += 1
+                var keepPolling = false
+                repository.loadSession(childSessionId).onSuccess { detail ->
+                    if (loadGeneration != parentGen) return@launch
+                    val side = mutableState.value.sideChat
+                    if (side.activeChildSessionId == childSessionId) {
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(messages = detail.messages),
+                        )
+                        keepPolling = pollUntilIdle && side.isOpen && detail.session.isActiveTurn
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (loadGeneration != parentGen) return@launch
                     mutableState.value = mutableState.value.copy(
-                        sideChat = side.copy(messages = detail.messages),
+                        sideChat = mutableState.value.sideChat.copy(errorMessage = err.message),
                     )
                 }
-            }.onFailure { err ->
-                if (loadGeneration != parentGen) return@onFailure
-                mutableState.value = mutableState.value.copy(
-                    sideChat = mutableState.value.sideChat.copy(errorMessage = err.message),
-                )
+                if (!keepPolling) break
+                delay(activePollIntervalMs)
+                val sideAfter = mutableState.value.sideChat
+                if (loadGeneration != parentGen || !sideAfter.isOpen || sideAfter.activeChildSessionId != childSessionId) {
+                    break
+                }
+            }
+        }
+        sideChatPollJob = job
+        job.invokeOnCompletion {
+            if (sideChatPollJob === job) {
+                sideChatPollJob = null
             }
         }
     }
@@ -513,7 +548,7 @@ class ProjectSessionViewModel internal constructor(
                                 )).toImmutableList(),
                             ),
                         )
-                        loadSideChatMessages(child.sessionId)
+                        loadSideChatMessages(child.sessionId, pollUntilIdle = true)
                     }
                     .onFailure { err ->
                         if (loadGeneration != parentGen) return@onFailure
@@ -545,7 +580,7 @@ class ProjectSessionViewModel internal constructor(
                                 )).toImmutableList(),
                             ),
                         )
-                        loadSideChatMessages(existingChildId)
+                        loadSideChatMessages(existingChildId, pollUntilIdle = true)
                     }
                     .onFailure { err ->
                         if (loadGeneration != parentGen) return@onFailure
@@ -574,6 +609,7 @@ class ProjectSessionViewModel internal constructor(
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
+        cancelSideChatPoll()
         realtimeJob?.cancel()
         realtimeJob = null
         workItemsJob?.cancel()
@@ -668,6 +704,7 @@ class ProjectSessionViewModel internal constructor(
             pollJob?.cancel()
             pollJob = null
             pollJobIsActiveMode = false
+            cancelSideChatPoll()
             realtimeJob?.cancel()
             realtimeJob = null
             workItemsJob?.cancel()
@@ -719,6 +756,7 @@ class ProjectSessionViewModel internal constructor(
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
+        cancelSideChatPoll()
         realtimeJob?.cancel()
         realtimeJob = null
         workItemsJob?.cancel()
@@ -3617,5 +3655,6 @@ class ProjectSessionViewModel internal constructor(
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4
         const val MAX_TERMINAL_TURN_IDS = 64
         const val MAX_SILENT_POLL_FAILURES = 3
+        const val SIDE_CHAT_MAX_POLLS = 120
     }
 }
