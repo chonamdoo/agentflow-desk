@@ -165,11 +165,7 @@ impl WorkSnapshot {
         }
     }
 
-    pub fn for_past_attempt(
-        &self,
-        task: PmWorkTask,
-        runs: HashMap<String, RunFacts>,
-    ) -> Self {
+    pub fn for_past_attempt(&self, task: PmWorkTask, runs: HashMap<String, RunFacts>) -> Self {
         let estop_epoch = task.slice.authorized_estop_epoch;
         Self {
             session_id: self.session_id.clone(),
