@@ -555,7 +555,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(holdTrigger).toBeVisible();
   });
 
-  test("설정 화면 상태 뿌리 경로 및 불일치 경고 표시", async ({ page }) => {
+  test("설정 화면 데이터 폴더 경로 및 불일치 경고 표시", async ({ page }) => {
     seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/custom/af/state",

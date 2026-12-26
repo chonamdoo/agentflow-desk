@@ -79,6 +79,7 @@ it("shows nothing and sends nothing while the capability is disabled", async () 
 it("keeps every one of several inputs dispatched in one batch", async () => {
   setup();
   const input = await screen.findByRole("textbox");
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
   act(() => {
     for (const value of ["a", "ab", "abc"]) fireEvent.change(input, { target: { value } });
   });

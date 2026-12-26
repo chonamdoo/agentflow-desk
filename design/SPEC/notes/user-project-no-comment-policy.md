@@ -74,7 +74,7 @@ approval: /tmp/af-handover/approved-2026-12-06-c.md (2026-12-06 사용자 승인
   ```
   `ADD COLUMN` 구문을 써서 `migrate.rs:361-366,387-409`의 멱등 검사가 그대로 작동하게 한다.
 - `CONTRACTS.md §9` (`:745`) 금지 열 이름(`abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`)을 포함하지 않는다.
-- 기존 `projects` 행과 기존 `INSERT INTO projects` 호출(`write.rs:311`, `session_lifecycle.rs:973-1004`)은 모두 `DEFAULT 0`을 받아 `noCommentPolicy == false`가 된다.
+- 기존 `projects` 행과 기존 `INSERT INTO projects` 호출(`server-rs/crates/af-desk-db/src/write.rs:311`, `server-rs/crates/af-desk-db/src/session_lifecycle_tests.rs:29-102`)은 모두 `DEFAULT 0`을 받아 `noCommentPolicy == false`가 된다.
 - **구현 주의(E3):** `db:src/write.rs:348-467`의 `update_project`에 `agentCiEnv` 분기가 빠져 있으므로 그대로 복붙하지 않는다. `noCommentPolicy`는 `routes_batch2/projects_settings.rs`와 `db:src/write.rs::update_project` 양쪽에서 엄격한 불리언 검증(`!val.is_bool()` → `DbError::InvalidInput { code: "invalid_no_comment_policy", ... }` → HTTP `400`) 뒤 `UPDATE projects SET no_comment_policy = ?1, updated_at = ?2 WHERE id = ?3`을 실행하고 기존 `project.updated` 이벤트를 발행한다.
 - 이 설정은 `<home>/agentflow.db`에만 저장되며, DB를 삭제해도 `af` 코어 원장과 `<home>/projection.db`는 변하지 않는다(`CONTRACTS.md §20.2:1154`).
 

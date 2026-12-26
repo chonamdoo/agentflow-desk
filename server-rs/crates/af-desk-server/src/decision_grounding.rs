@@ -9,7 +9,7 @@ use crate::conversation_grounding::{
     CODE_INVALID_EVIDENCE, ConversationRefVerifier, ConversationScope, RefVerdict,
 };
 
-use crate::agy_routing::ActionProposalSpec;
+pub use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceItem, GENUI_CONTAINER_PATHS, MAX_EVIDENCE_JSON_BYTES,
     MAX_UNVERIFIED_ITEMS, OptionClaims, Recommendation, UnverifiedItem,
@@ -503,17 +503,15 @@ impl RoomGroundingScope {
     }
 
     fn resolve_root(&self, project_id: Option<&str>) -> PathBuf {
-        crate::triangulation::runtime::registered_repo_root(&self.db, project_id).unwrap_or_else(
-            || {
-                crate::workspace_isolation::planned_room_workspace_dir(
-                    &self.data_dir,
-                    Some(&self.room_id),
-                )
-            },
-        )
+        crate::registered_repo::registered_repo_root(&self.db, project_id).unwrap_or_else(|| {
+            crate::workspace_isolation::planned_room_workspace_dir(
+                &self.data_dir,
+                Some(&self.room_id),
+            )
+        })
     }
 
-    pub(crate) async fn ground(&self, spec: &mut ActionProposalSpec) -> GroundingSummary {
+    pub async fn ground(&self, spec: &mut ActionProposalSpec) -> GroundingSummary {
         if spec.grounded {
             return GroundingSummary::default();
         }
@@ -564,7 +562,7 @@ mod tests {
     struct TempRoot(PathBuf);
 
     impl TempRoot {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("af-grounding-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("create temp root");
             Self(dir)
@@ -596,7 +594,7 @@ mod tests {
         }
     }
 
-    fn ground(
+    pub fn ground(
         claims: Vec<EvidenceClaim>,
         rec_evidence: Option<Vec<EvidenceItem>>,
         root: &Path,

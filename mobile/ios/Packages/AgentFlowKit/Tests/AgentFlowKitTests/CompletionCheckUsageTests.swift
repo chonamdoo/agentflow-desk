@@ -70,7 +70,7 @@ final class CompletionCheckUsageTests: XCTestCase {
     private let priced = #"{"turns":2,"totalTokens":18400,"inputTokens":18000,"costUsd":0.31,"unpricedTurns":0}"#
     private let one = CompletionCheckUsage(turns: 1, totalTokens: 9_100, costUsd: 0.15)
 
-    private func host(_ id: String = "usage-host") throws -> RemoteHostProfile {
+    private static func host(_ id: String = "usage-host") throws -> RemoteHostProfile {
         RemoteHostProfile(
             id: id, label: "Desk", baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")), scope: .readonly
         )
@@ -82,11 +82,11 @@ final class CompletionCheckUsageTests: XCTestCase {
         CompletionCheckUsageURLProtocol.configure(answers)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CompletionCheckUsageURLProtocol.self]
-        return try await repository(active, configuration)
-            .fetchCompletionCheckUsage(for: ComposerUsageScope(profile: host(), sessionID: "s-1"))
+        return try await Self.repository(active, configuration)
+            .fetchCompletionCheckUsage(for: ComposerUsageScope(profile: Self.host(), sessionID: "s-1"))
     }
 
-    private func repository(_ active: String, _ configuration: URLSessionConfiguration) async throws -> LiveAgentFlowRepository {
+    private static func repository(_ active: String, _ configuration: URLSessionConfiguration) async throws -> LiveAgentFlowRepository {
         let api = AgentFlowAPIClient(session: URLSession(configuration: configuration))
         let profiles = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: api)
         let profile = try host(active)
@@ -165,7 +165,7 @@ final class CompletionCheckUsageTests: XCTestCase {
             (nil, unread),
             ((500, "{}"), unread),
             (body("", sessionId: "s-2"), unread),
-            (refusal(500, "internal", "usage ledger is busy"), "처리하지 못했습니다 (internal)"),
+            (refusal(500, "internal", "usage ledger is busy"), "처리하지 못했습니다 (internal)."),
             (refusal(500, "internal", "사용량 기록이 잠겨 있어요."), "사용량 기록이 잠겨 있어요."),
             ((500, #"{"error":{"message":"usage ledger is busy"}}"#), unread),
             (
@@ -198,7 +198,7 @@ final class CompletionCheckUsageTests: XCTestCase {
             ({ nil }, "이 대화의 합계만 알 수 있어요.")
         ]
         for (answer, note) in cases {
-            let source = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in try answer() })
+            let source = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { _ in try answer() })
             let checks = [check("cc_1", "t-2")]
             let request = CompletionCheckUsageRequest(source: source, sessionId: "s-1", checks: checks)
             let reading = CompletionCheckUsageReading()
@@ -280,14 +280,14 @@ final class CompletionCheckUsageTests: XCTestCase {
         CompletionCheckUsageURLProtocol.configure(["/api/sessions/s-1": (200, detail)])
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CompletionCheckUsageURLProtocol.self]
-        let loaded = try await repository("usage-host", configuration).fetchSessionDetail(sessionId: "s-1")
+        let loaded = try await Self.repository("usage-host", configuration).fetchSessionDetail(sessionId: "s-1")
         XCTAssertEqual(loaded.messages.map(\.id), ["a-1"])
         XCTAssertFalse(CompletionCheckUsageURLProtocol.paths().contains(usagePath))
 
         let known = one
         let (started, start) = AsyncStream<Void>.makeStream()
         let (gate, release) = AsyncStream<Void>.makeStream()
-        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in
+        let source = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { _ in
             start.yield()
             for await _ in gate { break }
             return known
@@ -311,11 +311,11 @@ final class CompletionCheckUsageTests: XCTestCase {
     @MainActor
     func testAShownAmountDoesNotStayAfterAFailureOrInTheNextConversation() async throws {
         let known = one
-        let good = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in known })
+        let good = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { _ in known })
         let broken = ComposerUsageSource(
-            profile: try host(), repository: UsageReader { _ in throw URLError(.networkConnectionLost) }
+            profile: try Self.host(), repository: UsageReader { _ in throw URLError(.networkConnectionLost) }
         )
-        let other = ComposerUsageSource(profile: try host("other-host"), repository: UsageReader { _ in known })
+        let other = ComposerUsageSource(profile: try Self.host("other-host"), repository: UsageReader { _ in known })
         func request(_ source: ComposerUsageSource, _ session: String) -> CompletionCheckUsageRequest {
             CompletionCheckUsageRequest(source: source, sessionId: session, checks: [check("cc_1", "t-2")])
         }
@@ -335,12 +335,12 @@ final class CompletionCheckUsageTests: XCTestCase {
             let known = one
             let (started, start) = AsyncStream<Void>.makeStream()
             let (gate, release) = AsyncStream<Void>.makeStream()
-            let late = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in
+            let late = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { _ in
                 start.yield()
                 for await _ in gate { break }
                 return CompletionCheckUsage(turns: 1, totalTokens: 1)
             })
-            let next = ComposerUsageSource(profile: try host(nextHost), repository: UsageReader { _ in known })
+            let next = ComposerUsageSource(profile: try Self.host(nextHost), repository: UsageReader { _ in known })
             let first = CompletionCheckUsageRequest(source: late, sessionId: "s-1", checks: [check("cc_1", "t-2")])
             let second = CompletionCheckUsageRequest(source: next, sessionId: nextSession, checks: [check("cc_1", "t-2")])
             let reading = CompletionCheckUsageReading()
@@ -361,7 +361,7 @@ final class CompletionCheckUsageTests: XCTestCase {
     func testOnlyAFailedReadIsAskedForAgain() async throws {
         let known = one
         let asked = AskedSessions()
-        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { scope in
+        let source = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { scope in
             await asked.add(scope.sessionID)
             if await asked.ids.count == 1 { throw URLError(.networkConnectionLost) }
             return known
@@ -388,7 +388,7 @@ final class CompletionCheckUsageTests: XCTestCase {
     func testComingBackToTheAppReadsAFailedAmountOnceMore() async throws {
         let known = one
         let asked = AskedSessions()
-        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { scope in
+        let source = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { scope in
             await asked.add(scope.sessionID)
             if await asked.ids.count == 1 { throw URLError(.networkConnectionLost) }
             return known
@@ -454,7 +454,7 @@ final class CompletionCheckUsageTests: XCTestCase {
     ) async throws -> [String] {
         let known = one
         let asked = AskedSessions()
-        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { scope in
+        let source = ComposerUsageSource(profile: try Self.host(), repository: UsageReader { scope in
             await asked.add(scope.sessionID)
             return known
         })

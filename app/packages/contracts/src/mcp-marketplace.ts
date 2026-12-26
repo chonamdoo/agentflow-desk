@@ -227,12 +227,26 @@ export type McpMarketplaceRemoteCatalogPayload = z.infer<typeof McpMarketplaceRe
 
 export const McpMarketplaceCatalogResponse = z
   .object({
-    entries: z.array(McpCatalogEntrySchema),
+    entries: z.array(z.unknown()),
     source: z.enum(["builtin", "remote_cached"]),
     currentHostKind: McpMarketplaceHostKind,
     remoteUpdatedAt: z.number().int().nonnegative().nullable(),
   })
-  .strict();
+  .strict()
+  .transform(
+    (
+      catalog,
+    ): Omit<typeof catalog, "entries"> & {
+      entries: McpCatalogEntry[];
+      hiddenEntries?: number;
+    } => {
+      const entries = catalog.entries.flatMap((entry) => {
+        const parsed = McpCatalogEntrySchema.safeParse(entry);
+        return parsed.success ? [parsed.data] : [];
+      });
+      return { ...catalog, entries, hiddenEntries: catalog.entries.length - entries.length };
+    },
+  );
 export type McpMarketplaceCatalogResponse = z.infer<typeof McpMarketplaceCatalogResponse>;
 
 export const McpMarketplacePreviewRequest = z

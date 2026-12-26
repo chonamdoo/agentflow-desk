@@ -78,6 +78,19 @@ test("renders real factory costs and distinguishes a synthetic null from unverif
       await expect(panel).toContainText("$0.00 spent today");
     });
 
+    await test.step("the guide opens at its text from the work tab and closes", async () => {
+      const guide = page.getByTestId("factory-guide");
+      await expect(guide).toHaveCount(0);
+      await panel.getByTestId("factory-guide-open").click();
+      await expect(guide.getByTestId("factory-guide-section").first()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(guide).toHaveCount(0);
+      await panel.getByTestId("factory-guide-open").click();
+      await expect(guide.getByTestId("factory-guide-section").first()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(guide).toHaveCount(0);
+    });
+
     await test.step("real tick publishes 12.50 to both views", async () => {
       await tick({ usd: 12.5 });
       await checkCost(12.5);

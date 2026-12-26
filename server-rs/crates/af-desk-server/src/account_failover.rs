@@ -9,6 +9,7 @@ use af_desk_db::{
 };
 use af_protocol::providers::{provider_window_model_scope, window_covers_model};
 use chrono::DateTime;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -72,6 +73,24 @@ pub struct ModelDowngradeEventInput<'a> {
     pub project_id: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLatencyBreakdown {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_assembly_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_output_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
 pub struct TurnModelTelemetryInput<'a> {
     pub session_id: &'a str,
     pub turn_id: &'a str,
@@ -87,6 +106,9 @@ pub struct TurnModelTelemetryInput<'a> {
     pub downgraded: bool,
     pub limit_scope: Option<&'a RateLimitScope>,
     pub attempted_models: &'a [String],
+    pub invocation_id: Option<&'a str>,
+    pub parent_invocation_id: Option<&'a str>,
+    pub latency: Option<&'a TurnLatencyBreakdown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -573,7 +595,7 @@ pub fn build_model_downgrade_event_payload(input: &ModelDowngradeEventInput<'_>)
 }
 
 pub fn build_model_telemetry_payload(input: &TurnModelTelemetryInput<'_>) -> Value {
-    json!({
+    let mut payload = json!({
         "scope": "session", "sessionId": input.session_id, "turnId": input.turn_id,
         "threadId": input.thread_id, "projectId": input.project_id, "provider": input.provider,
         "accountId": input.account_id, "status": input.status, "errorCode": input.error_code,
@@ -583,7 +605,19 @@ pub fn build_model_telemetry_payload(input: &TurnModelTelemetryInput<'_>) -> Val
         "downgraded": input.downgraded,
         "limitScope": input.limit_scope.map(RateLimitScope::as_telemetry_str),
         "attemptedModels": input.attempted_models,
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(invocation_id) = non_empty(input.invocation_id) {
+            obj.insert("invocationId".to_string(), json!(invocation_id));
+        }
+        if let Some(parent_id) = non_empty(input.parent_invocation_id) {
+            obj.insert("parentInvocationId".to_string(), json!(parent_id));
+        }
+        if let Some(latency) = input.latency {
+            obj.insert("latency".to_string(), json!(latency));
+        }
+    }
+    payload
 }
 
 pub fn extract_reset_hint(resets_at: Option<&str>, message: &str) -> Option<String> {
@@ -1000,9 +1034,7 @@ pub fn apply_manual_session_switch_on_db(
             account["id"].as_str() == Some(target_account_id.as_str())
                 && account["authMode"].as_str() != Some("subscription_cli")
                 && account["archivedAt"].is_null()
-                && crate::routes_batch2::providers_secrets::account_matches_enabled_provider(
-                    account, &norm,
-                )
+                && crate::account_selection::account_matches_enabled_provider(account, &norm)
         });
     if !needs_login && !usable_without_login {
         return Err(DbError::InvalidInput {
@@ -2189,12 +2221,60 @@ mod tests {
             downgraded: false,
             limit_scope: None,
             attempted_models: &["claude-opus-5-5-high".to_string()],
+            invocation_id: None,
+            parent_invocation_id: None,
+            latency: None,
         });
         assert_eq!(
             telemetry_unobserved["modelRequested"],
             "claude-opus-5-5-high"
         );
         assert!(telemetry_unobserved["modelObserved"].is_null());
+        assert!(telemetry_unobserved.get("invocationId").is_none());
+        assert!(telemetry_unobserved.get("parentInvocationId").is_none());
+        assert!(telemetry_unobserved.get("latency").is_none());
+
+        let latency = TurnLatencyBreakdown {
+            queue_wait_ms: Some(12),
+            workspace_wait_ms: None,
+            prompt_assembly_ms: Some(34),
+            spawn_ms: Some(56),
+            first_output_ms: Some(78),
+            execution_ms: Some(190),
+            total_ms: 292,
+        };
+        let telemetry_with_latency = build_model_telemetry_payload(&TurnModelTelemetryInput {
+            session_id: "sess-1",
+            turn_id: "turn-2",
+            thread_id: "th-1",
+            project_id: Some("proj-1"),
+            provider: "claude",
+            account_id: Some("acc-c1"),
+            status: "completed",
+            error_code: None,
+            model_requested: Some("claude-opus-4-6"),
+            model_executed: Some("claude-opus-4-6"),
+            model_observed: Some("claude-opus-4-6"),
+            downgraded: false,
+            limit_scope: None,
+            attempted_models: &["claude-opus-4-6".to_string()],
+            invocation_id: Some("inv-child"),
+            parent_invocation_id: Some("inv-parent"),
+            latency: Some(&latency),
+        });
+        assert_eq!(telemetry_with_latency["invocationId"], "inv-child");
+        assert_eq!(telemetry_with_latency["parentInvocationId"], "inv-parent");
+        assert_eq!(
+            telemetry_with_latency["latency"],
+            json!({
+                "queueWaitMs": 12,
+                "promptAssemblyMs": 34,
+                "spawnMs": 56,
+                "firstOutputMs": 78,
+                "executionMs": 190,
+                "totalMs": 292,
+            })
+        );
 
         let downgrade_payload = build_model_downgrade_event_payload(&ModelDowngradeEventInput {
             provider: "claude",

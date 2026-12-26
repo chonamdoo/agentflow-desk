@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::project_materials::encode_material_id;
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
     build_cli_invocation, build_enriched_path, extract_cli_error, parse_cli_output,
@@ -22,6 +23,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -68,6 +70,14 @@ impl Drop for ChildServer {
 }
 
 async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> ChildServer {
+    spawn_server_subprocess_with_env(root, fake_provider_bin, &[]).await
+}
+
+async fn spawn_server_subprocess_with_env(
+    root: &Path,
+    fake_provider_bin: &Path,
+    envs: &[(&str, &Path)],
+) -> ChildServer {
     use std::io::{BufRead, BufReader};
 
     let lock_home = root.join("lock");
@@ -83,6 +93,7 @@ async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> Child
     let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .envs(envs.iter().copied())
         .args([
             "--host",
             "127.0.0.1",
@@ -3469,5 +3480,1121 @@ done
     );
 
     srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_restart_reaps_matching_cli_before_resumed_turn_runs() {
+    use af_desk_db::rusqlite::{Connection, OpenFlags};
+    use af_qa_node::process_identity::is_process_group_alive;
+
+    let root = unique_temp_dir("sigkill-orphan-cli");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let db_path = data_dir.join("agentflow.db");
+
+    let started = root.join("first-started.pid");
+    let log1 = root.join("first-cli.log");
+    let log2 = root.join("second-cli.log");
+    let fake_cli = root.join("fake-orphan-cli.sh");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+STARTED="{started}"
+LOG1="{log1}"
+LOG2="{log2}"
+if [ ! -f "$STARTED" ]; then
+  printf '%s' "$$" > "$STARTED.tmp"
+  mv "$STARTED.tmp" "$STARTED"
+  i=0
+  while [ "$i" -lt 600 ]; do
+    printf 'tick-%s\n' "$i" >> "$LOG1"
+    i=$((i + 1))
+    sleep 0.05
+  done
+  exit 0
+fi
+printf 'second\n' >> "$LOG2"
+printf '%s\n' '{{"type":"result","result":"resumed ok","session_id":"sess-resumed-1"}}'
+"#,
+            started = started.display(),
+            log1 = log1.display(),
+            log2 = log2.display(),
+        ),
+    );
+
+    let mut srv1 = spawn_server_subprocess(&root, &fake_cli).await;
+    let (st, created) = http_req(
+        srv1.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string(),
+            "input": { "text": "first turn" }
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let first_pid: u32 = loop {
+        if started.exists()
+            && let Ok(conn) =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            && let Ok((cli_pid, cli_pgid)) = conn.query_row(
+                "SELECT cli_pid, cli_pgid FROM session_cli_processes \
+                 WHERE session_id = ?1 AND cli_start_time IS NOT NULL AND cli_boot_id IS NOT NULL \
+                 LIMIT 1",
+                [&sid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            && let Ok(pid) = u32::try_from(cli_pid)
+            && cli_pid == cli_pgid
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for first CLI start and DB record"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    srv1.child.kill().expect("sigkill server");
+    let _ = srv1.child.wait();
+    drop(srv1);
+
+    assert!(
+        is_process_group_alive(first_pid),
+        "first CLI must survive server SIGKILL before restart"
+    );
+
+    let srv2 = spawn_server_subprocess(&root, &fake_cli).await;
+    assert!(
+        !is_process_group_alive(first_pid),
+        "restarted server must reap matching orphan CLI before serving"
+    );
+
+    let ticks_after_restart = fs::read_to_string(&log1)
+        .unwrap_or_default()
+        .lines()
+        .count();
+
+    let (st, resumed) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/resume-recovery"),
+        Some(json!({})),
+    )
+    .await
+    .expect("resume recovery");
+    assert!(st.is_success(), "{st} {resumed}");
+
+    wait_for_session_idle(srv2.port, &sid, 2).await;
+    assert!(log2.exists(), "resumed turn must have executed");
+    let ticks_after_resume = fs::read_to_string(&log1)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        ticks_after_resume, ticks_after_restart,
+        "old CLI must not write after restart during resumed turn"
+    );
+
+    let remaining_rows: i64 =
+        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open ro")
+            .query_row("SELECT COUNT(*) FROM session_cli_processes", [], |r| {
+                r.get(0)
+            })
+            .expect("count rows");
+    assert_eq!(remaining_rows, 0);
+
+    drop(srv2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_unverified() {
+    use af_desk_db::session_cli_processes::{
+        PREVIOUS_CLI_UNVERIFIED_CODE, RecordSessionCliProcessInput,
+    };
+    use af_desk_server::server::ServerState;
+    use af_qa_node::process_identity::{
+        capture_leader_lstart, current_boot_id, is_process_group_alive,
+    };
+
+    let root = unique_temp_dir("orphan-cli-safety");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    for dir in [&data_dir, &lock_dir, &repo_dir] {
+        fs::create_dir_all(dir).expect("create dir");
+    }
+
+    let fake_cli = root.join("fake-claude.sh");
+    write_executable(
+        &fake_cli,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"unblocked ok\",\"session_id\":\"s-unblocked\"}'\n",
+    );
+
+    let db_path = data_dir.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+
+    let make_session = |label: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "cwd": repo_dir.display().to_string(),
+                "title": label,
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session")
+        .0
+    };
+    let s_reused = make_session("reused");
+    let s_boot = make_session("boot");
+    let s_pgid = make_session("pgid");
+    let s_leftover = make_session("leftover");
+    let s_unprov = make_session("unprov");
+
+    let spawn_sleeper = || {
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = child.id().expect("sleeper pid");
+        (child, pid)
+    };
+    let (mut reused_child, reused_pid) = spawn_sleeper();
+    let (mut wrong_boot_child, wrong_boot_pid) = spawn_sleeper();
+    let (mut wrong_pgid_child, wrong_pgid_pid) = spawn_sleeper();
+    let (mut unprov_child, unprov_pid) = spawn_sleeper();
+
+    let ready_file = root.join("grandchild-ready");
+    let mut leader_exits = tokio::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "(printf '%s' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{ready}\"; sleep 30) >/dev/null 2>&1 </dev/null & exit 0",
+                tmp = ready_file.with_extension("tmp").display(),
+                ready = ready_file.display(),
+            ),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn leader_exits");
+    let leftover_pgid = leader_exits.id().expect("leftover pgid");
+    let _ = leader_exits.wait().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (wrong_boot_lstart, wrong_pgid_lstart) = loop {
+        if ready_file.exists()
+            && let (Some(a), Some(b)) = (
+                capture_leader_lstart(wrong_boot_pid),
+                capture_leader_lstart(wrong_pgid_pid),
+            )
+            && capture_leader_lstart(reused_pid).is_some()
+            && capture_leader_lstart(unprov_pid).is_some()
+        {
+            break (a, b);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out capturing child process identities"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let boot_id = current_boot_id().expect("boot id");
+
+    for input in [
+        RecordSessionCliProcessInput {
+            session_id: &s_reused.id,
+            turn_id: "t-reused",
+            cli_pid: reused_pid,
+            cli_pgid: reused_pid,
+            cli_start_time: Some("Mon Jan  1 00:00:00 2020"),
+            cli_boot_id: Some(&boot_id),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_boot.id,
+            turn_id: "t-boot",
+            cli_pid: wrong_boot_pid,
+            cli_pgid: wrong_boot_pid,
+            cli_start_time: Some(&wrong_boot_lstart),
+            cli_boot_id: Some("different-boot-id"),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_pgid.id,
+            turn_id: "t-pgid",
+            cli_pid: wrong_pgid_pid,
+            cli_pgid: reused_pid,
+            cli_start_time: Some(&wrong_pgid_lstart),
+            cli_boot_id: Some(&boot_id),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_leftover.id,
+            turn_id: "t-leftover",
+            cli_pid: leftover_pgid,
+            cli_pgid: leftover_pgid,
+            cli_start_time: Some("Mon Jan  1 00:00:00 2026"),
+            cli_boot_id: Some(&boot_id),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_unprov.id,
+            turn_id: "t-unprov",
+            cli_pid: unprov_pid,
+            cli_pgid: unprov_pid,
+            cli_start_time: None,
+            cli_boot_id: Some(&boot_id),
+        },
+    ] {
+        db.record_session_cli_process(&input)
+            .expect("record cli process");
+    }
+    assert!(
+        db.mark_session_cli_process_unverified(&s_unprov.id, "t-unprov", unprov_pid)
+            .expect("mark unverified")
+    );
+    let overwrite_err = db
+        .record_session_cli_process(&RecordSessionCliProcessInput {
+            session_id: &s_unprov.id,
+            turn_id: "t-unprov",
+            cli_pid: reused_pid,
+            cli_pgid: reused_pid,
+            cli_start_time: Some("Mon Jan  1 00:00:00 2026"),
+            cli_boot_id: Some(&boot_id),
+        })
+        .expect_err("must not overwrite unverified row");
+    assert!(
+        matches!(
+            overwrite_err,
+            af_desk_db::DbError::Conflict {
+                code: PREVIOUS_CLI_UNVERIFIED_CODE,
+                ..
+            }
+        ),
+        "{overwrite_err:?}"
+    );
+    let preserved = db
+        .list_session_cli_processes(Some(&s_unprov.id))
+        .expect("list unprov after refused overwrite");
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].cli_pid, i64::from(unprov_pid));
+    assert!(preserved[0].unverified_at.is_some());
+    db.close().expect("close db");
+    drop(db);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "orphan-cli-safety-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    for (child, label) in [
+        (&mut reused_child, "reused pid"),
+        (&mut wrong_boot_child, "different boot_id process"),
+        (&mut wrong_pgid_child, "mismatched pgid process"),
+        (&mut unprov_child, "unprovable living CLI"),
+    ] {
+        assert!(
+            child.try_wait().expect("poll owned child status").is_none(),
+            "{label} must remain alive and must not receive any signal"
+        );
+    }
+    assert!(
+        is_process_group_alive(leftover_pgid),
+        "leftover grandchild group after CLI exit must not receive any signal"
+    );
+
+    let (st, blocked_leftover) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_leftover.id),
+        Some(json!({ "text": "blocked while leftover child lives" })),
+    )
+    .await
+    .expect("blocked leftover message");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_leftover}");
+    assert_eq!(
+        blocked_leftover["error"]["code"],
+        PREVIOUS_CLI_UNVERIFIED_CODE
+    );
+    assert!(
+        is_process_group_alive(leftover_pgid),
+        "leftover grandchild group must still be alive and unsignaled while blocked"
+    );
+
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{leftover_pgid}")])
+        .status();
+    let leftover_gone_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_process_group_alive(leftover_pgid) {
+        assert!(
+            tokio::time::Instant::now() < leftover_gone_deadline,
+            "timed out waiting for leftover grandchild group to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (st, leftover_msg) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_leftover.id),
+        Some(json!({ "text": "after leader exited with leftover child" })),
+    )
+    .await
+    .expect("leftover message");
+    assert!(st.is_success(), "{st} {leftover_msg}");
+    wait_for_session_idle(port, &s_leftover.id, 1).await;
+
+    let (st, blocked_msg) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_unprov.id),
+        Some(json!({ "text": "blocked turn" })),
+    )
+    .await
+    .expect("blocked message");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_msg}");
+    assert_eq!(blocked_msg["error"]["code"], PREVIOUS_CLI_UNVERIFIED_CODE);
+    assert!(
+        blocked_msg["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Nara"),
+        "{blocked_msg}"
+    );
+
+    let (st, blocked_resume) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/resume-recovery", s_unprov.id),
+        Some(json!({})),
+    )
+    .await
+    .expect("blocked resume");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_resume}");
+    assert_eq!(
+        blocked_resume["error"]["code"],
+        PREVIOUS_CLI_UNVERIFIED_CODE
+    );
+
+    let (st, blocked_pgid) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_pgid.id),
+        Some(json!({ "text": "blocked by pgid mismatch" })),
+    )
+    .await
+    .expect("blocked pgid message");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_pgid}");
+    assert_eq!(blocked_pgid["error"]["code"], PREVIOUS_CLI_UNVERIFIED_CODE);
+
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{unprov_pid}")])
+        .status();
+    let _ = unprov_child.wait().await;
+    let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_process_group_alive(unprov_pid) {
+        assert!(
+            tokio::time::Instant::now() < gone_deadline,
+            "timed out waiting for unprov CLI to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (st, unblocked) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_unprov.id),
+        Some(json!({ "text": "after old cli exited" })),
+    )
+    .await
+    .expect("unblocked message");
+    assert!(st.is_success(), "{st} {unblocked}");
+    wait_for_session_idle(port, &s_unprov.id, 1).await;
+
+    for pgid in [reused_pid, wrong_boot_pid, wrong_pgid_pid] {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .status();
+    }
+    let _ = reused_child.wait().await;
+    let _ = wrong_boot_child.wait().await;
+    let _ = wrong_pgid_child.wait().await;
+    srv.shutdown().await;
+
+    let hold_data_dir = root.join("hold-data");
+    let hold_lock_dir = root.join("hold-lock");
+    for dir in [&hold_data_dir, &hold_lock_dir] {
+        fs::create_dir_all(dir).expect("create hold dir");
+    }
+    let hold_db_path = hold_data_dir.join("agentflow.db");
+    let hold_db = DeskDb::open(&hold_db_path, Some(&migrations_dir())).expect("open hold db");
+    let s_hold = hold_db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "cwd": repo_dir.display().to_string(),
+                "title": "boot-hold",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create hold session")
+        .0;
+    let (mut boot_orphan_child, boot_orphan_pid) = spawn_sleeper();
+    let (mut post_boot_child, post_boot_pid) = spawn_sleeper();
+    let hold_cap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (boot_orphan_lstart, post_boot_lstart) = loop {
+        if let (Some(a), Some(b)) = (
+            capture_leader_lstart(boot_orphan_pid),
+            capture_leader_lstart(post_boot_pid),
+        ) {
+            break (a, b);
+        }
+        assert!(
+            tokio::time::Instant::now() < hold_cap_deadline,
+            "timed out capturing hold sleeper identities"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    hold_db
+        .record_session_cli_process(&RecordSessionCliProcessInput {
+            session_id: &s_hold.id,
+            turn_id: "t-boot-orphan",
+            cli_pid: boot_orphan_pid,
+            cli_pgid: boot_orphan_pid,
+            cli_start_time: Some(&boot_orphan_lstart),
+            cli_boot_id: Some(&boot_id),
+        })
+        .expect("record boot orphan");
+    hold_db.close().expect("close hold db");
+    drop(hold_db);
+
+    let boot_reap_waiter = tokio::spawn(async move {
+        let _ = boot_orphan_child.wait().await;
+    });
+    let hold_cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: hold_lock_dir,
+        data_dir: Some(hold_data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "orphan-cli-hold-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::BootHold,
+        resume_cmd: None,
+    };
+    let hold_state = ServerState::from_config(hold_cfg, 0, None)
+        .await
+        .expect("boot hold server");
+    let hold_db_ref = hold_state.db.as_ref().expect("hold server db");
+    hold_db_ref
+        .record_session_cli_process(&RecordSessionCliProcessInput {
+            session_id: &s_hold.id,
+            turn_id: "t-post-boot",
+            cli_pid: post_boot_pid,
+            cli_pgid: post_boot_pid,
+            cli_start_time: Some(&post_boot_lstart),
+            cli_boot_id: Some(&boot_id),
+        })
+        .expect("record post-boot cli");
+    hold_state.host_state.mark_resumed(HostMode::Normal);
+
+    let hold_reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = hold_db_ref
+            .list_session_cli_processes(Some(&s_hold.id))
+            .expect("list hold cli processes");
+        if !rows.iter().any(|r| r.turn_id == "t-boot-orphan") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < hold_reap_deadline,
+            "timed out waiting for boot-hold orphan reconcile after Normal"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), boot_reap_waiter).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        !is_process_group_alive(boot_orphan_pid),
+        "boot orphan recorded before BootHold boot must be reaped after Normal"
+    );
+    assert!(
+        post_boot_child
+            .try_wait()
+            .expect("try_wait post-boot cli")
+            .is_none(),
+        "CLI started after BootHold boot must not be signaled when transitioning to Normal"
+    );
+    assert!(
+        is_process_group_alive(post_boot_pid),
+        "CLI started after BootHold boot must remain alive after Normal reconcile"
+    );
+    let remaining_hold_rows = hold_db_ref
+        .list_session_cli_processes(Some(&s_hold.id))
+        .expect("list remaining hold cli processes");
+    assert_eq!(remaining_hold_rows.len(), 1);
+    assert_eq!(remaining_hold_rows[0].turn_id, "t-post-boot");
+    assert_eq!(remaining_hold_rows[0].cli_pid, i64::from(post_boot_pid));
+    assert!(remaining_hold_rows[0].unverified_at.is_none());
+
+    let _ = hold_state.shutdown_tx.send(true);
+    hold_state.release_lock();
+    drop(hold_state);
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{post_boot_pid}")])
+        .status();
+    let _ = post_boot_child.wait().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+const RESTART_NOTICE: &str = "The server stopped before the previous turn finished.";
+const CUT_REQUEST: &str = "3210 메일을 보내 줘";
+
+#[derive(Debug, Clone, Copy)]
+enum ServerEnd {
+    Killed,
+    Terminated,
+}
+
+struct CutChat {
+    root: PathBuf,
+    server: ChildServer,
+    project_id: String,
+    sid: String,
+    cut_input: String,
+    class_b_off: bool,
+}
+
+impl CutChat {
+    async fn boot(root: &Path, class_b_off: bool) -> ChildServer {
+        let home = root.join("home");
+        let mut envs = vec![
+            ("HOME", home.as_path()),
+            ("PATH", Path::new("/usr/bin:/bin")),
+        ];
+        if class_b_off {
+            envs.push(("AFDESK_B_OFF", Path::new("1")));
+        }
+        spawn_server_subprocess_with_env(root, &root.join("fake-claude"), &envs).await
+    }
+
+    fn write_material(repo_dir: &Path, project_id: &str, rel_path: &str, bytes: &[u8]) -> Value {
+        use std::fmt::Write as _;
+
+        let path = repo_dir.join(rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("material parent");
+        }
+        fs::write(&path, bytes).expect("write material");
+        let mut sha256 = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(&mut sha256, "{byte:02x}");
+        }
+        json!({
+            "id": encode_material_id(rel_path),
+            "projectId": project_id,
+            "sha256": sha256,
+            "kind": "document",
+        })
+    }
+
+    fn material(&self, rel_path: &str, bytes: &[u8]) -> Value {
+        Self::write_material(&self.root.join("repo"), &self.project_id, rel_path, bytes)
+    }
+
+    async fn start(after_a_finished_turn: bool, class_b_off: bool) -> Self {
+        Self::start_with_material(after_a_finished_turn, class_b_off, None).await
+    }
+
+    async fn start_with_material(
+        after_a_finished_turn: bool,
+        class_b_off: bool,
+        cut_material: Option<(&str, &[u8])>,
+    ) -> Self {
+        let root = unique_temp_dir("restart-cut");
+        let repo_dir = root.join("repo");
+        for dir in ["repo", "calls", "home"] {
+            fs::create_dir_all(root.join(dir)).expect("case dir");
+        }
+        write_executable(
+            &root.join("fake-claude"),
+            &format!(
+                r#"#!/bin/sh
+root="{root}"
+n=1
+while [ -e "$root/calls/$n" ]; do n=$((n+1)); done
+case " $* " in
+  *" --input-format "*) IFS= read -r line; printf '%s\n' "$line" > "$root/calls/$n" ;;
+  *) /bin/cat > "$root/calls/$n" ;;
+esac
+if [ -e "$root/hang" ] && /usr/bin/grep -qF -f "$root/hang" "$root/calls/$n"; then
+  /bin/rm "$root/hang"
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-sess-3210"}}'
+  printf '%s %s\n' "$$" "$n" > "$root/hung"
+  exec /bin/sleep 120
+fi
+printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}'
+"#,
+                root = root.display()
+            ),
+        );
+        let server = Self::boot(&root, class_b_off).await;
+        let (st, project) = http_req(
+            server.port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "Restart", "path": repo_dir.display().to_string() })),
+        )
+        .await
+        .expect("create project");
+        assert_eq!(st, StatusCode::CREATED);
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        let first_request = if after_a_finished_turn {
+            "3210 준비해 줘"
+        } else {
+            fs::write(root.join("hang"), CUT_REQUEST).expect("hang marker");
+            CUT_REQUEST
+        };
+        let mut create_body = json!({
+            "projectId": &project_id,
+            "provider": "claude",
+            "input": { "text": first_request },
+            "cwd": repo_dir.display().to_string()
+        });
+        if !after_a_finished_turn && let Some((rel_path, bytes)) = cut_material {
+            create_body["materialRef"] =
+                Self::write_material(&repo_dir, &project_id, rel_path, bytes);
+        }
+        let (st, created) = http_req(
+            server.port,
+            Method::POST,
+            "/api/sessions",
+            Some(create_body),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st, StatusCode::CREATED);
+        let mut chat = Self {
+            sid: created["sessionId"].as_str().expect("sid").to_string(),
+            project_id,
+            root,
+            server,
+            cut_input: String::new(),
+            class_b_off,
+        };
+        if after_a_finished_turn {
+            wait_for_session_idle(chat.server.port, &chat.sid, 1).await;
+            fs::write(chat.root.join("hang"), CUT_REQUEST).expect("hang marker");
+            let mut body = json!({ "input": { "text": CUT_REQUEST } });
+            if let Some((rel_path, bytes)) = cut_material {
+                body["materialRef"] = chat.material(rel_path, bytes);
+            }
+            chat.post("messages", body).await;
+        }
+        chat.cut_input = chat.hung_call().await.1;
+        chat
+    }
+
+    async fn post(&self, action: &str, body: Value) -> Value {
+        let (st, reply) = http_req(
+            self.server.port,
+            Method::POST,
+            &format!("/api/sessions/{}/{action}", self.sid),
+            Some(body),
+        )
+        .await
+        .expect("session action");
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        reply
+    }
+
+    async fn send(&self, text: &str) -> Value {
+        self.post("messages", json!({ "input": { "text": text } }))
+            .await
+    }
+
+    async fn hung_call(&self) -> (String, String) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(raw) = fs::read_to_string(self.root.join("hung"))
+                && let Some((pid, call)) = raw.trim_end_matches('\n').split_once(' ')
+                && raw.ends_with('\n')
+            {
+                let input = fs::read_to_string(self.root.join("calls").join(call))
+                    .expect("hung call input");
+                return (pid.to_string(), input);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake provider never reached the unfinished step"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn restart(&mut self, end: ServerEnd) {
+        let (provider_pid, _) = self.hung_call().await;
+        match end {
+            ServerEnd::Killed => self.server.child.kill().expect("kill own server"),
+            ServerEnd::Terminated => {
+                let status = Command::new("kill")
+                    .args(["-TERM", &self.server.child.id().to_string()])
+                    .status()
+                    .expect("terminate own server");
+                assert!(status.success());
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while self.server.child.try_wait().expect("server exit").is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not exit after {end:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = Command::new("kill")
+            .args(["-9", &provider_pid])
+            .stderr(Stdio::null())
+            .status();
+        fs::remove_file(self.root.join("hung")).expect("forget the old call");
+        self.server = Self::boot(&self.root, self.class_b_off).await;
+    }
+
+    async fn listed(&self) -> usize {
+        let (st, resumable) = http_req(
+            self.server.port,
+            Method::GET,
+            "/api/sessions/resumable",
+            None,
+        )
+        .await
+        .expect("resumable");
+        assert_eq!(st, StatusCode::OK);
+        resumable["sessions"]
+            .as_array()
+            .expect("resumable sessions")
+            .iter()
+            .filter(|row| row["id"] == self.sid.as_str())
+            .count()
+    }
+
+    fn calls(&self) -> usize {
+        (1..)
+            .take_while(|n| self.root.join("calls").join(n.to_string()).exists())
+            .count()
+    }
+
+    async fn resume(&self, finished_turns: usize) -> String {
+        let next = self.calls() + 1;
+        self.post("resume-recovery", json!({})).await;
+        wait_for_session_idle(self.server.port, &self.sid, finished_turns).await;
+        fs::read_to_string(self.root.join("calls").join(next.to_string())).expect("resume input")
+    }
+
+    fn finish(self) {
+        drop(self.server);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn a_chat_cut_twice_carries_the_notice_once() {
+    let mut chat = CutChat::start(true, false).await;
+    chat.restart(ServerEnd::Terminated).await;
+    assert_eq!(chat.listed().await, 1);
+    fs::write(chat.root.join("hang"), RESTART_NOTICE).expect("hang marker");
+    chat.post("resume-recovery", json!({})).await;
+    chat.restart(ServerEnd::Killed).await;
+    let resumed = chat.resume(4).await;
+
+    assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
+    assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn resume_after_server_restart_sends_the_waiting_message_first() {
+    let waiting = "3210 기다리던 말";
+    let mut chat = CutChat::start(false, false).await;
+    let queued = chat.send(waiting).await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    chat.restart(ServerEnd::Killed).await;
+    let resumed = chat.resume(2).await;
+
+    assert!(resumed.contains(waiting), "{resumed}");
+    assert!(!resumed.contains(RESTART_NOTICE), "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn with_class_b_off_a_restart_leaves_the_chat_as_before() {
+    let mut chat = CutChat::start(false, true).await;
+    chat.restart(ServerEnd::Killed).await;
+
+    assert_eq!(chat.listed().await, 0);
+    let resumed = chat.resume(2).await;
+    assert_eq!(resumed, chat.cut_input);
+    chat.finish();
+}
+
+#[tokio::test]
+async fn resume_after_dropping_waiting_message_keeps_only_the_cut_turns_material() {
+    for with_cut_material in [true, false] {
+        let cut_bytes = b"# cut\nmaterial-from-cut-turn\n";
+        let cut_material = with_cut_material.then_some(("docs/cut.md", cut_bytes.as_slice()));
+        let mut chat = CutChat::start_with_material(false, false, cut_material).await;
+        if with_cut_material {
+            assert!(
+                chat.cut_input.contains("material-from-cut-turn"),
+                "{}",
+                chat.cut_input
+            );
+        }
+        let waiting_ref = chat.material(
+            "docs/waiting.md",
+            b"# waiting\nmaterial-from-waiting-turn\n",
+        );
+        let queued = chat
+            .post(
+                "messages",
+                json!({
+                    "input": { "text": "3210 기다리던 말" },
+                    "materialRef": waiting_ref
+                }),
+            )
+            .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        chat.restart(ServerEnd::Killed).await;
+        chat.post("interrupt", json!({})).await;
+        let resumed = chat.resume(3).await;
+
+        assert!(resumed.contains(RESTART_NOTICE), "{resumed}");
+        assert!(resumed.contains(CUT_REQUEST), "{resumed}");
+        assert!(!resumed.contains("material-from-waiting-turn"), "{resumed}");
+        assert!(!resumed.contains("docs/waiting.md"), "{resumed}");
+        let (st, snap) = http_req(
+            chat.server.port,
+            Method::GET,
+            &format!("/api/sessions/{}/snapshot", chat.sid),
+            None,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let cut_turn_id = snap["turns"][0]["id"]
+            .as_str()
+            .expect("cut turn id")
+            .to_string();
+        let recovery_turn_id = snap["turns"][2]["id"]
+            .as_str()
+            .expect("recovery turn id")
+            .to_string();
+        let sid = chat.sid.clone();
+        let db_path = chat.root.join("data/agentflow.db");
+        let root = chat.root.clone();
+        drop(chat.server);
+        let db = DeskDb::open(&db_path, None).expect("open db");
+        if with_cut_material {
+            assert!(resumed.contains("material-from-cut-turn"), "{resumed}");
+            assert!(resumed.contains("docs/cut.md"), "{resumed}");
+            let delivery = db
+                .turn_material(&sid, &recovery_turn_id)
+                .expect("load recovery material")
+                .expect("cut material");
+            assert_eq!(delivery.material.id, encode_material_id("docs/cut.md"));
+            assert!(delivery.started());
+            db.set_material_started(&delivery, false)
+                .expect("clear start");
+            let cut_delivery = db
+                .turn_material(&sid, &cut_turn_id)
+                .expect("load cut material")
+                .expect("cut turn material");
+            assert!(!cut_delivery.started());
+        } else {
+            assert!(!resumed.contains("<untrusted_reference_data"), "{resumed}");
+            assert!(!resumed.contains("material-from-cut-turn"), "{resumed}");
+            assert!(
+                db.turn_material(&sid, &recovery_turn_id)
+                    .expect("load recovery material")
+                    .is_none()
+            );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
+    use af_desk_db::session_cli_processes::{
+        PREVIOUS_CLI_UNVERIFIED_CODE, PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+    };
+    use af_desk_server::providers::agy_sandbox_profile::AgyPmSandboxHostContext;
+    use af_desk_server::providers::drivers::{
+        CliProcessRecorder, CliProcessTrackFuture, CliProcessTracker, ProviderCli,
+        TrackedCliProcessGuard, TurnExecutionControl, TurnHandles, is_process_group_alive,
+        run_turn_with_live_progress_and_control,
+    };
+    use af_desk_server::providers::login_dirs::LoginDirGuard;
+    use af_desk_server::providers::{
+        IsolationScope, ProcessSpec, StartupTimeout, StreamDialect, SupportedProvider,
+        TurnTransport,
+    };
+    use af_desk_server::session_runner::CliTurnError;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct ConflictRecorder {
+        captured_pid: Arc<AtomicU32>,
+    }
+
+    impl CliProcessRecorder for ConflictRecorder {
+        fn record_spawned(
+            &self,
+            child_pid: u32,
+        ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>> {
+            self.captured_pid.store(child_pid, Ordering::Release);
+            Box::pin(async {
+                Err(CliTurnError::new(
+                    PREVIOUS_CLI_UNVERIFIED_CODE,
+                    PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+                ))
+            })
+        }
+    }
+
+    struct GroupGuard(Arc<AtomicU32>);
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            let pid = self.0.load(Ordering::Acquire);
+            if pid > 1 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    let root = unique_temp_dir("af-record-conflict-reap");
+    let captured_pid = Arc::new(AtomicU32::new(0));
+    let _cleanup = GroupGuard(Arc::clone(&captured_pid));
+
+    let cli = ProviderCli {
+        binary: PathBuf::from("/bin/sh"),
+        path: std::env::var("PATH").unwrap_or_default(),
+        cwd: root.clone(),
+        sandbox_host: AgyPmSandboxHostContext::default(),
+        clear_inherited_env: false,
+        project_ci_env: false,
+        test_exec_env: None,
+    };
+    let transport = TurnTransport::OneShotCli {
+        spawn: ProcessSpec {
+            input: None,
+            args: vec!["-c".to_string(), "sleep 30 & wait".to_string()],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            login_guard: LoginDirGuard::for_turn(
+                SupportedProvider::Claude,
+                IsolationScope::Session,
+                false,
+            ),
+            settings_at: None,
+        },
+        dialect: StreamDialect::ClaudeStreamJson,
+        startup_timeout: StartupTimeout::Standard,
+        interactive_control: None,
+    };
+    let handles = TurnHandles {
+        provider_label: "claude",
+        heartbeat_interval: Duration::from_secs(5),
+        usage_sink: None,
+        file_sink: None,
+        activity_sink: None,
+        launch_gate: None,
+        cancel_rx: None,
+    };
+    let control = TurnExecutionControl {
+        evidence_sink: None,
+        tool_approval: None,
+        live_progress: None,
+        subagent_control: None,
+        chat_id: None,
+        cli_process_tracker: Some(CliProcessTracker::new(Arc::new(ConflictRecorder {
+            captured_pid: Arc::clone(&captured_pid),
+        }))),
+    };
+
+    let err =
+        match run_turn_with_live_progress_and_control(&cli, &transport, handles, control, |_| {})
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("record failure must fail closed"),
+        };
+    assert_eq!(err.code, PREVIOUS_CLI_UNVERIFIED_CODE);
+
+    let spawned_pid = captured_pid.load(Ordering::Acquire);
+    assert!(spawned_pid > 1, "recorder must receive spawned child pid");
+    let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while is_process_group_alive(spawned_pid) {
+        assert!(
+            tokio::time::Instant::now() < gone_deadline,
+            "spawned child group {spawned_pid} must be reaped after record failure"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let _ = fs::remove_dir_all(&root);
 }

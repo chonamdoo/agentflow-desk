@@ -4,6 +4,8 @@ import {
   importBotSkillZip,
   unpinBotSkill,
 } from "@/components/agents/skill-sync-api";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 import {
   AF_BTN_SECONDARY,
   AF_INPUT_CLASS,
@@ -80,10 +82,11 @@ export function BotPinnedSkillsSection({
     }
   }, []);
 
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const stateForBot: BotPinnedSkillsState =
     skillsState.botId === botId ? skillsState : { kind: "loading", botId };
 
-  const disabled = estopActive || Boolean(bootHold) || busyAction !== null;
+  const disabled = estopActive || viewOnly || Boolean(bootHold) || busyAction !== null;
   const countBadge =
     stateForBot.kind === "ready"
       ? String(stateForBot.skills.length)
@@ -307,6 +310,11 @@ export function BotPinnedSkillsSection({
 
         <div className="flex flex-col gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-(--s3u)">
           <span className="font-semibold text-foreground">ZIP 스킬 등록 · 버전 교체</span>
+          {viewOnly ? (
+            <p role="status" className="text-3xs text-muted-foreground">
+              {VIEW_ONLY_CHANGE_REASON}
+            </p>
+          ) : null}
           <input
             ref={fileInputRef}
             type="file"

@@ -9,6 +9,7 @@ import AppKit
 
 public struct EvidenceListView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let board: BoardStore
     private let projects: ProjectsStore?
     private let connection: ConnectionStore
@@ -100,17 +101,24 @@ public struct EvidenceListView: View {
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif
-        .sheet(isPresented: $choosing) {
+        .sheet(
+            isPresented: $choosing,
+            onDismiss: { NaraSheetSlotHelper.release(id: "evidence-project-chooser", coordinator: sheetCoordinator) }
+        ) {
             if let projects {
                 ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false, allowsAll: !work) { project in
                     select(project)
                 }
             }
         }
-        .sheet(isPresented: $searching) {
+        .sheet(
+            isPresented: $searching,
+            onDismiss: { NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator) }
+        ) {
             if let projects, let onOpenSession {
                 TranscriptSearch(store: projects, connection: connection) { session, project in
                     searching = false
+                    NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator)
                     onOpenSession(session, project)
                 }
             }
@@ -118,8 +126,14 @@ public struct EvidenceListView: View {
         .onChange(of: DirectoryScope(connection.state)) { _, _ in
             choosing = false
             searching = false
+            NaraSheetSlotHelper.release(id: "evidence-project-chooser", coordinator: sheetCoordinator)
+            NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator)
             searchQuery = ""
             archiveNotice = nil
+        }
+        .onDisappear {
+            NaraSheetSlotHelper.release(id: "evidence-project-chooser", coordinator: sheetCoordinator)
+            NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator)
         }
         .onChange(of: selectedProjectId) { _, _ in
             archiveNotice = nil
@@ -155,7 +169,11 @@ public struct EvidenceListView: View {
                             searchFocused = false
                             onOpenDrawer()
                         }
-                        Button { choosing = true } label: {
+                        Button {
+                            if NaraSheetSlotHelper.acquire(id: "evidence-project-chooser", coordinator: sheetCoordinator) {
+                                choosing = true
+                            }
+                        } label: {
                             Text("프로젝트 목록")
                                 .font(AgentFlowFont.title.weight(.bold))
                                 .foregroundStyle(palette.fg)
@@ -167,7 +185,9 @@ public struct EvidenceListView: View {
                         Spacer(minLength: 0)
                         if onOpenSession != nil, projects != nil {
                             AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
-                                searching = true
+                                if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
+                                    searching = true
+                                }
                             }
                             .keyboardShortcut("k")
                         }
@@ -218,7 +238,7 @@ public struct EvidenceListView: View {
                 LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "연결된 Desk가 없습니다",
+                            title: "연결된 Nara가 없습니다",
                             detail: "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
                             actionTitle: "기기 연결",
                             action: onPair
@@ -266,13 +286,18 @@ public struct EvidenceListView: View {
                         }
 
                         if projects != nil, onOpenSession != nil, activeSelection == nil {
-                            Button { searchFocused = false; searching = true } label: {
+                            Button {
+                                searchFocused = false
+                                if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
+                                    searching = true
+                                }
+                            } label: {
                                 HStack(spacing: AgentFlowSpace.u1) {
                                     Text("대화 \(totalSessionCount)개에서 찾기")
                                     Image(systemName: "chevron.right").font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                 }
                                 .font(AgentFlowFont.ui.weight(.medium))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(palette.fg2)
                                 .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 .contentShape(Rectangle())
                             }
@@ -282,7 +307,7 @@ public struct EvidenceListView: View {
                         if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
                             EmptyStateCard(
                                 title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
-                                detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
+                                detail: "프로젝트 선택에서 추가를 누르면 연결된 Nara의 저장소를 등록할 수 있습니다."
                             )
                         }
 
@@ -338,9 +363,13 @@ public struct EvidenceListView: View {
                                     .id(project.id)
                                 }
                                 if page == .overview, onOpenSession != nil, projectListWidth == nil {
-                                    Button("대화 찾기") { searching = true }
+                                    Button("대화 찾기") {
+                                        if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
+                                            searching = true
+                                        }
+                                    }
                                         .font(AgentFlowFont.ui.weight(.medium))
-                                        .foregroundStyle(palette.accent)
+                                        .foregroundStyle(palette.fg2)
                                         .keyboardShortcut("k")
                                         .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 }
@@ -379,7 +408,7 @@ public struct EvidenceListView: View {
                                                 }
                                                 KindTag("대화")
                                                 if let provider = session.provider {
-                                                    KindTag(provider)
+                                                    KindTag(ComposerModelFormatters.providerDisplayName(provider))
                                                 }
                                                 if let model = session.model {
                                                     KindTag(model)
@@ -602,6 +631,14 @@ public struct EvidenceDetailView: View {
     @State private var unlocked = false
     @State private var lockMessage: String?
     @State private var actionDiagnosticsExpanded = false
+    @State private var zoomedImage: ZoomedVisual?
+
+    private struct ZoomedVisual: Identifiable {
+        let id: String
+        let title: String
+        let image: Image
+        let caption: String
+    }
 
     public init(
         evidence: EvidenceStore,
@@ -635,19 +672,17 @@ public struct EvidenceDetailView: View {
                     ProgressView().frame(maxWidth: .infinity)
                 }
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "변경 내용을 불러오지 못했습니다", detail: error)
+                    NaraNote(message: "변경 내용을 불러오지 못했습니다", reason: error, tone: .failed)
                 }
                 if !unlocked {
-                    InlineNotice(
-                        tone: .needs,
-                        icon: "faceid",
-                        title: "Face ID로 열 수 있습니다",
-                        detail: lockMessage ?? "Diff와 검증 결과는 Face ID로 확인한 뒤에만 보여 줍니다."
+                    NaraNote(
+                        message: "Face ID로 열 수 있습니다",
+                        reason: lockMessage ?? "Diff와 검증 결과는 Face ID로 확인한 뒤에만 보여 줍니다.",
+                        tone: .neutral,
+                        actionTitle: "Face ID로 열기",
+                        actionIdentifier: "evidence-faceid-unlock",
+                        onAction: { Task { await unlock() } }
                     )
-                    Button { Task { await unlock() } } label: {
-                        Label("Face ID로 열기", systemImage: "faceid")
-                    }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
                 }
                 if unlocked, let item = state.evidence {
                     header(item, palette: palette)
@@ -664,6 +699,16 @@ public struct EvidenceDetailView: View {
         .screenBackground(palette)
         .navigationTitle(card.title)
         .task { await unlock() }
+        .overlay {
+            if let zoomedImage {
+                NaraFullScreenImageOverlay(
+                    title: zoomedImage.title,
+                    image: zoomedImage.image,
+                    caption: zoomedImage.caption,
+                    onDismiss: { self.zoomedImage = nil }
+                )
+            }
+        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -681,44 +726,47 @@ public struct EvidenceDetailView: View {
 
     @ViewBuilder
     private func diffSection(_ item: RunEvidence, state: EvidenceState, palette: AgentFlowPalette) -> some View {
-        HStack(spacing: AgentFlowSpace.u2) {
-            ForEach(DiffLayout.allCases, id: \.self) { layout in
-                FilterChip(title: layout.rawValue, isSelected: state.layout == layout) {
-                    evidence.send(.setLayout(layout))
-                }
-            }
-            if !item.diffFiles.isEmpty {
-                KindTag("\(item.diffFiles.count) files")
-            }
-            Spacer(minLength: 0)
-        }
-        if item.diffFiles.isEmpty {
-            EmptyStateCard(title: "Diff가 없습니다", detail: "변경된 파일이 아직 없습니다.")
-        }
-        ForEach(item.diffFiles) { file in
-            let diffShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-            VStack(alignment: .leading, spacing: 0) {
+        NaraView(
+            title: "변경 내용",
+            emptyMessage: item.diffFiles.isEmpty ? "변경된 파일이 아직 없습니다." : nil
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
-                    Text(file.path).font(AgentFlowFont.monoSmall.weight(.semibold)).foregroundStyle(palette.fg)
-                    Spacer(minLength: 0)
-                    diffStatChip("+\(file.additions)", color: palette.diffAdd)
-                    diffStatChip("−\(file.deletions)", color: palette.diffDel)
-                }
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowLegacySpace.v9)
-                .background(palette.s1)
-                Rectangle().fill(palette.line).frame(height: 1)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    if state.layout == .unified {
-                        unified(file.lines, palette: palette)
-                    } else {
-                        split(file.lines, palette: palette)
+                    ForEach(DiffLayout.allCases, id: \.self) { layout in
+                        FilterChip(title: layout.rawValue, isSelected: state.layout == layout) {
+                            evidence.send(.setLayout(layout))
+                        }
+                        .accessibilityIdentifier("evidence-diff-layout-\(layout.rawValue.lowercased())")
                     }
+                    KindTag("\(item.diffFiles.count) files")
+                    Spacer(minLength: 0)
+                }
+                ForEach(item.diffFiles) { file in
+                    let diffShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Text(file.path).font(AgentFlowFont.monoSmall.weight(.semibold)).foregroundStyle(palette.fg)
+                            Spacer(minLength: 0)
+                            diffStatChip("+\(file.additions)", color: palette.diffAdd)
+                            diffStatChip("−\(file.deletions)", color: palette.diffDel)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        .padding(.vertical, AgentFlowSpace.u2)
+                        .background(palette.s1)
+                        Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            if state.layout == .unified {
+                                unified(file.lines, palette: palette)
+                            } else {
+                                split(file.lines, palette: palette)
+                            }
+                        }
+                    }
+                    .background(diffShape.fill(palette.sunk))
+                    .clipShape(diffShape)
+                    .overlay(diffShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
             }
-            .background(diffShape.fill(palette.sunk))
-            .clipShape(diffShape)
-            .overlay(diffShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         }
     }
 
@@ -809,18 +857,26 @@ public struct EvidenceDetailView: View {
     private func visualSection(_ item: RunEvidence, palette: AgentFlowPalette) -> some View {
         SectionHeading(text: "시각 증거")
         if item.visualItems.isEmpty {
-            EmptyStateCard(title: "시각 증거가 없습니다", detail: "서버에 기록된 이미지 증거가 없습니다.")
+            NaraNote(message: "시각 증거가 없습니다", reason: "서버에 기록된 이미지 증거가 없습니다.", tone: .neutral)
         } else {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ForEach(item.visualItems) { visual in
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        EvidenceImageView(item: visual, load: loadImage)
-                        Text("무결성 검증됨")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.badgeTextColor(for: .sealed, isDark: colorScheme == .dark))
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        EvidenceImageView(
+                            item: visual,
+                            load: loadImage,
+                            onTapImage: { image in
+                                zoomedImage = ZoomedVisual(
+                                    id: visual.id,
+                                    title: "시각 증거",
+                                    image: image,
+                                    caption: "해시 \(visual.shaPrefix) · 무결성 검증됨"
+                                )
+                            }
+                        )
                     }
                     .padding(AgentFlowSpace.u3)
-                    .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .agentFlowCard()
                 }
             }
@@ -914,6 +970,7 @@ private struct EvidenceImageView: View {
     @Environment(\.colorScheme) private var colorScheme
     let item: VisualEvidenceItem
     let load: (VisualEvidenceItem) async throws -> Data
+    let onTapImage: (Image) -> Void
     @State private var phase: Phase = .loading
 
     private enum Phase {
@@ -923,23 +980,35 @@ private struct EvidenceImageView: View {
     }
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
         Group {
             switch phase {
             case .loading:
-                ProgressView().frame(maxWidth: .infinity, minHeight: 96)
+                ProgressView().frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg * 2)
             case .loaded(let image):
-                image
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous))
-                    .accessibilityLabel("시각 증거")
-            case .failed(let message):
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(palette.failed)
-                    Text(message).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Button {
+                        onTapImage(image)
+                    } label: {
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("시각 증거 크게 보기")
+                    .accessibilityIdentifier("evidence-image-\(item.id)")
+                    NaraOut(
+                        name: "증거 · \(item.shaPrefix)",
+                        author: "무결성 검증됨 · 탭해서 크게 보기",
+                        kindIcon: "photo",
+                        status: .verified
+                    ) {
+                        onTapImage(image)
+                    }
                 }
-                .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            case .failed(let message):
+                NaraNote(message: "시각 증거를 열지 못했습니다", reason: message, tone: .failed)
             }
         }
         .task(id: item.id) {
@@ -951,7 +1020,7 @@ private struct EvidenceImageView: View {
                     phase = .failed("이미지를 해석하지 못했습니다.")
                 }
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(UserFacingCopy.errorMessageKo(error))
             }
         }
     }

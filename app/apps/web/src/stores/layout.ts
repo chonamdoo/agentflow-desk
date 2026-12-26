@@ -94,6 +94,7 @@ interface LayoutState {
    * it at that item instead of the end.
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
+  selectedFile: { sessionId: string; path: string; seq: number } | null;
   sideChat: { parentSessionId: string; sessionId: string } | null;
   sideChatOnScreen: boolean;
   expandedProjects: Record<string, boolean>;
@@ -110,6 +111,7 @@ interface LayoutState {
   toggleRight: (open?: boolean, sessionId?: string) => void;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
+  openFileInPanel: (sessionId: string, path: string) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
   closeSideChat: () => void;
@@ -127,6 +129,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightWidth: null,
       rightTab: "diff",
       childThread: null,
+      selectedFile: null,
       sideChat: null,
       sideChatOnScreen: false,
       expandedProjects: { "p-storefront": true, "p-billing": true },
@@ -173,6 +176,14 @@ export const useLayoutStore = create<LayoutState>()(
           return { rightOpen: true };
         }),
       openRightTab: (tab) => set({ rightTab: tab, rightOpen: true, rightSheetOpen: true }),
+      openFileInPanel: (sessionId, path) =>
+        set((s) => ({
+          selectedFile: { sessionId, path, seq: (s.selectedFile?.seq ?? 0) + 1 },
+          activeRightSessionId: sessionId,
+          rightTab: "files",
+          rightOpen: true,
+          rightSheetOpen: true,
+        })),
       openChildThread: (sessionId, threadId, focusItemId) =>
         set({
           childThread: { sessionId, threadId, ...(focusItemId ? { focusItemId } : {}) },
@@ -210,6 +221,7 @@ export const useLayoutStore = create<LayoutState>()(
       },
       partialize: ({
         childThread: _c,
+        selectedFile: _sf,
         sideChat: _sc,
         sideChatOnScreen: _so,
         rightSheetOpen: _s,

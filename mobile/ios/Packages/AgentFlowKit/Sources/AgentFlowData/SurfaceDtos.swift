@@ -1002,6 +1002,16 @@ public struct HomeProjectRequestResponseDTO: Decodable, Sendable {
 
 // MARK: - Mapping
 
+struct DismissInboxRequestDTO: Encodable, Sendable {
+    let ids: [String]
+}
+
+struct DismissInboxResponseDTO: Decodable, Sendable {
+    let ok: Bool?
+    let updated: Int?
+    let skippedAfIds: [String]?
+}
+
 enum SurfaceMapper {
     private static func date(millis: Double?) -> Date? {
         millis.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -1089,7 +1099,6 @@ enum SurfaceMapper {
     static func notification(_ dto: InboxItemDTO) -> NotificationItem {
         let kind: NotificationKind
         var isError = false
-        var rawKind: String?
         switch dto.kind {
         case "pr_review": kind = .ready
         case "run_failed", "attach_failed":
@@ -1098,12 +1107,11 @@ enum SurfaceMapper {
         case "cleanup_failed":
             kind = .cleanup
             isError = true
-        case "approval", "question", "spec_approval", "setup_change", "conflict", "triage", "attach_stalled":
+        case "approval", "question", "spec_approval", "setup_change", "conflict", "triage", "attach_stalled", "handover", "escalated":
             kind = .needsYou
         case "info": kind = .info
         default:
             kind = .info
-            rawKind = dto.kind
         }
         return NotificationItem(
             id: dto.id,
@@ -1111,7 +1119,10 @@ enum SurfaceMapper {
             kind: kind,
             isError: isError,
             createdAt: dto.createdAt?.date,
-            rawKind: rawKind
+            rawKind: dto.kind,
+            isApproval: dto.kind == "approval",
+            sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
+            projectId: dto.projectId
         )
     }
 

@@ -334,15 +334,10 @@ impl GenUiBreakdownState {
 
 /// Selects one of the 6 `theme.rs` series accent tokens for `0..6` and `palette.idle` muted fallback beyond 6 items.
 pub fn breakdown_series_color(palette: &ThemePalette, index: usize) -> u32 {
-    let series = [
-        palette.running,
-        palette.done,
-        palette.needs,
-        palette.sealed,
-        palette.merged,
-        palette.human,
-    ];
-    series.get(index).copied().unwrap_or(palette.idle)
+    palette.agents[..6]
+        .get(index)
+        .copied()
+        .unwrap_or(palette.idle)
 }
 
 const MAX_BREAKDOWN_CACHE_ENTRIES: usize = 64;

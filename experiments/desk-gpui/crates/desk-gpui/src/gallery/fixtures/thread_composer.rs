@@ -9,11 +9,24 @@ use crate::theme::ThemeMode;
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
 
-const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs", "slash_commands.rs"];
+const SOURCES: &[&str] = &[
+    "thread_pane.rs",
+    "send_recovery.rs",
+    "moved_chat.rs",
+    "slash_commands.rs",
+];
 const SESSION_ID: &str = "session-demo";
 
 fn expected_composer_actions() -> Vec<String> {
     super::sv(&["svg-button:thread-attach-btn", "svg-button:thread-send-btn"])
+}
+
+fn expected_moved_chat() -> Vec<String> {
+    super::sv(&[
+        "id:thread-moved-chat-open",
+        "svg-button:thread-attach-btn",
+        "svg-button:thread-send-btn",
+    ])
 }
 
 pub const ENTRIES: &[GalleryEntry] = &[
@@ -37,6 +50,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
         expect: Some(expected_composer_actions),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "moved-chat",
+        class: StateClass::Typical,
+        build: moved_chat,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_moved_chat),
         min_nodes: None,
     },
     GalleryEntry {
@@ -78,6 +102,23 @@ fn send_failed(fx: &mut FixtureCx) -> GalleryView {
             )),
             cx,
         );
+    })
+}
+
+fn moved_chat(fx: &mut FixtureCx) -> GalleryView {
+    session(fx, |pane, sent, cx| {
+        pane.composer
+            .replace_text_in_range(None, "이 파일들의 변경 사항을 확인해 주세요.");
+        pane.trigger_send(cx);
+        let intent = sent
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_else(|| panic!("trigger_send did not hand a SendIntent to on_send"));
+        pane.composer
+            .replace_text_in_range(None, "아직 보내지 않은 글");
+        pane.finish_moved_send(intent.id, "session-next", cx)
+            .unwrap_or_else(|| panic!("the send did not move to another chat"));
     })
 }
 

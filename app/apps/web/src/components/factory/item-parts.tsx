@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSessionLookups } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { CheckPill } from "./factory-columns";
@@ -76,7 +77,8 @@ export function EarlierSessions({ item }: { item: FactoryItem }) {
 }
 
 export function CostValue({ cost }: { cost: FactoryItemCost | null }) {
-  if (!hasCost(cost)) return <span className="text-fg3">No usage yet</span>;
+  const { t } = useI18n();
+  if (!hasCost(cost)) return <span className="text-fg3">{t("usage.cost.noUsageYet")}</span>;
   return (
     <span className="tabular-nums" title={costTitle(cost)} data-testid="item-cost">
       {costFact(cost)}

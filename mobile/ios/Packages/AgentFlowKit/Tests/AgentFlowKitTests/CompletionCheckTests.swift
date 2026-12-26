@@ -1,3 +1,4 @@
+import AgentFlowDesignSystem
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
@@ -588,6 +589,63 @@ final class CompletionCheckTests: XCTestCase {
         XCTAssertLessThan(size(400).height, card.height)
         XCTAssertGreaterThan(size(160).height, size(400).height)
         XCTAssertLessThanOrEqual(size(160).width, 160.5)
+    }
+
+    @MainActor
+    func testCaptureCompletionCheckSnapshotsIfRequested() throws {
+        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_COMPLETION_CHECK_DIR"],
+              !outputDir.isEmpty else {
+            return
+        }
+        let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        var failed = CompletionCheck(
+            id: "cc_failed",
+            state: "reported",
+            status: "failed",
+            reason: "no_progress",
+            returnedCount: 2,
+            maxReturns: 3,
+            failures: [
+                CompletionCheckFailure(command: "pnpm test", exitCode: 1),
+                CompletionCheckFailure(command: "sleep 900", timedOut: true)
+            ]
+        )
+        failed.usage = CompletionCheckUsage(turns: 2, totalTokens: 18_400, costUsd: 0.31)
+        let approvalNeeded = CompletionCheck(
+            id: "cc_approval",
+            state: "reported",
+            status: "not_run",
+            reason: "approval_required"
+        )
+        let entries: [CompletionCheckEntry] = [
+            .sent(AutomaticReturn(id: "u-2", number: 1)),
+            .check(failed),
+            .check(approvalNeeded)
+        ]
+
+        for (schemeName, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            for width: CGFloat in [320, 375] {
+                let view = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    CompletionCheckList(entries: entries)
+                }
+                .padding(AgentFlowSpace.u3_5)
+                .frame(width: width, alignment: .leading)
+                .background(palette.bg)
+                .environment(\.colorScheme, scheme)
+
+                let renderer = ImageRenderer(content: view)
+                renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+                renderer.scale = 2.0
+                let image = try XCTUnwrap(renderer.cgImage)
+                let rep = NSBitmapImageRep(cgImage: image)
+                let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                let file = dirURL.appendingPathComponent("completion-check-\(schemeName)-\(Int(width)).png")
+                try data.write(to: file)
+            }
+        }
     }
     #endif
 }

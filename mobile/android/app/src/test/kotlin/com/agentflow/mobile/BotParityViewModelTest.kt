@@ -100,7 +100,7 @@ class BotParityViewModelTest {
             error("unused")
         override suspend fun confirmDashboard(host: HostProfile, botId: String, previewSha256: String, requestId: String?, milestones: List<BotDashboardMilestoneDraft>?): Result<BotDashboardConfirmReceipt> =
             error("unused")
-        override suspend fun updateDecisions(host: HostProfile, botId: String, items: List<BotDashboardDecisionDraft>): Result<List<BotDashboardDecisionItem>> =
+        override suspend fun updateDecisions(host: HostProfile, botId: String, items: List<BotDashboardDecisionDraft>, expectedDecisionsVersion: String?): Result<List<BotDashboardDecisionItem>> =
             error("unused")
         override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
             Result.success(emptyList())
@@ -350,13 +350,18 @@ class BotParityViewModelTest {
     private fun decision(id: String, status: String = "open", links: List<BotDashboardEvidence> = emptyList()) =
         BotDashboardDecisionItem(id, "title-$id", "reason-$id", status, links, 1L)
 
-    private class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
+    private class DecisionRepo(
+        var stored: List<BotDashboardDecisionItem>,
+        var storedVersion: String? = "v1",
+    ) : FakeBotParityRepo() {
         var loadFailure: Throwable? = null
         var writeFailure: Throwable? = null
+        var onWrite: (() -> Result<List<BotDashboardDecisionItem>>?)? = null
         var slowRead: CompletableDeferred<Unit>? = null
         var slowTone: CompletableDeferred<Unit>? = null
         var slowWrite: CompletableDeferred<Unit>? = null
         val writes = mutableListOf<List<BotDashboardDecisionDraft>>()
+        val sentVersions = mutableListOf<String?>()
 
         override suspend fun loadTone(host: HostProfile, botId: String): Result<BotToneSnapshot> {
             slowTone?.let {
@@ -369,12 +374,13 @@ class BotParityViewModelTest {
         override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
             loadFailure?.let { return Result.failure(it) }
             val read = stored
+            val version = storedVersion
             slowRead?.let {
                 slowRead = null
                 it.await()
             }
             return super.loadDashboard(host, botId).map {
-                (it as BotDashboardSnapshot.Active).copy(decisionItems = read)
+                (it as BotDashboardSnapshot.Active).copy(decisionItems = read, decisionsVersion = version)
             }
         }
 
@@ -382,12 +388,15 @@ class BotParityViewModelTest {
             host: HostProfile,
             botId: String,
             items: List<BotDashboardDecisionDraft>,
+            expectedDecisionsVersion: String?,
         ): Result<List<BotDashboardDecisionItem>> {
             writes += items
+            sentVersions += expectedDecisionsVersion
             slowWrite?.let {
                 slowWrite = null
                 it.await()
             }
+            onWrite?.invoke()?.let { return it }
             writeFailure?.let { return Result.failure(it) }
             stored = items.map {
                 BotDashboardDecisionItem(requireNotNull(it.itemId), it.title, it.reason, it.status, it.evidenceLinks, 2L)
@@ -674,6 +683,66 @@ class BotParityViewModelTest {
         assertEquals("open", shownDecisions(vm).single().status)
         assertEquals("owner only", vm.state.value.dashboardError)
         assertFalse(vm.state.value.dashboardRevoked)
+    }
+
+    @Test
+    fun confirmDecisionSendsReadVersionAndReloadsWithoutResendingOnConflict() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")), storedVersion = "v1")
+        repo.onWrite = {
+            repo.stored = listOf(decision("a"), decision("b"))
+            repo.storedVersion = "v2"
+            Result.failure(ParityFailureException("dashboard_decisions_conflict", "changed", httpStatus = 409, isConflict = true))
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
+
+        assertEquals(1, repo.writes.size)
+        assertEquals(listOf<String?>("v1"), repo.sentVersions)
+        assertEquals(listOf("a", "b"), shownDecisions(vm).map { it.itemId })
+        assertEquals("v2", (vm.state.value.dashboard as BotDashboardSnapshot.Active).decisionsVersion)
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertFalse(vm.state.value.mutatingDashboard)
+
+        repo.onWrite = null
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(2, repo.writes.size)
+        assertEquals(listOf<String?>("v1", "v2"), repo.sentVersions)
+        assertEquals(listOf("a" to "resolved", "b" to "open"), repo.stored.map { it.itemId to it.status })
+        assertNull((vm.state.value.dashboard as BotDashboardSnapshot.Active).decisionsVersion)
+        assertNull(vm.state.value.dashboardError)
+    }
+
+    @Test
+    fun confirmDecisionKeepsShownListWhenReloadAfterConflictFailsOffline() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")), storedVersion = null)
+        repo.onWrite = {
+            repo.loadFailure = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+            Result.failure(ParityFailureException("dashboard_decisions_conflict", "changed", httpStatus = 409, isConflict = true))
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
+
+        assertEquals(1, repo.writes.size)
+        assertEquals(listOf<String?>(null), repo.sentVersions)
+        assertEquals(listOf("a"), shownDecisions(vm).map { it.itemId })
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertFalse(vm.state.value.mutatingDashboard)
     }
 
     @Test

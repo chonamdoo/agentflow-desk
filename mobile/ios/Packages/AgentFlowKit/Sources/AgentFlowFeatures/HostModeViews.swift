@@ -22,101 +22,50 @@ public struct HostModeBannerView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         if state.showsBootHoldBanner {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Button(action: onOpenDetail) {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                        Text("재개 대기 · 재부팅 뒤 멈춰 있습니다")
-                            .font(AgentFlowFont.xxs.weight(.bold))
-                            .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
-                        Text("조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.")
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg2)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                NaraNote(
+                    message: "재개 대기 · 재부팅 뒤 멈춰 있습니다",
+                    reason: "조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.",
+                    tone: .neutral,
+                    actionTitle: state.canShowResumeButton ? (state.isResuming ? "재개 중…" : "재개") : "보기",
+                    actionIdentifier: state.canShowResumeButton ? "host-boot-hold-resume-button" : "host-boot-hold-detail-button",
+                    onAction: state.canShowResumeButton ? onResume : onOpenDetail
+                )
+                .disabled(state.isResuming)
                 if state.canShowResumeButton {
-                    let isDark = colorScheme == .dark
-                    Button(action: onResume) {
-                        Text(state.isResuming ? "재개 중…" : "재개")
+                    Button(action: onOpenDetail) {
+                        Text("자세히 보기")
                             .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.actionInk)
+                            .foregroundStyle(palette.fg2)
                             .padding(.horizontal, AgentFlowSpace.u3)
-                            .frame(minHeight: 36)
-                            .background(
-                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                    .fill(
-                                        palette.action
-                                            .opacity(state.isResuming ? 0.36 : 1.0)
-                                            .shadow(
-                                                .drop(
-                                                    color: AgentFlowElevation.lift1.shadowColor(isDark: isDark),
-                                                    radius: AgentFlowElevation.lift1.shadowRadius(isDark: isDark),
-                                                    x: 0,
-                                                    y: AgentFlowElevation.lift1.shadowY()
-                                                )
-                                            )
-                                    )
-                            )
+                            .frame(minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(TactilePillButtonStyle())
-                    .disabled(state.isResuming)
-                    .accessibilityIdentifier("host-boot-hold-resume-button")
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("host-boot-hold-detail-button")
                 }
             }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .background(palette.needs.opacity(0.11))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(palette.needs.opacity(0.36)).frame(height: 1)
-            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
         } else if state.showsQuarantineNotice {
-            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                    .foregroundStyle(palette.failed)
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(state.status?.mode == .adopting ? "복원 진행 중 · Serve 오프라인" : "격리됨 · Serve 오프라인")
-                        .font(AgentFlowFont.xxs.weight(.bold))
-                        .foregroundStyle(palette.failed)
-                    Text("데이터 볼륨 결속이 확인될 때까지 서버와 모바일 연결이 꺼져 있습니다. VM에서 복원 절차를 완료해 주세요.")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg2)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .background(palette.failed.opacity(0.10))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(palette.failed.opacity(0.34)).frame(height: 1)
-            }
+            NaraNote(
+                message: state.status?.mode == .adopting ? "복원 진행 중 · Serve 오프라인" : "격리됨 · Serve 오프라인",
+                reason: "데이터 볼륨 결속이 확인될 때까지 서버와 모바일 연결이 꺼져 있습니다. VM에서 복원 절차를 완료해 주세요.",
+                tone: .failed
+            )
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
         } else if state.showsRemoteAlive {
-            Button(action: onOpenDetail) {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                        .foregroundStyle(palette.done)
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                        Text("데스크톱만 끊겼습니다 · 폰·QA 노드 연결됨")
-                            .font(AgentFlowFont.xxs.weight(.bold))
-                            .foregroundStyle(palette.fg)
-                        Text("VM과 돌던 작업은 계속됩니다. 승인도 지금 됩니다.")
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.vertical, AgentFlowSpace.u2)
-                .background(palette.done.opacity(0.09))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(palette.done.opacity(0.30)).frame(height: 1)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("host-remote-alive-banner")
+            NaraNote(
+                message: "데스크톱만 끊겼습니다 · 폰·QA 노드 연결됨",
+                reason: "VM과 돌던 작업은 계속됩니다. 승인도 지금 됩니다.",
+                tone: .offline,
+                actionTitle: "보기",
+                actionIdentifier: "host-remote-alive-banner",
+                onAction: onOpenDetail
+            )
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
         }
     }
 }
@@ -210,7 +159,7 @@ public struct RemoteAliveCardView: View {
                                     Text(approval.title)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
-                                    Text(approval.botName)
+                                    Text(approval.requesterName)
                                         .font(AgentFlowFont.xxxs)
                                         .foregroundStyle(palette.fg3)
                                 }
@@ -360,7 +309,7 @@ public struct HostModeResumeDetailView: View {
                             tone: .refusal,
                             icon: "eye",
                             title: "보기 전용 프로필에서는 재개할 수 없습니다",
-                            detail: "소유자 권한(mobile:standard)으로 연결된 기기나 데스크톱에서만 재개할 수 있습니다."
+                            detail: "보기 전용이 아닌 기기나 데스크톱에서만 재개할 수 있습니다."
                         )
                     }
 

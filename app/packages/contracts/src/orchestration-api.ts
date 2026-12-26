@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { MessageDeliveryStatus, StartSessionRequest, StartSessionResponse } from "./api";
+import {
+  DuplicateTurnStatus,
+  MessageDeliveryStatus,
+  StartSessionRequest,
+  StartSessionResponse,
+} from "./api";
 import { CheckRounds } from "./checks";
 import { AutonomyLevel, Id, ReasoningEffort } from "./common";
 import { InboxItemStatus } from "./entities/inbox";
@@ -70,15 +75,25 @@ export const RoleMessageRequest = z.object({
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   targetProjectId: Id.optional(),
   requestId: z.string().min(1).max(128).optional(),
+  clientMessageId: z.string().trim().min(1).max(256).optional(),
 });
 export type RoleMessageRequest = z.infer<typeof RoleMessageRequest>;
 export type RoleMessageRequestInit = z.input<typeof RoleMessageRequest>;
 
-export const RoleMessageResponse = z.object({
-  sessionId: Id,
-  status: MessageDeliveryStatus,
-  workCard: HomeWorkCardRef.optional(),
-});
+export const RoleMessageResponse = z.union([
+  z.object({
+    sessionId: Id,
+    duplicate: z.literal(true),
+    status: DuplicateTurnStatus,
+    workCard: HomeWorkCardRef.optional(),
+  }),
+  z.object({
+    sessionId: Id,
+    duplicate: z.literal(false).optional(),
+    status: MessageDeliveryStatus,
+    workCard: HomeWorkCardRef.optional(),
+  }),
+]);
 export type RoleMessageResponse = z.infer<typeof RoleMessageResponse>;
 
 export const HomeProjectRequest = z.object({
@@ -250,6 +265,20 @@ export const ArchiveSessionResponse = z.object({
   seq: z.number().int().optional(),
 });
 export type ArchiveSessionResponse = z.infer<typeof ArchiveSessionResponse>;
+
+export const DeleteSessionResponse = z.object({
+  ok: z.boolean(),
+  sessionId: Id,
+  purgeQueued: z.boolean().optional(),
+  worktree: z
+    .object({
+      removed: z.boolean(),
+      reason: z.string().nullable().optional(),
+      path: z.string().nullable().optional(),
+    })
+    .optional(),
+});
+export type DeleteSessionResponse = z.infer<typeof DeleteSessionResponse>;
 
 export const WorktreeRemovalTarget = z.object({
   sessionId: Id,

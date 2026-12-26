@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.api
 
+import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
@@ -144,6 +145,9 @@ interface WorkspaceApi {
 
     @GET("/api/usage/settings")
     suspend fun usageSettings(@Tag host: HostBinding): Response<JsonObject>
+
+    @GET("/api/settings")
+    suspend fun deskSettings(@Tag host: HostBinding): Response<DeskSettingsDto>
 
     @PATCH("/api/settings")
     suspend fun updateSettings(@Tag host: HostBinding, @Body body: JsonObject): Response<JsonObject>

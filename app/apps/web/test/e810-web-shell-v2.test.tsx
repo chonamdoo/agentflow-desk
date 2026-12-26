@@ -1,4 +1,4 @@
-import type { Session } from "@codeden/contracts";
+import type { Session, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -7,15 +7,17 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as ambientBar from "@/components/shell/ambient-bar";
 import { AppShell } from "@/components/shell/app-shell";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { snapshotKey } from "@/lib/queries";
+import { snapshotKey, useSession, useSnapshotData } from "@/lib/queries";
+import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 
@@ -124,6 +126,11 @@ function StatefulHomeFixture() {
   );
 }
 
+function ChatTitle({ sessionId }: { sessionId: string }) {
+  const title = useSnapshotData((s) => s.sessions.find((x) => x.id === sessionId)?.title, null);
+  return <p data-testid="other-title">{title}</p>;
+}
+
 describe("AppShell single chrome owner & zero-remount viewport transitions", () => {
   beforeEach(() => {
     act(() => {
@@ -220,5 +227,68 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
 
     fireEvent.compositionEnd(textarea, { data: "한글 초안 작성중" });
     expect(textarea.getAttribute("data-composing")).toBe("false");
+  });
+
+  it("keeps the shell and the open chat as they are when another chat changes", async () => {
+    createMatchMediaController(1440);
+    const client = makeClientWithOptions({ setupCompleted: true });
+    const { sessions } = await client.getSnapshot();
+    const [open, other] = sessions.filter((s) => s.projectId && s.role !== "pm" && !s.archivedAt);
+    if (!open || !other) throw new Error("Expected two chats");
+    const statusBar = vi.spyOn(ambientBar, "AmbientStatusFooter");
+    let chatRenders = 0;
+
+    const root = createRootRoute({ component: AppShell });
+    const session = createRoute({
+      getParentRoute: () => root,
+      path: "/sessions/$sessionId",
+      component: function OpenChat() {
+        chatRenders += 1;
+        return <p data-testid="open-chat">{useSession(session.useParams().sessionId)?.title}</p>;
+      },
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([session]),
+      history: createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }),
+    });
+    const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queries}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+            <ChatTitle sessionId={other.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    const rename = async (target: Session, title: string, testId: string) => {
+      act(() => {
+        queries.setQueryData<Snapshot>(
+          snapshotKey,
+          (prev) =>
+            prev &&
+            applyDomainEvent(prev, {
+              seq: prev.seq + 1,
+              sessionId: target.id,
+              ts: prev.generatedAt,
+              type: "session.updated",
+              payload: { session: { ...target, title } },
+            }),
+        );
+      });
+      await waitFor(() => expect(screen.getByTestId(testId).textContent).toBe(title));
+    };
+    await waitFor(() => expect(screen.getByTestId("open-chat").textContent).toBe(open.title));
+    await rename(other, "처음 바꾼 제목", "other-title");
+    await waitFor(() => expect(queries.isFetching()).toBe(0));
+
+    const before = { statusBar: statusBar.mock.calls.length, chat: chatRenders };
+    expect(before.statusBar).toBeGreaterThan(0);
+    await rename(other, "다시 바꾼 제목", "other-title");
+    expect({ statusBar: statusBar.mock.calls.length, chat: chatRenders }).toEqual(before);
+
+    await rename(open, "열어 둔 대화의 새 제목", "open-chat");
+    expect(chatRenders).toBeGreaterThan(before.chat);
   });
 });

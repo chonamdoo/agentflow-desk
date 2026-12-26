@@ -11,13 +11,13 @@ pub const SPACING_SCHEMA: &str = "agentflow.design.spacing.v1";
 pub const SPACING_SOURCE_REL: &str = "design/tokens/spacing.json";
 pub const WEB_SPACING_OUT_REL: &str = "app/apps/web/src/styles/generated-spacing.css";
 pub const GPUI_SPACING_OUT_REL: &str =
-    "experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs";
+    "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs";
 pub const ANDROID_SPACING_OUT_REL: &str = "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowSpacing.kt";
 pub const IOS_SPACING_OUT_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift";
 
 pub const WEB_WIRING_REL: &str = "app/apps/web/src/index.css";
-pub const GPUI_WIRING_REL: &str = "experiments/desk-gpui/crates/desk-gpui/src/theme.rs";
+pub const GPUI_WIRING_REL: &str = "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs";
 pub const ANDROID_WIRING_REL: &str = "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt";
 pub const IOS_WIRING_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift";

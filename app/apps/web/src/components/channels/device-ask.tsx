@@ -2,6 +2,7 @@ import {
   capabilityState,
   DEVICE_QUERY_MAX_TIMEOUT_MS,
   type DeviceDiscoveryResponse,
+  type DeviceInsertRequest,
   type DeviceQueryKind,
   type DeviceQueryRequest,
   type DeviceQueryResponse,
@@ -9,7 +10,7 @@ import {
 } from "@codeden/contracts";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useCallback, useRef, useState } from "react";
+import { type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { NETWORK_KEY } from "@/components/settings/network-password";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -57,7 +58,32 @@ const FAILURES: Record<string, MessageKey> = {
 
 const NOT_ALLOWED_CODES = new Set(["personal_device_query_denied", "capability_unavailable"]);
 
+const INSERT_LOST_CODES = new Set([
+  "permission_changed",
+  "personal_device_query_denied",
+  "invalid_device_payload",
+]);
+
+const INSERT_BLOCKED_CODES = new Set(["capability_unavailable", "provider_disabled"]);
+
 const errorCode = (error: unknown) => (error instanceof ApiRequestError ? error.code : "");
+
+const askingRefused = (error: unknown) =>
+  errorCode(error) === "capability_unavailable" &&
+  (error as ApiRequestError).capability === "personal_assist.device_query";
+
+const memoryUnknown = (error: unknown) =>
+  askingRefused(error) && (error as ApiRequestError).capabilityReason === "missing_dependency";
+
+const insertLost = (error: unknown) =>
+  INSERT_LOST_CODES.has(errorCode(error)) || (askingRefused(error) && !memoryUnknown(error));
+
+function insertFailure(error: unknown): MessageKey {
+  if (memoryUnknown(error)) return "channels.deviceAsk.insertMemoryUnknown";
+  return INSERT_BLOCKED_CODES.has(errorCode(error))
+    ? "channels.deviceAsk.insertBlocked"
+    : "channels.deviceAsk.insertFailed";
+}
 
 function askRequest(kind: DeviceQueryKind, target: Target): DeviceQueryRequest {
   const call = {
@@ -68,6 +94,17 @@ function askRequest(kind: DeviceQueryKind, target: Target): DeviceQueryRequest {
   return kind === "calendar_busy"
     ? { ...call, queryKind: kind, scope: deviceCalendarScope(new Date()) }
     : { ...call, queryKind: kind, scope: { allowedFields: ["displayName", "phone"] } };
+}
+
+function insertRequest(answer: DeviceQueryResponse, target: Target): DeviceInsertRequest {
+  const call = {
+    ...target,
+    requestId: answer.requestId,
+    permissionVersion: answer.permissionVersion,
+  };
+  return answer.queryKind === "calendar_busy"
+    ? { ...call, queryKind: answer.queryKind, payload: answer.result }
+    : { ...call, queryKind: answer.queryKind, payload: answer.result };
 }
 
 export function DeviceAsk() {
@@ -410,16 +447,72 @@ function Question({
       {answer && (
         <div
           role="status"
-          className="flex flex-wrap items-start justify-between gap-3 rounded-md bg-sunk p-3 text-sm"
+          className="flex min-w-0 flex-col gap-3 rounded-md bg-sunk p-3 text-sm"
           data-testid={`device-ask-answer-${kind}`}
         >
-          <Answer answer={answer} lang={lang} />
-          <Button type="button" size="sm" variant="outline" onClick={clear}>
-            {t("channels.deviceAsk.clear")}
-          </Button>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <Answer answer={answer} lang={lang} />
+            <Button type="button" size="sm" variant="outline" onClick={clear}>
+              {t("channels.deviceAsk.clear")}
+            </Button>
+          </div>
+          {open && (
+            <Insert
+              key={answer.requestId}
+              answer={answer}
+              target={target}
+              onLost={() => {
+                clear();
+                setFailure("channels.deviceAsk.insertLost");
+                void refresh();
+              }}
+            />
+          )}
         </div>
       )}
     </li>
+  );
+}
+
+function Insert({
+  answer,
+  target,
+  onLost,
+}: {
+  answer: DeviceQueryResponse;
+  target: Target;
+  onLost: () => void;
+}) {
+  const client = useClient();
+  const { t } = useI18n();
+  const notice = useId();
+  const insert = useMutation({
+    mutationFn: () => client.network.insertDeviceAnswer(insertRequest(answer, target)),
+  });
+  const code = errorCode(insert.error);
+  if (insert.isSuccess || code === "duplicate_request")
+    return <p>{t("channels.deviceAsk.inserted")}</p>;
+  return (
+    <div className="flex min-w-0 flex-col items-start gap-2">
+      <p id={notice}>{t("channels.deviceAsk.insertHelp")}</p>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        aria-describedby={notice}
+        disabled={insert.isPending}
+        onClick={() =>
+          insert.mutate(undefined, {
+            onError: (error) => {
+              if (insertLost(error)) onLost();
+            },
+          })
+        }
+      >
+        {t(insert.isPending ? "channels.deviceAsk.inserting" : "channels.deviceAsk.insert")}
+      </Button>
+      {insert.isError && <p role="alert">{t(insertFailure(insert.error))}</p>}
+    </div>
   );
 }
 

@@ -25,7 +25,7 @@ export type StoppedAction = "retry" | "open_pr";
 
 type Item = Pick<
   FactoryWorkItem,
-  "stage" | "pr" | "ownedPr" | "failureKind" | "attempts" | "reason" | "trust"
+  "stage" | "pr" | "ownedPr" | "failureKind" | "attempts" | "reason" | "trust" | "heldRetry"
 >;
 type Pr = Pick<FactoryPrEntry, "state" | "note"> | null;
 

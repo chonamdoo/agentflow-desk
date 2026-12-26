@@ -647,12 +647,14 @@ describe("A2UI v1.0 official expressions parity, @checks, and fail-closed securi
         expect(updated.block.options.find((opt) => opt.id === "bluegreen")?.selected).toBe(true);
       }
 
-      const spoofedUpdate = reevaluateA2UiSurface(multiText.surface, {
-        target: "AgentFlow 검증 요약",
-        selected: "canary",
-      });
-      expect(spoofedUpdate.ok).toBe(false);
-      if (!spoofedUpdate.ok) expect(spoofedUpdate.code).toBe("authority_mimicry");
+      for (const target of ["AgentFlow 검증 요약", "Nara 검증 요약"]) {
+        const spoofedUpdate = reevaluateA2UiSurface(multiText.surface, {
+          target,
+          selected: "canary",
+        });
+        expect(spoofedUpdate.ok).toBe(false);
+        if (!spoofedUpdate.ok) expect(spoofedUpdate.code).toBe("authority_mimicry");
+      }
     }
 
     const spoofSecondText = validateAndClassifyA2UiSurface({

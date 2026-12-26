@@ -1,0 +1,52 @@
+[package]
+name = "af-desk-sessions"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "af_desk_sessions"
+path = "../af-desk-server/src/sessions_root.rs"
+
+[lints]
+workspace = true
+
+[features]
+test-support = ["af-desk-providers/test-support", "af-desk-direct-api/test-support"]
+synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider", "af-desk-providers/synthetic-provider"]
+skills-sync = ["af-desk-providers/skills-sync"]
+
+[dependencies]
+af-desk-providers = { path = "../af-desk-providers" }
+af-desk-direct-api = { path = "../af-desk-direct-api" }
+af-journey-runner = { path = "../af-journey-runner" }
+af-policy = { path = "../af-policy" }
+af-desk-db = { path = "../af-desk-db" }
+af-factory-core = { path = "../af-factory-core" }
+af-protocol = { path = "../af-protocol" }
+af-qa-node = { path = "../af-qa-node" }
+af-redact = { path = "../af-redact" }
+af-vault = { path = "../af-vault" }
+af-skill-bundle = { path = "../af-skill-bundle" }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = { version = "0.3", features = ["sink", "std"] }
+getrandom = { version = "0.4", features = ["std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+af-desk-providers = { path = "../af-desk-providers", features = ["test-support"] }
+af-desk-direct-api = { path = "../af-desk-direct-api", features = ["test-support"] }
+af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

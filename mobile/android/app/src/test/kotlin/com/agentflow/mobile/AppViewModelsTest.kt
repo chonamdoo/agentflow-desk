@@ -364,7 +364,7 @@ class AppViewModelsTest {
             }
         }
         val vm = InboxViewModel(
-            ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), hosts, expiry,
+            ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), hosts, expiry, sendsNothing(repository),
         ) { item.createdAtEpochMs }
         fun publish(items: List<BotApprovalItem>) {
             feed.record(host.toSessionKey(), feed.nextGeneration(), ApprovalFeedState.Loaded(items))
@@ -404,6 +404,7 @@ class AppViewModelsTest {
         var now = approval.createdAtEpochMs
         val vm = InboxViewModel(
             ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), FakeHostConnectionRepo(host), SessionExpiry(),
+            sendsNothing(repository),
         ) { now }
         for (scope in listOf(ApprovalScopeChoice.ONCE, ApprovalScopeChoice.REJECT)) {
             suspend fun decide(item: BotApprovalItem, delayMs: Long, expectedCalls: Int) {
@@ -459,6 +460,7 @@ class AppViewModelsTest {
             dispatchLedger = ledger,
             hostRepository = hostRepo,
             sessionExpiry = sessionExpiry,
+            approveOutboundSend = sendsNothing(fakeRepo),
             clockMs = { approvalItem.createdAtEpochMs },
         )
         runCurrent()

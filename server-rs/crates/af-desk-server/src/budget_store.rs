@@ -7,19 +7,19 @@ use af_desk_db::write::write_json_atomic;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
-use crate::routes_batch2::Batch2State;
+use crate::batch2_state::Batch2State;
 
 const USAGE_SETTINGS_FILE: &str = "usage-settings.json";
 
 static ONE_SAVE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-pub(crate) fn one_save_at_a_time() -> MutexGuard<'static, ()> {
+pub fn one_save_at_a_time() -> MutexGuard<'static, ()> {
     ONE_SAVE_AT_A_TIME
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn save_usage_settings(
+pub fn save_usage_settings(
     db: &DeskDb,
     b2: &Batch2State,
     data_dir: &Path,
@@ -39,7 +39,7 @@ pub(crate) fn save_usage_settings(
     Ok(())
 }
 
-pub(crate) fn follow_settings_budgets(data_dir: &Path, budgets: &Value) -> Result<(), DbError> {
+pub fn follow_settings_budgets(data_dir: &Path, budgets: &Value) -> Result<(), DbError> {
     if read_usage_settings_json(data_dir)["budgets"] == *budgets {
         return Ok(());
     }

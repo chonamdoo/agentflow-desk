@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "endpoint": "POST /api/provider-accounts/:id/login-command",
+  "valid": [
+    {
+      "name": "legacy_copy_empty",
+      "request": {}
+    },
+    {
+      "name": "legacy_copy_rebind",
+      "request": {
+        "rebind": true
+      }
+    },
+    {
+      "name": "start_session",
+      "request": {
+        "action": "start",
+        "requestId": "req-login-001"
+      }
+    },
+    {
+      "name": "start_session_with_rebind",
+      "request": {
+        "action": "start",
+        "requestId": "req-login-002",
+        "rebind": true
+      }
+    },
+    {
+      "name": "status_session",
+      "request": {
+        "action": "status",
+        "attemptId": "att-login-001"
+      }
+    },
+    {
+      "name": "cancel_session",
+      "request": {
+        "action": "cancel",
+        "attemptId": "att-login-001"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unknown_action",
+      "request": {
+        "action": "exchange",
+        "requestId": "req-login-bad"
+      }
+    },
+    {
+      "name": "start_missing_request_id",
+      "request": {
+        "action": "start"
+      }
+    },
+    {
+      "name": "status_missing_attempt_id",
+      "request": {
+        "action": "status"
+      }
+    },
+    {
+      "name": "cancel_with_request_id",
+      "request": {
+        "action": "cancel",
+        "attemptId": "att-login-001",
+        "requestId": "req-login-001"
+      }
+    },
+    {
+      "name": "reject_oauth_code_field",
+      "request": {
+        "action": "start",
+        "requestId": "req-login-003",
+        "oauthCode": "rejected-sample-value"
+      }
+    },
+    {
+      "name": "reject_auto_switch_field",
+      "request": {
+        "action": "start",
+        "requestId": "req-login-004",
+        "autoSwitchOnLimit": true
+      }
+    },
+    {
+      "name": "reject_request_id_without_action",
+      "request": {
+        "requestId": "req-login-005"
+      }
+    }
+  ]
+}

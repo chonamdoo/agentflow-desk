@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
+import { t } from "@/lib/i18n";
 
 /**
  * Retry a stopped factory item (§10.1): the one mutation behind every Retry button (the item
@@ -16,14 +17,17 @@ export function useRetryItem(projectId: string, itemId: string, mode?: FactoryRe
   return useMutation({
     mutationFn: () => client.factory.retry(projectId, itemId, mode ? { mode } : {}),
     onSuccess: (next) => {
-      toast.success(next.stage === "verifying" ? "Back in review" : "Queued again", {
-        description:
-          next.stage === "verifying" && next.pr
-            ? `#${next.pr.number} gets a fresh review; no new build.`
-            : "It starts over from the first step.",
-      });
+      toast.success(
+        t(next.stage === "verifying" ? "factory.retry.backInReview" : "factory.retry.queuedAgain"),
+        {
+          description:
+            next.stage === "verifying" && next.pr
+              ? t("factory.retry.reviewDesc", { number: next.pr.number })
+              : t("factory.retry.restartDesc"),
+        },
+      );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
     },
-    onError: (e: Error) => toast.error("Couldn't retry", { description: e.message }),
+    onError: (e: Error) => toast.error(t("factory.retry.failed"), { description: e.message }),
   });
 }

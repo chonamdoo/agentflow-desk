@@ -22,11 +22,13 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
+use crate::http_primitives::run_db;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
-use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 
 mod published_work;
+
+pub(crate) use published_work::has_history_only_commits;
 
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
@@ -102,15 +104,15 @@ impl WorktreeRemovalOutcome {
         Self::new("failed", None, Some(message.into()))
     }
 
-    pub fn failed_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
-        Self::new("failed", Some(reason), Some(message.into()))
-    }
-
     pub fn skipped_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
         Self::new("skipped_external", Some(reason), Some(message.into()))
     }
 
-    fn new(status: &'static str, reason: Option<&'static str>, message: Option<String>) -> Self {
+    pub fn new(
+        status: &'static str,
+        reason: Option<&'static str>,
+        message: Option<String>,
+    ) -> Self {
         Self {
             status,
             reason,
@@ -812,7 +814,7 @@ struct MovedWorktree {
 }
 
 impl MovedWorktree {
-    async fn finish(self) -> WorktreeRemovalOutcome {
+    pub async fn finish(self) -> WorktreeRemovalOutcome {
         let current = match WorktreeIdentity::capture(&self.path) {
             WorktreeProbe::Present(current)
                 if current.same_directory(&self.original)
@@ -2471,13 +2473,13 @@ fn stdout_unless_running(result: io::Result<Output>) -> io::Result<Option<Vec<u8
     }
 }
 
-async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
     let mut cmd = git_command(dir);
     cmd.args(args);
     stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
 }
 
-pub(crate) async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+pub async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
@@ -2744,7 +2746,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-wt-retire-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).expect("temp root");
             let root = fs::canonicalize(root).expect("canonical root");
@@ -3668,105 +3670,6 @@ mod tests {
         assert!(session.worktree_removed_at.is_none());
     }
 
-    #[test]
-    fn worktree_retirement_log_line_names_the_session_and_why_it_was_kept() {
-        for (outcome, expected) in [
-            (
-                WorktreeRemovalOutcome::kept_with_reason("open_handles", "Files are still open"),
-                "worktree cleanup: session s-1 was not cleaned up (open_handles): Files are still open",
-            ),
-            (
-                WorktreeRemovalOutcome::failed("disk error"),
-                "worktree cleanup: session s-1 was not cleaned up (failed): disk error",
-            ),
-            (
-                WorktreeRemovalOutcome::none_with_reason("missing"),
-                "worktree cleanup: session s-1 was not cleaned up (missing)",
-            ),
-            (
-                WorktreeRemovalOutcome::none_with_reason("already_removed"),
-                "worktree cleanup: session s-1 was not cleaned up (already_removed)",
-            ),
-            (
-                WorktreeRemovalOutcome::none(),
-                "worktree cleanup: session s-1 was not cleaned up (none)",
-            ),
-            (
-                WorktreeRemovalOutcome::new("removed", None, None),
-                "worktree cleanup: session s-1 still points at a worktree that was removed",
-            ),
-        ] {
-            let result = SessionWorktreeCleanupResult {
-                outcome,
-                session: None,
-            };
-            assert_eq!(result.unfinished_log_line("s-1").as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn worktree_retirement_log_line_is_silent_after_a_recorded_removal() {
-        let fixture = Fixture::new();
-        let (_, db, session_id) = fixture.session_cleanup();
-        let result = SessionWorktreeCleanupResult {
-            outcome: WorktreeRemovalOutcome::new("removed", None, None),
-            session: Some(db.get_session(&session_id).expect("session")),
-        };
-        assert_eq!(result.unfinished_log_line(&session_id), None);
-    }
-
-    #[tokio::test]
-    async fn worktree_retirement_scheduler_waits_for_live_terminals() {
-        let fixture = Fixture::new();
-        let (_, db, _) = fixture.session_cleanup();
-        let data_dir = fixture.root.join("data");
-        fs::create_dir(&data_dir).expect("data dir");
-        db.patch_settings_json(
-            &data_dir,
-            &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-        )
-        .expect("enable cleanup");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "terminals",
-                "path": fixture.repo.display().to_string()
-            }))
-            .expect("project");
-        let session_id = db
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET project_id = ?1, updated_at = '2020-01-01T00:00:00Z'",
-                    [&project.id],
-                )?;
-                Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))?)
-            })
-            .expect("stale session");
-        let realtime = Arc::new(Batch4State::default());
-        let (entry, state) = terminal(Some(session_id));
-        assert!(
-            realtime
-                .pty_sessions
-                .insert_entry("pty-test".to_string(), entry)
-                .is_ok()
-        );
-        let tick = || {
-            crate::schedule::run_worktree_cleanup_tick(
-                &db,
-                &data_dir,
-                af_desk_db::write::now_millis(),
-                None,
-                Some(Arc::clone(&realtime)),
-            )
-        };
-
-        assert_eq!(tick().await, 0);
-        assert!(fixture.worktree.join("README.md").exists());
-
-        state.lock().expect("terminal state").exited = true;
-        assert_eq!(tick().await, 1);
-        assert!(!fixture.worktree.exists());
-    }
-
     #[tokio::test]
     async fn worktree_retirement_reports_preserved_location_when_original_path_is_taken() {
         let fixture = Fixture::new();
@@ -4333,60 +4236,6 @@ mod tests {
                 .worktree_removed_at
                 .is_none()
         );
-    }
-
-    #[test]
-    fn worktree_retirement_manual_error_spec_maps_rejection_codes() {
-        for (reason, expected_status, expected_code) in [
-            (
-                "open_handles",
-                http::StatusCode::CONFLICT,
-                "worktree_open_handles",
-            ),
-            (
-                "unapproved_repository",
-                http::StatusCode::CONFLICT,
-                "worktree_unapproved_repository",
-            ),
-            (
-                "unsafe_worktree",
-                http::StatusCode::CONFLICT,
-                "worktree_unsafe",
-            ),
-            (
-                "git_locked",
-                http::StatusCode::CONFLICT,
-                "worktree_git_locked",
-            ),
-            (
-                "dirty_files",
-                http::StatusCode::CONFLICT,
-                "worktree_dirty_files",
-            ),
-            (
-                "ignored_files",
-                http::StatusCode::CONFLICT,
-                "worktree_ignored_files",
-            ),
-            ("missing", http::StatusCode::NOT_FOUND, "worktree_missing"),
-            (
-                "already_removed",
-                http::StatusCode::CONFLICT,
-                "worktree_removed",
-            ),
-            (
-                "inspection_failed",
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "worktree_inspection_failed",
-            ),
-        ] {
-            let outcome = WorktreeRemovalOutcome::kept_with_reason(reason, "blocked");
-            assert_eq!(
-                outcome.manual_error_spec(),
-                (expected_status, expected_code),
-                "reason={reason}"
-            );
-        }
     }
 
     #[test]

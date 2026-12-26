@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_adr_lint::wiring_inventory::{
-    ClientGuardInventory, ClientHttpCall, analyze_sources_guard_inventory, collect_all_repo_calls,
-    collect_repo_guard_inventory,
+    ClientGuardInventory, ClientHttpCall, analyze_sources_guard_inventory,
+    collect_repo_calls_and_guard_inventory,
 };
 use af_desk_server::capability::{match_route, rows};
 use af_desk_server::config::{Config, HostMode};
@@ -19,6 +19,7 @@ use af_protocol::capabilities::{
     CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 use af_protocol::host_mode::HostStatusResponse;
+use futures_util::stream::{self, StreamExt};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -1320,7 +1321,7 @@ async fn wait_session_idle(port: u16, session_id: &str) {
             tokio::time::Instant::now() < deadline,
             "timed out waiting for session {session_id} to settle: {body}"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -1509,8 +1510,9 @@ async fn verify_home_project_request_wiring(
 #[tokio::test]
 async fn g1_client_server_wiring_and_capability_gate() {
     let root = repo_root();
-    let calls: Vec<_> = collect_all_repo_calls(&root)
-        .expect("collect repo HTTP calls")
+    let (raw_calls, guard_inv) = collect_repo_calls_and_guard_inventory(&root)
+        .expect("collect repo HTTP calls and guard inventory");
+    let calls: Vec<_> = raw_calls
         .into_iter()
         .flat_map(|call| {
             let batch_path = "/api/projects/{param}/swarm/batches/{param}";
@@ -1589,8 +1591,6 @@ async fn g1_client_server_wiring_and_capability_gate() {
         assert!(web_calls.contains(&required), "missing web {required:?}");
     }
 
-    let guard_inv = collect_repo_guard_inventory(&root).expect("collect repo guard inventory");
-
     let harness = GateHarness::start().await;
     let snap_resp = send_probe(harness.port(), "GET", "/api/snapshot")
         .await
@@ -1625,21 +1625,34 @@ async fn g1_client_server_wiring_and_capability_gate() {
         .map(|c| (c.method.clone(), c.path.clone()))
         .collect();
     let mut responses: BTreeMap<(String, String), ProbeResponse> = BTreeMap::new();
+    let mut parallel_endpoints: Vec<(String, String)> = Vec::new();
+    let mut deferred_estop: Vec<(String, String)> = Vec::new();
     let mut deferred_shutdown: Vec<(String, String)> = Vec::new();
     for (method, path) in unique_endpoints {
         if path == "/api/shutdown" {
             deferred_shutdown.push((method, path));
-            continue;
+        } else if path == "/api/bots/estop" {
+            deferred_estop.push((method, path));
+        } else {
+            parallel_endpoints.push((method, path));
         }
-        let resp = send_probe(harness.port(), &method, &path)
-            .await
-            .expect("probe request");
-        responses.insert((method, path), resp);
     }
-    for (method, path) in deferred_shutdown {
-        let resp = send_probe(harness.port(), &method, &path)
+    let port = harness.port();
+    let parallel_responses: Vec<_> = stream::iter(parallel_endpoints)
+        .map(|(method, path)| async move {
+            let resp = send_probe(port, &method, &path)
+                .await
+                .unwrap_or_else(|e| panic!("probe request failed for {method} {path}: {e}"));
+            ((method, path), resp)
+        })
+        .buffer_unordered(6)
+        .collect()
+        .await;
+    responses.extend(parallel_responses);
+    for (method, path) in deferred_estop.into_iter().chain(deferred_shutdown) {
+        let resp = send_probe(port, &method, &path)
             .await
-            .expect("shutdown probe request");
+            .unwrap_or_else(|e| panic!("probe request failed for {method} {path}: {e}"));
         responses.insert((method, path), resp);
     }
 

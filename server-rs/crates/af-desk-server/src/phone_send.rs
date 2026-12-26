@@ -1,6 +1,6 @@
 use http::Method;
 
-pub(crate) fn is_send_execute(method: &Method, path: &str) -> bool {
+pub fn is_send_execute(method: &Method, path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     *method == Method::POST
         && matches!(
@@ -9,7 +9,7 @@ pub(crate) fn is_send_execute(method: &Method, path: &str) -> bool {
         )
 }
 
-pub(crate) fn phone_may_send(method: &Method, path: &str, scope: &str) -> bool {
+pub fn phone_may_send(method: &Method, path: &str, scope: &str) -> bool {
     scope == "mobile:standard" && is_send_execute(method, path)
 }
 

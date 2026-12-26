@@ -54,7 +54,9 @@ export function NewSessionHeader({
             </span>
           </Link>
         )}
-        <h1 className="t min-w-0 shrink-0 truncate text-[var(--fg2)]">{t("newSession.title")}</h1>
+        <h1 className="t min-w-0 shrink-0 truncate text-[var(--fg2)] @max-[24rem]:sr-only">
+          {t("newSession.title")}
+        </h1>
         <span className="m hidden shrink-0 @[30rem]:inline">{t("role.notStarted")}</span>
       </div>
       {key && (
@@ -108,7 +110,7 @@ export function NewSessionHeader({
             </div>
             <p className="text-2xs text-[var(--fg3)]">
               Sessions with the same key are flagged as duplicates before anything starts. Without
-              one, AgentFlow derives it from the task.
+              one, Nara derives it from the task.
             </p>
           </PopoverContent>
         </Popover>

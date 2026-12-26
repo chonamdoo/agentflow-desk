@@ -292,7 +292,7 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
     let _ = writeln!(out, "사람 중단 비율: - (af-events/1에 중단 원인 없음)");
     let _ = writeln!(
         out,
-        "Desk 밖 워커 비율(cost.call kind가 전부 host, 비용 파일이 있는 끝 상태 run 기준): {} (비용 파일 없음 {}건)",
+        "Nara 밖 워커 비율(cost.call kind가 전부 host, 비용 파일이 있는 끝 상태 run 기준): {} (비용 파일 없음 {}건)",
         ratio(outside, with_cost.len()),
         terminal - with_cost.len()
     );

@@ -1,5 +1,8 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { proxyPageTraffic } from "./support/proxied-server";
+import { startE2eServer } from "./support/server";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -9,26 +12,25 @@ const env = (name: string) => {
   return value;
 };
 
-async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+async function apiAt<T>(
+  page: Page,
+  baseUrl: string,
+  token: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await page.request.fetch(`${baseUrl}/api${path}`, {
     method,
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    headers: { authorization: `Bearer ${token}` },
     data: body,
   });
   expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
   return (await res.json()) as T;
 }
 
-async function ensureProject(page: Page): Promise<string> {
-  const repo = env("CODEDEN_E2E_REPO");
-  const snap = await api<{ projects: { id: string; path: string }[] }>(page, "GET", "/snapshot");
-  const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
-  const found = snap.projects.find((p) => norm(p.path) === norm(repo));
-  if (found) return found.id;
-  const created = await api<{ project: { id: string } }>(page, "POST", "/projects", {
-    source: { type: "local", path: repo },
-  });
-  return created.project.id;
+async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
+  return apiAt<T>(page, env("CODEDEN_E2E_URL"), env("CODEDEN_E2E_TOKEN"), method, path, body);
 }
 
 const EXPECTED_OPTIONAL_STATUS_PATHS: ReadonlyArray<{ status: number; pattern: RegExp }> = [
@@ -126,7 +128,7 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     {
       path: "/bots",
       verify: async () => {
-        const el = page.getByTestId("bot-workspace");
+        const el = page.getByTestId("bots-roster-section");
         await expect(el).toBeVisible();
         return el;
       },
@@ -196,14 +198,17 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
   await authenticateAndCompleteSetup(page);
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots`);
 
-  const workspace = page.getByTestId("bot-workspace");
+  const botsPage = page.getByTestId("bots-page");
 
-  await test.step("verify bot-workspace renders with positive height", async () => {
-    const box = await requireBox(workspace, "bot-workspace");
+  await test.step("verify bots list renders with positive height", async () => {
+    const box = await requireBox(botsPage, "bots-page");
     expect(box.height).toBeGreaterThan(0);
   });
 
   const installPack = async (packId: string, expectedName: string) => {
+    if ((await page.getByTestId("bot-back-to-list-btn").count()) > 0) {
+      await page.getByTestId("bot-back-to-list-btn").click();
+    }
     const installBtn = page.getByTestId(`install-pack-btn-${packId}`);
     await installBtn.scrollIntoViewIfNeeded();
     await installBtn.click();
@@ -266,7 +271,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(page.getByTestId("bot-thread-view")).toContainText("바로 실행 ·");
   });
 
-  const promptText = `QA direct run ${Date.now()}`;
+  const promptText = `QA direct run ${Date.now()} ${"scroll-check-segment ".repeat(180).trim()}`;
 
   await test.step("submit direct prompt via bot-run-form and verify run persistence across reload", async () => {
     const form = page.getByTestId("bot-run-form");
@@ -331,7 +336,6 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(statusBar).toContainText("전체 봇 멈춤 활성");
     await expect(estopBtn).toHaveAccessibleName("전체 봇 다시 켜기");
     await expect(estopBtn).toBeVisible();
-    await expect(page.getByTestId("open-create-bot-btn")).toBeDisabled();
     await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
 
     await expectSeparateRegions();
@@ -341,7 +345,6 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(statusBar).toContainText("정상 동작 중");
     await expect(more).toBeFocused();
     await expect(estopBtn).toBeHidden();
-    await expect(page.getByTestId("open-create-bot-btn")).toBeEnabled();
     await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
   });
@@ -486,67 +489,150 @@ koQA("S-06: Channels and Inbox filters have no console or page errors", async ({
 });
 
 koQA("S-07: incident contract and deterministic codex session", async ({ page }) => {
-  const errors = trackErrors(page);
-  await authenticateAndCompleteSetup(page);
-  await api(page, "PATCH", "/settings", {
-    providers: {
-      orchestrator: { provider: "codex", model: "gpt-5.4" },
-      pm: { provider: "codex", model: "gpt-5.4" },
-      agent: { provider: "codex", model: "gpt-5.4" },
+  test.setTimeout(120_000);
+  const server = await startE2eServer({
+    legacyFixture: true,
+    pinPath: true,
+    env: (base, serverEnv) => {
+      const { AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: _, ...baseEnv } = serverEnv;
+      const fakeBin = join(base, "fake-bin");
+      mkdirSync(fakeBin, { recursive: true });
+      const codexBin = join(fakeBin, "codex");
+      writeFileSync(
+        codexBin,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then',
+          "  echo 'codex-cli 0.160.0'",
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "login" ] && [ "$2" = "status" ]; then',
+          "  echo 'Logged in using ChatGPT'",
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "app-server" ]; then',
+          "  while IFS= read -r line; do",
+          '    case "$line" in',
+          `      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;`,
+          `      *'"method":"account/read"'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}' ;;`,
+          `      *'"method":"model/list"'*) echo '{"id":2,"result":{"data":[{"model":"gpt-5.4","displayName":"GPT-5.4","isDefault":true}]}}'; exit 0 ;;`,
+          `      *) echo '{"id":3,"result":{}}' ;;`,
+          "    esac",
+          "  done",
+          "  exit 0",
+          "fi",
+          'while [ "$#" -gt 0 ] && [ "$1" != "exec" ]; do shift; done',
+          'if [ "$#" -gt 0 ]; then',
+          `  printf '%s\\n' '{"type":"thread.started","thread_id":"e2e-fake-thread"}' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'`,
+          "fi",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const existingPath = Object.entries(baseEnv).find(([k]) => k.toLowerCase() === "path")?.[1];
+      const out: NodeJS.ProcessEnv = {};
+      for (const [k, v] of Object.entries(baseEnv)) {
+        if (k.toLowerCase() !== "path") out[k] = v;
+      }
+      return {
+        ...out,
+        PATH: [fakeBin, existingPath].filter(Boolean).join(delimiter),
+        AFDESK_TEST_PROVIDER_BIN: codexBin,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: codexBin,
+        AFDESK_TEST_DISCOVERY_BIN_CLAUDE: join(base, "absent"),
+        AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
+      };
     },
   });
-  const project = await ensureProject(page);
 
-  await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
-    const overview = await api<Record<string, unknown>>(page, "GET", "/af/incidents");
-    expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(true);
-    expect(
-      Array.isArray(overview.privateDrafts),
-      "GET /af/incidents privateDrafts must be an array",
-    ).toBe(true);
-    expect(typeof overview.publishSupported).toBe("boolean");
-    expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
-
-    await page.goto(`${env("CODEDEN_E2E_URL")}/incidents`);
-    const incidentsPage = page.getByTestId("incidents-page");
-    await expect(incidentsPage).toBeVisible();
-    await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
-    await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
-    await expect(incidentsPage).not.toContainText("Invalid input");
-  });
-
-  await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
-    const draft = page.getByTestId("new-session");
-    await expect(draft).toBeVisible();
-    await expect(
-      draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
-    ).toBeVisible();
-    const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
-    await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
-    await draft.getByLabel("메시지", { exact: true }).press("Enter");
-    await expect(page).toHaveURL(/\/sessions\/([^/?]+)/);
-    const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
-    expect(sessionId.length).toBeGreaterThan(0);
-
-    const threadBody = page.locator(
-      'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
-    );
-    await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
-      timeout: 30_000,
+  try {
+    const req = <T>(method: string, path: string, body?: unknown) =>
+      apiAt<T>(page, server.url, server.token, method, path, body);
+    const errors = trackErrors(page);
+    await page.goto(server.launchUrl);
+    await req("POST", "/setup/complete", {});
+    await req("PATCH", "/settings", {
+      providers: {
+        orchestrator: { provider: "codex", model: "gpt-5.4" },
+        pm: { provider: "codex", model: "gpt-5.4" },
+        agent: { provider: "codex", model: "gpt-5.4" },
+        allowlist: [{ provider: "codex", model: "gpt-5.4", account: "default" }],
+      },
     });
-    await expect(
-      page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
-    ).toBeVisible({
-      timeout: 30_000,
+    const createdProject = await req<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
     });
-    await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
-      timeout: 30_000,
+    const project = createdProject.project.id;
+
+    await expect
+      .poll(
+        async () => {
+          const snap = await req<{
+            runner: {
+              providers: Array<{ id: string; capabilities: { discoveryStatus: string } }>;
+            };
+          }>("GET", "/snapshot");
+          return snap.runner.providers.find((p) => p.id === "codex")?.capabilities.discoveryStatus;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe("live");
+
+    await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
+      const overview = await req<Record<string, unknown>>("GET", "/af/incidents");
+      expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(
+        true,
+      );
+      expect(
+        Array.isArray(overview.privateDrafts),
+        "GET /af/incidents privateDrafts must be an array",
+      ).toBe(true);
+      expect(typeof overview.publishSupported).toBe("boolean");
+      expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
+
+      await page.goto(`${server.url}/incidents`);
+      const incidentsPage = page.getByTestId("incidents-page");
+      await expect(incidentsPage).toBeVisible();
+      await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
+      await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
+      await expect(incidentsPage).not.toContainText("Invalid input");
     });
-    expect(errors).toEqual([]);
-    await page.goto(`${env("CODEDEN_E2E_URL")}/`);
-    await api(page, "POST", `/sessions/${sessionId}/stop`, {});
-  });
+
+    await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
+      await page.goto(`${server.url}/projects/${project}/new`);
+      const draft = page.getByTestId("new-session");
+      await expect(draft).toBeVisible();
+      await expect(
+        draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
+      ).toBeVisible();
+      const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
+      await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
+      await draft.getByLabel("메시지", { exact: true }).press("Enter");
+      await expect(page).toHaveURL(/\/sessions\/([^/?]+)/);
+      const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
+      expect(sessionId.length).toBeGreaterThan(0);
+
+      const threadBody = page.locator(
+        'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
+      );
+      await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(
+        page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
+      ).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
+        timeout: 30_000,
+      });
+      expect(errors).toEqual([]);
+      await page.goto(`${server.url}/`);
+      await req("POST", `/sessions/${sessionId}/stop`, {});
+    });
+  } finally {
+    await server.stop();
+  }
 });
 
 async function paletteModifier(page: Page) {
