@@ -871,6 +871,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 browserCapabilities: stores.bots.state.browserCapabilitiesByBotId[botId] ?? BotBrowserCapabilities(),
+                browserWallRequest: stores.bots.state.browserWallRequestByBotId[botId],
                 routines: stores.bots.state.routinesByBotId[botId] ?? [],
                 routineBusyIds: stores.bots.state.routineBusyIds,
                 routineError: stores.bots.state.routineError,
@@ -928,8 +929,8 @@ public struct RootView: View {
                 onLoadScreenshot: { artifactId in
                     try await stores.loadBrowserScreenshot(botId: botId, artifactId: artifactId)
                 },
-                onResolveBrowserWall: { action, wallRunId in
-                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId))
+                onResolveBrowserWall: { action, wallRunId, wallAt in
+                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId, wallAt: wallAt))
                 },
                 onResumeSession: { sessionId in
                     stores.bots.send(.resumeSessionRecovery(sessionId: sessionId))

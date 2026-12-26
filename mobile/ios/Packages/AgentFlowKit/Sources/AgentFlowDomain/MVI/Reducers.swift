@@ -382,6 +382,7 @@ public struct BotsState: Sendable, Equatable {
     public var botToggleBusyIds: Set<String>
     public var botToggleError: String?
     public var browserCapabilitiesByBotId: [String: BotBrowserCapabilities]
+    public var browserWallRequestByBotId: [String: BrowserWallRequest] = [:]
     public var workflowRuns: [WorkflowRunSummary]
     public var handoffsByRunId: [String: [WorkflowHandoffSummary]]
     public var workflowBusyRunIds: Set<String>
@@ -606,8 +607,9 @@ public enum BotsIntent: Sendable, Equatable {
     case templatesFailed(String)
     case connectorsLoaded([ConnectorHealthSummary])
     case connectorsFailed(String)
-    case resolveBrowserWall(botId: String, action: String, runId: String?)
-    case browserWallResolved(botId: String)
+    case resolveBrowserWall(botId: String, action: String, runId: String?, wallAt: String)
+    case browserWallResolved(botId: String, runId: String?, wallAt: String)
+    case browserWallFailed(botId: String, runId: String?, wallAt: String, message: String)
     case loadResumableSessions
     case resumableSessionsLoaded([ResumableSessionSummary])
     case resumableLoadFailed(String)
@@ -693,7 +695,7 @@ public enum BotsEffect: Sendable, Equatable {
     case submitWorkflowHandoff(runId: String, handoffId: String, decision: ApprovalResolution, reason: String?)
     case fetchTemplates(botId: String?)
     case fetchConnectors
-    case postBrowserWallResolve(botId: String, action: String, runId: String?)
+    case postBrowserWallResolve(botId: String, action: String, runId: String?, wallAt: String)
     case fetchResumableSessions
     case postResumeRecovery(sessionId: String)
     case fetchMcpPreview(projectId: String?, botId: String)
@@ -1174,11 +1176,25 @@ public struct BotsReducer: MviReducer {
             next.connectorsError = message
             return ReduceResult(state: next)
 
-        case .resolveBrowserWall(let botId, let action, let runId):
-            return ReduceResult(state: next, effects: [.postBrowserWallResolve(botId: botId, action: action, runId: runId)])
+        case .resolveBrowserWall(let botId, let action, let runId, let wallAt):
+            guard next.startsWallRequest(botId: botId, runId: runId, wallAt: wallAt) else {
+                return ReduceResult(state: next)
+            }
+            next.browserWallRequestByBotId[botId] = BrowserWallRequest(
+                action: action, runId: runId, wallAt: wallAt, phase: .sending
+            )
+            return ReduceResult(
+                state: next,
+                effects: [.postBrowserWallResolve(botId: botId, action: action, runId: runId, wallAt: wallAt)]
+            )
 
-        case .browserWallResolved(let botId):
+        case .browserWallResolved(let botId, let runId, let wallAt):
+            next.moveWallRequest(botId: botId, runId: runId, wallAt: wallAt, to: .accepted)
             return ReduceResult(state: next, effects: [.fetchBotDetail(botId: botId)])
+
+        case .browserWallFailed(let botId, let runId, let wallAt, let message):
+            next.moveWallRequest(botId: botId, runId: runId, wallAt: wallAt, to: .failed(message))
+            return ReduceResult(state: next)
 
         case .loadResumableSessions:
             next.resumableError = nil
@@ -1432,6 +1448,7 @@ public struct BotsReducer: MviReducer {
             next.promptErrors[botId] = nil
             next.routinesByBotId[botId] = nil
             next.browserCapabilitiesByBotId[botId] = nil
+            next.browserWallRequestByBotId[botId] = nil
             next.mcpPreviewByBotId[botId] = nil
             next.botIntegrationsByBotId[botId] = nil
             next.automationsByBotId[botId] = nil
