@@ -9829,10 +9829,13 @@ pub fn spawn_session_turn_with_provenance(
         let model_requested = normalize_optional_model(effective_session_model.as_deref());
         let mut model_executed = model_requested.clone();
         let mut attempted_models: Vec<String> = model_requested.iter().cloned().collect();
-        let mut extra_readable_dirs: Vec<PathBuf> =
+        let mut extra_readable_dirs: Vec<PathBuf> = if session.resume_token.is_none() {
+            crate::chat_attachments::ensure_session_attachments_dir(&data_dir, &session.id)
+        } else {
             crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
-                .into_iter()
-                .collect();
+        }
+        .into_iter()
+        .collect();
         if let Some(staged_dir) = prepared_turn.staged_skills_dir.as_ref()
             && !extra_readable_dirs
                 .iter()

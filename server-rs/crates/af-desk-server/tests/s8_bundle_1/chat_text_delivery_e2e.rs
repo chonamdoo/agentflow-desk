@@ -311,3 +311,105 @@ fn fake_cli_input_reading_lines_match() {
     }
     assert!(lines > 100, "{lines}");
 }
+
+#[tokio::test]
+async fn first_turn_attachment_persists_and_rolls_back_on_turn_error() {
+    let fx = Fixture::start().await;
+    let ws = fx.root.join("ws");
+    let (status, project) = fx
+        .post(
+            "/api/projects",
+            Some(TOKEN),
+            &json!({ "name": "first-turn-att", "path": ws }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"]
+        .as_str()
+        .or_else(|| project["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (status, created) = fx
+        .post(
+            "/api/sessions",
+            Some(TOKEN),
+            &json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws,
+                "text": "first turn attachment check",
+                "attachments": [{
+                    "name": "note.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": "Zmlyc3QtdHVybi1hdHQ="
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .expect("session id")
+        .to_string();
+    let att_dir = fx.root.join("data/chat-attachments/sessions").join(&sid);
+    let saved_file = fs::read_dir(&att_dir)
+        .expect("session attachment dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+        .expect("saved attachment file");
+    assert_eq!(
+        fs::read(&saved_file).expect("read attachment"),
+        b"first-turn-att"
+    );
+    let turn = fx.turn_carrying("first turn attachment check").await;
+    assert!(
+        turn.text.contains(&saved_file.display().to_string()),
+        "provider prompt missing attachment path: {}",
+        turn.text
+    );
+
+    let (bad_status, bad_body) = fx
+        .post(
+            "/api/sessions",
+            Some(TOKEN),
+            &json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws,
+                "text": "rollback attachment check",
+                "clientMessageId": "x".repeat(300),
+                "attachments": [{
+                    "name": "rollback.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": "Zmlyc3QtdHVybi1hdHQ="
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert_eq!(
+        bad_body["error"]["code"].as_str(),
+        Some("invalid_client_message_id"),
+        "{bad_body}"
+    );
+    let sessions_root = fx.root.join("data/chat-attachments/sessions");
+    let published_dirs: Vec<_> = fs::read_dir(&sessions_root)
+        .expect("sessions root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(published_dirs.len(), 1, "{published_dirs:?}");
+
+    let root = fx.root.clone();
+    fx.server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}

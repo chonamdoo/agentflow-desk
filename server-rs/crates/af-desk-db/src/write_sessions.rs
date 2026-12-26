@@ -3457,13 +3457,14 @@ impl DeskDb {
         )
     }
 
-    pub fn append_initial_session_turn(
+    pub fn append_initial_session_turn_publishing(
         &self,
         session_id: &str,
         body: &Value,
         role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
         force: Option<&conflicts::Force>,
         owner: Option<&str>,
+        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
             session_id,
@@ -3473,7 +3474,7 @@ impl DeskDb {
             (
                 role_guard,
                 None,
-                None,
+                publish,
                 Some(InitialTurnConflict { force, owner }),
                 None,
                 false,
@@ -8050,5 +8051,76 @@ mod tests {
             );
             assert!(db.get_session(&sess.id).unwrap().archived_at.is_some());
         }
+    }
+
+    #[test]
+    fn append_initial_session_turn_only_publishes_on_success_and_rolls_back_on_publish_error() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({"provider":"codex","cwd":"/tmp"}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        let mut called = 0usize;
+        let err = db
+            .append_initial_session_turn_publishing(
+                &session.id,
+                &json!({}),
+                None,
+                None,
+                None,
+                Some(&mut || {
+                    called += 1;
+                    Ok(())
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::DbError::InvalidInput {
+                code: "empty_message",
+                ..
+            }
+        ));
+        assert_eq!(called, 0);
+
+        let err = db
+            .append_initial_session_turn_publishing(
+                &session.id,
+                &json!({"text": "hello with attachment"}),
+                None,
+                None,
+                None,
+                Some(&mut || Err(std::io::Error::other("disk full"))),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::DbError::Io(_)));
+        let turns: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                    [&session.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(turns, 0);
+
+        let ok = db
+            .append_initial_session_turn_publishing(
+                &session.id,
+                &json!({"text": "hello retry"}),
+                None,
+                None,
+                None,
+                Some(&mut || {
+                    called += 1;
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(called, 1);
     }
 }

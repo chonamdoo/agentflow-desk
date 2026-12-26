@@ -120,12 +120,34 @@ pub fn collect_attachment_parent_dirs(attachments: &[SavedChatAttachment]) -> Ve
     dirs
 }
 
-fn attachments_dir_if_exists_segments(data_dir: &Path, segments: &[&str]) -> Option<PathBuf> {
+fn session_attachments_segments(raw: &str) -> Option<(&'static str, String)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let is_legacy_safe = raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if is_legacy_safe {
+        Some(("sessions", raw.to_string()))
+    } else {
+        Some((
+            "sessions-v2",
+            af_desk_db::write::sha256_lower_hex(raw.as_bytes()),
+        ))
+    }
+}
+
+fn attachments_dir_if_exists_segments_raw(data_dir: &Path, segments: &[&str]) -> Option<PathBuf> {
     let canon_data = fs::canonicalize(data_dir).ok()?;
     let mut candidate = canon_data.join("chat-attachments");
     for seg in segments {
-        candidate.push(sanitize_path_segment(seg, "default"));
+        if !is_single_safe_component(seg) {
+            return None;
+        }
+        candidate.push(seg);
     }
+    check_attachment_directory(&canon_data, &candidate, false).ok()?;
     let meta = fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return None;
@@ -136,8 +158,33 @@ fn attachments_dir_if_exists_segments(data_dir: &Path, segments: &[&str]) -> Opt
         .then_some(canon_target)
 }
 
+fn attachments_dir_if_exists_segments(data_dir: &Path, segments: &[&str]) -> Option<PathBuf> {
+    let encoded: Vec<String> = segments
+        .iter()
+        .map(|seg| sanitize_path_segment(seg, "default"))
+        .collect();
+    let refs: Vec<&str> = encoded.iter().map(String::as_str).collect();
+    attachments_dir_if_exists_segments_raw(data_dir, &refs)
+}
+
 pub fn session_attachments_dir_if_exists(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
-    attachments_dir_if_exists_segments(data_dir, &["sessions", session_id])
+    let (scope_dir, safe_session_id) = session_attachments_segments(session_id)?;
+    attachments_dir_if_exists_segments_raw(data_dir, &[scope_dir, &safe_session_id])
+}
+
+pub fn ensure_session_attachments_dir(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let (scope_dir, safe_session_id) = session_attachments_segments(session_id)?;
+    fs::create_dir_all(data_dir).ok()?;
+    let canon_data = fs::canonicalize(data_dir).ok()?;
+    let candidate = canon_data
+        .join("chat-attachments")
+        .join(scope_dir)
+        .join(safe_session_id);
+    check_attachment_directory(&canon_data, &candidate, true).ok()?;
+    let canon_target = fs::canonicalize(&candidate).ok()?;
+    canon_target
+        .starts_with(canon_data.join("chat-attachments"))
+        .then_some(canon_target)
 }
 
 pub fn is_vision_safe_image_mime(mime: &str) -> bool {
@@ -534,6 +581,17 @@ pub fn ingest_chat_attachments(
     body: &Value,
 ) -> Result<(Value, Vec<SavedChatAttachment>), AttachmentError> {
     let safe_scope_kind = sanitize_path_segment(scope_kind, "chat");
+    if safe_scope_kind == "sessions" || safe_scope_kind == "sessions-v2" {
+        let (scope_dir, safe_scope_id) =
+            session_attachments_segments(scope_id).ok_or_else(|| {
+                AttachmentError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_session_id",
+                    "Session ID is required",
+                )
+            })?;
+        return ingest_chat_attachments_segments(data_dir, &[scope_dir, &safe_scope_id], body);
+    }
     let safe_scope_id = sanitize_path_segment(scope_id, "default");
     ingest_chat_attachments_segments(data_dir, &[&safe_scope_kind, &safe_scope_id], body)
 }
@@ -1851,11 +1909,15 @@ pub fn stage_session_uploads(
     session_id: &str,
     body: &Value,
 ) -> Result<(Value, PendingUploads), AttachmentError> {
-    stage_chat_attachments(
-        data_dir,
-        &["sessions", &sanitize_path_segment(session_id, "default")],
-        body,
-    )
+    let (scope_dir, safe_session_id) =
+        session_attachments_segments(session_id).ok_or_else(|| {
+            AttachmentError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_session_id",
+                "Session ID is required",
+            )
+        })?;
+    stage_chat_attachments(data_dir, &[scope_dir, &safe_session_id], body)
 }
 
 fn storage_error(err: std::io::Error) -> AttachmentError {
@@ -3022,6 +3084,136 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(fs::read(&saved[0].path).unwrap(), b"abcdefgh");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ensure_session_attachments_dir_creates_scoped_dir_and_rejects_symlink() {
+        let root = std::env::temp_dir().join(format!("af-chat-ensure-{}", new_uuid()));
+        fs::create_dir_all(&root).unwrap();
+        let created = ensure_session_attachments_dir(&root, "s-first-turn").expect("created dir");
+        assert!(created.is_dir());
+        assert!(created.ends_with(Path::new("chat-attachments/sessions/s-first-turn")));
+
+        let ids = ["a.b", "ab", "a_b", "a-b", "Ab", "a__b"];
+        let mut dirs = std::collections::BTreeSet::new();
+        for sid in ids {
+            let ensured = ensure_session_attachments_dir(&root, sid).expect("ensured dir");
+            let looked_up = session_attachments_dir_if_exists(&root, sid).expect("lookup dir");
+            assert_eq!(ensured, looked_up, "mismatch for {sid}");
+            assert!(dirs.insert(ensured), "collision for {sid}");
+        }
+        assert_eq!(dirs.len(), ids.len());
+
+        let legacy_double = root.join("chat-attachments").join("sessions").join("a__b");
+        fs::create_dir_all(&legacy_double).unwrap();
+        fs::write(legacy_double.join("legacy.txt"), b"legacy-only").unwrap();
+        let dir_underscore = ensure_session_attachments_dir(&root, "a_b").expect("a_b dir");
+        assert!(
+            dir_underscore
+                .parent()
+                .is_some_and(|p| p.ends_with("chat-attachments/sessions-v2"))
+        );
+        assert!(!dir_underscore.join("legacy.txt").exists());
+        assert_ne!(dir_underscore, fs::canonicalize(&legacy_double).unwrap());
+
+        let upper_body = json!({
+            "attachments": [{
+                "name": "note.txt",
+                "mimeType": "text/plain",
+                "dataBase64": "dXBwZXI="
+            }]
+        });
+        let lower_body = json!({
+            "attachments": [{
+                "name": "note.txt",
+                "mimeType": "text/plain",
+                "dataBase64": "bG93ZXI="
+            }]
+        });
+        let (_, saved_upper) =
+            ingest_chat_attachments(&root, "sessions", "Ab", &upper_body).unwrap();
+        let (_, saved_lower) =
+            ingest_chat_attachments(&root, "sessions", "ab", &lower_body).unwrap();
+        assert_eq!(
+            saved_upper[0].path.parent(),
+            ensure_session_attachments_dir(&root, "Ab").as_deref()
+        );
+        assert_eq!(
+            saved_lower[0].path.parent(),
+            ensure_session_attachments_dir(&root, "ab").as_deref()
+        );
+        assert_ne!(saved_upper[0].path.parent(), saved_lower[0].path.parent());
+        assert_eq!(fs::read(&saved_upper[0].path).unwrap(), b"upper");
+        assert_eq!(fs::read(&saved_lower[0].path).unwrap(), b"lower");
+
+        let (_, saved_dot) =
+            ingest_chat_attachments(&root, "sessions", "a.b", &upper_body).unwrap();
+        assert_eq!(
+            saved_dot[0].path.parent(),
+            ensure_session_attachments_dir(&root, "a.b").as_deref()
+        );
+        assert_ne!(saved_dot[0].path.parent(), saved_lower[0].path.parent());
+
+        let long_a = format!("{}a", "x".repeat(130));
+        let long_b = format!("{}b", "x".repeat(130));
+        let dir_long_a = ensure_session_attachments_dir(&root, &long_a).expect("long a dir");
+        let dir_long_b = ensure_session_attachments_dir(&root, &long_b).expect("long b dir");
+        assert_ne!(dir_long_a, dir_long_b);
+        assert!(
+            dir_long_a
+                .parent()
+                .is_some_and(|p| p.ends_with("chat-attachments/sessions-v2"))
+        );
+        assert!(
+            dir_long_a
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
+
+        assert!(ensure_session_attachments_dir(&root, "").is_none());
+        assert!(session_attachments_dir_if_exists(&root, "").is_none());
+        let Err(err) = stage_session_uploads(&root, "", &json!({})) else {
+            panic!("expected invalid_session_id error");
+        };
+        assert_eq!(err.code, "invalid_session_id");
+
+        #[cfg(unix)]
+        {
+            let evil_root = std::env::temp_dir().join(format!("af-chat-ensure-sym-{}", new_uuid()));
+            let outside = std::env::temp_dir().join(format!("af-chat-ensure-out-{}", new_uuid()));
+            fs::create_dir_all(&evil_root).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, evil_root.join("chat-attachments"))
+                .expect("symlink");
+            assert!(ensure_session_attachments_dir(&evil_root, "s1").is_none());
+            assert!(ensure_session_attachments_dir(&evil_root, "Ab").is_none());
+            fs::remove_dir_all(&evil_root).unwrap();
+
+            let evil_v2 = std::env::temp_dir().join(format!("af-chat-ensure-v2-{}", new_uuid()));
+            fs::create_dir_all(evil_v2.join("chat-attachments")).unwrap();
+            std::os::unix::fs::symlink(&outside, evil_v2.join("chat-attachments/sessions"))
+                .expect("symlink sessions");
+            std::os::unix::fs::symlink(&outside, evil_v2.join("chat-attachments/sessions-v2"))
+                .expect("symlink sessions-v2");
+            assert!(ensure_session_attachments_dir(&evil_v2, "s1").is_none());
+            assert!(ensure_session_attachments_dir(&evil_v2, "Ab").is_none());
+            assert!(session_attachments_dir_if_exists(&evil_v2, "s1").is_none());
+            assert!(session_attachments_dir_if_exists(&evil_v2, "Ab").is_none());
+            fs::remove_dir_all(&evil_v2).unwrap();
+
+            let cross = std::env::temp_dir().join(format!("af-chat-cross-sym-{}", new_uuid()));
+            let target_hash = af_desk_db::write::sha256_lower_hex(b"Ab");
+            let sessions_dir = cross.join("chat-attachments").join("sessions");
+            fs::create_dir_all(sessions_dir.join(&target_hash)).unwrap();
+            std::os::unix::fs::symlink(&sessions_dir, cross.join("chat-attachments/sessions-v2"))
+                .expect("symlink sessions-v2 to sessions");
+            assert!(session_attachments_dir_if_exists(&cross, "Ab").is_none());
+            assert!(ensure_session_attachments_dir(&cross, "Ab").is_none());
+            fs::remove_dir_all(&cross).unwrap();
+            fs::remove_dir_all(&outside).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
