@@ -30,6 +30,8 @@ import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
@@ -43,8 +45,10 @@ import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SessionUsageDto
 import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.data.mapper.CompletionCheckMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
@@ -63,6 +67,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentHashMap
+import retrofit2.Response
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
@@ -196,7 +201,17 @@ class UsageRepositoryImpl @Inject constructor(
 
     override fun subscriptionLimits(host: HostProfile) = limits.observe(host)
 
-    override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> = runSuspendCatching {
+    override suspend fun completionCheckUsage(host: HostProfile, id: String): Result<CompletionCheckUsage?> =
+        runSuspendCatching {
+            val response = readSessionUsage(host, id)
+            val body = response.takeIf { it.isSuccessful }?.body()?.takeIf { it.sessionId == id }
+                ?: throw CompletionCheckUsageFailure(
+                    CompletionCheckMapper.usageRefusalReason(response.errorBody()?.string()),
+                )
+            CompletionCheckMapper.usage(body.completionChecks)
+        }
+
+    private suspend fun readSessionUsage(host: HostProfile, id: String): Response<SessionUsageDto> {
         val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
         fun matchesActiveHost(): Boolean {
             val active = hostRepository.activeProfile.value ?: return false
@@ -210,8 +225,13 @@ class UsageRepositoryImpl @Inject constructor(
         val response = api.getSessionUsage(id, endpoint.binding)
         check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
         if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
-        val summary = response.body()?.takeIf { it.sessionId == id }?.contextUsage
-        check(response.isSuccessful && summary != null) { "컨텍스트를 불러올 수 없습니다." }
+        return response
+    }
+
+    override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> = runSuspendCatching {
+        val response = readSessionUsage(host, id)
+        val summary = response.takeIf { it.isSuccessful }?.body()?.takeIf { it.sessionId == id }?.contextUsage
+        check(summary != null) { "컨텍스트를 불러올 수 없습니다." }
         val valid = when (summary.usageStatus) {
             "observed" -> (summary.usedTokens ?: -1L) >= 0 && (summary.remainingTokens ?: 0L) >= 0 &&
                 summary.usedPercent?.let { it.isFinite() && it >= 0.0 } != false

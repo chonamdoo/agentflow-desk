@@ -1113,8 +1113,11 @@ object DeskMappers {
                 turn.id to state
             }
         val seenIds = mutableSetOf<String>()
+        val messageIdsByIndex = mutableMapOf<Int, String>()
+        val automaticTurnIds = CompletionCheckMapper.automaticTurnIds(sortedItems, dto.turns, session.sessionId)
         val rawMessages = sortedItems
             .mapIndexedNotNull { index, item ->
+                if (CompletionCheckMapper.isAutomaticMessage(item, automaticTurnIds)) return@mapIndexedNotNull null
                 val turnState = turnStatesById[item.turnId]
                     ?: com.agentflow.mobile.core.model.SessionMessageTurnState.SENT
                 mapSessionItem(item, turnState)?.let { mapped ->
@@ -1123,6 +1126,7 @@ object DeskMappers {
                     } else {
                         "${mapped.messageId}#$index"
                     }
+                    messageIdsByIndex[index] = uniqueId
                     if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
                 }
             }
@@ -1193,6 +1197,8 @@ object DeskMappers {
             activeTodoPlan = activeTodoPlan,
             activeTodoPlanOuterTurnState = activeTodoPlanOuterTurnState,
             queuedMessages = queuedMessages,
+            completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
+            automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
             followups = followups,
         )
     }
