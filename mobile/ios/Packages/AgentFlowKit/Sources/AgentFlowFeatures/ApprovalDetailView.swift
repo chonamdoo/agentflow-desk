@@ -98,6 +98,11 @@ public struct ApprovalDetailView: View {
                         reason: message,
                         tone: .neutral
                     )
+                } else if let refusal = state.refusals[approvalId] {
+                    RefusalNoticeBanner(
+                        title: "요청이 처리되지 않았습니다",
+                        detail: UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
+                    )
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else {
@@ -155,7 +160,7 @@ public struct ApprovalDetailView: View {
     }
 
     @ViewBuilder
-    private func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+    func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(alignment: .top) {
                 Text(approval.title)

@@ -272,6 +272,11 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.
     public func biometricReason(for decision: ApprovalResolution) -> String {
+        if let script = skillScript {
+            return decision == .deny
+                ? "\(script.skillName) 스킬 스크립트 거절을 보냅니다"
+                : "\(script.skillName) 스킬 스크립트를 승인하고 씁니다"
+        }
         if decision == .deny {
             return "\(authorityTool) → \(authorityTarget) 거절을 보냅니다"
         }
