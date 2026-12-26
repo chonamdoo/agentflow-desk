@@ -406,6 +406,7 @@ public struct BotsState: Sendable, Equatable {
     public var chatConversationIdByBotId: [String: String]
     public var chatLoadGenerationByBotId: [String: Int]
     public var fetchingChatBotIds: Set<String> = []
+    public var chatLoadsByBotId: [String: Int] = [:]
     public var chatMessagesErrorByBotId: [String: String]
     public var botStopGeneration: Int = 0
     public var nextBotStopRequestId: Int = 0
@@ -1383,6 +1384,7 @@ public struct BotsReducer: MviReducer {
             }
             next.chatConversationIdByBotId[botId] = merged.conversationId
             next.chatMessagesByBotId[botId] = merged.messages
+            next.chatLoadsByBotId[botId, default: 0] += 1
             Self.clearTerminalStops(in: &next, botId: botId, messages: merged.messages)
             return []
 
@@ -3138,6 +3140,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var sessionsSendingElsewhere: Set<String> = []
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
+    public var loads = 0
     public var movedSession: MovedSession?
     public var deliveryBySessionId: [String: SessionDelivery] = [:]
     public var retiredSendToken = 0
@@ -3561,6 +3564,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = ComposerModel.defaultReset(provider: provider)
             }
             next.messages = detail.messages
+            next.loads += 1
             next.reportedTodoLists = detail.reportedTodoLists
             next.activeTodoPlan = detail.activeTodoPlan
             next.replaceQuestions(with: detail.userQuestions)
