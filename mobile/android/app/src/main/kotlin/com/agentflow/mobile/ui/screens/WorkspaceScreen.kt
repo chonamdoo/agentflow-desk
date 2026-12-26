@@ -107,7 +107,8 @@ internal fun WorkspaceScreen(
     lastReadEpochMs: Long,
 ) {
     val tokens = AgentFlowTokens.colors
-    val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val writable = online && canRefreshModels
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var showTools by rememberSaveable { mutableStateOf(false) }
@@ -658,6 +659,11 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                onRefreshModels = if (canRefreshModels) {
+                    { ids, names -> workspace.refreshProviderModels(host, ids, names) }
+                } else {
+                    null
+                },
                 onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
                 emptyProjectConflict = emptyConflict,
                 onOpenExistingProject = ::openExistingProject,
@@ -812,6 +818,7 @@ internal fun TranscriptSearchScreen(
     onBack: () -> Unit,
     onSession: (String, String) -> Unit,
     modifier: Modifier = Modifier,
+    onHit: (sessionId: String, projectName: String, itemId: String) -> Unit = { id, name, _ -> onSession(id, name) },
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -868,7 +875,7 @@ internal fun TranscriptSearchScreen(
         }
         items(hits, key = { "hit:${it.sessionId}:${it.itemId}" }) { hit ->
             val (name, session) = sessions.getValue(hit.sessionId)
-            NaraRow(title = "$name · ${session.title}", subtitle = hit.snippet, onClick = { onSession(session.sessionId, name) })
+            NaraRow(title = "$name · ${session.title}", subtitle = hit.snippet, onClick = { onHit(session.sessionId, name, hit.itemId) })
         }
         item {
             when {

@@ -212,6 +212,9 @@ public enum StarterIssueSendBlockReason: Sendable, Equatable {
             case "estop_active":
                 return "긴급 정지가 켜져 있어 전송할 수 없습니다."
             default:
+                if let accountMessage = ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: code) {
+                    return accountMessage
+                }
                 return "호스트 정책(\(code))으로 인해 전송이 차단되었습니다."
             }
         case .invalidIssue(let status):
@@ -522,6 +525,9 @@ public enum StarterIssuesDraftPolicy {
             case "not_found":
                 return forSend ? .invalidIssue(.notFound) : .unsupported
             default:
+                if ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: code) != nil {
+                    return .hostModeBlocked(code: code)
+                }
                 return .transportOrDecodeFailure(message)
             }
         case .networkFailure(let message):

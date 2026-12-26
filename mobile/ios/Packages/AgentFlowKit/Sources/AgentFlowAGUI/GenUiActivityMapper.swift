@@ -217,7 +217,9 @@ public enum GenUiActivityMapper {
         }
     }
 
-    public static func storedBlocks(inSessionDetail data: Data) -> (sources: [String?], envelope: Data)? {
+    public static func storedBlocks(
+        inSessionDetail data: Data
+    ) -> (sources: [String?], focusedSources: [String?], envelope: Data)? {
         try? A2UiLosslessJson.sessionBlocks(in: data)
     }
 

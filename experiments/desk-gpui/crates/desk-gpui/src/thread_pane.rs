@@ -95,8 +95,8 @@ use crate::ui_components::{
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
     WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
-    WorkingVisualState, default_failed_note_with_code, default_late_note, default_stopped_note,
-    format_done_summary, render_working_card,
+    WorkingVisualState, default_failed_note_with_code, default_late_note,
+    default_stopped_note_with_reason, format_done_summary, render_working_card,
 };
 use slash_commands::{
     COMPACT_RUNNING_REASON_KO, SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO,
@@ -1912,6 +1912,8 @@ pub struct ThreadPane {
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
     pub session_id: Option<String>,
+    pub session_provider: Option<String>,
+    pub session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub displayed_session_id: Option<String>,
     pub session_title: String,
     pub session_status: String,
@@ -1995,6 +1997,7 @@ pub struct ThreadPane {
     working_final_elapsed_ms: Option<u64>,
     working_details_expanded: bool,
     working_stopped_by_user: bool,
+    working_dismissed_note_key: Option<String>,
     working_last_user_item_id: Option<String>,
     working_last_prompt: Option<gpui::SharedString>,
     working_last_attachments: Vec<ComposerAttachment>,
@@ -2115,6 +2118,8 @@ impl ThreadPane {
             new_task_draft: false,
             new_task_project_name: None,
             session_id: None,
+            session_provider: None,
+            session_autonomy: None,
             displayed_session_id: None,
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
@@ -2203,6 +2208,7 @@ impl ThreadPane {
             working_final_elapsed_ms: None,
             working_details_expanded: false,
             working_stopped_by_user: false,
+            working_dismissed_note_key: None,
             working_last_user_item_id: None,
             working_last_prompt: None,
             working_last_attachments: Vec::new(),
@@ -4083,6 +4089,29 @@ impl ThreadPane {
         })
     }
 
+    pub fn set_session_provider(&mut self, provider: Option<String>) {
+        self.session_provider = provider
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+    }
+
+    pub fn set_session_autonomy(
+        &mut self,
+        level: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    ) {
+        self.session_autonomy = level;
+    }
+
+    pub fn relogin_provider_id(&self) -> Option<String> {
+        resolve_relogin_provider_id(
+            self.session_provider.as_deref(),
+            self.model_picker
+                .model_selection
+                .as_ref()
+                .map(|sel| sel.provider.as_str()),
+        )
+    }
+
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
         let chat = self.outbox.fresh_chat();
@@ -4092,6 +4121,8 @@ impl ThreadPane {
         self.unread_message_id = None;
         self.new_task_project_name = project_name;
         self.session_id = None;
+        self.session_provider = None;
+        self.session_autonomy = None;
         self.session_context_usage = None;
         self.close_composer_tools();
         self.context_panel_expanded = false;
@@ -4286,6 +4317,7 @@ impl ThreadPane {
         self.working_final_elapsed_ms = None;
         self.working_details_expanded = false;
         self.working_stopped_by_user = false;
+        self.working_dismissed_note_key = None;
         self.working_last_user_item_id = None;
         self.working_last_prompt = None;
         self.release_working_attachments();
@@ -4357,6 +4389,7 @@ impl ThreadPane {
             }
             self.working_final_elapsed_ms = None;
             self.working_stopped_by_user = false;
+            self.working_dismissed_note_key = None;
         } else {
             self.working_progress.finish_turn();
             if let Some(started) = self.working_started_at
@@ -4402,7 +4435,7 @@ impl ThreadPane {
         }
     }
 
-    fn build_working_card_data(&self, now: Instant) -> Option<WorkingCardData> {
+    pub(crate) fn build_working_card_data(&self, now: Instant) -> Option<WorkingCardData> {
         let mut card = build_thread_working_card_data(
             self.session_id.as_deref().unwrap_or("draft"),
             &self.session_status,
@@ -4420,9 +4453,27 @@ impl ThreadPane {
         Some(card)
     }
 
-    pub(crate) fn build_working_card_callbacks(pane: Entity<Self>) -> WorkingCardCallbacks {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_working_card_dismissed(&self) -> bool {
+        let Some(card) = self.build_working_card_data(Instant::now()) else {
+            return false;
+        };
+        working_card_dismiss_key(&card, &self.items)
+            .as_deref()
+            .is_some_and(|key| self.working_dismissed_note_key.as_deref() == Some(key))
+    }
+
+    pub(crate) fn build_working_card_callbacks_for_provider(
+        pane: Entity<Self>,
+        captured_provider: Option<String>,
+    ) -> WorkingCardCallbacks {
         let pane_retry = pane.clone();
-        let pane_toggle = pane;
+        let pane_toggle = pane.clone();
+        let pane_relogin = pane.clone();
+        let pane_dismiss = pane;
+        let captured_provider = captured_provider
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         WorkingCardCallbacks {
             on_stop: None,
             on_retry: Some(Arc::new(move |cx| {
@@ -4438,6 +4489,27 @@ impl ThreadPane {
             })),
             on_copy_command: Some(Arc::new(move |cmd, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+            })),
+            on_relogin: Some(Arc::new(move |cx| {
+                let captured = captured_provider.clone();
+                pane_relogin.update(cx, |this, _| {
+                    if let Some(cb) = this.on_connect_provider.clone() {
+                        let pid = captured.or_else(|| this.relogin_provider_id());
+                        if let Some(provider_id) = pid {
+                            cb(provider_id);
+                        }
+                    }
+                });
+            })),
+            on_dismiss: Some(Arc::new(move |cx| {
+                pane_dismiss.update(cx, |this, cx| {
+                    if let Some(card) = this.build_working_card_data(Instant::now())
+                        && let Some(key) = working_card_dismiss_key(&card, &this.items)
+                    {
+                        this.working_dismissed_note_key = Some(key);
+                        cx.notify();
+                    }
+                });
             })),
         }
     }
@@ -4545,6 +4617,8 @@ impl ThreadPane {
         }
         self.session_id = Some(sid.to_string());
         if changed {
+            self.session_provider = None;
+            self.session_autonomy = None;
             self.displayed_session_id = None;
             self.session_archived = false;
             self.archive_project_id = None;
@@ -5444,6 +5518,7 @@ impl ThreadPane {
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
         self.working_stopped_by_user = false;
+        self.working_dismissed_note_key = None;
         self.pending_stop_after_send = false;
         self.working_details_expanded = false;
         self.working_last_user_item_id = None;
@@ -8086,8 +8161,21 @@ impl Render for ThreadPane {
         } else {
             (None, root.child(body))
         };
-        if let Some(working_card) = self.build_working_card_data(Instant::now()) {
-            let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
+        if let Some(working_card) = self.build_working_card_data(Instant::now())
+            && working_card_dismiss_key(&working_card, &self.items)
+                .as_deref()
+                .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
+        {
+            let captured_provider = self.relogin_provider_id();
+            let has_relogin_target =
+                self.on_connect_provider.is_some() && captured_provider.is_some();
+            let mut callbacks = Self::build_working_card_callbacks_for_provider(
+                cx.entity().clone(),
+                captured_provider,
+            );
+            if !has_relogin_target {
+                callbacks.on_relogin = None;
+            }
             root = root.child(
                 div()
                     .w_full()
@@ -8334,12 +8422,31 @@ impl Render for ThreadPane {
         );
         let unavailable = !self.model_picker.selection_available();
         let unsupported = self.model_picker.show_read_only_unsupported_badge();
-        if unavailable || unsupported {
+        let autonomy_level = self.session_autonomy;
+        if unavailable || unsupported || autonomy_level.is_some() {
             let notices = layout
                 .extras(true)
                 .px(px(crate::theme::composer_layout::INSET))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
+                .when_some(autonomy_level, |d, level| {
+                    let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+                    d.child(
+                        div()
+                            .id("thread-autonomy-badge")
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .border(px(crate::theme::border::HAIRLINE))
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(level.label(lang)),
+                    )
+                })
                 .when(unavailable, |d| {
                     d.child(crate::model_picker::RESELECT_MODEL_KO)
                 })
@@ -8625,140 +8732,112 @@ impl Render for ThreadPane {
             if !self.pending_approvals.is_empty() {
                 let (approve_bg, approve_fg) = primary_action_style(palette, true);
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+                let pending_total = self.pending_approvals.len();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
                 for (ix, item) in self.pending_approvals.iter().enumerate() {
                     let approve_item = item.clone();
                     let reject_item = item.clone();
-                    let mut card = amber_rimmed_card(palette)
-                        .flex_shrink_0()
+                    let mut ask_body = div()
                         .w_full()
-                        .px(px(space::S4U))
-                        .pt(px(space::S3_5U))
-                        .pb(px(space::S4U))
+                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
                         .flex()
                         .flex_col()
-                        .gap(px(space::S2_5U))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S1_5U))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .text_color(rgb(palette.needs))
-                                                .child("◉"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(palette.needs))
-                                                .child("승인 필요"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(type_scale::legacy::T12))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .truncate()
-                                        .child(item.title.clone()),
-                                ),
-                        )
+                        .gap(px(space::S2U))
                         .child(render_approval_reason_callout(
                             palette,
                             explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
                         ));
                     if !item.body.trim().is_empty() {
-                        card = card.child(
+                        ask_body = ask_body.child(
                             div()
                                 .w_full()
-                                .min_w_0()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
                                 .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
                                 .child(humanize_approval_reason_ko(&item.body)),
                         );
                     }
-                    card = card.child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .id(("thread-inline-reject", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3_5U))
-                                    .rounded(px(radius::MD))
-                                    .bg(reject_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .border_1()
-                                    .border_color(reject_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(reject_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.record_inline_approval_decision(&reject_item, false);
-                                        if let Some(cb) = &this.on_decide_approval {
-                                            cb(reject_item.clone(), false);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("거절"),
-                            )
-                            .child(
-                                div()
-                                    .id(("thread-inline-approve", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3_5U))
-                                    .rounded(px(radius::MD))
-                                    .bg(approve_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(approve_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.record_inline_approval_decision(&approve_item, true);
-                                        if let Some(cb) = &this.on_decide_approval {
-                                            cb(approve_item.clone(), true);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("승인"),
-                            ),
-                    );
+                    let ask_actions = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .id(("thread-inline-reject", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3_5U))
+                                .rounded(px(radius::MD))
+                                .bg(reject_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .border_1()
+                                .border_color(reject_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(reject_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.record_inline_approval_decision(&reject_item, false);
+                                    if let Some(cb) = &this.on_decide_approval {
+                                        cb(reject_item.clone(), false);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("거절"),
+                        )
+                        .child(
+                            div()
+                                .id(("thread-inline-approve", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3_5U))
+                                .rounded(px(radius::MD))
+                                .bg(approve_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(approve_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.record_inline_approval_decision(&approve_item, true);
+                                    if let Some(cb) = &this.on_decide_approval {
+                                        cb(approve_item.clone(), true);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("승인"),
+                        );
+                    let card = crate::ui_components::nara::nara_ask(
+                        crate::ui_components::nara::NaraAskCard {
+                            question: format!("승인 필요 · {}", item.title),
+                            body: String::new(),
+                            progress: (pending_total > 1)
+                                .then(|| format!("{}/{pending_total}", ix + 1)),
+                            primary_label: String::new(),
+                            secondary_label: String::new(),
+                            state: crate::ui_components::nara::PartState::Waiting,
+                            summary_when_done: None,
+                            body_slot: Some(ask_body.into_any_element()),
+                            actions_slot: Some(ask_actions.into_any_element()),
+                        },
+                        palette,
+                    )
+                    .flex_shrink_0();
                     pending_col = pending_col.child(card);
                 }
                 let pending_scroll = div()
@@ -10512,7 +10591,12 @@ fn render_error_row(
                             .text_color(rgb(palette.fg))
                             .child(SelectableText::new(
                                 make_block_id(ix, 4, 0),
-                                StyledText::new(item.body.clone()),
+                                StyledText::new(
+                                    crate::ui_components::nara::humanize_stalled_reason(
+                                        &item.body,
+                                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                                    ),
+                                ),
                                 selection,
                                 focus_handle,
                                 palette.mode,
@@ -10766,6 +10850,42 @@ fn is_file_read_tool_item(item: &ThreadItemView) -> bool {
         || badge_lower.contains("list")
 }
 
+pub(crate) fn working_card_dismiss_key(
+    card: &WorkingCardData,
+    items: &[ThreadItemView],
+) -> Option<String> {
+    let last_user_id = items
+        .iter()
+        .rev()
+        .find(|item| item.role_kind == ThreadRoleKind::User)
+        .map(|item| item.id.as_str())
+        .unwrap_or("init");
+    let last_error_id = items
+        .iter()
+        .rev()
+        .find(|item| item.role_kind == ThreadRoleKind::Error)
+        .map(|item| item.id.as_str())
+        .unwrap_or("none");
+    let turn_key = format!("{last_user_id}:{last_error_id}:{}", items.len());
+    card.note_dismiss_key_with_turn(&turn_key)
+}
+
+pub(crate) fn resolve_relogin_provider_id(
+    session_provider: Option<&str>,
+    selected_provider: Option<&str>,
+) -> Option<String> {
+    session_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            selected_provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
 pub fn humanize_approval_reason_ko(text: &str) -> String {
     text.split('\n')
         .map(|line| {
@@ -10786,7 +10906,12 @@ pub fn humanize_approval_reason_ko(text: &str) -> String {
                 "Writing files outside the workspace requires approval" => {
                     "작업 폴더 밖 파일 수정에는 확인이 필요합니다."
                 }
-                _ => return line.to_string(),
+                _ => {
+                    return crate::ui_components::nara::humanize_stalled_reason(
+                        line,
+                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                    );
+                }
             };
             translated.to_string()
         })
@@ -10858,7 +10983,7 @@ pub(crate) fn build_thread_working_card_data(
             "interrupted" | "aborted" | "cancelled" | "stopped"
         );
 
-    if !is_active && !has_tracked_turn && !is_failed_status {
+    if !is_active && !has_tracked_turn && !is_failed_status && !is_stopped_status {
         return None;
     }
 
@@ -11004,7 +11129,8 @@ pub(crate) fn build_thread_working_card_data(
     }
 
     let is_late = is_active && silent_ms >= WORKING_LATE_THRESHOLD_MS;
-    let is_failed = !is_active && (is_failed_status || turn_error.is_some());
+    let is_failed =
+        !is_active && (is_failed_status || (!is_stopped_status && turn_error.is_some()));
     let is_stopped = !is_active && !is_failed && is_stopped_status;
     let has_real_work = !commands.is_empty() || !files.is_empty();
 
@@ -11038,7 +11164,9 @@ pub(crate) fn build_thread_working_card_data(
 
     let note = match visual_state {
         WorkingVisualState::Late => Some(default_late_note(silent_ms / 1000)),
-        WorkingVisualState::Stopped => Some(default_stopped_note()),
+        WorkingVisualState::Stopped => {
+            Some(default_stopped_note_with_reason(turn_error.as_deref()))
+        }
         WorkingVisualState::Failed => Some(default_failed_note_with_code(
             turn_error_code.as_deref(),
             turn_error.as_deref().or(error_message),
@@ -15432,5 +15560,99 @@ mod tests {
         );
         readonly_ctx.selected_choice_id = Some("bluegreen");
         let _ = crate::genui_view::render_genui_block(&readonly.block, &readonly_ctx);
+    }
+
+    #[test]
+    fn relogin_prefers_session_provider_and_reloaded_stopped_session_shows_reason() {
+        assert_eq!(
+            resolve_relogin_provider_id(Some("codex"), Some("claude")).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            resolve_relogin_provider_id(Some("  "), Some("claude")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(resolve_relogin_provider_id(None, None), None);
+
+        let items = vec![ThreadItemView {
+            id: "err-1".into(),
+            badge: "오류".into(),
+            role_kind: ThreadRoleKind::Error,
+            body: "attach_stalled: worker 42".into(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        }];
+        let stopped = build_thread_working_card_data(
+            "sess-stop",
+            "stopped",
+            false,
+            &items,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Instant::now(),
+        )
+        .expect("reloaded stopped session must show card");
+        assert_eq!(stopped.visual_state, WorkingVisualState::Stopped);
+        let note = stopped.note.as_ref().expect("stopped note");
+        assert!(note.body.contains("진행이 없어서 멈췄어요."));
+        assert!(note.body.contains("worker 42"));
+        assert!(!note.body.contains("attach_stalled"));
+        let key_turn_1 = working_card_dismiss_key(&stopped, &items).expect("dismiss key");
+        let next_turn_items = vec![
+            ThreadItemView {
+                id: "user-2".into(),
+                badge: String::new(),
+                role_kind: ThreadRoleKind::User,
+                body: "다시 시도".into(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "err-2".into(),
+                badge: "오류".into(),
+                role_kind: ThreadRoleKind::Error,
+                body: "attach_stalled: worker 42".into(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let key_turn_2 =
+            working_card_dismiss_key(&stopped, &next_turn_items).expect("turn 2 dismiss key");
+        assert_ne!(key_turn_1, key_turn_2);
+
+        let stopped_with_unrelated_error = build_thread_working_card_data(
+            "sess-stop-attach",
+            "stopped",
+            false,
+            &[],
+            Some("첨부 파일 크기가 너무 큽니다."),
+            None,
+            None,
+            None,
+            true,
+            false,
+            Instant::now(),
+        )
+        .expect("stopped card without turn error must still render");
+        let unrelated_note = stopped_with_unrelated_error
+            .note
+            .as_ref()
+            .expect("stopped note");
+        assert!(
+            !unrelated_note
+                .body
+                .contains("첨부 파일 크기가 너무 큽니다.")
+        );
+        assert!(!unrelated_note.body.contains("멈춘 이유:"));
     }
 }
