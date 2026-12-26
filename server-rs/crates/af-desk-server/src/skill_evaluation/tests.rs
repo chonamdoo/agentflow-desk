@@ -278,6 +278,171 @@ fn failure_requires_two_consecutive_failed_turns_from_the_same_provider() {
 }
 
 #[test]
+fn user_confirmed_failures_trigger_evaluation_without_raw_text_or_non_functional_noise() {
+    use af_desk_db::write_sessions::TurnOrigin;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    let pid = db
+        .create_project(&json!({"name":"Confirmed","path":dir}))
+        .unwrap()
+        .0
+        .id;
+    let sid = db
+        .create_session(
+            &json!({"projectId":pid,"title":"CompletedTurn","provider":"claude"}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .unwrap()
+        .0
+        .id;
+    let completed = db
+        .append_session_turn_message(
+            &sid,
+            "messages",
+            &json!({"text":"normal task"}),
+            TurnOrigin::Host,
+        )
+        .unwrap();
+    db.complete_session_turn(
+        &sid,
+        completed["threadId"].as_str().unwrap(),
+        completed["turnId"].as_str().unwrap(),
+        "looks finished",
+        None,
+        None,
+    )
+    .unwrap();
+    let observe = || evaluation_store::repeated(&db, &pid, Provider(ProviderId::Claude)).unwrap();
+    assert_eq!(observe(), None);
+
+    db.record_impossible_task(
+        &pid,
+        "imp-unclear",
+        Some("dedup-unclear"),
+        &json!({
+            "asked": "ambiguous prompt",
+            "wentWrong": "needed clarification",
+            "reasonCategory": "unclear_request",
+            "failedProvider": "claude",
+            "sourceSessionId": sid,
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    assert_eq!(observe(), None);
+
+    db.record_impossible_task(
+        &pid,
+        "imp-gap-1",
+        Some("dedup-gap-1"),
+        &json!({
+            "asked": "secret raw prompt",
+            "wentWrong": "missed edge case after normal exit",
+            "reasonCategory": "verification_gap",
+            "sourceSessionId": sid,
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    let key_from_session_provider = observe().expect("session fallback provider must trigger");
+    assert_eq!(key_from_session_provider.len(), 64);
+    assert!(!key_from_session_provider.contains("secret"));
+    assert_eq!(
+        evaluation_store::repeated(&db, &pid, Provider(ProviderId::Agy)).unwrap(),
+        None
+    );
+
+    db.record_impossible_task(
+        &pid,
+        "imp-gap-1",
+        Some("dedup-gap-1"),
+        &json!({
+            "asked": "secret raw prompt",
+            "wentWrong": "reproduced again",
+            "reasonCategory": "verification_gap",
+            "sourceSessionId": sid,
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    let key_after_duplicate = observe().expect("updated reportCount must trigger");
+    assert_ne!(key_after_duplicate, key_from_session_provider);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE self_improvement_proposals SET status = 'dismissed' WHERE project_id = ?1 AND id = 'imp-gap-1'",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(observe(), None);
+
+    db.record_impossible_task(
+        &pid,
+        "imp-draft",
+        Some("dedup-draft"),
+        &json!({
+            "asked": "unconfirmed draft",
+            "wentWrong": "model limit",
+            "reasonCategory": "real_model_limit",
+            "failedProvider": "claude",
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE self_improvement_proposals SET status = 'draft' WHERE project_id = ?1 AND id = 'imp-draft'",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(observe(), None);
+
+    db.record_impossible_task(
+        &pid,
+        "imp-limit",
+        Some("dedup-limit"),
+        &json!({
+            "asked": "confirmed limit",
+            "wentWrong": "failed reasoning task",
+            "reasonCategory": "real_model_limit",
+            "failedProvider": "claude",
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    let confirmed_only_key = observe().expect("confirmed real_model_limit must trigger");
+
+    for _ in 0..2 {
+        let t = db
+            .append_session_turn_message(
+                &sid,
+                "messages",
+                &json!({"text":"task"}),
+                TurnOrigin::Host,
+            )
+            .unwrap();
+        db.fail_session_turn(
+            &sid,
+            t["threadId"].as_str().unwrap(),
+            t["turnId"].as_str().unwrap(),
+            "turn_timeout",
+            "timeout",
+            None,
+        )
+        .unwrap();
+    }
+    let combined_key = observe().expect("combined failure signal must trigger");
+    assert_ne!(combined_key, confirmed_only_key);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn approved_import_reserves_the_final_slot_across_idle_ticks() {
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&dir).unwrap();
