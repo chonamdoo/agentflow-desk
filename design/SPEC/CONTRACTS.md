@@ -4656,8 +4656,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - `source` 분류: 등록된 프로젝트 경로와 `cwd`/명령이 일치하면 `"project"`(`projectId` 포함, 파일 경로 미노출), 알려진 에이전트·빌드 도우미(`sccache` 등)면 `"agent"`, 그 밖의 로컬 개발·DB 서버는 `"host"`.
   - 정렬: `source` 순위(`project` → `agent` → `host`) 다음 오름차순 `port`.
   - `host`는 `"localhost"`, `url`은 `"http://localhost:{port}"`.
-- **노후화(staleness) 규칙**: 클라이언트는 `sampledAt`이 현재 시각보다 30초 이상 지났거나 서버 연결이 끊긴 경우 표본을 오래된 값으로 보고 자원 부족 알림을 숨긴다.
-- **실시간 이벤트**: `host.resources.changed`는 비영속(ephemeral) WebSocket 도메인 이벤트이며 페이로드는 `{ hostResources, servers }`(`HostResourcesChangedPayload`)다. `pressureKind`, `overloaded`, `diskLow`, `waitingTasksCount`, `servers` 가운데 하나라도 실제로 바뀔 때만 발행해 동일 페이로드 반복 전송을 막는다.
+- **표본 시각(`sampledAt`)과 연결 끊김**: `sampledAt`은 정보성 RFC 3339 표본 시각이다. `docs/design/nara/README.md` 기준에 따라 클라이언트는 서버와 연결이 끊기거나 오프라인일 때 자원 부족 알림을 숨긴다(연결이 유지되는 동안 `sampledAt` 경과만으로 알림을 자동 숨기지 않는다).
+- **실시간 이벤트**: `host.resources.changed`는 비영속(ephemeral) WebSocket 도메인 이벤트이며 페이로드는 `{ hostResources, servers }`(`HostResourcesChangedPayload`)다. `pressureKind`, `overloaded`, `diskLow`, `waitingTasksCount`, `servers` 가운데 하나라도 실제로 바뀔 때만 발행해 동일 페이로드 반복 전송을 막는다. 일시적인 포트 스캔 실패 시에는 직전 정상 `servers`를 유지하며, 직전 표본이 없을 때는 `servers`를 생략하고 빈 목록 이벤트를 발행하지 않는다.
 - **인증 및 모바일 프로젝트 스코프 필터**:
   - 비인증 호출자: 라이브 HTTP `GET /api/host/status`는 기존과 동일하게 `401`을 반환하며, 어떤 비인증 경로에서도 `hostResources`와 `servers`를 생략한다(호스트·프로세스 정보 노출 0건).
   - 인증된 소유자·데스크톱·웹·무제한 호출자: 전체 `hostResources`와 모든 `servers`를 받는다.
@@ -4670,7 +4670,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-26 · #45-be 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`hostResources`·`servers`)
 
-`docs/design/nara/README.md`·`host.js` 기준에 맞춰 `§57`을 신설했다. `GET /api/host/status`에 하위 호환 선택 필드 `hostResources`·`servers`를 추가하고, 변경 시에만 발행하는 `host.resources.changed` 비영속 WebSocket 이벤트, 30초 노후화 규칙, 비인증 생략 및 모바일 프로젝트 스코프 서버 필터(`source == "project"` && 허용 `projectId`)를 계약으로 고정했다. 영향 범위는 `af-protocol`, `desk-protocol`, `af-desk-server`, `af-desk-tools`, `app/packages/contracts`다.
+`docs/design/nara/README.md`·`host.js` 기준에 맞춰 `§57`을 신설했다. `GET /api/host/status`에 하위 호환 선택 필드 `hostResources`·`servers`를 추가하고, 변경 시에만 발행하는 `host.resources.changed` 비영속 WebSocket 이벤트, 연결 끊김 시 숨김 규칙(`sampledAt`은 정보성 RFC 3339 표본 시각), 비인증 생략 및 모바일 프로젝트 스코프 서버 필터(`source == "project"` && 허용 `projectId`)를 계약으로 고정했다. 영향 범위는 `af-protocol`, `desk-protocol`, `af-desk-server`, `af-desk-tools`, `app/packages/contracts`다.
 
 ### 2026-12-26 · #39 턴 중단 사유 구분 (`turns.stop_reason`)
 

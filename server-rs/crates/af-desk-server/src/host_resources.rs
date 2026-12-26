@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,13 +23,15 @@ use crate::recall_scope::RecallProjectScope;
 pub const HOST_RESOURCES_EVENT: &str = "host.resources.changed";
 pub const CACHE_TTL: Duration = Duration::from_secs(4);
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(15);
 pub const CPU_OVERLOAD_RATIO: f64 = 0.85;
 pub const MEMORY_PRESSURE_RATIO: f64 = 0.90;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostResourcesBundle {
     pub host_resources: HostResourcesSnapshot,
-    pub servers: Vec<HostLocalServer>,
+    pub servers: Option<Vec<HostLocalServer>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,14 +44,15 @@ struct MaterialFingerprint {
 }
 
 impl MaterialFingerprint {
-    fn from_bundle(bundle: &HostResourcesBundle) -> Self {
-        Self {
+    fn from_bundle(bundle: &HostResourcesBundle) -> Option<Self> {
+        let servers = bundle.servers.clone()?;
+        Some(Self {
             pressure_kind: bundle.host_resources.pressure_kind,
             overloaded: bundle.host_resources.overloaded,
             disk_low: bundle.host_resources.disk_low,
             waiting_tasks_count: bundle.host_resources.waiting_tasks_count,
-            servers: bundle.servers.clone(),
-        }
+            servers,
+        })
     }
 }
 
@@ -56,8 +60,11 @@ pub struct HostResourcesMonitor {
     disk_guard: Arc<DiskGuard>,
     data_dir: Mutex<Option<PathBuf>>,
     own_port: AtomicU16,
+    cache_generation: AtomicU64,
     cache: Mutex<Option<(Instant, HostResourcesBundle)>>,
+    last_good_servers: Mutex<Option<Vec<HostLocalServer>>>,
     last_emitted: Mutex<Option<MaterialFingerprint>>,
+    refresh_lock: tokio::sync::Mutex<()>,
     test_snapshot_override: Mutex<Option<HostResourcesSnapshot>>,
     test_servers_override: Mutex<Option<Vec<HostLocalServer>>>,
     notify: Arc<Notify>,
@@ -69,8 +76,11 @@ impl HostResourcesMonitor {
             disk_guard,
             data_dir: Mutex::new(None),
             own_port: AtomicU16::new(0),
+            cache_generation: AtomicU64::new(0),
             cache: Mutex::new(None),
+            last_good_servers: Mutex::new(None),
             last_emitted: Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
             test_snapshot_override: Mutex::new(None),
             test_servers_override: Mutex::new(None),
             notify: Arc::new(Notify::new()),
@@ -98,6 +108,7 @@ impl HostResourcesMonitor {
     }
 
     pub fn set_test_servers_override(&self, servers: Option<Vec<HostLocalServer>>) {
+        let is_clear = servers.is_none();
         let sorted = servers.map(|mut list| {
             sort_servers(&mut list);
             list
@@ -105,11 +116,15 @@ impl HostResourcesMonitor {
         if let Ok(mut guard) = self.test_servers_override.lock() {
             *guard = sorted;
         }
+        if is_clear && let Ok(mut last) = self.last_good_servers.lock() {
+            *last = None;
+        }
         self.invalidate_cache();
         self.notify.notify_waiters();
     }
 
     pub fn invalidate_cache(&self) {
+        self.cache_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.cache.lock() {
             *guard = None;
         }
@@ -119,14 +134,23 @@ impl HostResourcesMonitor {
         Arc::clone(&self.notify)
     }
 
+    fn cached_fresh(&self) -> Option<HostResourcesBundle> {
+        let guard = self.cache.lock().ok()?;
+        let (captured_at, bundle) = guard.as_ref()?;
+        (captured_at.elapsed() < CACHE_TTL).then(|| bundle.clone())
+    }
+
     pub async fn sample(&self, db: Option<&Arc<DeskDb>>) -> HostResourcesBundle {
-        if let Ok(guard) = self.cache.lock()
-            && let Some((captured_at, bundle)) = guard.as_ref()
-            && captured_at.elapsed() < CACHE_TTL
-        {
-            return bundle.clone();
+        if let Some(bundle) = self.cached_fresh() {
+            return bundle;
         }
 
+        let _flight = self.refresh_lock.lock().await;
+        if let Some(bundle) = self.cached_fresh() {
+            return bundle;
+        }
+
+        let generation = self.cache_generation.load(Ordering::Acquire);
         let snap_override = self
             .test_snapshot_override
             .lock()
@@ -171,7 +195,7 @@ impl HostResourcesMonitor {
             sort_servers(&mut servers);
             HostResourcesBundle {
                 host_resources: snapshot,
-                servers,
+                servers: Some(servers),
             }
         } else {
             let disk_guard = Arc::clone(&self.disk_guard);
@@ -182,29 +206,43 @@ impl HostResourcesMonitor {
                 .and_then(|g| g.clone())
                 .unwrap_or_else(std::env::temp_dir);
             let own_port = self.own_port.load(Ordering::Acquire);
-            tokio::task::spawn_blocking(move || {
+            let (host_resources, probed_servers) = tokio::task::spawn_blocking(move || {
                 let host_resources = match snap_override {
                     Some(override_snap) => override_snap,
                     None => probe_host_resources(&disk_guard, &data_dir, waiting_tasks_count),
                 };
-                let mut servers = match servers_override {
-                    Some(override_servers) => override_servers,
-                    None => probe_local_servers(own_port, &projects),
+                let servers = match servers_override {
+                    Some(mut override_servers) => {
+                        sort_servers(&mut override_servers);
+                        Some(override_servers)
+                    }
+                    None => probe_local_servers(own_port, std::process::id(), &projects),
                 };
-                sort_servers(&mut servers);
-                HostResourcesBundle {
-                    host_resources,
-                    servers,
-                }
+                (host_resources, servers)
             })
             .await
-            .unwrap_or_else(|_| HostResourcesBundle {
-                host_resources: fallback_snapshot(waiting_tasks_count),
-                servers: Vec::new(),
-            })
+            .unwrap_or_else(|_| (fallback_snapshot(waiting_tasks_count), None));
+
+            let servers = match probed_servers {
+                Some(list) => {
+                    if generation == self.cache_generation.load(Ordering::Acquire)
+                        && let Ok(mut last) = self.last_good_servers.lock()
+                    {
+                        *last = Some(list.clone());
+                    }
+                    Some(list)
+                }
+                None => self.last_good_servers.lock().ok().and_then(|g| g.clone()),
+            };
+            HostResourcesBundle {
+                host_resources,
+                servers,
+            }
         };
 
-        if let Ok(mut guard) = self.cache.lock() {
+        if generation == self.cache_generation.load(Ordering::Acquire)
+            && let Ok(mut guard) = self.cache.lock()
+        {
             *guard = Some((Instant::now(), bundle.clone()));
         }
         bundle
@@ -216,19 +254,21 @@ impl HostResourcesMonitor {
         scope: &RecallProjectScope,
     ) -> HostResourcesBundle {
         let mut bundle = self.sample(db).await;
-        if scope.is_restricted() {
+        if scope.is_restricted()
+            && let Some(servers) = bundle.servers.take()
+        {
             let Some(db_ref) = db else {
-                bundle.servers.clear();
+                bundle.servers = Some(Vec::new());
                 return bundle;
             };
             let scope_clone = scope.clone();
-            let servers = bundle.servers;
-            bundle.servers = run_db(db_ref, move |d| {
+            let filtered = run_db(db_ref, move |d| {
                 let aliases = Registry::aliases(d)?;
                 Ok(filter_servers_for_scope(&servers, &scope_clone, &aliases))
             })
             .await
             .unwrap_or_default();
+            bundle.servers = Some(filtered);
         }
         bundle
     }
@@ -239,7 +279,12 @@ impl HostResourcesMonitor {
         realtime: &Batch4State,
     ) -> bool {
         let bundle = self.sample(db).await;
-        let fingerprint = MaterialFingerprint::from_bundle(&bundle);
+        let Some(fingerprint) = MaterialFingerprint::from_bundle(&bundle) else {
+            return false;
+        };
+        let Some(servers) = bundle.servers else {
+            return false;
+        };
         let should_emit = match self.last_emitted.lock() {
             Ok(mut guard) => {
                 if guard.as_ref() == Some(&fingerprint) {
@@ -256,7 +301,7 @@ impl HostResourcesMonitor {
         }
         let payload = HostResourcesChangedPayload {
             host_resources: bundle.host_resources,
-            servers: bundle.servers,
+            servers,
         };
         let value = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
         realtime.publish_ephemeral_event("host.resources.changed", None, None, value);
@@ -279,7 +324,9 @@ pub fn spawn_host_resources_watcher(
             if *shutdown_rx.borrow() {
                 break;
             }
-            monitor.publish_if_changed(db.as_ref(), &realtime).await;
+            if realtime.ephemeral_receiver_count() > 0 {
+                monitor.publish_if_changed(db.as_ref(), &realtime).await;
+            }
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = notify.notified() => {}
@@ -448,13 +495,68 @@ fn probe_host_resources(
 }
 
 fn run_scrubbed_output(program: &str, args: &[&str]) -> Option<String> {
+    run_scrubbed_output_with_policy(program, args, false)
+}
+
+fn run_scrubbed_output_with_policy(
+    program: &str,
+    args: &[&str],
+    allow_exit_one_with_stdout: bool,
+) -> Option<String> {
     let mut cmd = Command::new(program);
     crate::vault::scrub_std_command_env(&mut cmd);
-    let output = cmd.args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+        }
+    });
+    let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return None;
+                }
+                std::thread::sleep(SUBPROCESS_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return None;
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread.join().ok()?;
+    let _ = stderr_thread.join();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if status.success()
+        || (allow_exit_one_with_stdout && status.code() == Some(1) && !stdout.is_empty())
+    {
+        return Some(stdout);
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    None
 }
 
 fn cached_host_name() -> Option<String> {
@@ -643,26 +745,32 @@ fn probe_df_total_bytes(dir: &Path) -> Result<u64, String> {
     parse_df_pk_total_bytes(&out)
 }
 
+fn filter_listener_pairs(
+    listeners: Vec<(u32, u16)>,
+    own_port: u16,
+    own_pid: u32,
+) -> Vec<(u32, u16)> {
+    let mut seen_ports = HashSet::new();
+    listeners
+        .into_iter()
+        .filter(|(pid, port)| *pid != own_pid && *port != 0 && *port != own_port)
+        .filter(|(_, port)| seen_ports.insert(*port))
+        .collect()
+}
+
 fn probe_local_servers(
     own_port: u16,
+    own_pid: u32,
     projects: &[(String, String, String)],
-) -> Vec<HostLocalServer> {
-    let listeners = probe_listening_pid_ports();
+) -> Option<Vec<HostLocalServer>> {
+    let listeners = probe_listening_pid_ports()?;
     if listeners.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let filtered: Vec<(u32, u16)> = listeners
-        .into_iter()
-        .filter(|(_, port)| *port != 0 && *port != own_port)
-        .collect();
-    if filtered.is_empty() {
-        return Vec::new();
+    let deduped = filter_listener_pairs(listeners, own_port, own_pid);
+    if deduped.is_empty() {
+        return Some(Vec::new());
     }
-    let mut seen_ports = HashSet::new();
-    let deduped: Vec<(u32, u16)> = filtered
-        .into_iter()
-        .filter(|(_, port)| seen_ports.insert(*port))
-        .collect();
     let pids: Vec<u32> = {
         let mut set = HashSet::new();
         deduped
@@ -687,28 +795,26 @@ fn probe_local_servers(
         }
     }
     sort_servers(&mut out);
-    out
+    Some(out)
 }
 
-fn probe_listening_pid_ports() -> Vec<(u32, u16)> {
+fn probe_listening_pid_ports() -> Option<Vec<(u32, u16)>> {
     #[cfg(target_os = "macos")]
     {
-        run_scrubbed_output(
+        run_scrubbed_output_with_policy(
             "/usr/sbin/lsof",
             &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+            true,
         )
         .map(|out| parse_lsof_listeners(&out))
-        .unwrap_or_default()
     }
     #[cfg(target_os = "linux")]
     {
-        run_scrubbed_output("ss", &["-ltnpH"])
-            .map(|out| parse_ss_listeners(&out))
-            .unwrap_or_default()
+        run_scrubbed_output("ss", &["-ltnpH"]).map(|out| parse_ss_listeners(&out))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        Vec::new()
+        Some(Vec::new())
     }
 }
 
@@ -771,9 +877,10 @@ fn probe_pid_cwds(pids: &[u32]) -> HashMap<u32, String> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        run_scrubbed_output(
+        run_scrubbed_output_with_policy(
             "/usr/sbin/lsof",
             &["-a", "-d", "cwd", "-F", "pn", "-p", &joined],
+            true,
         )
         .map(|out| parse_lsof_cwds(&out))
         .unwrap_or_default()
@@ -823,14 +930,69 @@ fn probe_pid_commands(pids: &[u32]) -> HashMap<u32, (String, String)> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        run_scrubbed_output("ps", &["-o", "pid=,comm=,args=", "-p", &joined])
-            .map(|out| parse_ps_commands(&out))
-            .unwrap_or_default()
+        let mut map = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])
+            .map(|out| parse_ps_args(&out))
+            .unwrap_or_default();
+        if let Some(comm_out) = run_scrubbed_output("ps", &["-o", "pid=,comm=", "-p", &joined]) {
+            for (pid, comm) in parse_ps_comms(&comm_out) {
+                map.entry(pid)
+                    .and_modify(|(existing_comm, _)| {
+                        if existing_comm.is_empty() {
+                            *existing_comm = comm.clone();
+                        }
+                    })
+                    .or_insert_with(|| (comm, String::new()));
+            }
+        }
+        map
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         HashMap::new()
     }
+}
+
+pub fn parse_ps_args(stdout: &str) -> HashMap<u32, (String, String)> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let args = parts.next().unwrap_or("").trim().to_string();
+        let exec = args.split_whitespace().next().unwrap_or("").to_string();
+        map.insert(pid, (exec, args));
+    }
+    map
+}
+
+pub fn parse_ps_comms(stdout: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let comm = parts.next().unwrap_or("").trim().to_string();
+        if !comm.is_empty() {
+            map.insert(pid, comm);
+        }
+    }
+    map
 }
 
 pub fn parse_ps_commands(stdout: &str) -> HashMap<u32, (String, String)> {
@@ -866,28 +1028,132 @@ fn path_matches_project(candidate: &str, project_path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn sanitized_process_label(comm: &str, args: &str) -> String {
-    let raw = Path::new(comm)
+fn executable_basename(raw: &str) -> &str {
+    Path::new(raw.trim())
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(comm)
-        .trim();
-    let lower_comm = raw.to_ascii_lowercase();
-    let lower_args = args.to_ascii_lowercase();
-    if lower_comm.contains("postgres") || lower_args.contains("postgres") {
+        .unwrap_or(raw.trim())
+        .trim()
+}
+
+fn token_path_candidates(token: &str) -> impl Iterator<Item = &str> {
+    let trimmed = token.trim();
+    let flag_value = trimmed.split_once('=').map(|(_, v)| v.trim());
+    std::iter::once(trimmed).chain(flag_value)
+}
+
+fn match_project_by_cwd<'a>(
+    cwd: &str,
+    projects: &'a [(String, String, String)],
+) -> Option<&'a (String, String, String)> {
+    projects
+        .iter()
+        .filter(|(_, _, path)| path_matches_project(cwd, path))
+        .max_by_key(|(_, _, path)| path.trim().trim_end_matches('/').len())
+}
+
+fn match_project_by_args<'a>(
+    args: &str,
+    projects: &'a [(String, String, String)],
+) -> Option<&'a (String, String, String)> {
+    let mut best: Option<&(String, String, String)> = None;
+    let mut best_len = 0usize;
+    for token in args.split_whitespace() {
+        for candidate in token_path_candidates(token) {
+            if !candidate.starts_with('/') {
+                continue;
+            }
+            for project in projects {
+                let norm_len = project.2.trim().trim_end_matches('/').len();
+                if norm_len > best_len && path_matches_project(candidate, &project.2) {
+                    best = Some(project);
+                    best_len = norm_len;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn is_python_binary(lower_base: &str) -> bool {
+    lower_base == "python"
+        || lower_base
+            .strip_prefix("python3")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+fn is_agent_binary(lower_base: &str) -> bool {
+    matches!(
+        lower_base,
+        "sccache" | "af-desk" | "af-desk-server" | "agentflow" | "agentflow-desk"
+    )
+}
+
+fn is_known_host_binary(lower_base: &str) -> bool {
+    is_python_binary(lower_base)
+        || matches!(
+            lower_base,
+            "node"
+                | "nodejs"
+                | "vite"
+                | "next"
+                | "bun"
+                | "deno"
+                | "uvicorn"
+                | "gunicorn"
+                | "postgres"
+                | "postgresql"
+                | "postmaster"
+                | "redis"
+                | "redis-server"
+                | "mysql"
+                | "mysqld"
+                | "mongo"
+                | "mongod"
+                | "nginx"
+                | "caddy"
+                | "cargo"
+                | "ruby"
+                | "rails"
+                | "go"
+                | "java"
+                | "docker"
+                | "docker-proxy"
+        )
+}
+
+fn arg_script_hint(args: &str) -> Option<&'static str> {
+    for token in args.split_whitespace().skip(1) {
+        let lower = executable_basename(token).to_ascii_lowercase();
+        match lower.as_str() {
+            "vite" | "vite.js" => return Some("Vite"),
+            "next" | "next-server" => return Some("Next.js"),
+            "uvicorn" => return Some("uvicorn"),
+            "gunicorn" => return Some("gunicorn"),
+            "rails" => return Some("Rails"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn sanitized_process_label(comm: &str, args: &str) -> String {
+    let raw = executable_basename(comm);
+    let lower_base = raw.to_ascii_lowercase();
+    if matches!(
+        lower_base.as_str(),
+        "postgres" | "postgresql" | "postmaster"
+    ) {
         return "PostgreSQL".to_string();
     }
-    if lower_comm.contains("redis") || lower_args.contains("redis-server") {
+    if matches!(lower_base.as_str(), "redis" | "redis-server") {
         return "Redis".to_string();
     }
-    if lower_comm.contains("sccache") || lower_args.contains("sccache") {
+    if lower_base == "sccache" {
         return "sccache".to_string();
     }
-    if lower_args.contains("vite") {
-        return "Vite".to_string();
-    }
-    if lower_args.contains("next") {
-        return "Next.js".to_string();
+    if let Some(hint) = arg_script_hint(args) {
+        return hint.to_string();
     }
     if !raw.is_empty() {
         return raw.to_string();
@@ -908,10 +1174,11 @@ pub fn classify_listener(
     let host = "localhost".to_string();
     let url = format!("http://localhost:{port}");
 
-    if let Some((project_id, project_name, _)) = projects.iter().find(|(_, _, path)| {
-        cwd.is_some_and(|c| path_matches_project(c, path))
-            || (!path.trim().is_empty() && args.contains(path.trim()))
-    }) {
+    let matched_project = match cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(dir) => match_project_by_cwd(dir, projects),
+        None => match_project_by_args(args, projects),
+    };
+    if let Some((project_id, project_name, _)) = matched_project {
         let label = if project_name.trim().is_empty() {
             project_id.clone()
         } else {
@@ -927,32 +1194,32 @@ pub fn classify_listener(
         });
     }
 
-    let lower_comm = comm.to_ascii_lowercase();
-    let lower_args = args.to_ascii_lowercase();
-    let is_agent = lower_comm.contains("sccache")
-        || lower_args.contains("sccache")
-        || lower_comm.contains("af-desk")
-        || lower_comm.contains("agentflow")
-        || lower_args.contains("af-desk");
-    if is_agent {
+    let base_from_comm = executable_basename(comm);
+    let base_from_args = args
+        .split_whitespace()
+        .next()
+        .map(executable_basename)
+        .unwrap_or("");
+    let effective_base = if !base_from_args.is_empty()
+        && (base_from_comm.is_empty() || base_from_args.len() > base_from_comm.len())
+    {
+        base_from_args
+    } else {
+        base_from_comm
+    };
+    let lower_base = effective_base.to_ascii_lowercase();
+    if is_agent_binary(&lower_base) {
         return Some(HostLocalServer {
             port,
             host,
             url,
-            label: sanitized_process_label(comm, args),
+            label: sanitized_process_label(effective_base, args),
             source: HostServerSource::Agent,
             project_id: None,
         });
     }
 
-    let is_known_host_server = [
-        "node", "vite", "next", "bun", "deno", "python", "uvicorn", "gunicorn", "postgres",
-        "redis", "mysql", "mongo", "nginx", "caddy", "cargo", "ruby", "rails", "go", "java",
-        "docker",
-    ]
-    .iter()
-    .any(|tok| lower_comm.contains(tok) || lower_args.contains(tok));
-    if !is_known_host_server {
+    if !is_known_host_binary(&lower_base) {
         return None;
     }
 
@@ -960,7 +1227,7 @@ pub fn classify_listener(
         port,
         host,
         url,
-        label: sanitized_process_label(comm, args),
+        label: sanitized_process_label(effective_base, args),
         source: HostServerSource::Host,
         project_id: None,
     })
@@ -1081,6 +1348,106 @@ mod tests {
             ]
         );
         assert!(!servers[0].label.contains('/'));
+
+        assert!(
+            classify_listener(
+                7777,
+                Some("/Applications"),
+                "Google Drive",
+                "/Applications/Google Drive.app/Contents/MacOS/Google Drive --helper",
+                &projects,
+            )
+            .is_none()
+        );
+        let go_srv = classify_listener(8088, Some("/tmp"), "go", "go run .", &projects)
+            .expect("exact go binary");
+        assert_eq!(go_srv.source, HostServerSource::Host);
+        assert_eq!(go_srv.label, "go");
+
+        let boundary_projects = vec![
+            (
+                "prj_a".to_string(),
+                "AppA".to_string(),
+                "/work/a".to_string(),
+            ),
+            (
+                "prj_app".to_string(),
+                "App".to_string(),
+                "/work/app".to_string(),
+            ),
+            (
+                "prj_longer_b".to_string(),
+                "LongerB".to_string(),
+                "/work/longer-b".to_string(),
+            ),
+        ];
+        assert!(
+            classify_listener(
+                3001,
+                Some("/work/app-admin"),
+                "node",
+                "node server.js",
+                &boundary_projects,
+            )
+            .is_some_and(|s| s.source == HostServerSource::Host)
+        );
+        assert!(
+            classify_listener(
+                3002,
+                Some("/secret"),
+                "node",
+                "node --config=/work/app/config.json",
+                &boundary_projects,
+            )
+            .is_some_and(|s| s.source == HostServerSource::Host)
+        );
+        let cwd_wins = classify_listener(
+            3003,
+            Some("/work/a"),
+            "node",
+            "node /work/longer-b/c.json",
+            &boundary_projects,
+        )
+        .expect("cwd wins over arg");
+        assert_eq!(cwd_wins.source, HostServerSource::Project);
+        assert_eq!(cwd_wins.project_id.as_deref(), Some("prj_a"));
+        let arg_match = classify_listener(
+            3004,
+            None,
+            "node",
+            "node --root=/work/app/sub",
+            &boundary_projects,
+        )
+        .expect("exact token arg match");
+        assert_eq!(arg_match.project_id.as_deref(), Some("prj_app"));
+        assert!(
+            classify_listener(
+                3005,
+                None,
+                "node",
+                "node --root=/work/app-admin/sub",
+                &boundary_projects,
+            )
+            .is_some_and(|s| s.source == HostServerSource::Host)
+        );
+        assert_eq!(
+            filter_listener_pairs(
+                vec![(42, 4317), (42, 5555), (99, 4317), (99, 5173)],
+                4317,
+                42
+            ),
+            vec![(99, 5173)]
+        );
+        assert_eq!(
+            parse_ps_args("  101 /usr/local/bin/node /work/app/server.js\n"),
+            HashMap::from([(
+                101,
+                (
+                    "/usr/local/bin/node".to_string(),
+                    "/usr/local/bin/node /work/app/server.js".to_string()
+                )
+            )])
+        );
 
         let mut payload = serde_json::to_value(HostResourcesChangedPayload {
             host_resources: fallback_snapshot(0),

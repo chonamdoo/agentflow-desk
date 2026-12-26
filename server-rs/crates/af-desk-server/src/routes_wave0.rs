@@ -368,10 +368,7 @@ pub async fn try_handle_wave0(
     if (*method == Method::GET || *method == Method::HEAD) && path == "/api/host/status" {
         let mode = ctx.host_state.current_mode();
         let (host_resources, servers) = match &ctx.host_resources {
-            Some(bundle) => (
-                Some(bundle.host_resources.clone()),
-                Some(bundle.servers.clone()),
-            ),
+            Some(bundle) => (Some(bundle.host_resources.clone()), bundle.servers.clone()),
             None => (None, None),
         };
         let body = HostStatusResponse {
