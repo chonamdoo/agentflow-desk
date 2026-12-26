@@ -271,6 +271,7 @@ pub(crate) fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
         error: parse_json_opt(row.get(6)?),
         fork_point: row.get(7)?,
         kind: row.get(8)?,
+        stop_reason: row.get(9)?,
     })
 }
 
@@ -3854,7 +3855,7 @@ fn load_root_turn_window(
                 .optional()?
                 .ok_or_else(invalid_turn_cursor)?;
             let mut stmt = conn.prepare_cached(
-                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                  FROM turns
                  WHERE session_id = ?1 AND thread_id = ?2
                    AND (started_at, rowid) < (?3, ?4)
@@ -3869,7 +3870,7 @@ fn load_root_turn_window(
                     cursor_rowid,
                     fetch_limit
                 ],
-                |r| Ok((r.get::<_, i64>(9)?, row_to_turn(r)?)),
+                |r| Ok((r.get::<_, i64>(10)?, row_to_turn(r)?)),
             )?;
             let mut out = Vec::new();
             for row in mapped {
@@ -3879,14 +3880,14 @@ fn load_root_turn_window(
         }
         None => {
             let mut stmt = conn.prepare_cached(
-                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                  FROM turns
                  WHERE session_id = ?1 AND thread_id = ?2
                  ORDER BY started_at DESC, rowid DESC
                  LIMIT ?3",
             )?;
             let mapped = stmt.query_map(params![session_id, root_id, fetch_limit], |r| {
-                Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
             })?;
             let mut out = Vec::new();
             for row in mapped {
@@ -3910,12 +3911,12 @@ fn load_root_turn_by_id(
     turn_id: &str,
 ) -> Result<Option<(i64, TurnRecord)>, DbError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
          FROM turns
          WHERE session_id = ?1 AND thread_id = ?2 AND id = ?3 LIMIT 1",
     )?;
     stmt.query_row(params![session_id, root_id, turn_id], |r| {
-        Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+        Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
     })
     .optional()
     .map_err(Into::into)
@@ -3980,7 +3981,7 @@ impl TranscriptWindow<'_> {
                     .collect::<Vec<_>>()
                     .join(",");
                 let sql = format!(
-                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                      FROM turns WHERE session_id = ?1 AND thread_id IN ({placeholders})"
                 );
                 let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
@@ -3988,7 +3989,7 @@ impl TranscriptWindow<'_> {
                 args.extend(chunk.iter().map(|id| SqlValue::Text((*id).to_owned())));
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(args), |r| {
-                    Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                    Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
                 })?;
                 for row in rows {
                     turn_rows.push(row?);
@@ -4063,7 +4064,7 @@ impl TranscriptWindow<'_> {
 
 fn list_turns_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason
          FROM turns WHERE session_id = ?1 ORDER BY started_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map([session_id], row_to_turn)?;

@@ -286,6 +286,7 @@ export const Turn = z.object({
   forkPoint: z.string().nullable().optional(),
   /** What the turn was for (`kind` on its `turn.started`). Absent or null: `work`. */
   kind: WireTurnKind.nullable().optional(),
+  stopReason: z.string().nullable().optional(),
 });
 export type Turn = z.infer<typeof Turn>;
 

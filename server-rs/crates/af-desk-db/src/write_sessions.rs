@@ -12,7 +12,9 @@ use crate::limit_resume::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
-    InboxItemRecord, QueuedMessageRecord, SessionRecord, serialize_session_record_value,
+    InboxItemRecord, QueuedMessageRecord, SessionRecord, TURN_STOP_REASON_POLICY_STOP,
+    TURN_STOP_REASON_SERVER_RESTART, TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+    TURN_STOP_REASON_USER_STOP, serialize_session_record_value,
 };
 use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
@@ -1465,6 +1467,7 @@ fn interrupt_running_turn_on_tx(
     tx: &Connection,
     sid: &str,
     now: &str,
+    stop_reason: &str,
 ) -> Result<Option<(String, String)>, DbError> {
     let running: Option<(String, String)> = tx
         .query_row(
@@ -1476,9 +1479,9 @@ fn interrupt_running_turn_on_tx(
         )
         .optional()?;
     tx.execute(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
          WHERE session_id = ?1 AND status IN ('running', 'starting')",
-        params![sid, now],
+        params![sid, now, stop_reason],
     )?;
     finalize_aborted_subagents_on_conn(tx, Some(sid), now)?;
     if let Some((turn_id, thread_id)) = &running {
@@ -1491,11 +1494,13 @@ fn interrupt_running_turn_on_tx(
                 "sessionId": sid,
                 "threadId": thread_id,
                 "turnId": turn_id,
+                "stopReason": stop_reason,
                 "turn": {
                     "id": turn_id,
                     "sessionId": sid,
                     "threadId": thread_id,
                     "status": "interrupted",
+                    "stopReason": stop_reason,
                     "completedAt": now
                 },
                 "interrupted": true
@@ -1521,7 +1526,7 @@ impl DeskDb {
         self.with_write_tx(|tx| {
             queued_owner_item_on_tx(tx, sid, turn_id)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
-            interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
+            interrupt_running_turn_on_tx(tx, sid, &now_iso(), TURN_STOP_REASON_SYSTEM_INTERRUPTED)?;
             Ok(())
         })?;
         self.queued_session_turn_with_attachments(sid, Some(turn_id))?
@@ -1567,9 +1572,9 @@ impl DeskDb {
                     &json!({"sessionId":sid,"messageId":queued_owner_message_id(turn_id),"text":text,"at":now}))?;
             } else {
                 tx.execute(
-                    "UPDATE turns SET status = 'interrupted', completed_at = ?3
+                    "UPDATE turns SET status = 'interrupted', completed_at = ?3, stop_reason = ?4
                      WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
-                    params![sid, turn_id, now],
+                    params![sid, turn_id, now, TURN_STOP_REASON_USER_STOP],
                 )?;
                 tx.execute(
                     "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1
@@ -1682,13 +1687,28 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
 
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
 pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    let has_stop_reason = {
+        let mut stmt = conn.prepare("PRAGMA table_info(turns)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|col| col == "stop_reason")
+    };
     let tx = conn.unchecked_transaction()?;
     let now = now_iso();
-    let turns_changed = tx.execute(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
-         WHERE status IN ('running', 'starting')",
-        [&now],
-    )?;
+    let turns_changed = if has_stop_reason {
+        tx.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), stop_reason = ?2 \
+             WHERE status IN ('running', 'starting')",
+            params![&now, TURN_STOP_REASON_SERVER_RESTART],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
+             WHERE status IN ('running', 'starting')",
+            [&now],
+        )?
+    };
     let sessions_changed = tx.execute(
         "UPDATE sessions SET \
          status = CASE \
@@ -3706,11 +3726,18 @@ impl DeskDb {
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()?;
+                    let stop_reason = if origin == TurnOrigin::Host && interrupt_reason.is_some() {
+                        TURN_STOP_REASON_POLICY_STOP
+                    } else if origin == TurnOrigin::Owner {
+                        TURN_STOP_REASON_USER_STOP
+                    } else {
+                        TURN_STOP_REASON_SYSTEM_INTERRUPTED
+                    };
                     tx.execute(
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), \
-                         error = COALESCE(?3, error) \
+                         error = COALESCE(?3, error), stop_reason = ?4 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
-                        params![sid, now, interrupt_error_json],
+                        params![sid, now, interrupt_error_json, stop_reason],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     crate::completion_checks::record_stop_for_session_on_conn(
@@ -3741,6 +3768,7 @@ impl DeskDb {
                             "sessionId": sid,
                             "threadId": th_id,
                             "status": "interrupted",
+                            "stopReason": stop_reason,
                             "completedAt": now
                         });
                         if let Some(err) = &interrupt_error {
@@ -3756,6 +3784,7 @@ impl DeskDb {
                         "sessionId": sid,
                         "threadId": eff_thread_id,
                         "turnId": turn_id_val,
+                        "stopReason": stop_reason,
                         "turn": turn_payload,
                         "interrupted": true
                     });
@@ -3790,7 +3819,12 @@ impl DeskDb {
                 }
 
                 if act == "compact" {
-                    let last_open_turn = interrupt_running_turn_on_tx(tx, &sid, &now)?;
+                    let last_open_turn = interrupt_running_turn_on_tx(
+                        tx,
+                        &sid,
+                        &now,
+                        TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+                    )?;
                     crate::completion_checks::record_stop_for_session_on_conn(
                         tx,
                         &sid,
@@ -3962,13 +3996,17 @@ impl DeskDb {
                 if !should_queue {
                     let interrupt_sql = if interrupt_queued {
                         record_dropped_turns(tx, &sid, &now)?;
-                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')"
                     } else {
-                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting')"
                     };
-                    if tx.execute(interrupt_sql, params![sid, now])? > 0 {
+                    if tx.execute(
+                        interrupt_sql,
+                        params![sid, now, TURN_STOP_REASON_SYSTEM_INTERRUPTED],
+                    )? > 0
+                    {
                         finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     }
                 }
@@ -6970,5 +7008,329 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn turn_stop_reason_splits_user_restart_policy_and_system_paths() {
+        use super::repair_orphaned_running_turns_on_conn;
+        use crate::write_usage::UsageInitiatorKind;
+        use rusqlite::params;
+        use serde_json::Value;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-turn-stop-reason-db-{}", uuid::Uuid::new_v4()));
+        let pre_dir = dir.join("pre_migrations");
+        std::fs::create_dir_all(&pre_dir).expect("mkdir pre_migrations");
+        let all_dir = crate::test_support::migrations_dir();
+        let target_mig = "20261226090000_turn_stop_reason";
+        for entry in std::fs::read_dir(&all_dir).expect("read migrations") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+                continue;
+            }
+            let dst = pre_dir.join(&name);
+            std::fs::create_dir_all(&dst).expect("mkdir dst");
+            std::fs::copy(
+                entry.path().join("migration.sql"),
+                dst.join("migration.sql"),
+            )
+            .expect("copy migration.sql");
+        }
+
+        let db_path = dir.join("agentflow.db");
+        let legacy_tid = "turn-legacy-null";
+        let legacy_sid = {
+            let pre_db = DeskDb::open(&db_path, Some(&pre_dir)).expect("open pre db");
+            let (sess, _) = pre_db
+                .create_session(
+                    &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                    UsageInitiatorKind::Unknown,
+                )
+                .expect("create legacy session");
+            let thread_id = sess
+                .root_thread_id
+                .clone()
+                .unwrap_or_else(|| sess.id.clone());
+            pre_db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO threads (session_id, id, created_at)
+                         VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                        params![&sess.id, &thread_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                         VALUES (?1, ?2, ?3, 'interrupted', '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z')",
+                        params![&sess.id, legacy_tid, &thread_id],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed legacy null turn");
+            pre_db.close().expect("close pre db");
+            sess.id
+        };
+
+        let db = DeskDb::open(&db_path, Some(&all_dir)).expect("upgrade db");
+        let legacy_turns = db.list_turns(&legacy_sid).expect("list legacy turns");
+        assert_eq!(legacy_turns.len(), 1);
+        assert_eq!(legacy_turns[0].status, "interrupted");
+        assert_eq!(legacy_turns[0].stop_reason, None);
+        let legacy_json = serde_json::to_value(&legacy_turns[0]).expect("serialize legacy turn");
+        assert!(legacy_json["stopReason"].is_null());
+
+        let (user_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create user stop session");
+        db.append_session_turn_message(
+            &user_sess.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Owner,
+        )
+        .expect("start user turn");
+        db.append_session_turn_message(&user_sess.id, "stop", &json!({}), TurnOrigin::Owner)
+            .expect("user stop");
+        let user_turns = db.list_turns(&user_sess.id).expect("user turns");
+        assert_eq!(user_turns[0].status, "interrupted");
+        assert_eq!(user_turns[0].stop_reason.as_deref(), Some("user_stop"));
+        let user_completed: Value = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE session_id = ?1 AND type = 'agent.turn.completed' ORDER BY seq DESC LIMIT 1",
+                    [&user_sess.id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .expect("user completed event");
+        assert_eq!(user_completed["stopReason"], "user_stop");
+        assert_eq!(user_completed["turn"]["stopReason"], "user_stop");
+
+        let (queued_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create queued session");
+        db.append_session_turn_message(
+            &queued_sess.id,
+            "messages",
+            &json!({ "text": "running" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running turn");
+        let queued = db
+            .append_session_turn_message(
+                &queued_sess.id,
+                "messages",
+                &json!({ "text": "queued" }),
+                TurnOrigin::Owner,
+            )
+            .expect("queued turn");
+        let queued_turn_id = queued["turnId"].as_str().expect("queued turn id");
+        db.change_queued_owner_turn(&queued_sess.id, queued_turn_id, None)
+            .expect("delete queued turn");
+        let q_turns = db
+            .list_turns(&queued_sess.id)
+            .expect("queued session turns");
+        let deleted = q_turns
+            .iter()
+            .find(|t| t.id == queued_turn_id)
+            .expect("deleted turn");
+        assert_eq!(deleted.status, "interrupted");
+        assert_eq!(deleted.stop_reason.as_deref(), Some("user_stop"));
+
+        let (policy_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create policy session");
+        db.append_session_turn_message(
+            &policy_sess.id,
+            "messages",
+            &json!({ "text": "policy check" }),
+            TurnOrigin::Host,
+        )
+        .expect("start policy turn");
+        db.append_session_turn_message(
+            &policy_sess.id,
+            "interrupt",
+            &json!({ "reason": "estop_active", "message": "estop" }),
+            TurnOrigin::Host,
+        )
+        .expect("policy stop");
+        let policy_turns = db.list_turns(&policy_sess.id).expect("policy turns");
+        assert_eq!(policy_turns[0].status, "interrupted");
+        assert_eq!(policy_turns[0].stop_reason.as_deref(), Some("policy_stop"));
+        assert_eq!(
+            policy_turns[0]
+                .error
+                .as_ref()
+                .and_then(|e| e["code"].as_str()),
+            Some("estop_active")
+        );
+        let policy_completed: Value = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE session_id = ?1 AND type = 'agent.turn.completed' ORDER BY seq DESC LIMIT 1",
+                    [&policy_sess.id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .expect("policy completed event");
+        assert_eq!(policy_completed["stopReason"], "policy_stop");
+        assert_eq!(policy_completed["turn"]["stopReason"], "policy_stop");
+        assert_eq!(policy_completed["reason"], "estop_active");
+
+        let (restart_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create restart session");
+        db.append_session_turn_message(
+            &restart_sess.id,
+            "messages",
+            &json!({ "text": "orphan" }),
+            TurnOrigin::Host,
+        )
+        .expect("start orphan turn");
+        db.with_conn(|conn| {
+            repair_orphaned_running_turns_on_conn(conn)?;
+            Ok(())
+        })
+        .expect("repair orphans");
+        let restart_turns = db.list_turns(&restart_sess.id).expect("restart turns");
+        assert_eq!(restart_turns[0].status, "interrupted");
+        assert_eq!(
+            restart_turns[0].stop_reason.as_deref(),
+            Some("server_restart")
+        );
+
+        let (archive_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create archive session");
+        db.append_session_turn_message(
+            &archive_sess.id,
+            "messages",
+            &json!({ "text": "archiving" }),
+            TurnOrigin::Host,
+        )
+        .expect("start archive turn");
+        db.set_session_archived(&archive_sess.id, true)
+            .expect("archive session");
+        let archive_turns = db.list_turns(&archive_sess.id).expect("archive turns");
+        assert_eq!(archive_turns[0].status, "interrupted");
+        assert_eq!(
+            archive_turns[0].stop_reason.as_deref(),
+            Some("system_interrupted")
+        );
+        let archive_event: Value = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE session_id = ?1 AND type = 'agent.turn.cancelled' ORDER BY seq DESC LIMIT 1",
+                    [&archive_sess.id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .expect("archive cancelled event");
+        assert_eq!(archive_event["stopReason"], "system_interrupted");
+        assert_eq!(archive_event["turn"]["stopReason"], "system_interrupted");
+
+        let (supersede_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create supersede session");
+        let first = db
+            .append_session_turn_message(
+                &supersede_sess.id,
+                "messages",
+                &json!({ "text": "first" }),
+                TurnOrigin::Owner,
+            )
+            .expect("first turn");
+        let first_id = first["turnId"].as_str().expect("first turn id");
+        db.append_session_turn_message(
+            &supersede_sess.id,
+            "respond",
+            &json!({ "text": "override" }),
+            TurnOrigin::Owner,
+        )
+        .expect("override turn");
+        let supersede_turns = db.list_turns(&supersede_sess.id).expect("supersede turns");
+        let superseded = supersede_turns
+            .iter()
+            .find(|t| t.id == first_id)
+            .expect("superseded turn");
+        assert_eq!(superseded.status, "interrupted");
+        assert_eq!(
+            superseded.stop_reason.as_deref(),
+            Some("system_interrupted")
+        );
+
+        for (raw_reason, expected) in [
+            (Some("user"), "user_stop"),
+            (Some("runner_restart"), "server_restart"),
+            (Some("policy_stop"), "policy_stop"),
+            (None, "system_interrupted"),
+        ] {
+            let (lc_sess, _) = db
+                .create_session(
+                    &json!({ "provider": "claude", "role": "agent", "cwd": "/tmp" }),
+                    UsageInitiatorKind::Unknown,
+                )
+                .expect("create lifecycle session");
+            let lc_turn = db
+                .append_session_turn_message(
+                    &lc_sess.id,
+                    "messages",
+                    &json!({ "text": "lc" }),
+                    TurnOrigin::Host,
+                )
+                .expect("start lc turn");
+            let lc_turn_id = lc_turn["turnId"].as_str().expect("lc turn id");
+            let mut msg = json!({
+                "sessionId": lc_sess.id,
+                "turnId": lc_turn_id,
+            });
+            if let Some(reason) = raw_reason {
+                msg["reason"] = json!(reason);
+            }
+            db.apply_runner_session_lifecycle_event("turn.cancelled", &msg)
+                .expect("apply lifecycle cancel");
+            let turns = db.list_turns(&lc_sess.id).expect("lc turns");
+            assert_eq!(turns[0].status, "interrupted");
+            assert_eq!(turns[0].stop_reason.as_deref(), Some(expected));
+        }
+
+        let legacy_deser: crate::models::TurnRecord = serde_json::from_value(json!({
+            "sessionId": "s",
+            "id": "t",
+            "threadId": "th",
+            "status": "interrupted",
+            "startedAt": "2026-01-01T00:00:00Z",
+            "completedAt": "2026-01-01T00:00:01Z",
+            "error": null,
+            "forkPoint": null,
+            "kind": null
+        }))
+        .expect("deserialize legacy TurnRecord without stopReason");
+        assert_eq!(legacy_deser.stop_reason, None);
+
+        db.close().expect("close db");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

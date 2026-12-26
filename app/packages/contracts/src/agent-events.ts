@@ -125,7 +125,7 @@ export const TurnCompletedEvent = z.object({
   type: z.literal("turn.completed"),
   ...turnScoped,
   /** Provider stop reason, e.g. `end_turn`, `max_tokens`. */
-  stopReason: z.string().optional(),
+  stopReason: z.string().nullable().optional(),
   ...forkPoint,
 });
 
@@ -141,6 +141,7 @@ export const TurnInterruptedEvent = z.object({
   ...turnScoped,
   /** `user`: interrupt button; `runner_restart`: cut off by a runner drain/crash; `provider`: provider-side. */
   reason: z.enum(["user", "runner_restart", "provider"]),
+  stopReason: z.string().nullable().optional(),
   ...forkPoint,
 });
 
