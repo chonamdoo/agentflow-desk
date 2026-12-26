@@ -69,6 +69,7 @@ import {
   ToolOutputResponse,
   TranscriptSearchResponse,
   UpdateStatus,
+  WorkTasksViewSchema,
 } from "@codeden/contracts";
 import { BotAnswerChangeSchema, ProviderBindingSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
@@ -523,8 +524,26 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/projects/${enc(id)}/refresh`, {}, (v) => RefreshProjectResponse.parse(v)),
     disconnectGithub: (id) =>
       post(`/projects/${enc(id)}/disconnect-github`, {}, (v) => DisconnectGithubResponse.parse(v)),
-    async archiveProject(id) {
-      await call("DELETE", `/projects/${enc(id)}`);
+    async archiveProject(id, opts) {
+      await call(
+        "DELETE",
+        `/projects/${enc(id)}`,
+        opts?.workTasks ? { workTasks: opts.workTasks } : undefined,
+      );
+    },
+    getSessionWorkTasks: async (id) => {
+      try {
+        return await get(`/sessions/${enc(id)}/work-tasks`, (v) => WorkTasksViewSchema.parse(v));
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          ((error.status === 404 && error.code === "work_tasks_not_found") ||
+            (error.status === 503 && error.code === "capability_unavailable"))
+        ) {
+          return null;
+        }
+        throw error;
+      }
     },
     automations: httpAutomationsApi(http),
     factory: httpFactoryApi(http),

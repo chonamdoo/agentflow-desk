@@ -47,6 +47,7 @@ internal data class ComposerDirectorySource(
     val hostId: String,
     val baseUrl: String,
     val pairedAt: Long,
+    val cached: (ComposerDirectoryTarget, Boolean) -> List<String>? = { _, _ -> null },
     val read: suspend (ComposerDirectoryTarget, Boolean) -> Result<List<String>>,
 )
 
@@ -130,7 +131,7 @@ internal fun ComposerDirectorySuggestionsPanel(
             }
         }
         when {
-            state.isLoading || (!state.hasLoaded && !state.hasError) -> {
+            (state.isLoading || (!state.hasLoaded && !state.hasError)) && matches.isEmpty() -> {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

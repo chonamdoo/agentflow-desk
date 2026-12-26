@@ -571,6 +571,9 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         worktree: { status: before.worktreePath ? "removed" : "none", message: null },
       };
     },
+    async getSessionWorkTasks() {
+      return null;
+    },
     async unarchiveSession(sessionId) {
       world.updateSession(sessionId, { archivedAt: null });
       const session = world.snapshot.sessions.find((s) => s.id === sessionId);

@@ -158,4 +158,42 @@ describe("StudioCommandDialog", () => {
     expect(screen.queryByTestId("studio-command-confirm-panel")).toBeNull();
     expect(executeStudioBotCommand).not.toHaveBeenCalled();
   });
+
+  it("shows not_executed status without claiming the session started", async () => {
+    const executeStudioBotCommand = vi.fn().mockResolvedValueOnce({
+      verb: "run",
+      mutating: true,
+      studioId: "studio-1",
+      session: {
+        ...SAMPLE_SESSION,
+        status: "not_executed",
+      },
+      artifacts: [SAMPLE_DELIVERABLE],
+    });
+
+    render(
+      <StudioCommandDialog
+        open
+        onOpenChange={() => {}}
+        studiosApi={{ executeStudioBotCommand }}
+        canRunBotCommand
+      />,
+    );
+
+    fireEvent.change(screen.getByTestId("studio-command-input"), {
+      target: { value: "/bot run studio-1 Episode 1" },
+    });
+    fireEvent.click(screen.getByTestId("studio-command-submit"));
+
+    const confirmPanel = screen.getByTestId("studio-command-confirm-panel");
+    expect(confirmPanel.textContent).not.toContain("running session");
+    expect(confirmPanel.textContent).toContain("Creates a session record");
+
+    fireEvent.click(screen.getByTestId("studio-command-confirm-submit"));
+
+    const resultPanel = await screen.findByTestId("studio-command-result");
+    expect(resultPanel.textContent).toContain("not_executed");
+    expect(resultPanel.textContent).not.toContain("Session started");
+    expect(resultPanel.textContent).toContain("The session has not been executed.");
+  });
 });

@@ -193,7 +193,6 @@ struct HomeRecentConversationCard: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let failed = session.statusTone == .failed
-        let tint = failed ? palette.needs : palette.accent
         let heading = failed ? "이어서 확인할 일" : "최근 대화"
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -201,43 +200,25 @@ struct HomeRecentConversationCard: View {
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg3)
                 .accessibilityAddTraits(.isHeader)
-            Button(action: onOpen) {
-                HStack(spacing: AgentFlowSpace.u3) {
-                    Image(systemName: failed ? "exclamationmark.triangle" : "clock")
-                        .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(tint)
-                        .frame(width: AgentFlowSpace.u7, height: AgentFlowSpace.u7)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                .fill(tint.opacity(0.14))
-                        )
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        Text(session.title)
-                            .font(AgentFlowFont.ui.weight(.semibold))
-                            .foregroundStyle(palette.fg)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("\(project.name) · \(session.statusLabelKo) · 이전 대화 열기")
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.right")
-                        .font(AgentFlowFont.xxxs.weight(.semibold))
-                        .foregroundStyle(palette.fg3)
-                        .accessibilityHidden(true)
-                }
-                .padding(AgentFlowSpace.u3)
-                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                .agentFlowCard()
-                .contentShape(Rectangle())
+            NaraRow(
+                title: session.title,
+                subtitle: "\(project.name) · \(session.statusLabelKo) · 이전 대화 열기",
+                state: failed ? .failed : .normal,
+                action: onOpen
+            ) {
+                Image(systemName: failed ? "exclamationmark.triangle" : "clock")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(failed ? palette.failed : palette.fg3)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(TactileCardButtonStyle())
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                    .fill(palette.s1)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                    .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+            )
             .accessibilityIdentifier("home-recent-session-card")
             .accessibilityHint("기존 대화를 엽니다. 새 대화를 만들지 않습니다.")
         }
@@ -746,8 +727,8 @@ public struct NewProjectSessionView: View {
                         } label: {
                             Text(showStarters ? "시작 카드 숨기기" : "시작 카드 보기")
                                 .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(palette.accent)
-                                .frame(minHeight: 44)
+                                .foregroundStyle(palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -755,15 +736,28 @@ public struct NewProjectSessionView: View {
                     }
                 }
 
+                if estopActive {
+                    NaraNote(
+                        message: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                        reason: "전체 정지 중에는 새 대화를 시작할 수 없어요.",
+                        tone: .failed
+                    )
+                    .accessibilityIdentifier("new-session-estop-note")
+                }
+
                 if let sendError = viewModel.sendError {
-                    RefusalNoticeBanner(title: "전송하지 못했습니다", detail: sendError) {
-                        viewModel.sendError = nil
-                    }
+                    NaraNote(
+                        message: "전송하지 못했어요",
+                        reason: sendError,
+                        tone: .failed,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { viewModel.sendError = nil }
+                    )
                     .accessibilityIdentifier("new-session-send-error")
                 }
 
                 if let draftNotice = viewModel.draftNotice {
-                    InlineNotice(tone: .needs, icon: "pencil.and.outline", title: "초안 보호", detail: draftNotice)
+                    NaraNote(message: "초안 보호", reason: draftNotice, tone: .neutral)
                         .accessibilityIdentifier("new-session-draft-notice")
                 }
 
@@ -1093,11 +1087,11 @@ public struct NewProjectSessionView: View {
                 } label: {
                     Text("질문 초안 채우기")
                         .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.accent)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(palette.fg)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
                         .background(
                             RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                .fill(palette.s2)
+                                .fill(palette.sel)
                         )
                         .contentShape(Rectangle())
                 }
@@ -1113,7 +1107,7 @@ public struct NewProjectSessionView: View {
                     Text("상세 보기")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg2)
-                        .frame(minWidth: 88, minHeight: 44)
+                        .frame(minWidth: AgentFlowComponentSize.controlLg + AgentFlowSpace.u9, minHeight: AgentFlowComponentSize.controlMd)
                         .background(
                             RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                                 .fill(palette.s2)
@@ -1128,7 +1122,7 @@ public struct NewProjectSessionView: View {
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard(borderColor: isSelected ? palette.accent : nil)
+        .agentFlowCard(borderColor: isSelected ? palette.fg3 : nil)
     }
 
     private func usageSection(palette: AgentFlowPalette) -> some View {
@@ -1250,55 +1244,42 @@ private struct StarterIssueDetailSheet: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-                    KeyValueCard(rows: [
-                        ("프로젝트", projectName),
-                        ("저장소", item.repo),
-                        ("이슈 번호", "#\(item.number)"),
-                        ("추천 이유", item.reasonKind.labelKo),
-                        ("연결된 대화", "\(item.linkedSessionCount)개"),
-                        ("최근 활동", item.lastActivityAt)
-                    ])
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                        Text("이슈 제목 (읽기 전용)")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.fg3)
-                        Text(item.title)
-                            .font(AgentFlowFont.body)
-                            .foregroundStyle(palette.fg)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(AgentFlowSpace.u3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard()
-
-                    if let onOpenLatestSession {
-                        Button("이전 대화 열기", action: onOpenLatestSession)
-                            .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .accessibilityIdentifier("starter-issue-detail-open-session")
-                    }
-
-                    Button("질문 초안 채우기", action: onFillDraft)
-                        .buttonStyle(AchromaticPrimaryButtonStyle())
-                        .accessibilityIdentifier("starter-issue-detail-fill-draft")
+        NaraSheet(
+            title: "이슈 #\(item.number)",
+            onClose: { dismiss() },
+            footerTitle: "질문 초안 채우기",
+            onFooterAction: onFillDraft
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                KeyValueCard(rows: [
+                    ("프로젝트", projectName),
+                    ("저장소", item.repo),
+                    ("이슈 번호", "#\(item.number)"),
+                    ("추천 이유", item.reasonKind.labelKo),
+                    ("연결된 대화", "\(item.linkedSessionCount)개"),
+                    ("최근 활동", item.lastActivityAt)
+                ])
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("이슈 제목 (읽기 전용)")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    Text(item.title)
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(AgentFlowSpace.u4)
-            }
-            .screenBackground(palette)
-            .navigationTitle("이슈 #\(item.number)")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { dismiss() }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+
+                if let onOpenLatestSession {
+                    Button("이전 대화 열기", action: onOpenLatestSession)
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .accessibilityIdentifier("starter-issue-detail-open-session")
                 }
             }
+            .padding(.bottom, AgentFlowSpace.u2)
         }
         .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 }

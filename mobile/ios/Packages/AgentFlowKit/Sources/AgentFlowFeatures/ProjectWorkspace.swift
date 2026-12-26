@@ -32,6 +32,8 @@ extension ProjectSummary {
 
 struct ProjectWorkspace: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.projectWorkspaceContext) private var envContext
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.providerDirectory) private var providers
     let project: ProjectSummary
     let store: ProjectsStore
@@ -39,7 +41,9 @@ struct ProjectWorkspace: View {
     let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     var onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil
     let onNewSession: ((ProjectSummary) -> Void)?
+    var onArchiveNotice: ((String) -> Void)? = nil
     @Binding var page: ProjectPage
+    var contextOverride: ProjectWorkspaceContext? = nil
     @State private var action = WorkspaceAction()
     @State private var managing = false
     @State private var name = ""
@@ -49,8 +53,36 @@ struct ProjectWorkspace: View {
     @State private var browsingMaterials = false
     @State private var pm: ProjectSessionSummary?
     @State private var resolving = false
+    @State private var conversationFilter: ProjectConversationFilter = .all
+    @State private var sessionQuery = ""
+    @State private var needsYouExpanded = false
+    @State private var runningExpanded = false
+    @State private var localArchiveNotice: String?
+
+    private var activeContext: ProjectWorkspaceContext {
+        contextOverride ?? envContext
+    }
+
+    private func handleArchiveNotice(_ message: String) {
+        if let onArchiveNotice {
+            onArchiveNotice(message)
+        } else {
+            localArchiveNotice = message
+        }
+    }
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        let context = activeContext
+        let projection = ProjectSessionProjection.build(
+            projects: [project],
+            notifications: context.notifications,
+            approvals: context.approvals,
+            query: sessionQuery,
+            filter: conversationFilter,
+            readNotificationIds: context.readNotificationIds,
+            lastReadAt: context.lastReadAt
+        )
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             AgentFlowSegmentedTabs(ProjectPage.tabs, selected: page.tab, label: \.rawValue, identifier: { "project-\($0)" }) { item in
                 page = item
@@ -73,8 +105,8 @@ struct ProjectWorkspace: View {
                         Image(systemName: managing ? "chevron.up" : "chevron.down")
                             .font(AgentFlowFont.xxs)
                     }
-                    .foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
-                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .foregroundStyle(palette.fg2)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -94,11 +126,30 @@ struct ProjectWorkspace: View {
                     }
                 }
             }
+            if context.estopActive {
+                NaraNote(
+                    message: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                    reason: "전체 정지가 해제될 때까지 새 대화를 시작할 수 없어요.",
+                    tone: .failed
+                )
+                .accessibilityIdentifier("project-estop-note")
+            }
             if !connection.state.canEditWorkspace {
-                Text("연결 상태나 권한 때문에 지금은 변경할 수 없습니다.").font(.footnote)
+                NaraNote(
+                    message: "연결 상태나 권한 때문에 지금은 변경할 수 없어요.",
+                    tone: .neutral
+                )
             }
             if action.busy || resolving { ProgressView() }
-            if let failure = action.failure { RefusalNoticeBanner(title: "프로젝트를 확인하세요", detail: failure) { action.failure = nil } }
+            if let failure = action.failure {
+                NaraNote(
+                    message: "프로젝트를 확인하세요",
+                    reason: failure,
+                    tone: .failed,
+                    actionTitle: NaraCopy.closeAction,
+                    onAction: { action.failure = nil }
+                )
+            }
             switch page {
             case .overview:
                 if let onNewSession {
@@ -109,9 +160,70 @@ struct ProjectWorkspace: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(context.estopActive)
                     .accessibilityIdentifier("project-new-session-button")
                 }
-                SectionHeading(text: "최근 대화")
+                NaraConversationFilterCapsules(
+                    selected: $conversationFilter,
+                    counts: projection.counts
+                )
+                WorkspaceSearchField(text: $sessionQuery, prompt: "대화 또는 승인 제목 검색") {}
+                NaraPrioritySessionGroupsView(
+                    projection: projection,
+                    needsYouExpanded: $needsYouExpanded,
+                    runningExpanded: $runningExpanded,
+                    onOpen: { session, targetProject in
+                        open?(session, targetProject)
+                    },
+                    onResetFilter: (conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? {
+                        conversationFilter = .all
+                        sessionQuery = ""
+                    } : nil
+                ) { entry in
+                    SessionActions(
+                        session: entry.session,
+                        connection: connection,
+                        onArchiveNotice: handleArchiveNotice
+                    ) {
+                        store.send(.load)
+                    }
+                }
+                if let localArchiveNotice {
+                    NaraNote(message: "보관 결과", reason: localArchiveNotice, tone: .neutral)
+                }
+                let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
+                if project.sessions.isEmpty && !hasActiveSessionFilter {
+                    NaraNote(message: "아직 시작된 대화나 작업이 없어요.", tone: .neutral)
+                }
+                if !regularItems.isEmpty {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text("일반 대화")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(regularItems) { entry in
+                            NaraRow(
+                                title: entry.session.title,
+                                subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
+                                trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                                state: entry.session.statusTone == .done ? .done : .normal,
+                                action: { open?(entry.session, entry.project) }
+                            ) {
+                                Image(systemName: "bubble.left")
+                                    .foregroundStyle(palette.fg3)
+                            }
+                            .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
+                            SessionActions(
+                                session: entry.session,
+                                connection: connection,
+                                onArchiveNotice: handleArchiveNotice
+                            ) {
+                                store.send(.load)
+                            }
+                        }
+                    }
+                }
                 HarnessProgressSectionView(connection: connection, projectId: project.id)
                     .id("\(DirectoryScope(connection.state).hashValue)-\(project.id)")
             case .tasks:
@@ -127,23 +239,35 @@ struct ProjectWorkspace: View {
                     ("권한", autonomyLabel)
                 ])
                 if let autonomyDescription = UserFacingCopy.sessionAutonomyDescriptionKo(project.autonomy) {
-                    Text(autonomyDescription).font(.footnote)
+                    Text(autonomyDescription)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
                 }
-                Text("변경한 기본값은 새 세션에만 적용됩니다. 실행 권한은 서버가 결정합니다.").font(.footnote)
-                Button("프로젝트 환경 편집") { editingEnvironment = true }
-                    .disabled(!connection.state.canEditWorkspace)
+                Text("변경한 기본값은 새 세션에만 적용됩니다. 실행 권한은 서버가 결정합니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                Button("프로젝트 환경 편집") {
+                    guard sheetCoordinator?.presentSheet(id: "project-environment-\(project.id)") ?? true else { return }
+                    editingEnvironment = true
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(!connection.state.canEditWorkspace)
             case .github:
                 KeyValueCard(rows: [("저장소", project.githubRepository ?? "연결 정보 없음"), ("브랜치", project.defaultBranch ?? "정보 없음")])
                 if let isGitRepo = project.isGitRepo {
                     Text(isGitRepo ? "Git 저장소입니다." : "Git 저장소가 아닙니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
                 }
                 if project.githubRepository == nil {
-                    Text("원격 저장소 연결은 데스크톱에서 설정하세요.").font(.footnote)
+                    NaraNote(message: "원격 저장소 연결은 컴퓨터에서 설정해요.", tone: .neutral)
                 }
                 Button("Git 저장소 여부 다시 확인") { refreshGit(disconnect: false) }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(!connection.state.canEditWorkspace || action.busy)
                 if project.githubRepository != nil {
                     Button("GitHub 연결 해제", role: .destructive) { disconnecting = true }
+                        .buttonStyle(DangerButtonStyle())
                         .disabled(!connection.state.canEditWorkspace || action.busy)
                         .alert("\(project.name)의 GitHub 연결을 해제할까요?", isPresented: $disconnecting) {
                             Button("연결 해제", role: .destructive) { refreshGit(disconnect: true) }
@@ -154,9 +278,12 @@ struct ProjectWorkspace: View {
                 if let session = project.visibleManager(fallback: pm) {
                     KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider.map { providers.name(for: $0) } ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
                     Button("담당 PM과 대화 열기") { open?(session, project) }
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
                 } else {
-                    Text("연결된 PM 대화가 없습니다.")
-                    Button("담당 PM 대화 준비", action: resolvePM).disabled(resolving || !connection.state.canEditWorkspace)
+                    NaraNote(message: "연결된 PM 대화가 없어요.", tone: .neutral)
+                    Button("담당 PM 대화 준비", action: resolvePM)
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .disabled(resolving || !connection.state.canEditWorkspace || context.estopActive)
                 }
             case .vision:
                 ProjectVision(project: project, connection: connection)
@@ -168,7 +295,27 @@ struct ProjectWorkspace: View {
             Button("저장") { change(.name(name.trimmingCharacters(in: .whitespacesAndNewlines))) }
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .sheet(isPresented: $editingEnvironment) { EnvironmentEditor(project: project, store: store, connection: connection) }
+        .sheet(
+            isPresented: $editingEnvironment,
+            onDismiss: { sheetCoordinator?.dismissSheet(id: "project-environment-\(project.id)") }
+        ) {
+            EnvironmentEditor(project: project, store: store, connection: connection)
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "project-environment-\(project.id)") }
+        }
+        .onChange(of: sessionQuery) { _, _ in
+            if projection.needsYou.count <= ProjectSessionProjection.priorityGroupLimit {
+                needsYouExpanded = false
+            }
+            if projection.running.count <= ProjectSessionProjection.priorityGroupLimit {
+                runningExpanded = false
+            }
+        }
+        .onChange(of: project.id) { _, _ in
+            localArchiveNotice = nil
+        }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            localArchiveNotice = nil
+        }
     }
 
     private func pendingCount(_ title: String) -> some View {
@@ -196,28 +343,34 @@ struct ProjectWorkspace: View {
             Button { change(.pinned(project.pinned != true)) } label: {
                 Label(project.pinned == true ? "고정 해제" : "고정", systemImage: project.pinned == true ? "pin.slash" : "pin")
             }
+            .accessibilityIdentifier("project-pin-button")
             Spacer()
             Button("이름 변경") { name = project.name; editingName = true }
+                .accessibilityIdentifier("project-rename-button")
         }
-        .frame(minHeight: 44)
+        .frame(minHeight: AgentFlowComponentSize.controlMd)
         .disabled(!connection.state.canEditWorkspace || action.busy)
         KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
         ProjectWorkspaceTools(project: project, connection: connection)
             .id(project.id)
             .id(HostDraftScope(connection.state))
         if store.state.serverCapabilities.supportsProjectsMaterials {
-            Button {
-                browsingMaterials = true
-            } label: {
-                NavRowLabel(
-                    title: "최근 자료 보기",
-                    subtitle: "허용된 프로젝트 폴더의 최근 문서·메모 미리보기"
-                )
-                .agentFlowCard()
+            NaraRow(
+                title: "최근 자료 보기",
+                subtitle: "허용된 프로젝트 폴더의 최근 문서·메모 미리보기",
+                action: {
+                    guard sheetCoordinator?.presentSheet(id: "project-materials-\(project.id)") ?? true else { return }
+                    browsingMaterials = true
+                }
+            ) {
+                Image(systemName: "doc.text")
+                    .foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg3)
             }
-            .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("project-overview-materials-button")
-            .sheet(isPresented: $browsingMaterials) {
+            .sheet(
+                isPresented: $browsingMaterials,
+                onDismiss: { sheetCoordinator?.dismissSheet(id: "project-materials-\(project.id)") }
+            ) {
                 ProjectMaterialsBrowserSheet(
                     projectId: project.id,
                     projectName: project.name,
@@ -230,6 +383,7 @@ struct ProjectWorkspace: View {
                         }
                     }
                 )
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "project-materials-\(project.id)") }
             }
         }
     }
@@ -302,6 +456,7 @@ struct SessionActions: View {
             HStack {
                 if !effectivelyArchived {
                     Button("이름 변경") { title = session.title; renaming = true }
+                        .accessibilityIdentifier("session-rename-\(session.id)")
                         .alert("대화 이름 변경", isPresented: $renaming) {
                             TextField("대화 이름", text: $title)
                             Button("취소", role: .cancel) {}
@@ -315,9 +470,11 @@ struct SessionActions: View {
                 if action.busy { ProgressView() }
                 if effectivelyArchived && session.isArchived {
                     Button("복원") { archive(false) }
+                        .accessibilityIdentifier("session-restore-\(session.id)")
                 } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
                         .disabled(session.isActiveTurn)
+                        .accessibilityIdentifier("session-archive-\(session.id)")
                         .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
                             Button("보관", role: .destructive) { archive(true) }
                             Button("취소", role: .cancel) {}
@@ -326,12 +483,14 @@ struct SessionActions: View {
                         }
                 }
             }
-            .frame(minHeight: 44)
+            .frame(minHeight: AgentFlowComponentSize.controlMd)
             .disabled(action.busy)
             if let archiveNotice {
-                InlineNotice(tone: .needs, icon: "folder", title: "보관 결과", detail: archiveNotice)
+                NaraNote(message: "보관 결과", reason: archiveNotice, tone: .neutral)
             }
-            if let failure = action.failure { RefusalNoticeBanner(title: "대화를 확인하세요", detail: failure) }
+            if let failure = action.failure {
+                NaraNote(message: "대화를 확인하세요", reason: failure, tone: .failed)
+            }
         }
     }
 
@@ -418,7 +577,7 @@ private struct ProjectVision: View {
                 HStack {
                     Button("되돌리기") { text = original }.disabled(action.busy || text == original)
                     Spacer()
-                    Button("저장") {
+                    Button(action.busy ? "저장 중…" : "저장") {
                         let draft = text
                         let id = project.id
                         action.run(connection) { client in
@@ -430,7 +589,7 @@ private struct ProjectVision: View {
                 }
                 TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
                     .accessibilityIdentifier("project-vision-editor")
-                    .disabled(action.busy || !connection.state.canEditWorkspace)
+                    .disabled(!connection.state.canEditWorkspace)
             } else if action.failure == nil { ProgressView() }
             if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
         }
@@ -452,6 +611,7 @@ private struct ProjectVision: View {
 }
 
 private struct EnvironmentEditor: View {
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.providerDirectory) private var providers
     let project: ProjectSummary
@@ -465,61 +625,78 @@ private struct EnvironmentEditor: View {
     @State private var reset = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("새 세션 기본값") {
-                    Text(project.name)
-                    Text("현재: \(project.defaultProvider.map { providers.name(for: $0) } ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
-                    Toggle("작업 공간 기본값 사용", isOn: $reset)
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        NaraSheet(
+            title: "프로젝트 환경 편집",
+            onClose: { if !action.busy { dismiss() } },
+            footerTitle: "저장",
+            isFooterDisabled: !connection.state.canEditWorkspace || action.busy || (!reset && model == nil),
+            onFooterAction: {
+                let id = project.id
+                let choice = reset ? nil : model
+                let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: reset ? nil : effort)
+                action.run(connection) { try await $0.update(id, change: change) } success: { store.send(.load); dismiss() }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraForm(saveTitle: nil) {
+                    NaraFormRow(label: project.name) {
+                        Text("\(project.defaultProvider.map { providers.name(for: $0) } ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    NaraFormRow(label: "작업 공간 기본값 사용") {
+                        Toggle("작업 공간 기본값 사용", isOn: $reset)
+                            .labelsHidden()
+                    }
                     if !reset {
-                        if loading { ProgressView() }
-                        else if models.isEmpty { Text("이 프로젝트 대화에서 사용할 수 있는 모델 목록이 없습니다.") }
-                        else {
-                            Picker("모델", selection: $model) {
-                                Text("모델 선택").tag(Optional<ComposerModel>.none)
-                                ForEach(models, id: \.self) { item in
-                                    Text("\(ComposerModelFormatters.providerDisplayName(item.provider, providerLabel: item.providerLabel, providers: providers)) · \(item.label)").tag(Optional(item))
+                        if loading {
+                            ProgressView()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if models.isEmpty {
+                            Text("이 프로젝트 대화에서 사용할 수 있는 모델 목록이 없습니다.")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        } else {
+                            NaraFormRow(label: "모델") {
+                                Picker("모델", selection: $model) {
+                                    Text("모델 선택").tag(Optional<ComposerModel>.none)
+                                    ForEach(models, id: \.self) { item in
+                                        Text("\(ComposerModelFormatters.providerDisplayName(item.provider, providerLabel: item.providerLabel, providers: providers)) · \(item.label)").tag(Optional(item))
+                                    }
                                 }
+                                .onChange(of: model) { _, _ in effort = nil }
                             }
-                            .onChange(of: model) { _, _ in effort = nil }
                             if let model, !model.efforts.isEmpty {
-                                Picker("추론 강도", selection: $effort) {
-                                    Text("기본값").tag(Optional<String>.none)
-                                    ForEach(model.efforts, id: \.self) { Text($0).tag(Optional($0)) }
+                                NaraFormRow(label: "추론 강도") {
+                                    Picker("추론 강도", selection: $effort) {
+                                        Text("기본값").tag(Optional<String>.none)
+                                        ForEach(model.efforts, id: \.self) { Text($0).tag(Optional($0)) }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if let failure = action.failure { RefusalNoticeBanner(title: "환경 설정을 확인하세요", detail: failure) }
-            }
-            .disabled(action.busy)
-            .navigationTitle("프로젝트 환경 편집")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(action.busy) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") {
-                        let id = project.id
-                        let choice = reset ? nil : model
-                        let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: reset ? nil : effort)
-                        action.run(connection) { try await $0.update(id, change: change) } success: { store.send(.load); dismiss() }
-                    }.disabled(!connection.state.canEditWorkspace || action.busy || (!reset && model == nil))
+                .disabled(action.busy)
+                if let failure = action.failure {
+                    NaraNote(message: "환경 설정을 확인하세요", reason: failure, tone: .failed)
                 }
             }
-            .interactiveDismissDisabled(action.busy)
-            .task(id: WorkspaceRequest(connection.state)) {
-                let request = WorkspaceRequest(connection.state)
-                defer { if request.accepts(connection) { loading = false } }
-                guard let session = project.sessions.first, let client = connection.state.workspace else { return }
-                do {
-                    let available = try await client.models(session.id)
-                    guard request.accepts(connection) else { return }
-                    var seen = Set<[String]>()
-                    models = available.filter { seen.insert([$0.provider, $0.model]).inserted }
-                } catch {
-                    guard request.accepts(connection, error: error) else { return }
-                    action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
-                }
+        }
+        .interactiveDismissDisabled(action.busy)
+        .task(id: WorkspaceRequest(connection.state)) {
+            let request = WorkspaceRequest(connection.state)
+            defer { if request.accepts(connection) { loading = false } }
+            guard let session = project.sessions.first, let client = connection.state.workspace else { return }
+            do {
+                let available = try await client.models(session.id)
+                guard request.accepts(connection) else { return }
+                var seen = Set<[String]>()
+                models = available.filter { seen.insert([$0.provider, $0.model]).inserted }
+            } catch {
+                guard request.accepts(connection, error: error) else { return }
+                action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
             }
         }
     }

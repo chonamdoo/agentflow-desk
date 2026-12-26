@@ -9,6 +9,7 @@ import AppKit
 
 public struct EvidenceListView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.projectWorkspaceContext) private var envWorkspaceContext
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.providerDirectory) private var providers
     private let board: BoardStore
@@ -17,6 +18,7 @@ public struct EvidenceListView: View {
     private let qaPendingCount: Int
     private let estopActive: Bool
     private let unreadCount: Int
+    private let workspaceContextOverride: ProjectWorkspaceContext?
     private let onOpen: (BoardCard) -> Void
     private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     private let onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)?
@@ -31,6 +33,9 @@ public struct EvidenceListView: View {
     @State private var choosing = false
     @State private var searching = false
     @State private var searchQuery = ""
+    @State private var conversationFilter: ProjectConversationFilter = .all
+    @State private var needsYouExpanded = false
+    @State private var runningExpanded = false
     @State private var archiveNotice: String?
     @State private var attachStops = AttachStopState()
     @FocusState private var searchFocused: Bool
@@ -45,6 +50,8 @@ public struct EvidenceListView: View {
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
         unreadCount: Int = 0,
+        workspaceContextOverride: ProjectWorkspaceContext? = nil,
+        initialSearchQuery: String = "",
         onOpen: @escaping (BoardCard) -> Void,
         onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)? = nil,
         onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil,
@@ -58,11 +65,13 @@ public struct EvidenceListView: View {
         self.work = work
         projectListWidth = work ? nil : layout.projectListWidth
         _page = State(initialValue: work ? .tasks : .overview)
+        _searchQuery = State(initialValue: initialSearchQuery)
         self.projects = projects
         self.connection = connection
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
         self.unreadCount = unreadCount
+        self.workspaceContextOverride = workspaceContextOverride
         self.onOpen = onOpen
         self.onOpenSession = onOpenSession
         self.onAttachMaterialToHome = onAttachMaterialToHome
@@ -162,6 +171,16 @@ public struct EvidenceListView: View {
         let matches = WorkspaceMatches(projectItems, query: activeSelection == nil ? trimmedQuery : "")
         let totalSessionCount = projectItems.reduce(0) { $0 + $1.sessions.count }
 
+        let activeContext = workspaceContextOverride ?? envWorkspaceContext
+        let rootProjection = ProjectSessionProjection.build(
+            projects: projectItems,
+            notifications: activeContext.notifications,
+            approvals: activeContext.approvals,
+            query: activeSelection == nil ? trimmedQuery : "",
+            filter: conversationFilter,
+            readNotificationIds: activeContext.readNotificationIds,
+            lastReadAt: activeContext.lastReadAt
+        )
         return VStack(spacing: 0) {
             if projectListWidth == nil || activeSelection == nil {
                 if activeSelection == nil, !work, let onOpenDrawer {
@@ -313,22 +332,109 @@ public struct EvidenceListView: View {
                         }
 
                         if activeSelection == nil, projects != nil {
+                            if !work {
+                                NaraConversationFilterCapsules(
+                                    selected: $conversationFilter,
+                                    counts: rootProjection.counts
+                                )
+                            }
+                            if !work && trimmedQuery.isEmpty && (!rootProjection.needsYou.isEmpty || !rootProjection.running.isEmpty || (conversationFilter != .all && rootProjection.items.isEmpty)) {
+                                NaraPrioritySessionGroupsView(
+                                    projection: rootProjection,
+                                    needsYouExpanded: $needsYouExpanded,
+                                    runningExpanded: $runningExpanded,
+                                    onOpen: { session, project in
+                                        searchFocused = false
+                                        onOpenSession?(session, project)
+                                    },
+                                    onResetFilter: conversationFilter != .all ? {
+                                        conversationFilter = .all
+                                        searchFocused = false
+                                    } : nil
+                                )
+                            }
                             if !trimmedQuery.isEmpty {
-                                if matches.projects.isEmpty && (onOpenSession == nil || matches.conversations.isEmpty) {
-                                    EmptyStateCard(
-                                        title: "검색 결과가 없습니다",
-                                        detail: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
-                                        actionTitle: "검색어 지우기",
-                                        action: { searchQuery = ""; searchFocused = true }
-                                    )
-                                } else {
-                                    projectRows("프로젝트 \(matches.projects.count)개", matches.projects, palette: palette)
-                                    if let onOpenSession, !matches.conversations.isEmpty {
-                                        WorkspaceConversationResults(matches: matches.conversations) { match in
-                                            searchFocused = false
-                                            onOpenSession(match.session, match.project)
+                                if !work && conversationFilter != .all {
+                                    if rootProjection.items.isEmpty {
+                                        NaraNote(
+                                            message: "검색 결과가 없어요",
+                                            reason: "다른 검색어나 필터로 다시 확인해 보세요.",
+                                            tone: .neutral,
+                                            actionTitle: "전체 보기",
+                                            actionIdentifier: "project-filter-reset-all",
+                                            onAction: {
+                                                conversationFilter = .all
+                                                searchQuery = ""
+                                                searchFocused = false
+                                            }
+                                        )
+                                    } else {
+                                        let filteredConversations = rootProjection.items.map {
+                                            WorkspaceMatches.Conversation(project: $0.project, session: $0.session)
                                         }
-                                        .id(trimmedQuery)
+                                        if let onOpenSession {
+                                            WorkspaceConversationResults(matches: filteredConversations) { match in
+                                                searchFocused = false
+                                                onOpenSession(match.session, match.project)
+                                            }
+                                            .id("\(conversationFilter.rawValue)-\(trimmedQuery)")
+                                        }
+                                    }
+                                } else {
+                                    let mergedConversations: [WorkspaceMatches.Conversation] = {
+                                        var seen = Set<String>()
+                                        var result: [WorkspaceMatches.Conversation] = []
+                                        for conv in matches.conversations where seen.insert(conv.session.id).inserted {
+                                            result.append(conv)
+                                        }
+                                        for entry in rootProjection.items where seen.insert(entry.session.id).inserted {
+                                            result.append(WorkspaceMatches.Conversation(project: entry.project, session: entry.session))
+                                        }
+                                        return result
+                                    }()
+                                    if matches.projects.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
+                                        NaraNote(
+                                            message: "검색 결과가 없어요",
+                                            reason: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
+                                            tone: .neutral,
+                                            actionTitle: "검색어 지우기",
+                                            onAction: { searchQuery = ""; searchFocused = true }
+                                        )
+                                    } else {
+                                        projectRows("프로젝트 \(matches.projects.count)개", matches.projects, palette: palette)
+                                        if let onOpenSession, !mergedConversations.isEmpty {
+                                            WorkspaceConversationResults(matches: mergedConversations) { match in
+                                                searchFocused = false
+                                                onOpenSession(match.session, match.project)
+                                            }
+                                            .id(trimmedQuery)
+                                        }
+                                    }
+                                }
+                            } else if !work && conversationFilter != .all {
+                                let regularRootItems = rootProjection.items.filter { !$0.needsYou && !$0.isRunning }
+                                if !regularRootItems.isEmpty {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                        Text("일반 대화")
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                            .foregroundStyle(palette.fg3)
+                                            .accessibilityAddTraits(.isHeader)
+                                        ForEach(regularRootItems) { entry in
+                                            NaraRow(
+                                                title: entry.session.title,
+                                                subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
+                                                trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                                                state: entry.session.statusTone == .done ? .done : .normal,
+                                                action: {
+                                                    searchFocused = false
+                                                    onOpenSession?(entry.session, entry.project)
+                                                }
+                                            ) {
+                                                Image(systemName: "bubble.left")
+                                                    .foregroundStyle(palette.fg3)
+                                            }
+                                            .accessibilityIdentifier("project-root-regular-session-\(entry.session.id)")
+                                        }
                                     }
                                 }
                             } else {
@@ -359,75 +465,17 @@ public struct EvidenceListView: View {
                                         open: onOpenSession,
                                         onAttachMaterialToHome: onAttachMaterialToHome,
                                         onNewSession: onNewSession,
-                                        page: $page
+                                        onArchiveNotice: { archiveNotice = $0 },
+                                        page: $page,
+                                        contextOverride: workspaceContextOverride
                                     )
                                     .id(project.id)
-                                }
-                                if page == .overview, onOpenSession != nil, projectListWidth == nil {
-                                    Button("대화 찾기") {
-                                        if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
-                                            searching = true
-                                        }
-                                    }
-                                        .font(AgentFlowFont.ui.weight(.medium))
-                                        .foregroundStyle(palette.fg2)
-                                        .keyboardShortcut("k")
-                                        .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 }
                                 if page == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
-                                if page == .overview && project.sessions.isEmpty {
-                                    Text("아직 시작된 대화나 작업이 없습니다")
-                                        .font(AgentFlowFont.xxs)
-                                        .foregroundStyle(palette.fg3)
-                                        .padding(AgentFlowSpace.u3)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .agentFlowCard()
-                                }
                                 if let archiveNotice, page == .overview {
-                                    InlineNotice(
-                                        tone: .needs,
-                                        icon: "folder",
-                                        title: "보관 결과",
-                                        detail: archiveNotice
-                                    )
-                                }
-                                ForEach(page == .overview ? project.sessions : []) { session in
-                                    Button {
-                                        onOpenSession?(session, project)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                                            Text(session.title)
-                                                .font(AgentFlowFont.ui.weight(.semibold))
-                                                .foregroundStyle(palette.fg)
-                                                .multilineTextAlignment(.leading)
-                                            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                                                StatusPill(text: session.statusLabelKo, tone: session.statusTone)
-                                                if let linkedCardState = session.linkedCardState {
-                                                    CardStateBadge(state: linkedCardState)
-                                                }
-                                                KindTag("대화")
-                                                if let provider = session.provider {
-                                                    KindTag(ComposerModelFormatters.providerDisplayName(provider, providers: providers))
-                                                }
-                                                if let model = session.model {
-                                                    KindTag(model)
-                                                }
-                                            }
-                                        }
-                                        .padding(AgentFlowSpace.u3)
-                                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                        .agentFlowCard()
-                                    }
-                                    .buttonStyle(TactileCardButtonStyle())
-                                    if let projects {
-                                        SessionActions(
-                                            session: session,
-                                            connection: connection,
-                                            onArchiveNotice: { archiveNotice = $0 }
-                                        ) { projects.send(.load) }
-                                    }
+                                    NaraNote(message: "보관 결과", reason: archiveNotice, tone: .neutral)
                                 }
                                 ForEach(projectRuns) { card in
                                     runRowButton(card, palette: palette)
@@ -614,6 +662,7 @@ private struct WorkspaceConversationResults: View {
                         .multilineTextAlignment(.leading)
                 }
                 .buttonStyle(TactileCardButtonStyle())
+                .accessibilityIdentifier("project-search-session-\(match.session.id)")
             }
         }
         if matches.count > limit {
@@ -630,6 +679,7 @@ public struct EvidenceDetailView: View {
     private let authenticate: () async -> Bool
     private let loadImage: (VisualEvidenceItem) async throws -> Data
     @State private var unlocked = false
+    private let runActionsBlocked: String?
     @State private var lockMessage: String?
     @State private var actionDiagnosticsExpanded = false
     @State private var zoomedImage: ZoomedVisual?
@@ -645,8 +695,10 @@ public struct EvidenceDetailView: View {
         evidence: EvidenceStore,
         card: BoardCard,
         authenticate: @escaping () async -> Bool,
-        loadImage: @escaping (VisualEvidenceItem) async throws -> Data
+        loadImage: @escaping (VisualEvidenceItem) async throws -> Data,
+        runActionsBlocked: String? = nil
     ) {
+        self.runActionsBlocked = runActionsBlocked
         self.evidence = evidence
         self.card = card
         self.authenticate = authenticate
@@ -668,7 +720,7 @@ public struct EvidenceDetailView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = evidence.state
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if state.isLoading && state.evidence == nil {
                     ProgressView().frame(maxWidth: .infinity)
                 }
@@ -951,18 +1003,10 @@ public struct EvidenceDetailView: View {
             .padding(AgentFlowSpace.u3)
             .agentFlowCard()
         }
-        ForEach(item.actions) { action in
-            ResultButton(
-                title: action.label,
-                phase: state.pendingActionIndex == action.index ? .working("요청 중") : .idle
-            ) {
-                evidence.send(.perform(action))
-            }
-        }
-        if !item.actions.isEmpty {
-            Text("서버에 등록된 작업 명령을 실행하고 결과를 확인합니다.")
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
+        RunActionsSection(
+            actions: item.actions, state: state, blockedReason: runActionsBlocked, onReread: { evidence.send(.reread) }
+        ) { action, answer in
+            evidence.send(.perform(action, answer: answer))
         }
     }
 }

@@ -104,8 +104,6 @@ export type DevServer = z.infer<typeof DevServer>;
 export const DevServersResponse = z.object({ servers: z.array(DevServer) });
 export type DevServersResponse = z.infer<typeof DevServersResponse>;
 
-// ------------------------------------------------------------------ /ws/browser channel
-
 /**
  * Query of `/ws/browser`. One socket is one viewer of one session's browser. With
  * `open=1` the server opens the session's browser when it is not open yet; otherwise the
@@ -167,6 +165,8 @@ export const BrowserDecisionModels = z.object({
       label: z.string(),
       efforts: z.array(z.string()).default([]),
       defaultEffort: z.string().optional(),
+      supportsBoxing: z.boolean().optional(),
+      supportsHorizontal: z.boolean().optional(),
     }),
   ),
 });

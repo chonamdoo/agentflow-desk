@@ -243,6 +243,13 @@ sealed interface AgUiEvent {
     ) : AgUiEvent
 
     @Immutable
+    data class BotBrowserWallResolvedEvent(
+        val botId: String,
+        val runId: String?,
+        override val timestamp: Long,
+    ) : AgUiEvent
+
+    @Immutable
     data class TurnProgress(
         val sessionId: String,
         val turnId: String,

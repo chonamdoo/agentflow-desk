@@ -15,10 +15,10 @@ import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api"
 import {
   currentLimit,
   isFiveHourWindow,
-  PROVIDER_NAMES,
   quotaPeriod,
   quotaWindowPeriod,
   remainingLimit,
+  resolveProviderDisplayName,
 } from "@/components/usage/format";
 import {
   type Account,
@@ -33,6 +33,7 @@ import {
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
+import { useCachedProviders } from "@/lib/queries";
 import { shellMetrics } from "@/lib/shell-metrics";
 
 function groupSubscriptions(
@@ -187,6 +188,7 @@ function ServiceButton({
   warnPercent: number;
 }) {
   const { t, lang } = useI18n();
+  const providers = useCachedProviders();
   const [open, setOpen] = useState(false);
   const refresh = useRefreshHostRateLimits();
   const first = services[0];
@@ -195,7 +197,9 @@ function ServiceButton({
   const refreshableHosts = refreshableHostServices(services);
   const canRefreshHost = refreshableHosts.length > 0;
   const refreshHostLabel = refreshableHosts
-    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .map(
+      (service) => service.displayName ?? resolveProviderDisplayName(service.provider, providers),
+    )
     .join(", ");
   const multiService = services.length > 1;
   const count = services.reduce((sum, g) => sum + g.accounts.length, 0);
@@ -203,7 +207,7 @@ function ServiceButton({
     ? t("subscriptions.strip")
     : overflow
       ? t("subscriptions.more")
-      : (first.displayName ?? PROVIDER_NAMES[first.provider] ?? first.provider);
+      : (first.displayName ?? resolveProviderDisplayName(first.provider, providers));
   const { primary, left, warn, windowId } = summary(current, warnPercent);
   const periodLabel = primary
     ? quotaPeriod(primary, lang)
@@ -221,7 +225,7 @@ function ServiceButton({
           const a = s.accounts[0];
           const pct = a ? summary(a, warnPercent).left : null;
           return (
-            (s.displayName ?? PROVIDER_NAMES[s.provider] ?? s.provider) +
+            (s.displayName ?? resolveProviderDisplayName(s.provider, providers)) +
             " " +
             (a?.signedOut
               ? t("subscriptions.login")
@@ -300,7 +304,9 @@ function ServiceButton({
         <div className="divide-y divide-line px-[var(--s5u)]">
           {services.map(({ provider, accounts, displayName }) => (
             <section key={provider} className="py-[var(--s3u)]">
-              {overflow && <strong>{displayName ?? PROVIDER_NAMES[provider] ?? provider}</strong>}
+              {overflow && (
+                <strong>{displayName ?? resolveProviderDisplayName(provider, providers)}</strong>
+              )}
               <div className="divide-y divide-dashed divide-line">
                 {accounts.map((a) => (
                   <div

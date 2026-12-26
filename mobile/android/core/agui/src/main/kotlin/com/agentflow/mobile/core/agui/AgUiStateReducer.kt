@@ -17,6 +17,7 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 enum class AgUiConnectionStatus {
     IDLE,
@@ -461,11 +462,25 @@ object AgUiStateReducer {
                             )
                         }.getOrDefault(state.browserActivity)
                         BotBrowserEventMapper.EVENT_WALL_RESOLVED -> runCatching {
-                            BotBrowserActivityReducer.reduceWallResolved(
-                                state.browserActivity,
-                                BotBrowserEventMapper.parseResolvedRunId(obj),
-                                event.timestamp,
-                            )
+                            if (obj.containsKey("botId")) {
+                                val botId = (obj["botId"] as? JsonPrimitive)
+                                    ?.takeIf { it.isString }
+                                    ?.content
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: return@runCatching state.browserActivity
+                                BotBrowserActivityReducer.reduceWallResolved(
+                                    state.browserActivity,
+                                    BotBrowserEventMapper.parseWallResolved(obj, event.timestamp)
+                                        .copy(botId = botId),
+                                )
+                            } else {
+                                BotBrowserActivityReducer.reduceWallResolved(
+                                    state.browserActivity,
+                                    BotBrowserEventMapper.parseResolvedRunId(obj),
+                                    event.timestamp,
+                                )
+                            }
                         }.getOrDefault(state.browserActivity)
                         else -> state.browserActivity
                     }
@@ -493,6 +508,11 @@ object AgUiStateReducer {
 
             is AgUiEvent.BotBrowserWallEvent -> state.copy(
                 browserActivity = BotBrowserActivityReducer.reduceWall(state.browserActivity, event),
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.BotBrowserWallResolvedEvent -> state.copy(
+                browserActivity = BotBrowserActivityReducer.reduceWallResolved(state.browserActivity, event),
                 lastEventTimestamp = event.timestamp,
             )
 
