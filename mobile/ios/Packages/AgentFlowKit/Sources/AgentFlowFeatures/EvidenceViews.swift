@@ -470,17 +470,6 @@ public struct EvidenceListView: View {
                                     )
                                     .id(project.id)
                                 }
-                                if page == .overview, onOpenSession != nil, projectListWidth == nil {
-                                    Button("대화 찾기") {
-                                        if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
-                                            searching = true
-                                        }
-                                    }
-                                    .font(AgentFlowFont.ui.weight(.medium))
-                                    .foregroundStyle(palette.fg2)
-                                    .keyboardShortcut("k")
-                                    .frame(minHeight: AgentFlowComponentSize.composerButton)
-                                }
                                 if page == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
