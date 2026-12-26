@@ -735,6 +735,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
+- **읽기 전용 휴대폰의 알림 등록 (`#3382`).** `mobile:readonly`는 자기 기기의 푸시 등록과 해제(`POST`·`DELETE /api/mobile/push-token`)를 할 수 있다. 다른 기기의 것은 바꿀 수 없다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 - `/ws/live-surface`는 `POST /api/live-surfaces/:id/ticket`으로 발급한 전용 단기 티켓(`ticketScope: "live_surface"`, 기본 TTL `30`초)만 허용하며 `GET /ws/live-surface?surfaceId=:id&ticket=<ticket>` 쿼리로 전달한다. 일반 `/ws` 티켓 재사용과 서버 로그·프록시 출력의 티켓 원문 노출을 금지한다. REST 조회·생성·삭제·티켓 발급, WebSocket 업그레이드, 활성 스트림 유지 중 모두 모바일 세션 철회와 `allowed_project_ids` 프로젝트 스코프를 강제한다. `mobile:readonly`는 허용 프로젝트의 활성 세션에 한해 관측 전용 티켓(`canControl: false`) 발급과 WS 구독(`watch`/`frame.ack`)만 가능하고 생성·삭제·제어 획득(`control.claim`)·입력(`input`)은 `403 forbidden`으로 거절한다. 자격증명·로그인 벽·민감 인증 화면의 원격 미러링과 호스트 클립보드 동기화는 금지한다(세부 계약은 §27.8).
@@ -2188,6 +2189,8 @@ gates:
 ### 26.11 봇 권한의 동시 변경 (#2662)
 
 `PATCH /api/bots/:id`는 선택 칸 `expectedCapabilities`를 받는다. 값은 `GET /api/bots/:id`가 준 `capabilities` 목록 그대로다. 서버는 저장과 같은 트랜잭션에서 지금 목록과 비교한다. 순서와 `scopeJson`의 글자 모양은 무시하고 권한 이름과 범위의 값만 비교한다. 다르면 `409 bot_capabilities_changed`로 거절하고, 같은 요청의 다른 칸도 저장하지 않는다. 화면은 봇을 다시 읽어 보여 주고, 사람의 변경을 자동으로 다시 보내지 않는다. 이 칸이 없거나 `null`이면 비교하지 않는다(옛 앱). 모양이 틀리거나, 같은 권한을 두 번 적거나, `capabilities` 없이 보내면 `400 invalid_capability`다.
+
+**워크플로의 동시 고치기 (`#3380`).** `PATCH /api/bots/:id/workflows/:wfId`는 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 지금 저장된 것과 다르면 `409 workflow_definition_conflict`이고 쓰기 0이다. 값을 보내지 않은 요청은 전과 같다.
 
 ### 26.12 텔레그램 글 자동으로 받기 (#2877)
 
@@ -4892,6 +4895,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
 
+### 2026-12-25 · #3382 읽기 전용 휴대폰의 알림 등록 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 읽기 전용 휴대폰이 자기 기기의 푸시만 등록·해제할 수 있게 권한을 넓혔다. 읽기 전용 휴대폰에서 알림을 켤 수 없었기 때문이다. 적용 대상은 `af-desk-server`다.
+
 ### 2026-12-25 · #3316 업데이트 확인 주소가 없을 때 (`§38`)
 
 소유자 승인(2026-12-25)에 따라 업데이트 응답에 `checkConfigured`를 더했다. 확인 주소가 없는 서버를 앱이 실패로 보였기 때문이다. `error`의 뜻은 그대로다. 적용 대상은 `af-desk-server`와 네 앱이다.
@@ -4935,6 +4942,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
+
+### 2026-12-25 · #3380 워크플로의 동시 고치기 (`§26.11`)
+
+소유자 승인(2026-12-25)에 따라 봇 워크플로를 고칠 때 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 둘이 함께 고치면 나중 것이 앞의 것을 덮었기 때문이다. 값을 보내지 않는 앱은 전과 같다. 적용 대상은 `af-desk-db-bots`(`af-desk-db`)와 봇 워크플로 화면이다.
 
 ### 2026-12-25 · #2854 줄 서 있는 요청에도 낮춘 권한 상한을 적용
 

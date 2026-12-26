@@ -709,9 +709,11 @@ impl PushDispatcher {
             match outcome {
                 PushSendOutcome::Sent => sent += 1,
                 PushSendOutcome::InvalidToken => {
+                    let device_id = entry.device_id;
+                    let platform = entry.platform;
                     let token_val = entry.token;
                     let _ = run_db(db, move |conn_db| {
-                        conn_db.delete_mobile_push_token_by_value(&token_val)
+                        conn_db.delete_mobile_push_token_entry(&device_id, &platform, &token_val)
                     })
                     .await;
                 }
@@ -1680,5 +1682,96 @@ mod tests {
                 .expect_err("owner without deviceId must fail");
         assert_eq!(owner_missing.0, StatusCode::BAD_REQUEST);
         assert_eq!(owner_missing.1, "device_id_required");
+    }
+
+    struct ApnsBadDeviceToken;
+
+    impl PushHttpClient for ApnsBadDeviceToken {
+        fn post<'a>(
+            &'a self,
+            _url: &'a str,
+            _headers: &'a [(&'a str, String)],
+            _body: &'a [u8],
+            _http2: bool,
+        ) -> PushHttpFuture<'a> {
+            Box::pin(async { Ok((400, r#"{"reason":"BadDeviceToken"}"#.to_string())) })
+        }
+    }
+
+    struct TempPem(std::path::PathBuf);
+
+    impl Drop for TempPem {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_token_deletes_only_matching_device_platform_and_token() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        db.upsert_mobile_push_token("device-a", "fcm", "shared-tok")
+            .expect("device a fcm");
+        db.upsert_mobile_push_token("device-c", "apns", "shared-tok")
+            .expect("device c apns");
+        let target_b = db
+            .upsert_mobile_push_token("device-b", "apns", "shared-tok")
+            .expect("device b apns");
+        assert!(
+            !db.delete_mobile_push_token_entry("device-b", "apns", "other-tok")
+                .expect("mismatch token"),
+            "different token must not delete device-b"
+        );
+        let key = TempPem(std::env::temp_dir().join(format!(
+            "af-push-invalid-token-{}.pem",
+            uuid::Uuid::new_v4()
+        )));
+        let made = std::process::Command::new("openssl")
+            .args([
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+            ])
+            .arg(&key.0)
+            .output()
+            .expect("openssl");
+        assert!(made.status.success());
+        let cfg = PushConfig {
+            apns: Some(ApnsConfig {
+                key_path: key.0.display().to_string(),
+                key_id: "KEY".to_string(),
+                team_id: "TEAM".to_string(),
+                topic: "ai.agentflow.ios".to_string(),
+                sandbox: false,
+                base_url_override: None,
+            }),
+            fcm: None,
+        };
+        let dispatcher = PushDispatcher::new(Arc::new(ApnsBadDeviceToken));
+        let sent = dispatcher
+            .deliver(
+                &db,
+                &cfg,
+                vec![target_b],
+                &PushMessage {
+                    body: "test".to_string(),
+                    data: vec![],
+                },
+            )
+            .await;
+        assert_eq!(sent, 0);
+        let remaining = db.list_mobile_push_tokens().expect("list tokens");
+        let remaining_keys: Vec<(&str, &str, &str)> = remaining
+            .iter()
+            .map(|r| (r.device_id.as_str(), r.platform.as_str(), r.token.as_str()))
+            .collect();
+        assert_eq!(remaining_keys.len(), 2, "{remaining:?}");
+        assert!(remaining_keys.contains(&("device-a", "fcm", "shared-tok")));
+        assert!(remaining_keys.contains(&("device-c", "apns", "shared-tok")));
     }
 }

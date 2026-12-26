@@ -28,8 +28,12 @@ import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.push.PushRegistrar
+import com.agentflow.mobile.push.PushTokenSource
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
@@ -247,21 +251,23 @@ class AppShellWiringTest {
             val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
             val context = RuntimeEnvironment.getApplication()
             val profile = host("desk-resync", first, active = true)
+            val devicePrefs = DevicePrefs(context)
+            val hostRepo = object : HostConnectionRepository {
+                override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
+                override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
+                override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+                override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+                override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+                override suspend fun removeProfile(profileId: String) = Unit
+                override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
+                override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
+                override suspend fun activeBearerToken(): String = "tok"
+                override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+                override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
+            }
             val vm = SettingsViewModel(
-                devicePrefs = DevicePrefs(context),
-                hostRepository = object : HostConnectionRepository {
-                    override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
-                    override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
-                    override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
-                    override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
-                    override suspend fun switchActiveHost(profileId: String): HostProfile? = null
-                    override suspend fun removeProfile(profileId: String) = Unit
-                    override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
-                    override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
-                    override suspend fun activeBearerToken(): String = "tok"
-                    override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
-                    override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
-                },
+                devicePrefs = devicePrefs,
+                hostRepository = hostRepo,
                 notifier = OngoingStatusNotifier(context),
                 accountFailoverRepository = object : AccountFailoverRepository {
                     override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
@@ -276,6 +282,19 @@ class AppShellWiringTest {
                     override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
                     override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
                 },
+                pushRegistrar = PushRegistrar(
+                    repository = object : PushRegistrationRepository {
+                        override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
+                        override suspend fun remove(): Result<Unit> = Result.success(Unit)
+                    },
+                    tokenSource = object : PushTokenSource {
+                        override suspend fun currentToken(): String? = null
+                    },
+                    devicePrefs = devicePrefs,
+                    hostRepository = hostRepo,
+                    isEnabled = { false },
+                    currentZoneId = java.time.ZoneId::systemDefault,
+                ),
             )
             vm.syncRealtime(true)
             advanceUntilIdle()

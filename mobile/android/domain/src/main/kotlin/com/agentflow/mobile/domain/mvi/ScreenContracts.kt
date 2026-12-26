@@ -70,6 +70,8 @@ data class NotificationsUiState(
     val dismissedIds: Set<String> = emptySet(),
     val dismissingIds: Set<String> = emptySet(),
     val dismissNotice: String? = null,
+    val busyIds: Set<String> = emptySet(),
+    val actionError: String? = null,
 )
 
 private const val NETWORK_UNREACHABLE_KO =

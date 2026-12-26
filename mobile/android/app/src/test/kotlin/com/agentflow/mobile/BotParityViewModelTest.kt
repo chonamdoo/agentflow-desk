@@ -1183,4 +1183,101 @@ class BotParityViewModelTest {
         assertFalse(isCrossProjectBot("proj-a", null))
         assertFalse(isCrossProjectBot(" ", "proj-b"))
     }
+
+    @Test
+    fun lateRefreshAllMemoryDoesNotOverwriteNewerEditAndAdoptLatestRevPreservesDraft() = runTest {
+        val staleNote = BotMemoryNote(
+            botId = "b1", noteId = "n1", rev = 1L, title = "old", body = "old", bodySha256 = "sha1",
+            provenance = "owner", status = "active", sourceRunId = null, sourceTaint = 0L,
+            sourceRef = null, scopeRef = null, pinned = false, priority = 0L, expiresAt = null,
+            createdAt = 1L, updatedAt = 1L, expiryNoticeEmitted = false,
+        )
+        val latestNote = staleNote.copy(rev = 3L, title = "remote", body = "remote body", bodySha256 = "sha3")
+        val slowMemGate = CompletableDeferred<Unit>()
+        var blockNextMem = false
+        var serverNotes = listOf(staleNote)
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> {
+                if (blockNextMem) {
+                    blockNextMem = false
+                    slowMemGate.await()
+                    return Result.success(listOf(staleNote))
+                }
+                return Result.success(serverNotes)
+            }
+            override suspend fun updateMemory(host: HostProfile, botId: String, noteId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> {
+                if (draft.expectedRev != serverNotes.single().rev) {
+                    return Result.failure(ParityFailureException("memory_conflict", "rev changed", httpStatus = 409, isConflict = true))
+                }
+                val saved = latestNote.copy(rev = 4L, title = draft.title, body = draft.body, bodySha256 = "sha4")
+                serverNotes = listOf(saved)
+                return Result.success(BotMemoryReceipt(saved, 4L))
+            }
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        blockNextMem = true
+        vm.refreshAll()
+        advanceUntilIdle()
+
+        serverNotes = listOf(latestNote)
+        vm.editMemoryDraft(
+            BotMemoryDraft(
+                noteId = "n1",
+                title = "my draft",
+                body = "my body",
+                expectedRev = 1L,
+                expectedBodySha256 = "sha1",
+            ),
+        )
+        vm.saveMemoryDraft()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.memoryConflict)
+        assertEquals(listOf(3L), vm.state.value.memoryNotes.map { it.rev })
+
+        slowMemGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf(3L), vm.state.value.memoryNotes.map { it.rev })
+
+        vm.adoptLatestMemoryRev("n1")
+        assertFalse(vm.state.value.memoryConflict)
+        assertEquals("my draft", vm.state.value.memoryDraft?.title)
+        assertEquals("my body", vm.state.value.memoryDraft?.body)
+        assertEquals(3L, vm.state.value.memoryDraft?.expectedRev)
+        assertEquals("sha3", vm.state.value.memoryDraft?.expectedBodySha256)
+
+        vm.saveMemoryDraft()
+        advanceUntilIdle()
+        assertNull(vm.state.value.memoryDraft)
+        assertEquals(listOf(4L), vm.state.value.memoryNotes.map { it.rev })
+    }
+
+    @Test
+    fun confirmDecisionPassesExpectedVersionAndReloadsOnConflict() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        repo.writeFailure = ParityFailureException("dashboard_decisions_conflict", "conflict", httpStatus = 409, isConflict = true)
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
+
+        assertEquals(listOf("v1"), repo.sentVersions)
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertFalse(vm.state.value.dashboardRevoked)
+
+        repo.writeFailure = null
+        repo.storedVersion = "v9"
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
+
+        assertEquals(listOf("v1", "v9"), repo.sentVersions)
+        assertEquals("resolved", shownDecisions(vm).single().status)
+    }
 }

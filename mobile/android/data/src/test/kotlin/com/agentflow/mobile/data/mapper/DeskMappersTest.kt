@@ -123,24 +123,30 @@ class DeskMappersTest {
 
     @Test
     fun identicalNamesDoNotMixSessionsOrResurfaceArchivedWork() {
+        val sessions = listOf(
+            SessionDto("one", "a", role = "agent"),
+            SessionDto("two", "b", role = "pm"),
+            SessionDto("three", "a", status = "archived"),
+            SessionDto("four", "b", archivedAt = "2026-11-20"),
+            SessionDto("five", "c"),
+            SessionDto("   ", "a"),
+        )
         val projects = DeskMappers.mapRegisteredProjects(
             listOf(
                 ProjectDto("a", "같은 이름", pinned = true),
                 ProjectDto("b", "같은 이름"),
                 ProjectDto("c", "같은 이름", archivedAt = "2026-11-20"),
             ),
-            listOf(
-                SessionDto("one", "a", role = "agent"),
-                SessionDto("two", "b", role = "pm"),
-                SessionDto("three", "a", status = "archived"),
-                SessionDto("four", "b", archivedAt = "2026-11-20"),
-                SessionDto("five", "c"),
-            ),
+            sessions,
         ).associateBy { it.projectId }
         assertEquals(setOf("a", "b"), projects.keys)
         assertTrue(projects.getValue("a").pinned)
         assertEquals("one", projects.getValue("a").sessions.single().sessionId)
         assertEquals("two", projects.getValue("b").sessions.single().sessionId)
+        assertEquals(
+            setOf("one", "two", "three", "four", "five"),
+            DeskMappers.mapKnownSessionIds(sessions),
+        )
     }
 
     @Test
