@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -24,11 +23,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -71,12 +73,14 @@ internal fun ProjectEditor(
     val coroutineScope = rememberCoroutineScope()
     val id = project?.projectId.orEmpty()
     var input by remember {
-        mutableStateOf(when (form) {
-            ProjectForm.NAME -> project?.name.orEmpty()
-            ProjectForm.RENAME -> session?.title.orEmpty()
-            ProjectForm.ENV -> project?.defaultBranch.orEmpty()
-            else -> ""
-        })
+        mutableStateOf(
+            when (form) {
+                ProjectForm.NAME -> project?.name.orEmpty()
+                ProjectForm.RENAME -> session?.title.orEmpty()
+                ProjectForm.ENV -> project?.defaultBranch.orEmpty()
+                else -> ""
+            },
+        )
     }
     var path by remember { mutableStateOf("") }
     var model by remember { mutableStateOf<ChatModelOption?>(null) }
@@ -123,249 +127,60 @@ internal fun ProjectEditor(
         else -> true
     }
     val inFlight = busy || revalidating
-    AlertDialog(
-        modifier = Modifier.imePadding(),
-        onDismissRequest = { if (!inFlight) onClose() },
-        title = { Text(form.label) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-                if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
-                when (form) {
-                    ProjectForm.ARCHIVE -> Text("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
-                    ProjectForm.RESTORE -> Text("${session?.title} 대화를 활성 목록으로 옮깁니다.")
-                    ProjectForm.DISCONNECT -> Text("이 프로젝트의 GitHub 연결을 끊습니다.")
-                    ProjectForm.VISION -> when {
-                        loaded -> OutlinedTextField(input, { input = it }, readOnly = !writable || busy, label = { Text("비전") }, minLines = 4)
-                        failure == null -> Text("비전을 불러오는 중")
-                        else -> { Text(failure.orEmpty()); TextButton({ retry++ }) { Text("다시 시도") } }
-                    }
-                    ProjectForm.ENV -> {
-                        Text("새 세션부터 적용됩니다. 실행 권한은 데스크톱에서 변경하세요.")
-                        OutlinedTextField(input, { input = it }, singleLine = true, enabled = !busy, label = { Text("기본 브랜치") })
-                        val source = project?.sessions?.firstOrNull()?.sessionId
-                        if (source != null) {
-                            ChatModelPicker(
-                                threadId = source,
-                                currentModel = if (changed) null else listOfNotNull(project?.defaultModel, project?.defaultEffort).joinToString(" · ").ifBlank { null },
-                                selected = model,
-                                enabled = writable && !busy,
-                                onLoad = { sid -> onModels(sid).map { choices ->
-                                    choices.distinctBy { it.provider to it.model }.map {
-                                        it.copy(label = "${it.providerLabel ?: it.provider} · ${it.model}")
-                                    }
-                                } },
-                                onSelect = { model = it; changed = true },
-                            )
-                            Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
-                        } else Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
-                    }
-                    else -> {
-                        OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), enabled = !inFlight, singleLine = true,
-                            label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
-                        if (form == ProjectForm.ADD) {
-                            OutlinedTextField(path, { path = it }, Modifier.fillMaxWidth(), enabled = !inFlight, singleLine = true,
-                                label = { Text("연결된 컴퓨터의 폴더 절대 경로") })
-                            Text("기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.")
-                        }
-                        if (form == ProjectForm.START) {
-                            if (!writable) {
-                                Text(
-                                    "보기 전용 연결이거나 오프라인 상태에서는 새 대화를 열거나 이슈를 연결할 수 없어요.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = tokens.fg3,
-                                )
-                            } else if (onLoadStarterIssues != null) {
-                                Text(
-                                    "연결할 이슈 (선택)",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = tokens.fg2,
-                                )
-                                val chosen = selectedIssue
-                                if (chosen != null) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().testTag("start-issue-selected"),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        StatusPill(text = "#${chosen.number} 이슈 연결됨", tone = StatusTone.RUNNING)
-                                        TextButton(
-                                            onClick = {
-                                                selectedIssue = null
-                                                issueError = null
-                                            },
-                                            enabled = !inFlight,
-                                            modifier = Modifier
-                                                .heightIn(min = AgentFlowComponentSize.controlMd)
-                                                .testTag("start-issue-clear"),
-                                        ) { Text("연결 해제") }
-                                    }
-                                }
-                                if (loadingIssues) {
-                                    Text(
-                                        "추천 이슈를 불러오는 중이에요.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = tokens.fg3,
-                                    )
-                                } else {
-                                    val result = starterResult
-                                    when {
-                                        result == null -> Unit
-                                        result.status == StarterIssuesStatus.OK && result.items.isNotEmpty() -> {
-                                            result.items.forEach { item ->
-                                                val safeTitle = StarterIssuesDraftPolicy.sanitizePlainTitle(item.title)
-                                                val isSelected = chosen?.number == item.number &&
-                                                    chosen.repo.equals(item.repo, ignoreCase = true)
-                                                DsCard(
-                                                    selected = isSelected,
-                                                    onClick = if (!inFlight) {
-                                                        {
-                                                            if (isSelected) {
-                                                                selectedIssue = null
-                                                            } else {
-                                                                selectedIssue = item
-                                                                if (input.isBlank() && safeTitle.isNotEmpty()) {
-                                                                    input = safeTitle
-                                                                }
-                                                            }
-                                                            issueError = null
-                                                        }
-                                                    } else {
-                                                        null
-                                                    },
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .heightIn(min = AgentFlowComponentSize.controlMd)
-                                                        .testTag("start-issue-option-${item.number}"),
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                    ) {
-                                                        StatusPill(
-                                                            text = "#${item.number}",
-                                                            tone = if (isSelected) StatusTone.RUNNING else ProjectSessionStarterCopy.reasonTone(item.reasonKind),
-                                                        )
-                                                        Text(
-                                                            text = safeTitle.ifEmpty { "이슈 #${item.number}" },
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            color = tokens.fg,
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                            modifier = Modifier.weight(1f),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        result.status == StarterIssuesStatus.OK -> {
-                                            Text(
-                                                "연결할 추천 이슈가 없어요.",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = tokens.fg3,
-                                            )
-                                        }
-                                        else -> {
-                                            val (message, tone) = ProjectSessionStarterCopy.listStatusNotice(
-                                                status = result.status,
-                                                forbiddenKind = result.forbiddenKind,
-                                                conflictKind = result.conflictKind,
-                                            )
-                                            NoticeBox(
-                                                title = ProjectSessionStarterCopy.ISSUES_HEADING,
-                                                body = message,
-                                                tone = tone,
-                                                modifier = Modifier.testTag("start-issue-status"),
-                                            )
-                                            if (result.status in setOf(
-                                                    StarterIssuesStatus.SYNC_FAILED,
-                                                    StarterIssuesStatus.STALE,
-                                                    StarterIssuesStatus.OFFLINE,
-                                                )
-                                            ) {
-                                                TextButton(
-                                                    onClick = { issueRetry++ },
-                                                    enabled = !inFlight,
-                                                    modifier = Modifier
-                                                        .heightIn(min = AgentFlowComponentSize.controlMd)
-                                                        .testTag("start-issue-retry"),
-                                                ) { Text("다시 확인") }
-                                            }
-                                        }
-                                    }
-                                }
-                                issueError?.let { msg ->
-                                    NoticeBox(
-                                        title = "이슈 연결을 확인해 주세요",
-                                        body = msg,
-                                        tone = NoticeTone.WARN,
-                                        modifier = Modifier.testTag("start-issue-error"),
-                                    )
-                                }
-                            }
-                        }
-                    }
+    val confirmAction: () -> Unit = {
+        if (!inFlight) {
+            if (form == ProjectForm.START) {
+                val targetProject = requireNotNull(project)
+                val (overrideProvider, overrideAccountId) =
+                    newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
+                fun buildStartEdit(issue: StarterIssueItem?): WorkspaceEdit.Start {
+                    val validIssue = issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+                    return WorkspaceEdit.Start(
+                        project = targetProject,
+                        title = input,
+                        provider = overrideProvider,
+                        accountId = overrideAccountId,
+                        issue = validIssue,
+                        workKey = validIssue?.let { "issue:${it.repo.trim()}#${it.number}" },
+                    )
                 }
-                error?.let { Text(it) }
-            }
-        },
-        confirmButton = {
-            if (writable) TextButton(
-                enabled = valid && !inFlight,
-                onClick = {
-                    if (inFlight) return@TextButton
-                    if (form == ProjectForm.START) {
-                        val targetProject = requireNotNull(project)
-                        val (overrideProvider, overrideAccountId) =
-                            newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
-                        fun buildStartEdit(issue: StarterIssueItem?): WorkspaceEdit.Start {
-                            val validIssue = issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
-                            return WorkspaceEdit.Start(
-                                project = targetProject,
-                                title = input,
-                                provider = overrideProvider,
-                                accountId = overrideAccountId,
-                                issue = validIssue,
-                                workKey = validIssue?.let { "issue:${it.repo.trim()}#${it.number}" },
-                            )
-                        }
-                        val chosenIssue = selectedIssue
-                        if (chosenIssue != null && onRevalidateStarterIssue != null) {
-                            revalidating = true
-                            issueError = null
-                            coroutineScope.launch {
-                                try {
-                                    val revalidation = try {
-                                        onRevalidateStarterIssue(id, chosenIssue.number, chosenIssue.repo)
-                                    } catch (cancel: CancellationException) {
-                                        throw cancel
-                                    } catch (_: Throwable) {
-                                        StarterIssueRevalidationResult(
-                                            valid = false,
-                                            status = StarterIssueRevalidationStatus.SYNC_FAILED,
-                                            number = chosenIssue.number,
-                                            errorCode = "revalidation_failed",
-                                        )
-                                    }
-                                    if (revalidation.valid && revalidation.status == StarterIssueRevalidationStatus.OK) {
-                                        submit(buildStartEdit(revalidation.item ?: chosenIssue))
-                                    } else {
-                                        issueError = ProjectSessionStarterCopy.sendBlockedMessage(
-                                            status = revalidation.status,
-                                            conflictKind = revalidation.conflictKind,
-                                            forbiddenKind = revalidation.forbiddenKind,
-                                        )
-                                    }
-                                } finally {
-                                    revalidating = false
-                                }
+                val chosenIssue = selectedIssue
+                if (chosenIssue != null && onRevalidateStarterIssue != null) {
+                    revalidating = true
+                    issueError = null
+                    coroutineScope.launch {
+                        try {
+                            val revalidation = try {
+                                onRevalidateStarterIssue(id, chosenIssue.number, chosenIssue.repo)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Throwable) {
+                                StarterIssueRevalidationResult(
+                                    valid = false,
+                                    status = StarterIssueRevalidationStatus.SYNC_FAILED,
+                                    number = chosenIssue.number,
+                                    errorCode = "revalidation_failed",
+                                )
                             }
-                        } else {
-                            submit(buildStartEdit(chosenIssue))
+                            if (revalidation.valid && revalidation.status == StarterIssueRevalidationStatus.OK) {
+                                submit(buildStartEdit(revalidation.item ?: chosenIssue))
+                            } else {
+                                issueError = ProjectSessionStarterCopy.sendBlockedMessage(
+                                    status = revalidation.status,
+                                    conflictKind = revalidation.conflictKind,
+                                    forbiddenKind = revalidation.forbiddenKind,
+                                )
+                            }
+                        } finally {
+                            revalidating = false
                         }
-                        return@TextButton
                     }
-                    submit(when (form) {
+                } else {
+                    submit(buildStartEdit(chosenIssue))
+                }
+            } else {
+                submit(
+                    when (form) {
                         ProjectForm.ADD -> WorkspaceEdit.Add(input, path)
                         ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
                         ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
@@ -374,19 +189,267 @@ internal fun ProjectEditor(
                         ProjectForm.VISION -> WorkspaceEdit.Vision(id, input)
                         ProjectForm.ENV -> WorkspaceEdit.Defaults(id, input, model, changed)
                         ProjectForm.START -> error("unreachable")
-                    })
-                },
-            ) { Text(if (inFlight) "처리 중" else when (form) {
-                ProjectForm.ARCHIVE -> "보관"
-                ProjectForm.RESTORE -> "복원"
-                ProjectForm.DISCONNECT -> "연결 해제"
-                ProjectForm.ADD -> "추가"
-                ProjectForm.START -> "대화 열기"
-                else -> "저장"
-            }) }
-        },
-        dismissButton = { TextButton(onClose, enabled = !inFlight) { Text(if (writable) "취소" else "닫기") } },
-    )
+                    },
+                )
+            }
+        }
+    }
+    val confirmLabel = if (inFlight) {
+        "처리 중"
+    } else {
+        when (form) {
+            ProjectForm.ARCHIVE -> "보관"
+            ProjectForm.RESTORE -> "복원"
+            ProjectForm.DISCONNECT -> "연결 해제"
+            ProjectForm.ADD -> "추가"
+            ProjectForm.START -> "대화 열기"
+            else -> "저장"
+        }
+    }
+    val isAlertForm = form == ProjectForm.ARCHIVE || form == ProjectForm.RESTORE || form == ProjectForm.DISCONNECT
+    if (isAlertForm) {
+        val bodyText = buildString {
+            when (form) {
+                ProjectForm.ARCHIVE -> append("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
+                ProjectForm.RESTORE -> append("${session?.title} 대화를 활성 목록으로 옮깁니다.")
+                ProjectForm.DISCONNECT -> append("이 프로젝트의 GitHub 연결을 끊습니다.")
+                else -> Unit
+            }
+            if (!error.isNullOrBlank()) {
+                append("\n")
+                append(error)
+            }
+        }
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = form.label,
+                body = bodyText,
+                confirmLabel = if (writable) confirmLabel else "닫기",
+                cancelLabel = if (writable) "취소" else null,
+                destructive = form == ProjectForm.DISCONNECT,
+                onConfirm = { if (writable) confirmAction() else onClose() },
+                onDismiss = { if (!inFlight) onClose() },
+            ),
+            onConfirm = { if (writable && valid && !inFlight) confirmAction() else if (!writable) onClose() },
+            onDismiss = { if (!inFlight) onClose() },
+        )
+        return
+    }
+    NaraSheet(
+        title = form.label,
+        sheetId = "project-editor:${form.name}",
+        onDismiss = { if (!inFlight) onClose() },
+        primaryLabel = if (writable) confirmLabel else null,
+        primaryEnabled = valid && !inFlight,
+        onPrimary = if (writable) confirmAction else null,
+        modifier = Modifier.imePadding(),
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        ) {
+            if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
+            when (form) {
+                ProjectForm.VISION -> when {
+                    loaded -> OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), readOnly = !writable || inFlight, label = { Text("비전") }, minLines = 4)
+                    failure == null -> Text("비전을 불러오는 중")
+                    else -> {
+                        NaraNote(title = failure.orEmpty(), actionLabel = "다시 시도", onAction = { retry++ }, isError = true)
+                    }
+                }
+                ProjectForm.ENV -> {
+                    Text("새 세션부터 적용됩니다. 실행 권한은 데스크톱에서 변경하세요.")
+                    OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy, label = { Text("기본 브랜치") })
+                    val source = project?.sessions?.firstOrNull()?.sessionId
+                    if (source != null) {
+                        ChatModelPicker(
+                            threadId = source,
+                            currentModel = if (changed) null else listOfNotNull(project.defaultModel, project.defaultEffort).joinToString(" · ").ifBlank { null },
+                            selected = model,
+                            enabled = writable && !busy,
+                            onLoad = { sid ->
+                                onModels(sid).map { choices ->
+                                    choices.distinctBy { it.provider to it.model }.map {
+                                        it.copy(label = "${it.providerLabel ?: it.provider} · ${it.model}")
+                                    }
+                                }
+                            },
+                            onSelect = { model = it; changed = true },
+                        )
+                        Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
+                    } else {
+                        Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
+                    }
+                }
+                else -> {
+                    OutlinedTextField(
+                        input,
+                        { input = it },
+                        Modifier.fillMaxWidth(),
+                        enabled = !inFlight,
+                        singleLine = true,
+                        label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") },
+                    )
+                    if (form == ProjectForm.ADD) {
+                        OutlinedTextField(
+                            path,
+                            { path = it },
+                            Modifier.fillMaxWidth(),
+                            enabled = !inFlight,
+                            singleLine = true,
+                            label = { Text("연결된 컴퓨터의 폴더 절대 경로") },
+                        )
+                        Text("기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.")
+                    }
+                    if (form == ProjectForm.START) {
+                        if (!writable) {
+                            Text(
+                                "보기 전용 연결이거나 오프라인 상태에서는 새 대화를 열거나 이슈를 연결할 수 없어요.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg3,
+                            )
+                        } else if (onLoadStarterIssues != null) {
+                            Text(
+                                "연결할 이슈 (선택)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.fg2,
+                            )
+                            val chosen = selectedIssue
+                            if (chosen != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().testTag("start-issue-selected"),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    StatusPill(text = "#${chosen.number} 이슈 연결됨", tone = StatusTone.RUNNING)
+                                    TextButton(
+                                        onClick = {
+                                            selectedIssue = null
+                                            issueError = null
+                                        },
+                                        enabled = !inFlight,
+                                        modifier = Modifier
+                                            .heightIn(min = AgentFlowComponentSize.controlMd)
+                                            .testTag("start-issue-clear"),
+                                    ) { Text("연결 해제") }
+                                }
+                            }
+                            if (loadingIssues) {
+                                Text(
+                                    "추천 이슈를 불러오는 중이에요.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.fg3,
+                                )
+                            } else {
+                                val result = starterResult
+                                when {
+                                    result == null -> Unit
+                                    result.status == StarterIssuesStatus.OK && result.items.isNotEmpty() -> {
+                                        result.items.forEach { item ->
+                                            val safeTitle = StarterIssuesDraftPolicy.sanitizePlainTitle(item.title)
+                                            val isSelected = chosen?.number == item.number &&
+                                                chosen.repo.equals(item.repo, ignoreCase = true)
+                                            DsCard(
+                                                selected = isSelected,
+                                                onClick = if (!inFlight) {
+                                                    {
+                                                        if (isSelected) {
+                                                            selectedIssue = null
+                                                        } else {
+                                                            selectedIssue = item
+                                                            if (input.isBlank() && safeTitle.isNotEmpty()) {
+                                                                input = safeTitle
+                                                            }
+                                                        }
+                                                        issueError = null
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                                                    .testTag("start-issue-option-${item.number}"),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    StatusPill(
+                                                        text = "#${item.number}",
+                                                        tone = if (isSelected) StatusTone.RUNNING else ProjectSessionStarterCopy.reasonTone(item.reasonKind),
+                                                    )
+                                                    Text(
+                                                        text = safeTitle.ifEmpty { "이슈 #${item.number}" },
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = tokens.fg,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    result.status == StarterIssuesStatus.OK -> {
+                                        Text(
+                                            "연결할 추천 이슈가 없어요.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tokens.fg3,
+                                        )
+                                    }
+                                    else -> {
+                                        val (message, tone) = ProjectSessionStarterCopy.listStatusNotice(
+                                            status = result.status,
+                                            forbiddenKind = result.forbiddenKind,
+                                            conflictKind = result.conflictKind,
+                                        )
+                                        NoticeBox(
+                                            title = ProjectSessionStarterCopy.ISSUES_HEADING,
+                                            body = message,
+                                            tone = tone,
+                                            modifier = Modifier.testTag("start-issue-status"),
+                                        )
+                                        if (result.status in setOf(
+                                                StarterIssuesStatus.SYNC_FAILED,
+                                                StarterIssuesStatus.STALE,
+                                                StarterIssuesStatus.OFFLINE,
+                                            )
+                                        ) {
+                                            TextButton(
+                                                onClick = { issueRetry++ },
+                                                enabled = !inFlight,
+                                                modifier = Modifier
+                                                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                                                    .testTag("start-issue-retry"),
+                                            ) { Text("다시 확인") }
+                                        }
+                                    }
+                                }
+                            }
+                            issueError?.let { msg ->
+                                NoticeBox(
+                                    title = "이슈 연결을 확인해 주세요",
+                                    body = msg,
+                                    tone = NoticeTone.WARN,
+                                    modifier = Modifier.testTag("start-issue-error"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (!error.isNullOrBlank()) {
+                NaraNote(title = "요청 실패", reason = error, isError = true)
+            }
+            TextButton(onClose, enabled = !inFlight, modifier = Modifier.fillMaxWidth()) {
+                Text(if (writable) "취소" else "닫기")
+            }
+        }
+    }
 }
 
 internal fun newChatAccount(

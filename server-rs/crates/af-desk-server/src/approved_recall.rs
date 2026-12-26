@@ -23,9 +23,9 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
-use crate::routes_batch3::Batch3Context;
+use crate::http_primitives::run_db;
+use crate::http_primitives::{RouteRequest, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+pub use crate::recall_scope::recall_error;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
@@ -40,164 +40,7 @@ const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
     "forkedFrom",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecallProjectScope {
-    Unrestricted,
-    Projects(Vec<String>),
-}
-
-impl RecallProjectScope {
-    pub fn from_allowed(allowed: Option<Vec<String>>) -> Self {
-        match allowed {
-            Some(list) if !list.is_empty() => Self::Projects(list),
-            _ => Self::Unrestricted,
-        }
-    }
-
-    pub(crate) fn nothing() -> Self {
-        Self::Projects(Vec::new())
-    }
-
-    pub(crate) fn is_restricted(&self) -> bool {
-        matches!(self, Self::Projects(_))
-    }
-
-    pub(crate) fn allows(&self, project_id: Option<&str>, aliases: &Registry) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Projects(allowed) => project_id.is_some_and(|raw| {
-                let mut stored = raw.to_string();
-                aliases.storage_id(&mut stored);
-                let mut public = stored.clone();
-                aliases.public_id(&mut public);
-                allowed.iter().any(|candidate| {
-                    let mut candidate_stored = candidate.clone();
-                    aliases.storage_id(&mut candidate_stored);
-                    let mut candidate_public = candidate_stored.clone();
-                    aliases.public_id(&mut candidate_public);
-                    candidate == raw
-                        || candidate == &stored
-                        || candidate == &public
-                        || candidate_stored == stored
-                        || candidate_public == public
-                })
-            }),
-        }
-    }
-
-    pub(crate) fn allows_projectless(&self) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Projects(allowed) => !allowed.is_empty(),
-        }
-    }
-
-    pub(crate) fn allows_or_projectless(
-        &self,
-        project_id: Option<&str>,
-        aliases: &Registry,
-    ) -> bool {
-        match project_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => self.allows(Some(id), aliases),
-            None => self.allows_projectless(),
-        }
-    }
-
-    pub(crate) fn same_project_id(a: &str, b: &str, aliases: &Registry) -> bool {
-        if a == b {
-            return true;
-        }
-        let mut a_stored = a.to_string();
-        aliases.storage_id(&mut a_stored);
-        let mut b_stored = b.to_string();
-        aliases.storage_id(&mut b_stored);
-        a_stored == b_stored
-    }
-
-    pub(crate) fn allows_requested(
-        &self,
-        requested: Option<&str>,
-        project_id: Option<&str>,
-        aliases: &Registry,
-    ) -> bool {
-        if !self.is_restricted() {
-            return requested.is_none_or(|wanted| project_id == Some(wanted));
-        }
-        self.allows_or_projectless(project_id, aliases)
-            && requested.is_none_or(|wanted| {
-                project_id.is_some_and(|id| Self::same_project_id(wanted, id, aliases))
-            })
-    }
-
-    pub(crate) fn allowed_ids(
-        &self,
-        requested: Option<&str>,
-        aliases: &Registry,
-    ) -> Option<Vec<String>> {
-        let mut ids = self.owned_ids(requested, aliases)?;
-        if requested.is_none() && self.allows_projectless() {
-            ids.push(String::new());
-        }
-        Some(ids)
-    }
-
-    pub(crate) fn owned_ids(
-        &self,
-        requested: Option<&str>,
-        aliases: &Registry,
-    ) -> Option<Vec<String>> {
-        let Self::Projects(allowed) = self else {
-            return None;
-        };
-        let visible: Vec<&str> = match requested {
-            Some(id) if self.allows(Some(id), aliases) => vec![id],
-            Some(_) => Vec::new(),
-            None => allowed.iter().map(String::as_str).collect(),
-        };
-        let mut ids = std::collections::BTreeSet::new();
-        for id in visible {
-            let mut stored = id.to_string();
-            aliases.storage_id(&mut stored);
-            let mut public = stored.clone();
-            aliases.public_id(&mut public);
-            ids.extend([id.to_string(), stored, public]);
-        }
-        Some(ids.into_iter().collect())
-    }
-
-    pub(crate) fn aliases_in(&self, db: &DeskDb) -> Result<Registry, DbError> {
-        if self.is_restricted() {
-            Registry::aliases(db)
-        } else {
-            Ok(Registry::default())
-        }
-    }
-
-    pub(crate) fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
-        if !self.is_restricted() {
-            return Ok(None);
-        }
-        Ok(self.allowed_ids(None, &Registry::aliases(db)?))
-    }
-
-    pub(crate) fn owned_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
-        if !self.is_restricted() {
-            return Ok(None);
-        }
-        Ok(self.owned_ids(None, &Registry::aliases(db)?))
-    }
-
-    pub(crate) fn project_filter(
-        self,
-        db: &DeskDb,
-    ) -> Result<impl Fn(&str) -> bool + use<>, DbError> {
-        let aliases = match self {
-            Self::Unrestricted => Registry::default(),
-            Self::Projects(_) => Registry::aliases(db)?,
-        };
-        Ok(move |project_id: &str| self.allows(Some(project_id), &aliases))
-    }
-}
+pub use crate::recall_scope::{RecallProjectScope, RecallScope, recall_scope_unverified};
 
 pub struct ApproveMemoryRequest {
     pub source: QuoteRef,
@@ -236,15 +79,6 @@ pub fn actor_can_use_approved_recall(actor: &str) -> bool {
 
 fn record_audit_best_effort(db: &DeskDb, entry: &RecallAuditEntry) {
     let _ = db.record_recall_audit(entry);
-}
-
-fn recall_error(status: StatusCode, code: &'static str, message: &str) -> RecallError {
-    RecallError {
-        status,
-        code,
-        message: message.to_string(),
-        capability: None,
-    }
 }
 
 fn permission_denied(message: &str) -> RecallError {
@@ -419,7 +253,7 @@ fn plan_new_session_recall_gated(
     }
 }
 
-fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
+pub fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
     if matches!(scope, RecallProjectScope::Unrestricted) {
         return true;
     }
@@ -939,7 +773,7 @@ fn parse_approve_body(body: &Value) -> Result<ApproveMemoryRequest, DbError> {
 fn scope_from_bearer(
     actor: &str,
     bearer: Option<&str>,
-    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+    verify: impl Fn(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
 ) -> Result<RecallProjectScope, RecallError> {
     let mobile_actor = actor.starts_with("mobile:");
     let Some(bearer) = bearer.filter(|tok| tok.starts_with("cds_")) else {
@@ -970,22 +804,12 @@ fn scope_from_bearer(
     )))
 }
 
-pub type RecallScope = Result<RecallProjectScope, RecallError>;
-
 pub fn recall_scope_for_bearer(
     actor: &str,
     bearer: Option<&str>,
-    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+    verify: impl Fn(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
 ) -> RecallScope {
     scope_from_bearer(actor, bearer, verify)
-}
-
-pub fn recall_scope_unverified() -> RecallScope {
-    Err(recall_error(
-        StatusCode::UNAUTHORIZED,
-        "unauthorized",
-        "Missing or invalid token",
-    ))
 }
 
 #[cfg(test)]
@@ -1035,18 +859,8 @@ pub fn visible_recall_audit_rows(
         .collect()
 }
 
-fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
-    scope_from_bearer(ctx.actor, ctx.bearer_token, |tok| {
-        ctx.b2.verify_cds_token(tok)
-    })
-}
-
-pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallScope {
-    request_scope(ctx)
-}
-
 fn respond(
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
     res: Result<Result<(StatusCode, Value), RecallError>, DbError>,
 ) -> Response<Full<Bytes>> {
     match res {
@@ -1061,7 +875,8 @@ fn respond(
 pub async fn handle_recall_memories(
     method: &Method,
     trimmed_path: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    request_scope: &(dyn Fn() -> Result<RecallProjectScope, RecallError> + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     let rest = if trimmed_path == "/recall/memories" {
         ""
@@ -1079,7 +894,7 @@ pub async fn handle_recall_memories(
     if let Err(err) = ensure_actor(ctx.actor) {
         return Some(err.into_response(ctx.csp_host, ctx.skip_csp));
     }
-    let scope = match request_scope(ctx) {
+    let scope = match request_scope() {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
@@ -1091,7 +906,7 @@ pub async fn handle_recall_memories(
         .collect();
     let resp = match (method, segments.as_slice()) {
         (&Method::GET, []) => {
-            let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
+            let q = crate::http_primitives::parse_query_map(ctx.raw_query);
             let project_id = q
                 .get("projectId")
                 .map(|s| s.trim().to_string())
@@ -1672,6 +1487,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -1768,13 +1584,17 @@ mod tests {
             vec![memory.memory_id.clone()]
         );
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
         *state.session_auto_retry_delays.lock().expect("delays") =
             Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state,
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.clone(),
             session: db.get_session(&session.id).expect("load"),
@@ -1878,7 +1698,7 @@ mod tests {
 
     async fn run_owner_turn_to_idle(
         db: &std::sync::Arc<DeskDb>,
-        state: &std::sync::Arc<crate::routes_batch3::Batch3State>,
+        state: &std::sync::Arc<crate::session_state::SessionRuntimeState>,
         dir: &Path,
         session_id: &str,
         text: &str,
@@ -2004,8 +1824,12 @@ mod tests {
             })
             .expect("approve")
             .memory;
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
 
         let warm = new_session();
         run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false).await;
@@ -2405,8 +2229,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn verified(scope: &str, allowed: &[&str]) -> crate::routes_batch2::VerifiedMobileSession {
-        crate::routes_batch2::VerifiedMobileSession {
+    fn verified(scope: &str, allowed: &[&str]) -> crate::http_primitives::VerifiedMobileSession {
+        crate::http_primitives::VerifiedMobileSession {
             session_id: "m-1".to_string(),
             label: "phone".to_string(),
             scope: scope.to_string(),

@@ -97,6 +97,15 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     )
     .expect("write pwa");
     fs::write(web_dir.join("assets/app.js"), "console.log('ok');").expect("write js");
+    let icons = [
+        "favicon-16x16.png",
+        "favicon-32x32.png",
+        "favicon-48x48.png",
+        "favicon-180x180.png",
+    ];
+    for icon in icons {
+        fs::write(web_dir.join(icon), "png").expect("write icon");
+    }
     fs::write(
         proj_dir.join(".codeden/config.json"),
         r#"{"checks":[{"id":"c1","cmd":"true"}]}"#,
@@ -206,6 +215,16 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
 
     let (st, _, _) = send_get(port, "/manifest.webmanifest", false).await;
     assert_eq!(st, StatusCode::OK);
+
+    for path in [
+        "/favicon-16x16.png",
+        "/favicon-32x32.png",
+        "/favicon-48x48.png",
+        "/favicon-180x180.png",
+    ] {
+        let (st, _, _) = send_get(port, path, false).await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+    }
 
     let (st, _, _) = send_get(port, "/api/snapshot", false).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);

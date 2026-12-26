@@ -489,6 +489,14 @@ fn idle_compaction_is_counted_as_one_desk_compaction_and_old_counts_keep_their_b
             .expect("encode")
             .contains("idleCompactCount")
     );
+    assert!(
+        db.idle_compaction_explains_context_drop(SID, Some(NEXT_TURN), Some(2))
+            .expect("threshold explains")
+    );
+    assert!(
+        !db.idle_compaction_explains_context_drop(SID, Some(NEXT_TURN), Some(1))
+            .expect("threshold mismatch")
+    );
     let idle = db
         .record_session_compaction_event(
             SID,
@@ -510,6 +518,29 @@ fn idle_compaction_is_counted_as_one_desk_compaction_and_old_counts_keep_their_b
     assert!(explains(Some(120_000)));
     assert!(!explains(Some(119_999)));
     assert!(!explains(None));
+    db.record_session_compaction_event(SID, true, "manual_compact", "manual", None, None)
+        .expect("manual event");
+    assert!(explains(Some(120_000)));
+    let after_ts =
+        (Utc::now() + chrono::Duration::seconds(10)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    insert_turn(&db, SID, "t-after-compact", "completed", Some(&after_ts));
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: SID.to_string(),
+        turn_id: "t-after-compact".to_string(),
+        thread_id: "root".to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-4-6".to_string(),
+        role: "worker".to_string(),
+        source: "user".to_string(),
+        input_tokens: 10,
+        output_tokens: 10,
+        last_context_tokens: Some(120_000),
+        usage_observed: true,
+        ts: Some(after_ts),
+        ..Default::default()
+    })
+    .expect("record usage after compact");
+    assert!(!explains(Some(120_000)));
 }
 
 #[test]

@@ -29,7 +29,7 @@ command = [".agent-flow/checks/rust-module-graph.sh", "server-rs/crates/af-polic
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_policy", "af_policy::*"]
-deny_targets = ["af_desk_db", "af_desk_server", "rusqlite", "tokio", "std::env", "std::fs", "std::io", "std::net", "std::process", "std::thread", "std::time"]
+deny_targets = ["af_desk_db", "af_desk_core", "af_desk_providers", "af_desk_sessions", "af_desk_factory", "af_desk_bots", "af_desk_routes", "af_desk_server", "rusqlite", "tokio", "std::env", "std::fs", "std::io", "std::net", "std::process", "std::thread", "std::time"]
 transitive = true
 origin = "issue-754"
 
@@ -47,7 +47,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_redact", "af_redact::*"]
-deny_targets = ["af_desk_db", "af_desk_db::*", "af_desk_server", "af_desk_server::*", "af_skill_bundle", "af_skill_bundle::*", "af_skills_mcp", "af_skills_mcp::*", "af_skills_sync", "af_skills_sync::*", "desk_gpui", "desk_gpui::*", "desk_protocol", "desk_protocol::*"]
+deny_targets = ["af_desk_db", "af_desk_db::*", "af_desk_core", "af_desk_core::*", "af_desk_providers", "af_desk_providers::*", "af_desk_sessions", "af_desk_sessions::*", "af_desk_factory", "af_desk_factory::*", "af_desk_bots", "af_desk_bots::*", "af_desk_routes", "af_desk_routes::*", "af_desk_server", "af_desk_server::*", "af_skill_bundle", "af_skill_bundle::*", "af_skills_mcp", "af_skills_mcp::*", "af_skills_sync", "af_skills_sync::*", "desk_gpui", "desk_gpui::*", "desk_protocol", "desk_protocol::*"]
 transitive = true
 origin = "issue-194"
 
@@ -60,12 +60,12 @@ id = "af-desk-db-no-server-dep"
 kind = "graph_adapter"
 mode = "blocking"
 enabled = true
-description = "af-desk-db는 af-desk-server나 desk-gpui에 의존하지 않는다"
+description = "af-desk-db는 af-desk-core..routes, af-desk-server나 desk-gpui에 의존하지 않는다"
 command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_desk_db", "af_desk_db::*"]
-deny_targets = ["af_desk_server", "af_desk_server::*", "desk_gpui", "desk_gpui::*"]
+deny_targets = ["af_desk_core", "af_desk_core::*", "af_desk_providers", "af_desk_providers::*", "af_desk_sessions", "af_desk_sessions::*", "af_desk_factory", "af_desk_factory::*", "af_desk_bots", "af_desk_bots::*", "af_desk_routes", "af_desk_routes::*", "af_desk_server", "af_desk_server::*", "desk_gpui", "desk_gpui::*"]
 transitive = true
 origin = "issue-194"
 
@@ -83,7 +83,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_adr_lint", "af_adr_lint::*"]
-deny_targets = ["af_arch_lint", "af_arch_lint::*", "af_desk_db", "af_desk_db::*", "af_desk_server", "af_desk_server::*", "af_redact", "af_redact::*"]
+deny_targets = ["af_arch_lint", "af_arch_lint::*", "af_desk_db", "af_desk_db::*", "af_desk_core", "af_desk_core::*", "af_desk_providers", "af_desk_providers::*", "af_desk_sessions", "af_desk_sessions::*", "af_desk_factory", "af_desk_factory::*", "af_desk_bots", "af_desk_bots::*", "af_desk_routes", "af_desk_routes::*", "af_desk_server", "af_desk_server::*", "af_redact", "af_redact::*"]
 transitive = true
 origin = "issue-194"
 
@@ -101,7 +101,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_desk_server::routes_batch1", "af_desk_server::routes_batch1::*"]
-deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*"]
+deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_routes", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*"]
 transitive = false
 origin = "issue-194"
 
@@ -119,7 +119,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*"]
-deny_targets = ["af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*"]
+deny_targets = ["af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_routes", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*"]
 transitive = false
 origin = "issue-194"
 
@@ -162,6 +162,78 @@ origin = "issue-194"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/desk-gpui-ui-components-pure/positive"
 negative = ".agent-flow/checks/fixtures/desk-gpui-ui-components-pure/negative"
+
+[[rules]]
+id = "desk-ui-kit-no-app-or-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-ui-kit은 desk_gpui나 desk_pane_* 크레이트를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_ui_kit", "desk_ui_kit::*"]
+deny_targets = ["desk_gpui", "desk_gpui::*", "desk_pane_chat", "desk_pane_chat::*", "desk_pane_bots", "desk_pane_bots::*", "desk_pane_ops", "desk_pane_ops::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-ui-kit-no-app-or-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-ui-kit-no-app-or-pane-deps/negative"
+
+[[rules]]
+id = "desk-pane-chat-no-sibling-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-pane-chat은 desk_gpui와 형제 패널 크레이트(desk_pane_bots, desk_pane_ops)를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_pane_chat", "desk_pane_chat::*"]
+deny_targets = ["desk_gpui", "desk_gpui::*", "desk_pane_bots", "desk_pane_bots::*", "desk_pane_ops", "desk_pane_ops::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-pane-chat-no-sibling-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-pane-chat-no-sibling-pane-deps/negative"
+
+[[rules]]
+id = "desk-pane-bots-no-sibling-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-pane-bots는 desk_gpui와 형제 패널 크레이트(desk_pane_chat, desk_pane_ops)를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_pane_bots", "desk_pane_bots::*"]
+deny_targets = ["desk_gpui", "desk_gpui::*", "desk_pane_chat", "desk_pane_chat::*", "desk_pane_ops", "desk_pane_ops::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-pane-bots-no-sibling-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-pane-bots-no-sibling-pane-deps/negative"
+
+[[rules]]
+id = "desk-pane-ops-no-sibling-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-pane-ops는 desk_gpui와 형제 패널 크레이트(desk_pane_chat, desk_pane_bots)를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_pane_ops", "desk_pane_ops::*"]
+deny_targets = ["desk_gpui", "desk_gpui::*", "desk_pane_chat", "desk_pane_chat::*", "desk_pane_bots", "desk_pane_bots::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-pane-ops-no-sibling-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-pane-ops-no-sibling-pane-deps/negative"
 
 [[rules]]
 id = "no-rust-dead-code-allow"
@@ -243,7 +315,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_desk_server::features::realtime", "af_desk_server::features::realtime::*"]
-deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::features::af_cli", "af_desk_server::features::af_cli::*"]
+deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_routes", "af_desk_server::features::af_cli", "af_desk_server::features::af_cli::*"]
 transitive = false
 origin = "issue-194-part2"
 
@@ -446,7 +518,7 @@ kind = "check_adapter"
 mode = "blocking"
 enabled = true
 description = "보드·오케스트레이션 계층은 af 원장 파일을 직접 읽지 않는다"
-scope_globs = ["server-rs/crates/af-desk-server/src/orchestration/**/*.rs", "server-rs/crates/af-desk-db/src/pm_swarm.rs"]
+scope_globs = ["server-rs/crates/af-desk-server/src/orchestration/**/*.rs", "server-rs/crates/af-desk-db/src/pm_swarm.rs", "server-rs/crates/af-desk-db-sessions/src/pm_swarm.rs", "server-rs/crates/af-desk-db-sessions/src/pm_swarm/**/*.rs"]
 command = [".agent-flow/checks/board-no-ledger-read.sh"]
 timeout_sec = 30
 origin = "WP-S2"

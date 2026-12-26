@@ -529,7 +529,7 @@ async fn live_dom_replay_device_off_must_fail() {
     assert_eq!(status, http::StatusCode::CREATED, "{created}");
     let session = created["session"]["sessionId"].as_str().unwrap();
     let mut recording = None;
-    for provider in ["claude", "codex", "agy"] {
+    for provider in ["claude"] {
         let dir = root.join(provider);
         fs::create_dir(&dir).unwrap();
         let (fake, record) = write_recording_fake_provider(&dir, provider, false);

@@ -281,7 +281,7 @@ export function AfIncidentTrackingPanel({
           <div>
             <h3 className="t-title text-fg">B. 수정·배포 추적</h3>
             <p className="mt-1 text-xs text-fg3">
-              확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core #153을 따르며, Desk는 별도 PR
+              확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core의 승인 절차를 따르며, Nara는 별도 PR
               생성·병합 도구나 이슈 기반 자동 run 시작을 제공하지 않습니다.
             </p>
           </div>
@@ -494,7 +494,7 @@ export function AfIncidentTrackingPanel({
                   data-testid="incident-pr-merged"
                   onChange={(e) => setPrMerged(e.target.checked)}
                 />
-                PR 병합 완료 (링크 기록만 저장 — Desk가 직접 병합하지 않음)
+                PR 병합 완료 (링크 기록만 저장 — Nara가 직접 병합하지 않음)
               </label>
               <Input
                 placeholder="병합 SHA (merge SHA)"
@@ -590,8 +590,8 @@ export function AfIncidentTrackingPanel({
                 },
                 {
                   key: "desk",
-                  label: "Desk",
-                  issuePlaceholder: "Desk 이슈 (chonamdoo/agentflow-desk#N)",
+                  label: "Nara",
+                  issuePlaceholder: "Nara 이슈 (chonamdoo/agentflow-desk#N)",
                   track: deskTrack,
                   setTrack: setDeskTrack,
                   isDesk: true,
@@ -795,22 +795,22 @@ export function AfIncidentTrackingPanel({
             className="h-8 text-xs"
           />
           <Input
-            placeholder="보고된 Desk 버전 (선택)"
+            placeholder="보고된 Nara 버전 (선택)"
             data-testid="incident-recurrence-desk-version"
             value={recurrenceDeskVersion}
             onChange={(e) => setRecurrenceDeskVersion(e.target.value)}
             className="h-8 text-xs"
           />
           <select
-            aria-label="Desk 수정 포함 여부"
+            aria-label="Nara 수정 포함 여부"
             data-testid="incident-recurrence-desk-fixed"
             value={recurrenceDeskFixed}
             onChange={(e) => setRecurrenceDeskFixed(e.target.value as "" | "true" | "false")}
             className="h-8 rounded-md border border-input bg-background px-2 text-xs"
           >
-            <option value="">Desk 수정 포함 여부: 미확인 (null)</option>
-            <option value="true">Desk 수정 포함 (true)</option>
-            <option value="false">Desk 수정 미포함 (false)</option>
+            <option value="">Nara 수정 포함 여부: 미확인 (null)</option>
+            <option value="true">Nara 수정 포함 (true)</option>
+            <option value="false">Nara 수정 미포함 (false)</option>
           </select>
           <label className="flex items-center gap-2">
             <input

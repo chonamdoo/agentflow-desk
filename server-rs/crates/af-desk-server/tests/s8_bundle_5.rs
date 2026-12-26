@@ -1,0 +1,27 @@
+#[path = "common/af_board.rs"]
+pub mod af_board;
+#[path = "common/personal_host.rs"]
+pub mod personal_host_helper;
+#[path = "common/codemode.rs"]
+pub mod support;
+#[path = "common/test_cache.rs"]
+pub mod test_cache;
+
+#[path = "s8_bundle_5/bot_dashboard_n01_e2e.rs"]
+pub mod bot_dashboard_n01_e2e;
+#[path = "s8_bundle_5/dc4_decision_metrics_e2e.rs"]
+pub mod dc4_decision_metrics_e2e;
+#[path = "s8_bundle_5/personal_connector_read.rs"]
+pub mod personal_connector_read;
+#[path = "s8_bundle_5/personal_host_recovery.rs"]
+pub mod personal_host_recovery;
+#[path = "s8_bundle_5/personal_imap_read.rs"]
+pub mod personal_imap_read;
+#[path = "s8_bundle_5/pm_swarm_mcp_e2e.rs"]
+pub mod pm_swarm_mcp_e2e;
+#[path = "s8_bundle_5/pm_work_tasks_e2e.rs"]
+pub mod pm_work_tasks_e2e;
+#[path = "s8_bundle_5/projection_hot_journal_e2e.rs"]
+pub mod projection_hot_journal_e2e;
+#[path = "s8_bundle_5/qa_node_report_evidence_real_node_e2e.rs"]
+pub mod qa_node_report_evidence_real_node_e2e;

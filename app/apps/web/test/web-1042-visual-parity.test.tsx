@@ -214,7 +214,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       );
     });
 
-    const view = renderBotsWithRoutes("/bots");
+    const view = renderBotsWithRoutes(`/bots/${SAMPLE_BOT.botId}`);
     const desktopInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
     fireEvent.focus(desktopInput);
     fireEvent.change(desktopInput, {
@@ -224,6 +224,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
 
     await act(async () => {
       setViewportWidth(390);
+      await view.router.navigate({ to: "/bots" });
     });
     expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
     expect(screen.queryByTestId("bot-run-prompt-input")).toBeNull();
@@ -288,9 +289,9 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       );
     });
 
-    const view = renderBotsWithRoutes("/bots");
+    const view = renderBotsWithRoutes(`/bots/${SAMPLE_BOT.botId}`);
     const promptInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-    const otherButton = screen.getByTestId("open-create-bot-btn");
+    const otherButton = screen.getByTestId("toggle-inspector-btn");
 
     fireEvent.focus(promptInput);
     fireEvent.change(promptInput, { target: { value: "블러 유지 초안", selectionStart: 3 } });
@@ -306,10 +307,12 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
 
     await act(async () => {
       setViewportWidth(390);
+      await view.router.navigate({ to: "/bots" });
     });
     expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
     await act(async () => {
       setViewportWidth(1280);
+      await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
     });
     const restoredInput = (await screen.findByTestId(
       "bot-run-prompt-input",
@@ -487,7 +490,11 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
       useBotDraftStore.getState().purgeAll();
 
-      const view = renderBotsWithRoutes("/bots", [SAMPLE_BOT, SECOND_BOT], strict);
+      const view = renderBotsWithRoutes(
+        `/bots/${SAMPLE_BOT.botId}`,
+        [SAMPLE_BOT, SECOND_BOT],
+        strict,
+      );
       const listInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
       fireEvent.focus(listInput);
       fireEvent.compositionStart(listInput);
@@ -502,6 +509,9 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       expect(useBotDraftStore.getState().hasPendingComposition()).toBe(true);
       expect(useBotDraftStore.getState().entries).toEqual({});
 
+      await act(async () => {
+        await view.router.navigate({ to: "/bots" });
+      });
       await act(async () => {
         await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
       });
@@ -541,7 +551,11 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
       useBotDraftStore.getState().purgeAll();
 
-      const view = renderBotsWithRoutes("/bots", [SAMPLE_BOT, SECOND_BOT], true);
+      const view = renderBotsWithRoutes(
+        `/bots/${SAMPLE_BOT.botId}`,
+        [SAMPLE_BOT, SECOND_BOT],
+        true,
+      );
       const listInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
       fireEvent.focus(listInput);
       fireEvent.compositionStart(listInput);
@@ -555,6 +569,9 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
 
       await act(async () => {
         transition.run();
+        await view.router.navigate({ to: "/bots" });
+      });
+      await act(async () => {
         await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
       });
 

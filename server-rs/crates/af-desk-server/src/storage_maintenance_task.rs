@@ -93,7 +93,7 @@ pub async fn run_storage_maintenance_tick(
     }
 
     if let Ok(vac) = run_db(db, |d| {
-        d.run_incremental_vacuum_slice(INCREMENTAL_VACUUM_PAGES)
+        d.run_incremental_vacuum_adaptive(INCREMENTAL_VACUUM_PAGES)
     })
     .await
     {
@@ -248,4 +248,91 @@ where
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::storage_maintenance::{
+        INCREMENTAL_VACUUM_PAGES, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
+    };
+
+    use super::run_storage_maintenance_tick;
+    use crate::disk_guard::{DiskGuard, StorageGate};
+    use crate::event_hub::Batch4State;
+
+    #[tokio::test]
+    async fn maintenance_tick_reclaims_adaptive_pages_on_full_path() {
+        let root = std::env::temp_dir().join(format!("af-maint-tick-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("agentflow.db");
+        let migrations_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations");
+        let db = Arc::new(DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db"));
+
+        db.with_conn(|conn| {
+            conn.execute_batch("CREATE TABLE vac_scratch (id INTEGER PRIMARY KEY, payload BLOB);")?;
+            let tx = conn.unchecked_transaction()?;
+            for id in 0..68i64 {
+                tx.execute(
+                    "INSERT INTO vac_scratch (id, payload) VALUES (?1, zeroblob(1048576))",
+                    [id],
+                )?;
+            }
+            tx.commit()?;
+            conn.execute("DELETE FROM vac_scratch;", [])?;
+            Ok(())
+        })
+        .expect("seed freelist");
+
+        let realtime = Arc::new(Batch4State::default());
+        let storage_gate = Arc::new(StorageGate::default());
+        let disk_guard = Arc::new(DiskGuard::new());
+        disk_guard.set_override_free_bytes(Some(10 * 1024 * 1024 * 1024));
+
+        let read_freelist = || -> i64 {
+            db.with_conn(|conn| Ok(conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?))
+                .expect("read freelist")
+        };
+
+        let before_large = read_freelist();
+        assert!(before_large >= 16_384);
+        let large_report = run_storage_maintenance_tick(
+            &db,
+            &realtime,
+            &storage_gate,
+            &disk_guard,
+            &root,
+            &["realtime_hub"],
+        )
+        .await;
+        assert!(large_report.ran_incremental_vacuum);
+        let after_large = read_freelist();
+        assert_eq!(before_large - after_large, INCREMENTAL_VACUUM_PAGES * 16);
+        assert!(after_large < 16_384);
+
+        let medium_report = run_storage_maintenance_tick(
+            &db,
+            &realtime,
+            &storage_gate,
+            &disk_guard,
+            &root,
+            &["realtime_hub"],
+        )
+        .await;
+        assert!(medium_report.ran_incremental_vacuum);
+        let after_medium = read_freelist();
+        assert_eq!(after_large - after_medium, INCREMENTAL_VACUUM_PAGES * 8);
+
+        let cache_size: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?))
+            .expect("read cache_size");
+        assert_ne!(cache_size, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

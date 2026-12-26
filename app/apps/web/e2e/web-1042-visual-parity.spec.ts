@@ -70,16 +70,11 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   });
 
   await page.setViewportSize({ width: 768, height: 844 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots`, { waitUntil: "networkidle" });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${botA}`, { waitUntil: "networkidle" });
   const botPrompt = page.getByTestId("bot-run-prompt-input");
   await expect(botPrompt).toBeVisible();
-  const initialSelectedBotId = await page.evaluate(() => {
-    const avatar = document.querySelector('[data-testid^="bot-header-avatar-"]');
-    const tid = avatar?.getAttribute("data-testid") ?? "";
-    return tid.replace("bot-header-avatar-", "") || null;
-  });
-  const activeBotId = initialSelectedBotId ?? botA;
-  const otherBotId = activeBotId === botA ? botB : botA;
+  const activeBotId = botA;
+  const otherBotId = botB;
 
   await botPrompt.click();
   await botPrompt.fill("초안 @src/app.tsx ");
@@ -97,8 +92,8 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   await expect(botPrompt).toHaveValue("초안 @src/app.tsx 한글조합");
 
   await page.setViewportSize({ width: 767, height: 844 });
-  await expect(page.getByTestId("mobile-bots-list")).toBeVisible();
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveCount(0);
+  await expect(page.getByTestId("bot-run-prompt-input")).toBeVisible();
+  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("초안 @src/app.tsx 한글조합");
 
   await page.setViewportSize({ width: 768, height: 844 });
   await expect(page.getByTestId("bot-run-prompt-input")).toBeVisible();
@@ -110,7 +105,9 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   expect(botPostCount).toBe(0);
 
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId("bot-back-to-list-btn").click();
   await expect(page.getByTestId("mobile-bots-list")).toBeVisible();
+  await expect(page.getByTestId("bot-run-prompt-input")).toHaveCount(0);
   const botARow = page.getByTestId(`mobile-bot-row-${activeBotId}`);
   const botARowBox = await requireBox(botARow, "mobile bot A row");
   expect(botARowBox.height).toBeGreaterThanOrEqual(44);
@@ -208,7 +205,7 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   await context.clearCookies();
   await page.getByTestId("sidebar-settings-link").click();
   await expect(
-    page.getByTestId("unauthorized").or(page.getByRole("heading", { name: "AgentFlow is locked" })),
+    page.getByTestId("unauthorized").or(page.getByRole("heading", { name: "Nara is locked" })),
   ).toBeVisible();
 
   await page.evaluate(() => {
@@ -246,7 +243,7 @@ test("bot draft boundary: server revoke-all is not a browser sign-out, cookie lo
   });
   const locked = page
     .getByTestId("unauthorized")
-    .or(page.getByRole("heading", { name: "AgentFlow is locked" }));
+    .or(page.getByRole("heading", { name: "Nara is locked" }));
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${botId}`, { waitUntil: "networkidle" });

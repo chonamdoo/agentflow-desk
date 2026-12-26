@@ -52,7 +52,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
         </span>
         <span
           className={cn(
-            "shrink-0 font-mono text-3xs tabular-nums",
+            "shrink-0 font-sans text-[length:var(--t-2xs)] tabular-nums",
             waiting ? "font-semibold text-[var(--needs)]" : "text-[var(--fg4)]",
           )}
           title={`Started ${new Date(work.startedAt).toLocaleString()}`}
@@ -76,7 +76,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
     </>
   );
   const cls =
-    "block w-full px-4 py-3.5 text-left transition-[background-color,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none] hover:bg-[var(--s2)]/70 active:scale-[0.995]";
+    "block w-full px-[var(--s4u)] py-[var(--s3_5u)] text-left transition-[background-color,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none] hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] active:scale-[0.995]";
   if (!work.sessionId)
     return (
       <div className={cls} data-testid="now-card">
@@ -132,13 +132,13 @@ function NextRow({ run }: { run: ScheduledRun }) {
             {run.name}
           </span>
         )}
-        <span className="block font-mono text-3xs text-[var(--fg4)] tabular-nums">
+        <span className="block font-sans text-[length:var(--t-2xs)] text-[var(--fg4)] tabular-nums">
           {until(run.at, lang)}
         </span>
       </div>
       {run.skipped ? (
         <span
-          className="chip t-3xs py-0.5"
+          className="chip py-[var(--s0_5u)] font-sans text-[length:var(--t-2xs)]"
           data-tone=""
           style={{ "--tone": "var(--refusal)" } as CSSProperties}
         >
@@ -197,25 +197,40 @@ export function NowNext({
   titleOf?: (sessionId: string | null) => string | null;
 }) {
   const { t } = useI18n();
+  const upcoming = useUpcomingRuns(projectId);
+  const upcomingFailed = listQueryFailed(upcoming);
+  const upcomingRuns = upcoming.data ?? [];
   const running = work.filter((w) => w.status !== "queued").length;
   const queued = work.length - running;
+
+  if (work.length === 0 && upcomingRuns.length === 0 && !upcomingFailed && !upcoming.isPending) {
+    return (
+      <div
+        data-testid="now-next"
+        className="px-[var(--s2u)] text-[length:var(--t-2xs)] text-[var(--fg3)]"
+      >
+        <span data-testid="next-runs">{t("now.emptyWithNext")}</span>
+      </div>
+    );
+  }
+
   return (
     <section
-      className="grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]"
+      className="grid grid-cols-[minmax(0,1fr)] gap-[var(--s5u)] lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]"
       data-testid="now-next"
     >
       <div className="min-w-0">
-        <div className="mb-2.5 flex items-center gap-2">
+        <div className="mb-[var(--s2_5u)] flex items-center gap-[var(--s2u)]">
           <SectionLabel>{t("now.title")}</SectionLabel>
-          <span className="chip t-3xs py-0.5 font-mono tabular-nums">
+          <span className="chip py-[var(--s0_5u)] font-sans text-[length:var(--t-2xs)] tabular-nums">
             {t("now.running", { count: running })}
             {queued > 0 ? ` · ${t("now.queued", { count: queued })}` : ""}
           </span>
         </div>
         {work.length === 0 ? (
-          <div className="rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]">
+          <p className="px-[var(--s2u)] text-[length:var(--t-2xs)] text-[var(--fg3)]">
             {t("now.empty")}
-          </div>
+          </p>
         ) : (
           <div className="lst">
             {work.map((w) => (
@@ -225,7 +240,7 @@ export function NowNext({
         )}
       </div>
       <div>
-        <SectionLabel className="mb-2.5">{t("now.next")}</SectionLabel>
+        <SectionLabel className="mb-[var(--s2_5u)]">{t("now.next")}</SectionLabel>
         <NextRuns projectId={projectId} limit={5} />
       </div>
     </section>

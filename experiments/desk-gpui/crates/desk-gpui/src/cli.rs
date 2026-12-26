@@ -19,7 +19,7 @@ pub struct WorktreeLaunchDecision {
 }
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "desk-gpui", about = "AgentFlow Desk GPUI workbench")]
+#[command(name = "desk-gpui", about = "Nara GPUI workbench")]
 pub struct Args {
     #[arg(long)]
     pub url: Option<String>,
@@ -262,7 +262,7 @@ pub fn check_worktree_launch_guard_with(
             Some(path) => {
                 if is_primary_desk_home(path, cwd, user_home) {
                     bail!(
-                        "refused: --worktree cannot target primary Desk data directory ({}); omit --data-dir or pass an isolated directory",
+                        "refused: --worktree cannot target primary Nara data directory ({}); omit --data-dir or pass an isolated directory",
                         path.display()
                     );
                 }
@@ -276,7 +276,7 @@ pub fn check_worktree_launch_guard_with(
         let effective_port = match args.port {
             Some(DEFAULT_SERVER_PORT) => {
                 bail!(
-                    "refused: --worktree cannot bind primary Desk port {}; omit --port for an ephemeral port or pass a distinct --port",
+                    "refused: --worktree cannot bind primary Nara port {}; omit --port for an ephemeral port or pass a distinct --port",
                     DEFAULT_SERVER_PORT
                 );
             }
@@ -299,7 +299,7 @@ pub fn check_worktree_launch_guard_with(
         };
         if is_primary_desk_home(home_path, cwd, user_home) {
             bail!(
-                "refused: linked git worktree ({}) cannot target primary Desk data directory ({}). Re-run with `--worktree` or an isolated `--data-dir <PATH> --port <PORT>`",
+                "refused: linked git worktree ({}) cannot target primary Nara data directory ({}). Re-run with `--worktree` or an isolated `--data-dir <PATH> --port <PORT>`",
                 wt_root.display(),
                 home_path.display()
             );
@@ -313,7 +313,7 @@ pub fn check_worktree_launch_guard_with(
         };
         if port == DEFAULT_SERVER_PORT {
             bail!(
-                "refused: linked git worktree ({}) cannot bind primary Desk port {}. Use `--port 0`, a distinct `--port`, or `--worktree`",
+                "refused: linked git worktree ({}) cannot bind primary Nara port {}. Use `--port 0`, a distinct `--port`, or `--worktree`",
                 wt_root.display(),
                 DEFAULT_SERVER_PORT
             );

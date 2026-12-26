@@ -17,6 +17,7 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.CommandEvent
+import com.agentflow.mobile.domain.repository.DeskGeneralSettings
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.Workspace
@@ -138,6 +139,15 @@ class WorkspaceRepository @Inject constructor(
         val page = api.archive(it, project, cursor).value()
         WorkspacePage(page.sessions.filter { session -> session.projectId == project && !session.archivedAt.isNullOrBlank() }
             .map { session -> DeskMappers.mapProjectSession(session) }, page.nextCursor)
+    }
+
+    override suspend fun generalSettings(host: HostProfile): Result<DeskGeneralSettings> = request(host) { binding ->
+        val dto = api.deskSettings(binding).value()
+        DeskGeneralSettings(
+            responseStylePreset = dto.responseStyle?.preset?.takeIf { it.isNotBlank() },
+            responseStyleCustomText = dto.responseStyle?.customText.orEmpty(),
+            autoCompactThresholdPercent = dto.compaction?.autoCompactThresholdPercent ?: dto.autoCompactThresholdPercent,
+        )
     }
 
     override suspend fun vision(host: HostProfile, project: String) = request(host) {
@@ -262,6 +272,39 @@ class WorkspaceRepository @Inject constructor(
                     putJsonObject("imageGeneration") { put("engine", change.engine) }
                 }).value()
                 change.engine
+            }
+            is WorkspaceEdit.ResponseStyle -> {
+                val trimmed = change.customText
+                api.updateSettings(binding, buildJsonObject {
+                    putJsonObject("responseStyle") {
+                        put("preset", change.preset)
+                        put("customText", trimmed)
+                    }
+                }).value()
+                val verified = api.deskSettings(binding).value().responseStyle
+                if (verified?.preset != change.preset) {
+                    throw Rejected("저장한 답변 말투를 서버에서 확인하지 못했습니다.")
+                }
+                if (change.preset == "custom" && verified.customText != trimmed) {
+                    throw Rejected("저장한 직접 입력 말투를 서버에서 확인하지 못했습니다.")
+                }
+                change.preset
+            }
+            is WorkspaceEdit.AutoCompact -> {
+                val pct = change.thresholdPercent
+                require(pct == null || pct in 1..100) { "자동 압축 비율은 1에서 100 사이여야 합니다." }
+                api.updateSettings(binding, buildJsonObject {
+                    putJsonObject("compaction") {
+                        if (pct == null) put("autoCompactThresholdPercent", JsonNull)
+                        else put("autoCompactThresholdPercent", pct)
+                    }
+                }).value()
+                val verifiedDto = api.deskSettings(binding).value()
+                val verifiedPct = verifiedDto.compaction?.autoCompactThresholdPercent ?: verifiedDto.autoCompactThresholdPercent
+                if (verifiedPct != pct) {
+                    throw Rejected("저장한 자동 압축 비율을 서버에서 확인하지 못했습니다.")
+                }
+                pct?.toString() ?: "auto"
             }
             is WorkspaceEdit.DailyAlert -> {
                 val settings = api.usageSettings(binding).value()["settings"] as? JsonObject

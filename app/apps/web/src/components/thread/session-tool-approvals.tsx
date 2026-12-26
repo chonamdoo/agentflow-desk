@@ -7,6 +7,7 @@ import {
   decideSessionToolApproval,
   fetchSessionToolApprovals,
   invalidatePendingToolApprovals,
+  invalidateSessionToolApprovals,
   sessionToolApprovalsKey,
   toApprovalRequestItem,
 } from "@/lib/tool-approvals";
@@ -72,7 +73,7 @@ export function SessionToolApprovalsList({
               );
               return updated;
             } finally {
-              void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(sessionId) });
+              invalidateSessionToolApprovals(queryClient, sessionId);
               invalidatePendingToolApprovals(queryClient);
             }
           }}

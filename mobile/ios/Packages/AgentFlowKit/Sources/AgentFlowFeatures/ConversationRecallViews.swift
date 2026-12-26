@@ -1731,8 +1731,8 @@ struct SettingsApprovedMemoriesGate: View {
                 }
             } else {
                 EmptyStateCard(
-                    title: "연결된 Desk가 없습니다",
-                    detail: "기기를 Desk에 연결하면 승인한 기억을 확인하고 철회할 수 있습니다."
+                    title: "연결된 Nara가 없습니다",
+                    detail: "기기를 Nara에 연결하면 승인한 기억을 확인하고 철회할 수 있습니다."
                 )
             }
         }

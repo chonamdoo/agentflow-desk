@@ -9,6 +9,12 @@ const code = /^app\/.*\.[cm]?[jt]sx?$/
 const native = /^(?:design|experiments|mobile|native|server-rs)\/.*\.(?:rs|kts?|swift|java)$/
 const mentions = /\bfixtures?\b|\bgoldens?\b|\bexpected\/|\btest[-_]?data\b|__snapshots__/i
 const mutations = 'tools/verify-property-mutations.sh'
+const externalFixtureTargets = {
+  'design/fixtures/decision-cards/conversation-ref/01-quote-verification.json': [
+    'server-rs/crates/af-desk-server/src/conversation_grounding.rs',
+    'server-rs/crates/af-desk-server/src/decision_grounding.rs'
+  ]
+}
 const extensions = ['','.ts','.tsx','.js','.jsx','.mjs','.cjs','.mts','.cts','.json','/index.ts','/index.tsx','/index.js','/index.jsx','/index.mjs']
 const specifiers = /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\bfrom\s*)?['"]([^'"\n]+)['"]|\b(?:import|require|(?:vi|jest)\.(?:mock|doMock|unmock|importActual|importMock|requireActual))\s*\(\s*['"]([^'"\n]+)['"]/g
 const opaque = /\bimport\s*\(\s*[^'"\s)]|\brequire\s*\(\s*[^'"\s)]|import\.meta\.glob|['"`][^'"`\n]*(?:^|[/\\])(?:__)?(?:fixtures?|goldens?)(?:__)?[/\\]/
@@ -57,6 +63,9 @@ export function generate(root) {
   const values = Object.fromEntries([...registry.matchAll(/^(\w+)=([\w./-]+)$/gm)].map(([,name,value]) => [name,value]))
   for (const path of [...registry.matchAll(/^mutation M\d+ "([^"]+)"/gm)].map(([,target]) => target.replace(/\$(\w+)/g,(_,name) => values[name] ?? '\0')))
     if (open(path)) listed.add(path)
+  for (const targets of Object.values(externalFixtureTargets))
+    for (const path of targets)
+      if (open(path)) listed.add(path)
   return [...listed].filter(path => tracked.has(path) && (code.test(path) || native.test(path))).sort()
 }
 

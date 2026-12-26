@@ -29,7 +29,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -37,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.SessionQuestion
@@ -74,7 +74,19 @@ fun SessionQuestionCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SectionLabel("에이전트의 질문")
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SectionLabel("에이전트의 질문")
+                if (userQuestion.questions.size > 1) {
+                    Text(
+                        text = "${userQuestion.questions.size}건",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg4,
+                    )
+                }
+            }
             when {
                 userQuestion.status == "completed" -> StatusPill("답변 완료", StatusTone.DONE)
                 !userQuestion.isPending -> StatusPill("종료", StatusTone.IDLE)
@@ -128,7 +140,7 @@ fun SessionQuestionCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
-                disabledReason?.let {
+                disabledReason?.takeIf { it.isNotBlank() }?.let {
                     NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN, emphasized = false)
                 }
                 errorMessage?.let {
@@ -246,7 +258,7 @@ private fun SessionQuestionOptionRow(
         Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
     }
     Row(
-        modifier = modifier.fillMaxWidth().then(interaction).heightIn(min = 48.dp),
+        modifier = modifier.fillMaxWidth().then(interaction).heightIn(min = NaraTouchMetrics.touchTarget),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {

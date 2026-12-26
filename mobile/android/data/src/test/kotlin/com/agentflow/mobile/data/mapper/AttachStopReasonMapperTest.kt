@@ -25,8 +25,8 @@ class AttachStopReasonMapperTest {
     fun theRunCarriesTheServerReasonAndWhatToDoNext() {
         val target = DeskMappers.mapEvidenceTargets(state(entry("needs_interactive_session")), emptyList()).single()
 
-        assertEquals("비대화형 권한 방식이 없어 대화형 세션이 필요합니다.", target.stopReason?.summary)
-        assertEquals("컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요.", target.stopReason?.nextStep)
+        assertEquals("자동 실행 권한 설정이 없어 직접 대화를 열어야 해요.", target.stopReason?.summary)
+        assertEquals("컴퓨터에서 직접 대화를 열거나, 프로젝트 권한 설정을 확인해 주세요.", target.stopReason?.nextStep)
     }
 
     @Test
@@ -50,11 +50,11 @@ class AttachStopReasonMapperTest {
     @Test
     fun countAndRetryTimeAreShownOnlyWhenTheServerSendsThem() {
         assertEquals(
-            "빠른 종료가 반복되어 잠시 쉬는 중입니다 · 3회 · 재시도 예정: 09:30",
+            "자주 멈춰서 잠시 쉬는 중이에요 · 3회 · 다시 해 볼 시각: 09:30",
             reason(state(entry("backed_off", until = "\"2026-12-23T09:30:00+00:00\"", count = "3")))?.summary,
         )
-        assertEquals("빠른 종료가 반복되어 잠시 쉬는 중입니다", reason(state(entry("backed_off")))?.summary)
-        assertEquals("진전 없는 턴이 이어져 연결이 멈췄습니다 · 5턴", reason(state(entry("stalled", count = "5")))?.summary)
+        assertEquals("자주 멈춰서 잠시 쉬는 중이에요", reason(state(entry("backed_off")))?.summary)
+        assertEquals("진전이 없어 잠시 멈췄어요 · 5턴", reason(state(entry("stalled", count = "5")))?.summary)
     }
 
     @Test

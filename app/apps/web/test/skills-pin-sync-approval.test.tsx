@@ -11,6 +11,8 @@ import { BotPinnedSkillsSection } from "@/components/bots/bot-pinned-skills-sect
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 
 function makeQueryClient(snapshot?: Snapshot) {
   const queryClient = new QueryClient({
@@ -563,5 +565,46 @@ describe("CL-10 skills.sync capability gate (#2351)", () => {
     expect(screen.queryByTestId("skills-sync-proposals-empty")).toBeNull();
     expect(getSyncRequests()).toHaveLength(requestsBeforeDisable);
     expect(onSynced).not.toHaveBeenCalled();
+  });
+
+  it("latches viewOnly and shows refusal reason on 403 readonly_forbidden skill import", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse(
+        {
+          error: {
+            code: "readonly_forbidden",
+            message: "Read-only mobile session",
+          },
+        },
+        403,
+      ),
+    );
+    useConnectionStore.setState({ viewOnly: false });
+    try {
+      render(
+        <BotPinnedSkillsSection
+          botId="bot-ro"
+          skillsState={{ kind: "ready", botId: "bot-ro", skills: [] }}
+          estopActive={false}
+          onRefreshSkills={vi.fn()}
+        />,
+      );
+      const fileInput = screen.getByTestId("bot-skill-zip-input") as HTMLInputElement;
+      const file = new File([new Uint8Array([0x50, 0x4b, 0x05, 0x06])], "ro.zip", {
+        type: "application/zip",
+      });
+      fireEvent.change(fileInput, { target: { files: [file] } });
+      fireEvent.click(screen.getByTestId("bot-skill-import-btn"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("bot-skills-feedback").textContent).toContain(
+          VIEW_ONLY_CHANGE_REASON,
+        );
+      });
+      expect(useConnectionStore.getState().viewOnly).toBe(true);
+      expect((screen.getByTestId("bot-skill-import-btn") as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      useConnectionStore.getState().resetHostConnection();
+    }
   });
 });

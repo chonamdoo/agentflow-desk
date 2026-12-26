@@ -933,6 +933,29 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     expect(enabled.getSnapshotSpy).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, false])("shows Backups in settings only when it is available: %s", async (on) => {
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "bots.backup_restore": on
+          ? { state: "available" }
+          : { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const list = vi.spyOn(client.botBackups, "list");
+    renderWithClient(<SettingsPage section="backup" />, client, { withRouter: true });
+    await waitLoaded();
+    const rail = await screen.findByTestId("settings-rail");
+    if (on) {
+      await waitFor(() => expect(rail.querySelector('[href="/settings/backup"]')).toBeTruthy());
+      expect(await screen.findByTestId("settings-bot-backups")).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(1);
+      return;
+    }
+    expect(rail.querySelector('[href="/settings/backup"]')).toBeNull();
+    expect(screen.queryByTestId("settings-bot-backups")).toBeNull();
+    expect(list).not.toHaveBeenCalled();
+  });
+
   it("offers side-job models only from providers that report one-shot calls, whatever their id", async () => {
     useLocaleStore.getState().setLanguage("en");
     const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {

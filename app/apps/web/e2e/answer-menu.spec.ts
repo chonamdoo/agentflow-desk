@@ -79,6 +79,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await main.getByRole("button", { name: "전송", exact: true }).click();
     const reply = main.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
     await expect(reply).toBeVisible();
+    await expect(main.locator('[data-part="msg"][data-sender="user"]').first()).toBeVisible();
+    await expect(main.locator('[data-part="msg"][data-sender="assistant"]').first()).toBeVisible();
+    await expect(main.locator('[data-part="input"]').first()).toBeVisible();
     await expect.poll(async () => turnCount(session.id)).toBe(1);
 
     await reply.hover();
@@ -117,7 +120,23 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       );
       return pm ? JSON.stringify(await api("GET", `/sessions/${pm.id}`)) : "";
     };
-    await side.getByRole("button", { name: "PM 대화에 알려 주기" }).click();
+    const draft = await box.inputValue();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const sheet = page.getByRole("dialog");
+    await sheet.getByRole("button", { name: "본 대화에 넣기" }).click();
+    await expect(sheet).toHaveCount(0);
+    await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
+    await expect(box).toBeFocused();
+    await box.fill(draft);
+    await page.keyboard.press("Control+Backslash");
+    await expect(sheet.getByTestId("side-chat-panel")).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await side.getByRole("button", { name: "본 대화에 넣기" }).click();
+    await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
+    await expect(box).toBeFocused();
+    expect(await turnCount(session.id)).toBe(1);
+    await box.fill(draft);
+    await side.getByRole("button", { name: "PM에게 전하기" }).click();
     await expect(
       side.getByRole("button", { name: "PM에게 알려 줬어요 · 대화 열기" }),
     ).toBeVisible();
@@ -275,6 +294,12 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await expect(side).toHaveCount(0);
     await expect(closedNote).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-closed-narrow.png") });
+    await openAnswerMenu();
+    await past.first().click();
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(page.getByRole("main").getByRole("combobox", { name: "메시지" })).toBeFocused();
 
     await page.setViewportSize({ width: 1280, height: 800 });
     const answered = page.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
@@ -361,6 +386,11 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.keyboard.press("Escape");
     await expect(side).toHaveCount(0);
     await expect(closedNote).toBeVisible();
+    await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+    await side.getByRole("button", { name: "본 대화에 넣기" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(narrowAsk).toHaveValue("정원에서 신청한 사람 수를 빼요.");
+    await expect(narrowAsk).toBeFocused();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

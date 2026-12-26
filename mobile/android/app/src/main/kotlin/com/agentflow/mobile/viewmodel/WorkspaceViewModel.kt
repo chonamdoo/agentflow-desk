@@ -15,6 +15,10 @@ import com.agentflow.mobile.domain.starter.StarterIssuesRepository
 import com.agentflow.mobile.prefs.DevicePrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.sync.Mutex
 
 private object UnavailableStarterIssuesRepository : StarterIssuesRepository {
@@ -51,6 +55,15 @@ class WorkspaceViewModel @Inject constructor(
     ) : this(repository, prefs, UnavailableStarterIssuesRepository)
 
     private val mutation = Mutex()
+    private val messageChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = messageChannel.receiveAsFlow()
+
+    internal val mutationScope: CoroutineScope
+        get() = viewModelScope
+
+    fun reportBudgetSaveError(message: String) {
+        messageChannel.trySend(message)
+    }
 
     private val editors = mutableMapOf<Pair<HostProfile, String>, ProjectNoteEditor>()
 
@@ -109,6 +122,8 @@ class WorkspaceViewModel @Inject constructor(
             expectedRepo = repo,
             forSend = true,
         )
+
+    suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))

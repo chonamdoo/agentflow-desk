@@ -99,6 +99,9 @@ object BotBrowserEventMapper {
         )
     }
 
+    fun parseResolvedRunId(obj: JsonObject): String =
+        obj.str("runId") ?: throw AgUiParseException("Missing required field: runId")
+
     private fun JsonObject.str(key: String): String? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
 
@@ -211,6 +214,19 @@ object BotBrowserActivityReducer {
             runId = state.runId ?: event.runId,
             activeWall = nextWall,
             updatedAtEpochMs = maxOf(state.updatedAtEpochMs, event.timestamp),
+        )
+    }
+
+    fun reduceWallResolved(
+        state: BotBrowserActivityState,
+        runId: String,
+        timestamp: Long,
+    ): BotBrowserActivityState {
+        val wall = state.activeWall ?: return state
+        if (wall.runId != null && wall.runId != runId) return state
+        return state.copy(
+            activeWall = null,
+            updatedAtEpochMs = maxOf(state.updatedAtEpochMs, timestamp),
         )
     }
 

@@ -6,10 +6,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.agui.AgUiEvent
 import com.agentflow.mobile.core.agui.AgUiEventParser
+import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.agui.AgUiStateReducer
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotBrowserActivityState
 import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import com.agentflow.mobile.core.model.BotBrowserWallKind
 import com.agentflow.mobile.core.model.HostMode
@@ -20,9 +24,12 @@ import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -117,5 +124,48 @@ class BrowserWallServerTest : WiringServerCase() {
             ).browserActivity
         }
         compose.onNodeWithText(BotBrowserWallAlert.HEADLINE_KO).assertDoesNotExist()
+    }
+
+    @Test
+    fun aWallEndedOnTheComputerLeavesThePhonesOpenState() {
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val phone = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val botId = call(
+            "POST",
+            "/api/bots",
+            """{"slug":"wall-desk-bot","displayName":"로그인 봇","kind":"specialist","role":"ops"}""",
+        ).getValue("bot").jsonObject.text("botId")
+        fun endedOnTheComputer(action: String): String {
+            val runId = call("POST", "/api/bots/$botId/runs", """{"prompt":"로그인이 필요한 일 $action"}""").text("runId")
+            sqlite("UPDATE bot_runs SET state = 'WAITING_HUMAN_WALL' WHERE run_id = '$runId';")
+            call("POST", "/api/bots/$botId/browser/wall/resolve", """{"action":"$action","runId":"$runId"}""")
+            return runId
+        }
+        val ended = listOf(endedOnTheComputer("finish"), endedOnTheComputer("abort"))
+
+        val events = runBlocking {
+            AgUiSseClient(OkHttpClient())
+                .streamBot(baseUrl = phone.host.baseUrl, botId = botId, bearerToken = token, once = true)
+                .toList()
+        }.filterIsInstance<AgUiStreamSignal.EventReceived>()
+            .map { it.event }
+            .filterNot { it is AgUiEvent.StateSnapshot }
+
+        fun wallAfter(runId: String): BotBrowserWallAlert? {
+            val open = BotBrowserWallAlert(
+                botId = botId,
+                runId = runId,
+                wallKind = BotBrowserWallKind.SIGN_IN,
+                url = "https://example.com/login",
+                origin = "https://example.com",
+                siteEtld1 = "example.com",
+                signal = "url:login",
+                message = BotBrowserWallAlert.HEADLINE_KO,
+            )
+            val start = AgUiStreamState(browserActivity = BotBrowserActivityState(botId = botId, activeWall = open))
+            return events.fold(start, AgUiStateReducer::reduce).browserActivity.activeWall
+        }
+        ended.forEach { assertNull(wallAfter(it)) }
+        assertEquals("run-still-open", wallAfter("run-still-open")?.runId)
     }
 }

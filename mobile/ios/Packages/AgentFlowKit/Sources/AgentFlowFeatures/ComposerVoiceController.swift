@@ -1162,7 +1162,6 @@ struct ComposerVoiceToolbar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .footnote) private var statusSize = AgentFlowLegacyTypeSize.v14
-    @ScaledMetric(relativeTo: .caption) private var stopSize = AgentFlowTypeSize.xxxs
     let finishing: Bool
     let running: Bool
     let stopping: Bool
@@ -1243,20 +1242,17 @@ struct ComposerVoiceToolbar: View {
                 .accessibilityLabel("녹음 정지 후 초안에 넣기")
                 .accessibilityIdentifier("composer-voice-stop")
             }
-            if running {
-                Button { onStop?() } label: {
-                    Text("작업 중지")
-                        .font(.system(size: stopSize, weight: .semibold))
-                        .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
-                        .padding(.horizontal, AgentFlowSpace.u2)
-                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                        .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            if running, let onStop {
+                Button(action: onStop) {
+                    ComposerCircleFace(fill: palette.fg) {
+                        ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
+                            .foregroundStyle(palette.panel)
+                    }
                 }
-                .padding(.leading, AgentFlowSpace.u1 - AgentFlowBorder.hairline)
-                .disabled(stopping || onStop == nil)
-                .accessibilityLabel("에이전트 작업 중지")
+                .disabled(stopping)
+                .accessibilityLabel("멈추기")
                 .accessibilityIdentifier("composer-stop-button")
-            } else if !finishing {
+            } else if !running && !finishing {
                 Button { onFinish(true) } label: {
                     ComposerCircleFace(fill: palette.fg) {
                         ShellActionSymbol("arrow.up", size: AgentFlowTypeSize.body, weight: .medium)

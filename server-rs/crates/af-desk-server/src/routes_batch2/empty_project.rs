@@ -41,21 +41,21 @@ const FIRST_COMMIT: [&str; 9] = [
     "Start project",
 ];
 const FIRST_COMMIT_AUTHOR: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "AgentFlow Desk"),
+    ("GIT_AUTHOR_NAME", "Nara"),
     ("GIT_AUTHOR_EMAIL", "desk@agentflow.invalid"),
-    ("GIT_COMMITTER_NAME", "AgentFlow Desk"),
+    ("GIT_COMMITTER_NAME", "Nara"),
     ("GIT_COMMITTER_EMAIL", "desk@agentflow.invalid"),
 ];
 
 type Failure = (StatusCode, &'static str, String);
 
-struct NewFolder {
+pub struct NewFolder {
     path: PathBuf,
     keep: bool,
 }
 
 impl NewFolder {
-    fn create(path: PathBuf) -> Result<Self, Failure> {
+    pub fn create(path: PathBuf) -> Result<Self, Failure> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| unavailable(&path, &err))?;
         }
@@ -82,8 +82,8 @@ impl Drop for NewFolder {
     }
 }
 
-pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, ctx).await {
+pub async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, &ctx.as_af()).await {
         return refusal;
     }
     let body = match parse_json_body(ctx.body, ctx) {
@@ -98,7 +98,7 @@ pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
+pub async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
     let folder = NewFolder::create(target_dir(body)?)?;
     run_git(&folder.path, &INIT, &[]).await?;
     run_git(&folder.path, &FIRST_COMMIT, &FIRST_COMMIT_AUTHOR).await?;
@@ -232,7 +232,7 @@ async fn register(mut folder: NewFolder, ctx: &Batch2Context<'_>) -> Response<Fu
         ..*ctx
     };
     folder.keep = true;
-    let response = af_cli::handle(&Method::POST, PROJECT_ADD, &add)
+    let response = af_cli::handle(&Method::POST, PROJECT_ADD, &add.as_af())
         .await
         .unwrap_or_else(|| {
             json_error_opts(

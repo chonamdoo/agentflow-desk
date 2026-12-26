@@ -101,12 +101,16 @@ export const BUSY_REFRESH_MS = 30_000;
  */
 export const IDLE_REFRESH_MS = 5 * 60_000;
 
+export function readyForYouCount(inProgress: FactoryStatus["inProgress"]): number {
+  return inProgress.filter((w) => w.step === "merge" && w.stage === "verifying").length;
+}
+
 /** How often an open factory view refetches its status: fast only while work is in flight. */
 export function statusRefreshMs(status: FactoryStatus | undefined): number {
   const busy =
     !status ||
     status.activeSessions > 0 ||
-    status.inProgress.length > 0 ||
+    status.inProgress.some((w) => w.stage !== "watching") ||
     status.loopState === "discovering";
   return busy ? BUSY_REFRESH_MS : IDLE_REFRESH_MS;
 }
@@ -194,6 +198,8 @@ const MODE_ERRORS: Record<string, string> = {
   vision_required: "Write and save the vision file first.",
   limits_required: "Set the factory limits first.",
   budget_required: "Set a daily budget (dollars or tokens).",
+  owner_required: "Only the Nara owner can change post-merge watch settings.",
+  capability_unavailable: "Post-merge watch is currently turned off on this server.",
 };
 
 /** A readable reason for a refused mode switch. */

@@ -89,7 +89,7 @@ class UnknownInboxServerTest : WiringServerCase() {
                         selected = selected, onSelectProject = { selected = it },
                         online = true, scope = phone.host.scope, workspace = workspace,
                         onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
-                        onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                        onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {}, lastReadEpochMs = 0L,
                     )
                 }
             }

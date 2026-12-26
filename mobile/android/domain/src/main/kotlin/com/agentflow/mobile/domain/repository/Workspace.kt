@@ -7,6 +7,25 @@ import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StarterIssueItem
 
+enum class ResponseStylePreset(val wire: String, val labelKo: String) {
+    DEFAULT("default", "쉬운 설명 · 간결체"),
+    CONCISE("concise", "짧고 핵심만"),
+    FRIENDLY("friendly", "친근한 설명"),
+    CUSTOM("custom", "직접 쓰기"),
+    NONE("none", "끔");
+
+    companion object {
+        const val CUSTOM_MAX_CHARS = 4000
+        fun fromWire(value: String?): ResponseStylePreset? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+data class DeskGeneralSettings(
+    val responseStylePreset: String?,
+    val responseStyleCustomText: String = "",
+    val autoCompactThresholdPercent: Int? = null,
+)
+
 data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)
 data class TranscriptHit(val sessionId: String, val snippet: String, val itemId: String)
 data class WorkspacePage<T>(val records: List<T>, val cursor: String?)
@@ -31,6 +50,8 @@ sealed interface WorkspaceEdit {
     data class DailyAlert(val limit: Double) : WorkspaceEdit
     data class Account(val provider: ProviderId, val label: String) : WorkspaceEdit
     data class Image(val engine: String) : WorkspaceEdit
+    data class ResponseStyle(val preset: String, val customText: String) : WorkspaceEdit
+    data class AutoCompact(val thresholdPercent: Int?) : WorkspaceEdit
 }
 
 data class CatalogTool(val id: String, val title: String, val summary: String, val publisher: String, val transport: String, val risk: String)
@@ -103,6 +124,8 @@ interface Workspace {
     suspend fun flowRuns(host: HostProfile): Result<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>
     suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>>
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
+    suspend fun generalSettings(host: HostProfile): Result<DeskGeneralSettings> =
+        Result.failure(UnsupportedOperationException("settings unavailable"))
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>

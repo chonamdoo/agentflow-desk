@@ -43,7 +43,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 원인 위치:
 
-- X01: `server-rs/crates/af-desk-db/src/bot_workflows.rs:1101-1141`. 본문 내용과 무관하게 `:1126`에서 단계를 `succeeded`로 기록한다. 웹은 `app/apps/web/src/components/bots/workflow-builder.tsx:331`에서 `{ approved }`를 보낸다.
+- X01: `server-rs/crates/af-desk-db-bots/src/bot_workflows.rs:1101-1141`. 본문 내용과 무관하게 `:1126`에서 단계를 `succeeded`로 기록한다. 웹은 `app/apps/web/src/components/bots/workflow-builder.tsx:331`에서 `{ approved }`를 보낸다.
 - X02: `server-rs/crates/af-desk-server/src/session_runner.rs:6214-6215`. 정지 확인이 PM·오케스트레이터 역할에만 걸려 있다. `automation_engine.rs`에는 정지 확인이 없다.
 - X03: `server-rs/crates/af-desk-server/src/automation_engine.rs:1042-1046`, `:1215`. `action.provider`를 그대로 쓴다.
 - X04: `server-rs/crates/af-desk-server/src/bot_chat_runner.rs:879-903`. 꺼진 프로바이더면 `auto_fallback_ids()`의 첫 프로바이더로 바꾸고 모델·계정 지정을 버린다.
@@ -184,7 +184,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 |---|---|---|
 | 워크플로 승인 거절이 진행됨 | X01 | 연결 (P7) |
 | 워크플로의 AI·검토·위임 단계 | 핸드오프를 소비하는 실행기가 없다. `workflow_handoffs`를 읽는 서버 코드는 `host_adopt.rs:1480-1482`, `:1972-1974`(만료·복원 점검)뿐 | 숨김 — 빌더에서 세 단계 종류를 가린다 |
-| 워크플로의 트리거·스킬 지정 | `af-desk-db/src/bot_workflows.rs:895-907`에서 저장, `:250`에서 되읽기만 | 숨김 |
+| 워크플로의 트리거·스킬 지정 | `server-rs/crates/af-desk-db-bots/src/bot_workflows.rs:895-907`에서 저장, `:250`에서 되읽기만 | 숨김 |
 | 자동화가 정지·프로바이더 끄기를 무시 | X02, X03 | 연결 (P1, P3) |
 | 자동화의 요청 본문 권한 승격 | `af-desk-db/src/write.rs:1434`, `automation_engine.rs:1215`, 확인 여정 | 연결 (P6). 그때까지 서버가 이 필드를 무시 |
 | 자동화에 모델이 전달되지 않음 | `automation_engine.rs:1221`의 `None` | 연결 (`resolve_model` 경유) |
@@ -198,7 +198,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 리뷰 패널 | `features/af_cli/review.rs:25-26`이 `afdesk/6`·`afdesk/8`을 요구, 실제 `af`는 §6.3 참조 | 숨김 — 코어가 능력을 줄 때까지 |
 | 노력 수준 `max` | 코어 `crates/af-cli/src/start.rs:2191`이 거부 | 숨김 (선택지) |
 | `agy` 비용을 다른 프로바이더 단가로 계산 | `af-desk-db/src/read.rs:4041-4060` | 연결 — 단가를 모르면 빈 값으로 표시 |
-| `prFeedback` 설정 | `af-desk-db/src/settings.rs:679-705`, `af-desk-server/src/session_pr_feedback.rs` 연결 | 연결 (#2363) — `sessions.pr_feedback` 활성화, 직접 시작한 세션 PR의 체크 실패·신뢰된 수정 요청·충돌을 확인 항목과 `session.pr_feedback` 이벤트로 전달 |
+| `prFeedback` 설정 | `af-desk-db-base/src/settings.rs:1377-1391`, `af-desk-server/src/session_pr_feedback.rs` 연결 | 연결 (#2363) — `sessions.pr_feedback` 활성화, 직접 시작한 세션 PR의 체크 실패·신뢰된 수정 요청·충돌을 확인 항목과 `session.pr_feedback` 이벤트로 전달 |
 | 보조 모델 설정(`utilityModel`) | `af-desk-server/src/utility_model.rs` 연결 | 연결 (#2363) — `settings.utility_model` 활성화, `text_only_one_shot` 능력 검증 후 비동기 보조 작업(제목·후속 제안·알림 요약·인수인계 요약)에 사용 |
 | 외부 MCP가 자동·전체 권한에서 승인 없이 붙음 | `providers/mod.rs:1194-1206`, `providers/claude.rs:1270-1278` | 연결 (P6) |
 | 설정 파일 쓰기 API의 `.git` | X05 | 연결 (P8) |
@@ -293,7 +293,7 @@ GitHub의 `ubuntu-latest`는 고정 바이너리를 설치하지 않는다. 기�
 | 역할 턴의 전체 정지 확인 삭제 | `session_runner.rs:6215` | 0 | 생존 |
 | 모바일 권한 범위 거부 목록 전체 무력화 | `auth.rs:1012` `is_cds_denied_path` | 0 | 생존 |
 | 설정 파일 쓰기의 금지 디렉터리 목록 비움 | `features/read_api/system_fs.rs:53` | 0 | 생존 |
-| 프로바이더 끄기 판정을 항상 "켜짐"으로 | `af-desk-db/src/settings.rs:1152` `is_provider_disabled` | 0 | 생존 |
+| 프로바이더 끄기 판정을 항상 "켜짐"으로 | `af-desk-db-base/src/settings.rs:1924` `is_provider_disabled` | 0 | 생존 |
 | 그룹 방 시작 시 전체 정지 확인 삭제 | `room_runner.rs:3113` | 0 | 생존 |
 | 전체 정지 해제를 누구나 가능하게 | `routes_batch3/mobile_parity.rs`의 소유자 확인 2곳 | 0 | 생존 |
 | 무인 거부 권한을 전체 우회 인자로 바꿈 | `providers/claude.rs:926-928` | 0 | 생존 |
