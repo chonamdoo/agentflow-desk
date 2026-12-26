@@ -8,6 +8,9 @@ import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
+import com.agentflow.mobile.core.network.dto.HostResourcesChangedEvent
+import com.agentflow.mobile.core.network.dto.HostResourcesRealtimeParser
+import com.agentflow.mobile.core.network.dto.TaggedHostResourcesEvent
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
@@ -20,9 +23,15 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -512,6 +521,44 @@ class DeskRealtimeClient(
     private val initialReconnectDelayMs: Long = 1_000L,
     private val maxReconnectDelayMs: Long = 15_000L,
 ) {
+    private val hostResourcesBus = MutableSharedFlow<TaggedHostResourcesEvent>(
+        extraBufferCapacity = 32,
+    )
+
+    fun hostResourcesEvents(): SharedFlow<TaggedHostResourcesEvent> = hostResourcesBus.asSharedFlow()
+
+    fun observeHostResourcesEvents(
+        baseUrl: String,
+        bearerToken: String?,
+        binding: HostBinding? = null,
+        onUnauthorized: () -> Unit = {},
+    ): Flow<HostResourcesChangedEvent> = channelFlow {
+        val normalizedTarget = baseUrl.trim().trimEnd('/')
+        val collector = hostResourcesBus
+            .filter { tagged ->
+                tagged.baseUrl == normalizedTarget &&
+                    (binding == null || tagged.binding == null || tagged.binding == binding)
+            }
+            .map { it.event }
+        val stream = observeStream(
+            baseUrl = baseUrl,
+            bearerToken = bearerToken,
+            binding = binding,
+            onUnauthorized = onUnauthorized,
+            includeConnectionLifecycle = false,
+            publishConnectionId = false,
+            allowConnectionId = false,
+        )
+        val streamJob = launch {
+            stream.collect { }
+        }
+        try {
+            collector.collect { event -> send(event) }
+        } finally {
+            streamJob.cancel()
+        }
+    }
+
     fun clearConnectionId() {
         connectionIdStore?.clearAll()
     }
@@ -671,6 +718,17 @@ class DeskRealtimeClient(
                         }
                         val events = DeskRealtimeEventParser.parseFrame(text)
                         events.forEach { event -> trySend(event) }
+                        val normalizedBase = baseUrl.trim().trimEnd('/')
+                        val resourceEvents = HostResourcesRealtimeParser.parseFrames(text)
+                        resourceEvents.forEach { resourceEvent ->
+                            hostResourcesBus.tryEmit(
+                                TaggedHostResourcesEvent(
+                                    baseUrl = normalizedBase,
+                                    binding = binding,
+                                    event = resourceEvent,
+                                ),
+                            )
+                        }
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
