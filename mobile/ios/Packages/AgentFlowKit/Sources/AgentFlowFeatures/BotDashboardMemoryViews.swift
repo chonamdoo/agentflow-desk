@@ -99,6 +99,7 @@ public final class BotDashboardMemoryViewModel {
     private var memoryLoadGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
     private var pageBundleGeneration: UInt64 = 0
+    private var pageCheckSequence: UInt64 = 0
     private var confirmRequestIdByPreviewSha: [String: String] = [:]
 
     public init() {}
@@ -957,6 +958,37 @@ public final class BotDashboardMemoryViewModel {
             pageBundleError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
         }
+    }
+
+    struct PageCheck {
+        let opening: UInt64
+        let sequence: UInt64
+    }
+
+    func beginPageCheck() -> PageCheck {
+        pageCheckSequence &+= 1
+        return PageCheck(opening: pageBundleGeneration, sequence: pageCheckSequence)
+    }
+
+    func isSameOpening(_ check: PageCheck) -> Bool {
+        check.opening == pageBundleGeneration
+    }
+
+    func isLatestCheck(_ check: PageCheck) -> Bool {
+        isSameOpening(check) && check.sequence == pageCheckSequence
+    }
+
+    func refreshPageBundle(_ bundle: BotPageBundleResponse, for check: PageCheck) {
+        guard isSameOpening(check), check.sequence == pageCheckSequence,
+              selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
+        selectedPageBundle = bundle
+    }
+
+    func hidePageBundle(pageId: String, reason: String) {
+        guard selectedPageBundle?.page.pageId == pageId else { return }
+        pageBundleGeneration &+= 1
+        selectedPageBundle = nil
+        pageBundleError = reason
     }
 
     @discardableResult
@@ -2686,14 +2718,15 @@ public struct BotPageBundleViewerSheet: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let displayPage = viewModel.selectedPageBundle?.page ?? pageSummary
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                        KindTag(pageSummary.sourceKindLabelKo)
-                        KindTag("v\(pageSummary.currentVersion)")
-                        if !pageSummary.compiledSha256.isEmpty {
-                            KindTag("sha \(String(pageSummary.compiledSha256.prefix(10)))")
+                        KindTag(displayPage.sourceKindLabelKo)
+                        KindTag("v\(displayPage.currentVersion)")
+                        if !displayPage.compiledSha256.isEmpty {
+                            KindTag("sha \(String(displayPage.compiledSha256.prefix(10)))")
                         }
                     }
 
@@ -2765,7 +2798,10 @@ public struct BotPageBundleViewerSheet: View {
                 .padding(AgentFlowSpace.u4)
             }
             .screenBackground(palette)
-            .navigationTitle(pageSummary.title)
+            .modifier(BotPageWatch(
+                pageId: pageSummary.pageId, viewModel: viewModel, client: client, onUnauthorized: onUnauthorized
+            ))
+            .navigationTitle(displayPage.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
