@@ -1527,14 +1527,17 @@ impl crate::AccessDb<'_> {
                     });
                 }
 
-                let appr_row: Option<(String, i64)> = tx
+                let appr_row: Option<(String, i64, String, String, String)> = tx
                     .query_row(
-                        "SELECT status, expires_at FROM bot_approvals WHERE approval_id = ?1",
+                        "SELECT status, expires_at, bot_id, run_id, action_id \
+                         FROM bot_approvals WHERE approval_id = ?1",
                         [&rec.approval_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .optional()?;
-                let Some((appr_status, appr_exp)) = appr_row else {
+                let Some((appr_status, appr_exp, appr_bot_id, appr_run_id, appr_action_id)) =
+                    appr_row
+                else {
                     return Err(DbError::NotFound {
                         code: "approval_not_found",
                         message: "Referenced bot approval not found".to_string(),
@@ -1599,29 +1602,53 @@ impl crate::AccessDb<'_> {
                          WHERE approval_id = ?1 AND status = 'waiting'",
                         params![&rec.approval_id, now],
                     );
-                    let denied: Option<(String, String)> = tx
-                        .query_row(
-                            "SELECT run_id, action_id FROM bot_approvals \
-                             WHERE approval_id = ?1 LIMIT 1",
-                            [&rec.approval_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    if let Some((run_id, _)) =
-                        denied.filter(|(_, action_id)| !is_skill_script_action(action_id))
-                    {
+                    if !is_skill_script_action(&appr_action_id) {
                         let _ = tx.execute(
                             "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
                              WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
-                            params![run_id, now],
+                            params![&appr_run_id, now],
                         );
                     }
                 }
-                tx.execute(
+                let updated_ticket = tx.execute(
                     "UPDATE action_tickets SET status = 'consumed', consumed_at = ?2 \
                      WHERE ticket_id = ?1 AND status = 'pending'",
                     params![ticket_id, now],
                 )?;
+                if updated_ticket == 0 {
+                    return Err(DbError::Conflict {
+                        code: "ticket_already_consumed",
+                        message: "Action ticket is no longer pending".to_string(),
+                    });
+                }
+                if next_approval_status == "approved" {
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.approval.approved",
+                        &json!({
+                            "approvalId": rec.approval_id,
+                            "botId": appr_bot_id,
+                            "runId": appr_run_id,
+                            "actionId": appr_action_id,
+                            "approvedBy": actor,
+                        }),
+                    )?;
+                } else {
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.approval.denied",
+                        &json!({
+                            "approvalId": rec.approval_id,
+                            "botId": appr_bot_id,
+                            "runId": appr_run_id,
+                            "actionId": appr_action_id,
+                            "actor": actor,
+                            "reason": reason.map(str::trim).filter(|s| !s.is_empty()),
+                        }),
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
