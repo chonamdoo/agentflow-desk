@@ -251,6 +251,7 @@ struct ComposerFollowupSuggestionConfig {
 struct ComposerFollowupSuggestionBar: View {
     @Environment(\.colorScheme) private var colorScheme
     let config: ComposerFollowupSuggestionConfig
+    var onInsertCursor: () -> Void = {}
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -275,6 +276,9 @@ struct ComposerFollowupSuggestionBar: View {
             }
             Button {
                 config.onApply(false)
+                if !config.sendOnClick {
+                    onInsertCursor()
+                }
             } label: {
                 Text(actionTitle)
                     .font(AgentFlowFont.xxs.weight(.semibold))
@@ -622,8 +626,10 @@ struct UnifiedChatComposer: View {
                 }
 
                 if let followupSuggestion, text.isEmpty, !dictating {
-                    ComposerFollowupSuggestionBar(config: followupSuggestion)
-                        .padding(.horizontal, AgentFlowSpace.u1)
+                    ComposerFollowupSuggestionBar(config: followupSuggestion) {
+                        suggestionCursorToken += 1
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u1)
                 }
 
                 if dictating {
@@ -856,8 +862,8 @@ struct UnifiedChatComposer: View {
         }()
         if #available(iOS 17.0, macOS 14.0, *) {
             baseField
-                .onKeyPress(.tab) {
-                    guard let followupSuggestion, text.isEmpty else { return .ignored }
+                .onKeyPress(keys: [.tab], phases: .down) { press in
+                    guard !press.modifiers.contains(.shift), let followupSuggestion, text.isEmpty else { return .ignored }
                     followupSuggestion.onApply(true)
                     suggestionCursorToken += 1
                     return .handled

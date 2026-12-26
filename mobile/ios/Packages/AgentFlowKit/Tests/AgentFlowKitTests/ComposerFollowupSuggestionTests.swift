@@ -199,6 +199,55 @@ final class ComposerFollowupSuggestionTests: XCTestCase {
         ]
         XCTAssertNil(question.visibleFollowupSuggestion(settings: enabled, canCompose: true))
 
+        var withQuote = base
+        withQuote.attachedQuotes = [
+            AttachedQuoteDraft(
+                ref: QuoteRef(sessionId: "s-0", itemId: "i-0", contentRevision: 1, contentSha256: "abc"),
+                previewText: "인용",
+                speakerOrigin: "user",
+                projectId: "p-1",
+                visibilityScope: "project",
+                createdAt: "2026-12-26T00:00:00Z",
+                hostId: "host-a",
+                sessionTitle: "이전 대화"
+            )
+        ]
+        XCTAssertNil(withQuote.visibleFollowupSuggestion(settings: enabled, canCompose: true))
+
+        let choiceJson = #"[{"blockId":"c-1","fenceIndex":0,"block":{"kind":"choice_list","title":"선택","options":[{"id":"o-1","title":"예"},{"id":"o-2","title":"아니오"}]}}]"#
+        let choiceMsg = ProjectSessionMessage(id: "m-choice", role: .assistant, content: "고르세요", genuiBlocksJson: choiceJson)
+        let plainMsg = ProjectSessionMessage(id: "m-plain", role: .assistant, content: "완료했습니다")
+        let userMsg = ProjectSessionMessage(id: "m-user", role: .user, content: "다음")
+
+        XCTAssertTrue(ProjectSessionView.hasActiveDecisionCard(messages: [choiceMsg], submittedChoiceBlockIds: []))
+        XCTAssertFalse(ProjectSessionView.hasActiveDecisionCard(messages: [choiceMsg], submittedChoiceBlockIds: ["m-choice"]))
+        XCTAssertFalse(ProjectSessionView.hasActiveDecisionCard(messages: [choiceMsg, userMsg, plainMsg], submittedChoiceBlockIds: []))
+        XCTAssertFalse(ProjectSessionView.hasActiveDecisionCard(messages: [choiceMsg, userMsg], submittedChoiceBlockIds: []))
+
+        let staleTurnFollowup = SessionItemDTO(
+            sessionId: "s-1",
+            threadId: "th-1",
+            turnId: "turn-old",
+            position: 3,
+            item: .object([
+                "id": .string("fu-stale"),
+                "kind": .string("followups"),
+                "suggestions": .array([.object(["prompt": .string("옛 턴 추천")])])
+            ]),
+            createdAt: nil,
+            updatedAt: nil
+        )
+        let newerMsg = SessionItemDTO(
+            sessionId: "s-1",
+            threadId: "th-1",
+            turnId: "turn-new",
+            position: 1,
+            item: .object(["id": .string("m-new"), "kind": .string("assistant_message"), "text": .string("새 답변")]),
+            createdAt: nil,
+            updatedAt: nil
+        )
+        XCTAssertNil(DtoMapper.mapSessionFollowups(from: [newerMsg, staleTurnFollowup]))
+
         let reducer = ProjectSessionReducer()
         let dismissed = reducer.reduce(state: base, intent: .dismissFollowupSuggestion).state
         XCTAssertEqual(dismissed.dismissedFollowupItemId, "fu-1")

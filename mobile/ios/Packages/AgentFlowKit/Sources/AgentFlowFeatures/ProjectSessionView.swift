@@ -448,6 +448,19 @@ public struct ProjectSessionView: View {
         }
     }
 
+    static func hasActiveDecisionCard(
+        messages: [ProjectSessionMessage],
+        submittedChoiceBlockIds: Set<String>
+    ) -> Bool {
+        guard let offset = messages.lastIndex(where: { $0.role == .assistant }) else { return false }
+        guard !messages[(offset + 1)...].contains(where: { $0.role == .user }) else { return false }
+        let latest = messages[offset]
+        guard !submittedChoiceBlockIds.contains(latest.id) else { return false }
+        return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트").contains { core in
+            core.isSelectable || core.canSubmitForm
+        }
+    }
+
     @ViewBuilder
     private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
@@ -596,13 +609,11 @@ public struct ProjectSessionView: View {
                 let canOpenRecallSearch = projectsStore != nil
                     && connectionStore != nil
                     && (recallClient != nil || connectionStore?.state.workspace != nil)
-                let hasPendingDecisionCard = state.messages.contains { msg in
-                    guard msg.role == .assistant, !submittedChoiceBlockIds.contains(msg.id) else { return false }
-                    return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: msg.genuiBlocksJson, agentName: "어시스턴트").contains { core in
-                        !core.block.isSubmitted && (core.isSelectable || core.canSubmitForm)
-                    }
-                }
-                let effectiveFollowupsSettings = followupsSettings ?? loadedFollowupsSettings ?? FollowupsSettings()
+                let hasPendingDecisionCard = Self.hasActiveDecisionCard(
+                    messages: state.messages,
+                    submittedChoiceBlockIds: submittedChoiceBlockIds
+                )
+                let effectiveFollowupsSettings = followupsSettings ?? loadedFollowupsSettings ?? FollowupsSettings(enabled: false, sendOnClick: false)
                 let followupConfig: ComposerFollowupSuggestionConfig? = state.visibleFollowupSuggestion(
                     settings: effectiveFollowupsSettings,
                     canCompose: canCompose,

@@ -2051,15 +2051,22 @@ extension DtoMapper {
 
     static func mapSessionFollowups(from sortedItems: [SessionItemDTO]) -> SessionFollowups? {
         var latest: SessionFollowups?
+        var latestTurnId: String?
         for entry in sortedItems {
             guard let obj = entry.item?.objectValue else { continue }
             let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanTurn = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entryTurnId = (cleanTurn?.isEmpty == false) ? cleanTurn : nil
             switch kind {
             case "user_message", "assistant_message", "agent_message":
                 latest = nil
+                if let entryTurnId { latestTurnId = entryTurnId }
             case "followups":
-                let fallbackId = "\(entry.turnId ?? "turn")-followups-\(entry.position ?? 0)"
-                if let mapped = mapSessionFollowups(itemObj: obj, turnId: entry.turnId, fallbackId: fallbackId) {
+                if let latestTurnId, let entryTurnId, entryTurnId != latestTurnId {
+                    continue
+                }
+                let fallbackId = "\(entryTurnId ?? "turn")-followups-\(entry.position ?? 0)"
+                if let mapped = mapSessionFollowups(itemObj: obj, turnId: entryTurnId, fallbackId: fallbackId) {
                     latest = mapped
                 }
             default:
