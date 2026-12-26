@@ -26,11 +26,36 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
             let limitsDto = try? await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/limits", bearerToken: context.token) as UsageLimitsDTO
             try await profileStore.verifyContextActive(context)
             let windows = limitsDto?.windows ?? []
+            var providerCapabilities: [AccountFailoverProvider: ProviderAccountCapabilities] = [:]
+            if let capsMap = accountsDto.providerCapabilities {
+                for (rawKey, caps) in capsMap {
+                    if let provider = AccountFailoverProvider(wire: rawKey) {
+                        providerCapabilities[provider] = caps
+                    }
+                }
+            }
+            var providerDisplayNames: [AccountFailoverProvider: String] = [:]
+            if let nameMap = accountsDto.providerDisplayNames {
+                for (rawKey, name) in nameMap {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let provider = AccountFailoverProvider(wire: rawKey), !trimmed.isEmpty {
+                        providerDisplayNames[provider] = trimmed
+                    }
+                }
+            }
             let accounts: [ProviderAccountItem] = (accountsDto.accounts ?? []).compactMap { envelope in
                 guard let detail = envelope.account, detail.archivedAt == nil else { return nil }
                 guard let provider = AccountFailoverProvider(wire: detail.providerKind) else { return nil }
                 let resolvedId = (detail.id?.isEmpty == false ? detail.id : envelope.id) ?? ""
                 guard !resolvedId.isEmpty else { return nil }
+                if let detailCaps = detail.capabilities, providerCapabilities[provider] == nil {
+                    providerCapabilities[provider] = detailCaps
+                }
+                if let detailDisplay = detail.providerDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !detailDisplay.isEmpty,
+                   providerDisplayNames[provider] == nil {
+                    providerDisplayNames[provider] = detailDisplay
+                }
                 let authMode = detail.authMode ?? "subscription_cli"
                 let quota = buildQuota(
                     statusSnapshot: envelope.status?.quotaSnapshot,
@@ -57,13 +82,18 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     verificationState: envelope.status?.verificationState,
                     isolationStatus: envelope.status?.isolationStatus,
                     failureClass: envelope.status?.failureClass,
-                    lastCheckedAt: envelope.status?.lastCheckedAt
+                    lastCheckedAt: envelope.status?.lastCheckedAt,
+                    providerDisplayName: providerDisplayNames[provider] ?? detail.providerDisplayName
                 )
             }
+            let multiAccountAvailable = snapshot.capabilities?.items?["providers.multi_account_login"]?.state == "available"
             return AccountFailoverSnapshot(
                 policies: [:],
                 accounts: accounts,
-                allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false
+                allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false,
+                multiAccountLoginAvailable: multiAccountAvailable,
+                providerCapabilities: providerCapabilities,
+                providerDisplayNames: providerDisplayNames
             )
         }
     }

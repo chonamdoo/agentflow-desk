@@ -1,7 +1,10 @@
 @testable import AgentFlowData
 import AgentFlowDomain
+@testable import AgentFlowDesignSystem
+@testable import AgentFlowFeatures
 import Foundation
 import Security
+import SwiftUI
 import XCTest
 
 private final class SimulatedKeychainBackend: @unchecked Sendable {
@@ -141,7 +144,8 @@ final class AccountFailoverSettingsTests: XCTestCase {
             enabled: true,
             priority: 1,
             verificationState: "needs_login",
-            failureClass: "cli_auth_expired"
+            failureClass: "cli_auth_expired",
+            providerDisplayName: "Claude"
         )
         let expiredBanner = AccountRecoveryClassifier.classify(expired)
         XCTAssertEqual(expiredBanner?.title, "Claude · 계정 2에 다시 로그인하세요")
@@ -275,5 +279,300 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertEqual(json["projectId"] as? String, "proj-1")
         XCTAssertEqual(json["provider"] as? String, "codex")
         XCTAssertEqual(json["accountId"] as? String, "cx2")
+    }
+
+    private func fixtureURL(_ name: String) -> URL {
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = thisFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return repoRoot
+            .appendingPathComponent("design/fixtures/provider-login/v1")
+            .appendingPathComponent(name)
+    }
+
+    func testD20CapabilitiesFixturesAndFailClosedDefaults() throws {
+        let emptyDecoded = try JSONDecoder().decode(ProviderAccountCapabilities.self, from: Data("{}".utf8))
+        XCTAssertEqual(emptyDecoded, .allDisabled)
+        XCTAssertFalse(emptyDecoded.supportsMultiAccount)
+        XCTAssertFalse(emptyDecoded.supportsConcurrentMultiAccount)
+        XCTAssertFalse(emptyDecoded.supportsIndividualLogout)
+
+        struct ProfileFixture: Decodable {
+            struct SampleAccount: Decodable {
+                let accountId: String
+                let isolationStatus: String
+                let verificationState: String
+            }
+            struct Profile: Decodable {
+                let name: String
+                let providerId: String
+                let expectedMultiAccountUnlocked: Bool
+                let capabilities: ProviderAccountCapabilities
+                let sampleAccounts: [SampleAccount]
+            }
+            let schema: Int
+            let profiles: [Profile]
+        }
+
+        let data = try Data(contentsOf: fixtureURL("05-capabilities-n-account.json"))
+        let fixture = try JSONDecoder().decode(ProfileFixture.self, from: data)
+        XCTAssertEqual(fixture.schema, 1)
+        XCTAssertEqual(fixture.profiles.count, 4)
+
+        for profile in fixture.profiles {
+            XCTAssertEqual(
+                profile.capabilities.supportsMultiAccount,
+                profile.expectedMultiAccountUnlocked,
+                profile.name
+            )
+            let provider = try XCTUnwrap(AccountFailoverProvider(wire: profile.providerId))
+            let accounts = profile.sampleAccounts.enumerated().map { idx, acct in
+                ProviderAccountItem(
+                    id: acct.accountId,
+                    provider: provider,
+                    label: acct.accountId,
+                    authMode: "subscription_cli",
+                    enabled: true,
+                    priority: idx,
+                    defaultDisplayNumber: idx + 1,
+                    verificationState: acct.verificationState,
+                    isolationStatus: acct.isolationStatus
+                )
+            }
+            let slices = AccountFailoverProjection.buildSlices(
+                snapshot: AccountFailoverSnapshot(
+                    accounts: accounts,
+                    providerCapabilities: [provider: profile.capabilities],
+                    providerDisplayNames: [provider: profile.providerId]
+                )
+            )
+            XCTAssertEqual(slices.count, 1)
+            XCTAssertEqual(slices[0].allAccounts.count, profile.sampleAccounts.count)
+            XCTAssertTrue(slices[0].hasReportedCapabilities)
+            XCTAssertEqual(slices[0].autoSwitchOnLimit, false)
+        }
+
+        XCTAssertTrue(AccountFailoverProjection.defaultSlices().isEmpty)
+    }
+
+    func testD20VirtualFourthProviderThreeAccountsFlowThroughReducer() throws {
+        let nextProvider = try XCTUnwrap(AccountFailoverProvider(wire: "provider-next"))
+        let nextCaps = ProviderAccountCapabilities(
+            officialLogin: true,
+            identityVerification: true,
+            isolatedMultiProfile: true,
+            individualLogout: false,
+            concurrentMultiAccount: true,
+            perAccountUsageSource: false,
+            latestVersionCheck: false,
+            optInAutoUpdate: false
+        )
+        let accounts = (1...3).map { idx in
+            ProviderAccountItem(
+                id: "provider-next-0\(idx)",
+                provider: nextProvider,
+                label: "Next \(idx)",
+                authMode: "subscription_cli",
+                enabled: true,
+                priority: idx - 1,
+                defaultDisplayNumber: idx,
+                verificationState: "verified",
+                isolationStatus: "isolated_verified",
+                providerDisplayName: "Provider Next"
+            )
+        }
+        let reducer = AccountFailoverReducer()
+        let load = reducer.reduce(state: AccountFailoverState(), intent: .load)
+        let loaded = reducer.reduce(
+            state: load.state,
+            intent: .loaded(
+                AccountFailoverSnapshot(
+                    policies: [nextProvider: ProviderFailoverPolicyData(autoSwitchOnLimit: true, backupAccountIds: ["provider-next-02"])],
+                    accounts: accounts,
+                    allowConversationAccountSwitch: true,
+                    multiAccountLoginAvailable: true,
+                    providerCapabilities: [nextProvider: nextCaps],
+                    providerDisplayNames: [nextProvider: "Provider Next"]
+                ),
+                generation: load.state.loadGeneration,
+                startEpoch: 0
+            )
+        ).state
+
+        XCTAssertEqual(loaded.settingsSlice.slices.count, 1)
+        let slice = try XCTUnwrap(loaded.settingsSlice.slices.first)
+        XCTAssertEqual(slice.provider, nextProvider)
+        XCTAssertEqual(slice.displayName, "Provider Next")
+        XCTAssertEqual(slice.allAccounts.map(\.id), ["provider-next-01", "provider-next-02", "provider-next-03"])
+        XCTAssertTrue(slice.capabilities.supportsMultiAccount)
+        XCTAssertFalse(slice.capabilities.supportsIndividualLogout)
+        XCTAssertFalse(slice.autoSwitchOnLimit)
+
+        let picked = reducer.reduce(
+            state: loaded,
+            intent: .selectConversationAccount(provider: nextProvider, accountId: "provider-next-03")
+        ).state
+        XCTAssertEqual(picked.settingsSlice.selectedNewChatAccounts[nextProvider], "provider-next-03")
+
+        let reset = reducer.reduce(state: picked, intent: .resetForConnectionChange).state
+        XCTAssertTrue(reset.settingsSlice.slices.isEmpty)
+        XCTAssertTrue(reset.settingsSlice.selectedNewChatAccounts.isEmpty)
+    }
+
+    func testD20AccessControlAndErrorCodesFromFixture() throws {
+        struct AccessFixture: Decodable {
+            struct CallerEntry: Decodable {
+                let caller: String
+                let loginCopyCommand: String
+                let loginStart: String
+                let loginStatus: String
+                let loginCancel: String
+                let accountManage: String
+                let mirrorAuthUrlOrCode: Bool
+            }
+            struct ForbiddenBody: Decodable {
+                struct Err: Decodable {
+                    let code: String
+                    let message: String
+                }
+                let error: Err
+            }
+            struct ForbiddenResponse: Decodable {
+                let status: Int
+                let body: ForbiddenBody
+            }
+            struct ErrorEntry: Decodable {
+                let status: Int
+                let code: String
+            }
+            let callerMatrix: [CallerEntry]
+            let mobileLoginForbiddenResponse: ForbiddenResponse
+            let accountErrorCodes: [ErrorEntry]
+        }
+
+        let data = try Data(contentsOf: fixtureURL("04-access-control-errors.json"))
+        let fixture = try JSONDecoder().decode(AccessFixture.self, from: data)
+
+        for entry in fixture.callerMatrix {
+            XCTAssertFalse(entry.mirrorAuthUrlOrCode, entry.caller)
+            if entry.caller == "mobile_standard" || entry.caller == "mobile_readonly" {
+                XCTAssertEqual(entry.loginCopyCommand, "403 forbidden")
+                XCTAssertEqual(entry.loginStart, "403 forbidden")
+                XCTAssertEqual(entry.loginStatus, "403 forbidden")
+                XCTAssertEqual(entry.loginCancel, "403 forbidden")
+                XCTAssertEqual(entry.accountManage, "403 forbidden")
+            }
+        }
+
+        let forbiddenMsg = ProviderAccountErrorClassifier.messageKo(
+            statusCode: fixture.mobileLoginForbiddenResponse.status,
+            code: fixture.mobileLoginForbiddenResponse.body.error.code
+        )
+        XCTAssertNotNil(forbiddenMsg)
+        XCTAssertTrue(ProviderAccountErrorClassifier.isMobileLoginActionForbidden(scope: .standard))
+        XCTAssertTrue(ProviderAccountErrorClassifier.isMobileLoginActionForbidden(scope: .readonly))
+
+        XCTAssertEqual(fixture.accountErrorCodes.count, 13)
+        for entry in fixture.accountErrorCodes {
+            let msg = ProviderAccountErrorClassifier.messageKo(statusCode: entry.status, code: entry.code)
+            XCTAssertNotNil(msg, "Missing Korean message for \(entry.code)")
+            XCTAssertFalse(msg?.isEmpty ?? true, entry.code)
+        }
+    }
+
+    func testD20MobileDtosDecodeCleanlyWithoutHostSecretsOrCodes() throws {
+        let legacyData = try Data(contentsOf: fixtureURL("01-legacy-copy-command.json"))
+        let legacyObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: legacyData) as? [String: Any])
+        let cases = try XCTUnwrap(legacyObj["cases"] as? [[String: Any]])
+        let firstResp = try XCTUnwrap(cases.first?["response"] as? [String: Any])
+        let respBytes = try JSONSerialization.data(withJSONObject: firstResp)
+        let detail = try JSONDecoder().decode(ProviderAccountDetailDTO.self, from: respBytes)
+        XCTAssertNil(detail.capabilities)
+
+        let statesData = try Data(contentsOf: fixtureURL("03-login-session-states.json"))
+        let statesObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: statesData) as? [String: Any])
+        let states = try XCTUnwrap(statesObj["states"] as? [[String: Any]])
+        let deviceCase = try XCTUnwrap(states.first { ($0["name"] as? String) == "awaiting_user_device_code" })
+        let deviceResp = try XCTUnwrap(deviceCase["response"] as? [String: Any])
+        let deviceBytes = try JSONSerialization.data(withJSONObject: deviceResp)
+        let statusDto = try JSONDecoder().decode(ProviderAccountStatusDTO.self, from: deviceBytes)
+        XCTAssertEqual(statusDto.accountId, "acc-03")
+        XCTAssertEqual(statusDto.verificationState, "needs_login")
+        let mirrorMirror = Mirror(reflecting: statusDto).children.compactMap(\.label)
+        XCTAssertFalse(mirrorMirror.contains("deviceUserCode"))
+        XCTAssertFalse(mirrorMirror.contains("shellCommand"))
+        XCTAssertFalse(mirrorMirror.contains("authUrl"))
+    }
+
+    @MainActor
+    func testD20AccountSectionRendersDynamicProvidersAt320And375() throws {
+        let nextProvider = try XCTUnwrap(AccountFailoverProvider(wire: "provider-next"))
+        let singleProvider = try XCTUnwrap(AccountFailoverProvider(wire: "provider-single"))
+        let snapshot = AccountFailoverSnapshot(
+            accounts: [
+                ProviderAccountItem(id: "provider-next-01", provider: nextProvider, label: "Next 1", authMode: "subscription_cli", enabled: true, priority: 0, remainingPercent: 80, defaultDisplayNumber: 1, verificationState: "verified", providerDisplayName: "Provider Next"),
+                ProviderAccountItem(id: "provider-next-02", provider: nextProvider, label: "Next 2", authMode: "subscription_cli", enabled: true, priority: 1, remainingPercent: 45, defaultDisplayNumber: 2, verificationState: "verified", providerDisplayName: "Provider Next"),
+                ProviderAccountItem(id: "provider-next-03", provider: nextProvider, label: "Next 3", authMode: "subscription_cli", enabled: true, priority: 2, remainingPercent: 10, isLimited: true, defaultDisplayNumber: 3, verificationState: "verified", providerDisplayName: "Provider Next"),
+                ProviderAccountItem(id: "default:provider-single", provider: singleProvider, label: "Single", authMode: "subscription_cli", enabled: true, priority: 0, defaultDisplayNumber: 1, verificationState: "unverified", providerDisplayName: "Provider Single")
+            ],
+            allowConversationAccountSwitch: true,
+            multiAccountLoginAvailable: true,
+            providerCapabilities: [
+                nextProvider: ProviderAccountCapabilities(officialLogin: true, identityVerification: true, isolatedMultiProfile: true, concurrentMultiAccount: true),
+                singleProvider: ProviderAccountCapabilities(officialLogin: true)
+            ],
+            providerDisplayNames: [
+                nextProvider: "Provider Next",
+                singleProvider: "Provider Single"
+            ]
+        )
+        let state = AccountFailoverSettingsSlice(
+            slices: AccountFailoverProjection.buildSlices(snapshot: snapshot),
+            allowConversationAccountSwitch: true,
+            multiAccountLoginAvailable: true,
+            selectedNewChatAccounts: [nextProvider: "provider-next-03"]
+        )
+        let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_D20_DIR"]
+        if let outDir {
+            try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        }
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let bg = AgentFlowPalette.resolved(for: scheme).bg
+            for width in [320, 375] {
+                let view = AccountFailoverSectionView(
+                    state: state,
+                    hostName: "Mac Studio",
+                    canSwitchConversationAccount: true,
+                    onSelectConversationAccount: { _ in },
+                    onRetryLoad: {}
+                )
+                .padding(AgentFlowSpace.u3)
+                .frame(width: CGFloat(width), alignment: .leading)
+                .background(bg)
+                .environment(\.colorScheme, scheme)
+
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2.0
+                renderer.proposedSize = ProposedViewSize(width: CGFloat(width), height: nil)
+                let image = try XCTUnwrap(renderer.cgImage)
+                XCTAssertEqual(image.width, width * 2)
+                XCTAssertGreaterThan(image.height, 400)
+                if let outDir {
+                    let themeName = scheme == .dark ? "dark" : "light"
+                    let url = URL(fileURLWithPath: outDir).appendingPathComponent("d20-accounts-\(themeName)-\(width).png")
+                    #if os(macOS)
+                    let rep = NSBitmapImageRep(cgImage: image)
+                    let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    try png.write(to: url)
+                    #endif
+                }
+            }
+        }
     }
 }

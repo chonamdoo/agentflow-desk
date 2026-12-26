@@ -2504,9 +2504,10 @@ public struct DeskSettingsDTO: Codable, Sendable {
 }
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {
-    public let id, providerKind, label, authMode, archivedAt, displayAlias: String?
+    public let id, providerKind, providerDisplayName, label, authMode, archivedAt, displayAlias: String?
     public let enabled: Bool?
     public let priority, defaultDisplayNumber: Int?
+    public let capabilities: ProviderAccountCapabilities?
 }
 
 public struct ProviderAccountUsageMetaDTO: Decodable, Sendable {
@@ -2536,6 +2537,8 @@ public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {
 
 public struct ProviderAccountsResponseDTO: Decodable, Sendable {
     public let accounts: [ProviderAccountEnvelopeDTO]?
+    public let providerCapabilities: [String: ProviderAccountCapabilities]?
+    public let providerDisplayNames: [String: String]?
 }
 
 public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {

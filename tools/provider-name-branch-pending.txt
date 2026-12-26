@@ -58,7 +58,7 @@ experiments/desk-gpui/crates/desk-protocol/src/mcp_marketplace.rs 9
 experiments/desk-gpui/crates/desk-protocol/src/settings_ext.rs 1
 experiments/desk-gpui/crates/desk-protocol/src/types.rs 4
 mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/journey/AndroidStateJourneyContract.kt 6
-mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/AccountFailoverModels.swift 11
+mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/AccountFailoverModels.swift 3
 mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/ProviderCliUpdateModels.swift 5
 mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/ReviewConfigModels.swift 8
 mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ComposerModelPicker.swift 8

@@ -175,11 +175,13 @@ struct AccountFailoverHeaderView: View, Equatable {
     var body: some View {
         let _ = bodyObserver?.onEvaluate("header")
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack {
+            HStack(spacing: AgentFlowSpace.u2) {
                 SectionHeading(text: title)
+                    .layoutPriority(1)
                 Spacer(minLength: 0)
                 Button("연결 문제 확인", action: onTroubleshoot)
                     .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityIdentifier("mobile-troubleshoot-btn")
             }
             InlineNotice(tone: .idle, icon: "info.circle", title: noticeTitle, detail: noticeBody)
@@ -214,9 +216,15 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let accounts = slice.allAccounts
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                Text("\(slice.provider.displayName) (\(accounts.count))").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                Text("호스트 연결 안내 · 모바일에서 등록/로그아웃 불가").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(slice.displayName).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                if slice.hasReportedCapabilities {
+                    StatusPill(
+                        text: slice.capabilities.supportsMultiAccount ? "다중 계정 지원" : "단일 로그인",
+                        tone: slice.capabilities.supportsMultiAccount ? .done : .idle
+                    )
+                }
             }
             if let err = slice.errorMessage { Text(err).font(AgentFlowFont.xxs).foregroundStyle(palette.failed) }
             Rectangle().fill(palette.line).frame(height: 1)
@@ -229,9 +237,14 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     HStack(spacing: AgentFlowSpace.u2) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             HStack(spacing: AgentFlowSpace.u1) {
-                                Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
+                                Text(account.displayLabel)
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
                                 if selectedAccountId == account.id {
                                     StatusPill(text: "새 대화 선택됨", tone: .done)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                             Text(subtitle).font(AgentFlowFont.monoSmall).foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
@@ -239,6 +252,7 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                         Spacer(minLength: 0)
                         Button("상세") { onSelectAccount(account) }
                             .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .fixedSize(horizontal: true, vertical: false)
                             .accessibilityIdentifier("connected-account-detail-\(account.provider.rawValue)-\(account.id)")
                     }
                     .frame(minHeight: 44)
@@ -272,7 +286,7 @@ private struct ConnectedAccountDetailSheet: View {
             onFooterAction: canSwitch ? onSelect : onRecheck
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("\(account.provider.displayName) · \(account.displayLabel)")
+                Text("\(account.resolvedProviderName) · \(account.displayLabel)")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
                     .fixedSize(horizontal: false, vertical: true)
@@ -343,7 +357,7 @@ private struct ConnectedAccountsTroubleshootSheet: View {
                 } else {
                     ForEach(issues, id: \.0.id) { acct, guide in
                         NaraNote(
-                            message: "\(acct.provider.displayName) · \(acct.displayLabel): \(guide.title)",
+                            message: "\(acct.resolvedProviderName) · \(acct.displayLabel): \(guide.title)",
                             reason: guide.detail,
                             tone: .failed
                         )
