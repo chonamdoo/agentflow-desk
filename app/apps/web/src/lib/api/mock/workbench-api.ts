@@ -14,6 +14,7 @@ import {
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
 import type { BotRouteStepRecord, CodeDenClient } from "../client";
+import { mockCompletionChecksApi } from "../completion-checks-api";
 import { mockAuthApi, mockNetworkApi } from "../network-api";
 import { providerBindingRequestBody } from "../provider-binding-body";
 import { mockUpdatesApi } from "../updates-api";
@@ -54,6 +55,7 @@ type WorkbenchApi = Pick<
   | "getSetupStatus"
   | "getUpdates"
   | "updates"
+  | "completionChecks"
   | "network"
   | "auth"
   | "loginCommand"
@@ -253,6 +255,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       return delay({ providerId, hidden, missing: [], failed: [] }, 700);
     },
     updates: mockUpdatesApi(),
+    completionChecks: mockCompletionChecksApi(),
     network: mockNetworkApi(),
     auth: mockAuthApi(),
     loginCommand: (tool) => {

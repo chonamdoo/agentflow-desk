@@ -1,4 +1,4 @@
-import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
+import type { ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
@@ -34,7 +34,6 @@ import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
-import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -46,24 +45,18 @@ import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
 
-/** Follow-up chips above the composer after a turn completes (§7.5). */
-function FollowupChips({
+function useFollowupSender({
   sessionId,
   accountId,
-  suggestions,
   onSent,
 }: {
   sessionId: string;
   accountId: string | null | undefined;
-  suggestions: FollowupSuggestion[];
   onSent?: () => void;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
-  const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
-  const setText = useComposerStore((s) => s.setText);
-  const focus = useComposerStore((s) => s.focus);
   const sendInFlightRef = useRef(false);
   const failedIdsRef = useRef<Map<string, string>>(new Map());
   const send = useMutation({
@@ -99,40 +92,22 @@ function FollowupChips({
       sendInFlightRef.current = false;
     },
   });
-  return (
-    <div className="mx-auto flex w-full max-w-[46rem] flex-wrap items-center gap-1.5 px-6 pb-2">
-      <Sparkles className="mr-0.5 size-3.5 text-primary/70" />
-      {suggestions.map((s) => (
-        <button
-          key={s.prompt}
-          type="button"
-          title={s.prompt}
-          disabled={sendOnClick && send.isPending}
-          onClick={() => {
-            if (sendOnClick) {
-              if (sendInFlightRef.current || send.isPending) return;
-              if (isClientDisconnected()) {
-                toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
-                return;
-              }
-              const key = `${sessionId}\0${s.prompt}`;
-              const clientMessageId = failedIdsRef.current.get(key) ?? createClientMessageId();
-              failedIdsRef.current.delete(key);
-              sendInFlightRef.current = true;
-              onSent?.();
-              send.mutate({ prompt: s.prompt, key, clientMessageId });
-            } else {
-              setText(sessionId, s.prompt);
-              focus();
-            }
-          }}
-          className="nara-focus-inset h-7 max-w-64 truncate rounded-[var(--r-pill)] bg-[var(--s2)] px-3 text-xs text-[var(--fg2)] transition-colors hover:bg-[var(--s3)] hover:text-[var(--fg)]"
-        >
-          {s.label ?? s.prompt}
-        </button>
-      ))}
-    </div>
-  );
+  return {
+    busy: send.isPending,
+    sendPrompt: (prompt: string) => {
+      if (sendInFlightRef.current || send.isPending) return;
+      if (isClientDisconnected()) {
+        toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+        return;
+      }
+      const key = `${sessionId}\0${prompt}`;
+      const clientMessageId = failedIdsRef.current.get(key) ?? createClientMessageId();
+      failedIdsRef.current.delete(key);
+      sendInFlightRef.current = true;
+      onSent?.();
+      send.mutate({ prompt, key, clientMessageId });
+    },
+  };
 }
 
 function TranscriptSkeleton() {
@@ -168,6 +143,7 @@ export function ThreadView({
   onInterceptSend,
   interceptSending,
   deferClearOnIntercept,
+  suppressFollowups = false,
 }: {
   sessionId: string;
   hideProjectMenu?: boolean;
@@ -186,6 +162,7 @@ export function ThreadView({
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
   deferClearOnIntercept?: boolean;
+  suppressFollowups?: boolean;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -204,31 +181,44 @@ export function ThreadView({
   const running = Boolean(transcript && threadId && activeTurn(transcript, threadId));
   const checking = Boolean(transcript && threadId && checksRunning(transcript, threadId));
   const followupsEnabled = useSnapshotData((s) => s.settings.followups.enabled, false);
+  const followupsSendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const followups = useMemo(
     () =>
       followupsEnabled && transcript && threadId ? latestFollowups(transcript, threadId) : null,
     [followupsEnabled, transcript, threadId],
   );
-  const { pendingQuestion, runningSubagents } = useMemo(() => {
+  const { pendingQuestion, hasPendingApproval, runningSubagents } = useMemo(() => {
     if (!transcript || !threadId) {
       return {
         pendingQuestion: null as ItemOf<"user_question"> | null,
+        hasPendingApproval: false,
         runningSubagents: [] as ItemOf<"subagent">[],
       };
     }
     const ids = transcript.threads[threadId]?.itemIds ?? [];
     let latestQuestion: ItemOf<"user_question"> | null = null;
+    let approvalWaiting = false;
     const subagents: ItemOf<"subagent">[] = [];
     for (const id of ids) {
       const item = transcript.items[id]?.item;
       if (item?.status !== "in_progress") continue;
       if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
+      else if (item.kind === "approval_request") approvalWaiting = true;
       else if (item.kind === "subagent") subagents.push(item);
     }
-    return { pendingQuestion: latestQuestion, runningSubagents: subagents };
+    return {
+      pendingQuestion: latestQuestion,
+      hasPendingApproval: approvalWaiting,
+      runningSubagents: subagents,
+    };
   }, [transcript, threadId]);
   const [dismissedRequestId, setDismissedRequestId] = useState<string | null>(null);
   const [scrollSignal, setScrollSignal] = useState(0);
+  const followupSender = useFollowupSender({
+    sessionId,
+    accountId: session?.accountId,
+    onSent: () => setScrollSignal((n) => n + 1),
+  });
   const pinnedQuestion =
     pendingQuestion && pendingQuestion.requestId !== dismissedRequestId ? pendingQuestion : null;
   const hasItems = Boolean(
@@ -236,8 +226,8 @@ export function ThreadView({
   );
   // Sent from the New session draft: shown until the transcript has the turn.
   const firstMessage = useNewSessionStore((s) => s.firstMessages[sessionId]);
-  // An archived project's sessions are read-only: no follow-ups to send.
   const archived = useProjectArchived(session?.projectId);
+  const sessionArchived = Boolean(session?.archivedAt);
 
   const showLatest = () => {
     const { childThread, rightTab } = useLayoutStore.getState();
@@ -355,14 +345,6 @@ export function ThreadView({
           <ArchivedRoleNotice session={session} />
         ) : (
           <>
-            {followups && !running && !archived && (
-              <FollowupChips
-                sessionId={sessionId}
-                accountId={session.accountId}
-                suggestions={followups}
-                onSent={() => setScrollSignal((n) => n + 1)}
-              />
-            )}
             {runningSubagents.length > 0 && (
               <div
                 className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
@@ -411,6 +393,21 @@ export function ThreadView({
                 interceptSending={interceptSending}
                 deferClearOnIntercept={deferClearOnIntercept}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
+                followup={
+                  followups &&
+                  !running &&
+                  !archived &&
+                  !sessionArchived &&
+                  !hasPendingApproval &&
+                  !suppressFollowups
+                    ? {
+                        suggestions: followups,
+                        sendOnClick: followupsSendOnClick,
+                        busy: followupSender.busy,
+                        onSend: followupSender.sendPrompt,
+                      }
+                    : undefined
+                }
                 pinnedBanner={
                   pinnedQuestion || pinnedBanner ? (
                     <>

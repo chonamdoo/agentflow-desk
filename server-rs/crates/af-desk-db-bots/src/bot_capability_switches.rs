@@ -4,8 +4,8 @@ use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 
 use crate::bot_policy::COMPUTER_APP_CAPABILITY;
-use crate::migrate::DbError;
-use crate::write::append_event_on_conn;
+use af_desk_db_core::DbError;
+use af_desk_db_core::append_event_on_conn;
 
 const READ: &str = "browser.read";
 const INTERACT: &str = "browser.interact";

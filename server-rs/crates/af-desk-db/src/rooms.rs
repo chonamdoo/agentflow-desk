@@ -37,50 +37,7 @@ pub fn register_room_attachment_tx(
     DeskDb::register_chat_attachment_tx(tx, room_id, attachment)
 }
 
-pub fn is_schedule_only_bot_fields(
-    slug: &str,
-    kind: &str,
-    role: &str,
-    origin_template_id: Option<&str>,
-) -> bool {
-    let s = slug.trim().to_ascii_lowercase();
-    let k = kind.trim().to_ascii_lowercase();
-    let r = role.trim().to_ascii_lowercase();
-    let t = origin_template_id
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(
-        k.as_str(),
-        "schedule" | "scheduler" | "routine" | "automation" | "watch"
-    ) || matches!(s.as_str(), "scheduler" | "schedule" | "cron")
-        || s.starts_with("schedule-")
-        || s.starts_with("scheduler-")
-        || s.starts_with("routine-")
-        || s.starts_with("cron-")
-        || s.starts_with("daily-watch")
-        || s.starts_with("repo-watch")
-        || s.starts_with("competitor-watch")
-        || t.starts_with("schedule")
-        || t.starts_with("routine")
-        || t.starts_with("daily-watch")
-        || t.starts_with("repo-watch")
-        || matches!(r.as_str(), "schedule_only" | "routine_only")
-        || r.contains("스케줄 전용")
-        || r.contains("예약 실행 전용")
-        || r.contains("자동 감시 전용")
-}
-
-pub fn is_room_eligible_bot_fields(
-    slug: &str,
-    kind: &str,
-    role: &str,
-    state: &str,
-    origin_template_id: Option<&str>,
-) -> bool {
-    !matches!(state.trim(), "archived" | "estopped")
-        && !is_schedule_only_bot_fields(slug, kind, role, origin_template_id)
-}
+pub use crate::read_bots::{is_room_eligible_bot_fields, is_schedule_only_bot_fields};
 
 fn validate_room_members_tx(
     tx: &Connection,

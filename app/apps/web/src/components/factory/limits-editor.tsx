@@ -11,9 +11,11 @@ import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type AgentsDraft, AgentsTuning } from "./agents-tuning";
 import { BudgetFields } from "./budget-fields";
 import { WIP_HELP } from "./meta";
+import { PostMergeWatchEditor } from "./post-merge-watch";
 import { type ScoutDraft, ScoutTuning } from "./scout-tuning";
 import { SpotCheckField } from "./spot-check-tuning";
 
@@ -81,7 +83,7 @@ const MERGE_POLICY_HELP: Record<MergePolicy, string> = {
 };
 
 const MERGE_POLICY_HINT =
-  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, CI on the default branch is still watched after every merge, and a merge that breaks it is reverted.";
+  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, and if post-merge watch is enabled, a confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass.";
 
 function sizeLimit(limit: number): number | null {
   return limit === NO_SIZE_LIMIT ? null : limit;
@@ -117,6 +119,7 @@ export function LimitsEditor({
   dark?: boolean;
 }) {
   const id = useId();
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
   const [authors, setAuthors] = useState(() => limits.trustedAuthors.join("\n"));
   return (
     <div className="space-y-4" data-testid="limits-editor">
@@ -361,13 +364,25 @@ export function LimitsEditor({
             <Field
               label="Watch main CI (minutes)"
               htmlFor={`${id}-watch`}
-              hint="After an automatic merge, how long the factory watches CI on the default branch. A failure while it watches reverts the merge; CI still running after this long counts as done."
+              hint="After a merge with post-merge watch enabled, how long the factory watches signals. A confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass for you to review and merge."
             >
               <NumberField
                 id={`${id}-watch`}
                 min={1}
-                value={tuning.watchTimeoutMin}
-                onChange={(watchTimeoutMin) => onTuningChange({ ...tuning, watchTimeoutMin })}
+                value={
+                  limits.mainCiWatchSeconds !== undefined
+                    ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
+                    : tuning.watchTimeoutMin
+                }
+                onChange={(minutes) => {
+                  const clamped = Math.max(1, Math.round(minutes));
+                  onChange({
+                    ...limits,
+                    mainCiWatchSeconds: clamped * 60,
+                  });
+                  onTuningChange({ ...tuning, watchTimeoutMin: clamped });
+                }}
+                data-testid="factory-post-merge-duration"
                 className="text-[13px]"
               />
             </Field>
@@ -418,6 +433,7 @@ export function LimitsEditor({
           </Field>
         </div>
       )}
+      {watchAvailable && <PostMergeWatchEditor limits={limits} onChange={onChange} />}
       {tuning && onTuningChange && (
         <AgentsTuning value={tuning} onChange={(a) => onTuningChange({ ...tuning, ...a })} />
       )}

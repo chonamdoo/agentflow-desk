@@ -298,6 +298,12 @@ impl TurnLauncher for AgyAdapter {
                 && request.permission.allows_lsp_bridge(request.isolation))
             .then(|| request.lsp_bridge_mcp.clone().map(Box::new))
             .flatten(),
+            inline_report_mcp: (matches!(request.isolation, IsolationScope::Session)
+                && request
+                    .permission
+                    .allows_inline_report_mcp(request.isolation))
+            .then(|| request.inline_report_mcp.clone().map(Box::new))
+            .flatten(),
             skill_mcp: (matches!(
                 request.isolation,
                 IsolationScope::Session | IsolationScope::Bot

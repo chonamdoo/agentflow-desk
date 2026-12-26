@@ -477,11 +477,13 @@ export function ProviderAccountsSettings({
   const [probingId, setProbingId] = useState<string | null>(null);
   const [loginAttempt, setLoginAttempt] = useState<{
     readonly accountId: string;
+    readonly seq: number;
     readonly expectedAuthGeneration: number | null;
     readonly outcome: LoginStartOutcome | null;
     readonly error: unknown;
   } | null>(null);
   const loginRequestSeqRef = useRef(0);
+  const pendingLoginRequestIdRef = useRef<{ accountId: string; requestId: string } | null>(null);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const hostKindRef = useRef<string>("local_other");
   const viewOnlyRef = useRef(viewOnly);
@@ -651,16 +653,23 @@ export function ProviderAccountsSettings({
         throw error;
       }
     },
-    onSuccess: (outcome, { id, seq }) => {
+    onSuccess: (outcome, { id, requestId, seq }) => {
+      if (pendingLoginRequestIdRef.current?.requestId === requestId) {
+        pendingLoginRequestIdRef.current = null;
+      }
       if (loginRequestSeqRef.current !== seq) return;
       setLoginAttempt((prev) =>
-        prev && prev.accountId === id ? { ...prev, outcome, error: null } : prev,
+        prev && prev.accountId === id && prev.seq === seq
+          ? { ...prev, outcome, error: null }
+          : prev,
       );
     },
     onError: (error, { id, seq }) => {
       if (loginRequestSeqRef.current !== seq) return;
       setLoginAttempt((prev) =>
-        prev && prev.accountId === id ? { ...prev, outcome: null, error } : prev,
+        prev && prev.accountId === id && prev.seq === seq
+          ? { ...prev, outcome: null, error }
+          : prev,
       );
     },
   });
@@ -671,12 +680,20 @@ export function ProviderAccountsSettings({
     const expectedAuthGeneration = target
       ? (target.status.authGeneration ?? target.account.authGeneration ?? null)
       : null;
-    setLoginAttempt({ accountId: id, expectedAuthGeneration, outcome: null, error: null });
+    setLoginAttempt({ accountId: id, seq, expectedAuthGeneration, outcome: null, error: null });
     if (hostKindRef.current === "cloud_vm" || viewOnlyRef.current) return;
-    const randomPart =
-      globalThis.crypto?.randomUUID?.() ??
-      `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    startLoginMutation.mutate({ id, requestId: `req-login-${randomPart}`, seq });
+    const reusedRequestId =
+      pendingLoginRequestIdRef.current?.accountId === id
+        ? pendingLoginRequestIdRef.current.requestId
+        : null;
+    const requestId =
+      reusedRequestId ??
+      `req-login-${
+        globalThis.crypto?.randomUUID?.() ??
+        `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      }`;
+    pendingLoginRequestIdRef.current = { accountId: id, requestId };
+    startLoginMutation.mutate({ id, requestId, seq });
   };
 
   const handleSetProjectDefault = async (project: Project, item: ProviderAccountWithStatus) => {
@@ -1855,6 +1872,7 @@ export function ProviderAccountsSettings({
       </Dialog>
 
       <ProviderLoginDialog
+        key={loginAttempt ? `${loginAttempt.accountId}:${loginAttempt.seq}` : "closed"}
         accountId={loginAttempt?.accountId ?? null}
         expectedAuthGeneration={loginAttempt?.expectedAuthGeneration ?? null}
         hostKind={hostKind}
@@ -1863,8 +1881,12 @@ export function ProviderAccountsSettings({
         startPending={startLoginMutation.isPending && loginAttempt !== null}
         startError={loginAttempt?.error ?? null}
         onStartAttempt={(id) => handleLoginCommand(id)}
+        onCancelled={() => {
+          pendingLoginRequestIdRef.current = null;
+        }}
         onClose={() => {
           loginRequestSeqRef.current += 1;
+          pendingLoginRequestIdRef.current = null;
           setLoginAttempt(null);
         }}
         onProbe={(id) => void handleProbe(id)}

@@ -14,7 +14,7 @@ import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
-import java.time.Instant
+import java.time.OffsetDateTime
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
@@ -174,9 +174,9 @@ class HostResourcesStore @Inject constructor(
             if (existingSampledAt.isNullOrBlank() || incomingSampledAt.isNullOrBlank()) {
                 return true
             }
-            val existing = runCatching { Instant.parse(existingSampledAt.trim()) }.getOrNull()
+            val existing = runCatching { OffsetDateTime.parse(existingSampledAt.trim()).toInstant() }.getOrNull()
                 ?: return true
-            val incoming = runCatching { Instant.parse(incomingSampledAt.trim()) }.getOrNull()
+            val incoming = runCatching { OffsetDateTime.parse(incomingSampledAt.trim()).toInstant() }.getOrNull()
                 ?: return true
             return !incoming.isBefore(existing)
         }

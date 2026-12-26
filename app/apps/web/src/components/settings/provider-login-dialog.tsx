@@ -67,6 +67,7 @@ export function ProviderLoginDialog({
   startPending = false,
   startError = null,
   onStartAttempt,
+  onCancelled,
   onClose,
   onProbe,
   onVerified,
@@ -80,6 +81,7 @@ export function ProviderLoginDialog({
   readonly startPending?: boolean;
   readonly startError?: unknown;
   readonly onStartAttempt?: (accountId: string) => void;
+  readonly onCancelled?: () => void;
   readonly onClose: () => void;
   readonly onProbe: (id: string) => void;
   readonly onVerified: () => void;
@@ -188,6 +190,7 @@ export function ProviderLoginDialog({
     mutationFn: ({ id, attemptId }: { id: string; attemptId: string }) =>
       client.providerAccounts.cancelLoginSession(id, attemptId),
     onSuccess: (next) => {
+      onCancelled?.();
       setInstanceState((prev) =>
         prev.accountId === accountId && !prev.confirmedSuccess
           ? { ...prev, overrideSession: next }
@@ -339,7 +342,7 @@ export function ProviderLoginDialog({
                     {Object.entries(copyCommand.env).map(([k, v]) => (
                       <code
                         key={k}
-                        className="rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
+                        className="max-w-full break-all rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
                       >
                         {k}={v}
                       </code>
@@ -352,7 +355,7 @@ export function ProviderLoginDialog({
                     {copyCommand.envRemove.map((k) => (
                       <code
                         key={k}
-                        className="rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
+                        className="max-w-full break-all rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
                       >
                         {k}
                       </code>

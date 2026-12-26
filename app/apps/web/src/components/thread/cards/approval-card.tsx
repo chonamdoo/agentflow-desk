@@ -32,6 +32,7 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useWriteBlockedReason } from "@/lib/view-only";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { PlanApprovalCard } from "./plan-approval-card";
@@ -80,7 +81,15 @@ export function ApprovalCard({
   onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   if (item.action === "plan") {
-    return <PlanApprovalCard item={item} sessionId={sessionId} compact={compact} plan={plan} />;
+    return (
+      <PlanApprovalCard
+        item={item}
+        sessionId={sessionId}
+        compact={compact}
+        plan={plan}
+        disconnected={disconnected}
+      />
+    );
   }
   return (
     <ActionApprovalCard
@@ -137,6 +146,7 @@ function ActionApprovalCard({
     ? cachedSnapshot?.projects.find((p) => p.id === session.projectId)
     : undefined;
   const connDisconnected = useConnectionStore((s) => s.disconnected);
+  const writeBlockedReason = useWriteBlockedReason(disconnectedProp);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const disconnected = disconnectedProp ?? connDisconnected;
 
@@ -228,6 +238,7 @@ function ActionApprovalCard({
 
   const submitDecision = (decision: ApprovalDecision) => {
     if (inFlightRef.current || decide.isPending || decide.isSuccess) return;
+    if (writeBlockedReason) return;
     if (decision !== "deny" && effectiveBlockedReason) return;
     inFlightRef.current = true;
     decide.mutate({
@@ -293,7 +304,9 @@ function ActionApprovalCard({
   }
 
   const busy = decide.isPending || decide.isSuccess;
-  const approveDisabled = busy || Boolean(effectiveBlockedReason);
+  const blockedReason = writeBlockedReason ?? effectiveBlockedReason;
+  const approveDisabled = busy || Boolean(blockedReason);
+  const denyDisabled = busy || Boolean(writeBlockedReason);
 
   return (
     <div
@@ -416,13 +429,13 @@ function ActionApprovalCard({
           </div>
         ) : null}
 
-        {effectiveBlockedReason ? (
+        {blockedReason ? (
           <div
             role="alert"
             data-testid="approval-blocked-reason"
             className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--failed,var(--status-failed))]"
           >
-            {effectiveBlockedReason}
+            {blockedReason}
           </div>
         ) : null}
 
@@ -460,7 +473,7 @@ function ActionApprovalCard({
             <Button
               size="sm"
               variant="ghost"
-              disabled={busy}
+              disabled={denyDisabled}
               data-testid="approval-deny-btn"
               className="text-muted-foreground hover:text-status-failed"
               onClick={() => submitDecision("deny")}

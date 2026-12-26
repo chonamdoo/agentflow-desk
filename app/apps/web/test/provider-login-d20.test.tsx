@@ -687,4 +687,218 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(startLoginSession).toHaveBeenCalledTimes(1);
   });
+
+  it("resets dialog state after stale cancel + restart, reuses requestId on start error, blocks viewOnly start, and gates default button on capability", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const ts = "2026-12-26T10:00:00.000Z";
+    const makeCliAccount = (id: string, authGeneration: number, priority = 0) => ({
+      account: {
+        id,
+        providerKind: "claude",
+        label: `CLI ${id}`,
+        authGeneration,
+        authMode: "subscription_cli" as const,
+        profileIsolation: "isolated_dir" as const,
+        profileDir: `/profiles/${id}`,
+        vaultSecretRef: null,
+        endpointUrl: null,
+        enabled: true,
+        priority,
+        defaultModel: null,
+        defaultEffort: null,
+        createdAt: ts,
+        updatedAt: ts,
+        archivedAt: null,
+      },
+      status: {
+        accountId: id,
+        authState: "ready" as const,
+        verificationState: "verified" as const,
+        isolationStatus: "isolated_verified" as const,
+        authGeneration,
+        accountEmail: null,
+        loginExpiresAt: null,
+        quotaSnapshot: {
+          windows: [],
+          worstRemainingPercent: 80,
+          status: "ok" as const,
+          resetsAt: null,
+        },
+        cooldownUntil: null,
+        lastCheckedAt: ts,
+        hostCompatibility: "local_only" as const,
+        errorMessage: null,
+      },
+    });
+
+    const staleRequestIds: string[] = [];
+    const startStaleThenFresh = vi.fn(async (id: string, requestId: string) => {
+      staleRequestIds.push(requestId);
+      if (staleRequestIds.length === 1) {
+        return {
+          attemptId: "att-stale",
+          accountId: id,
+          state: "awaiting_user" as const,
+          interaction: "device_code" as const,
+          expiresAt: "2026-12-26T10:05:00Z",
+          verificationState: "needs_login" as const,
+          authGeneration: 2,
+          deviceUserCode: "STALE-01",
+        };
+      }
+      return {
+        attemptId: "att-fresh",
+        accountId: id,
+        state: "awaiting_user" as const,
+        interaction: "device_code" as const,
+        expiresAt: "2026-12-26T10:05:00Z",
+        verificationState: "needs_login" as const,
+        authGeneration: 4,
+        deviceUserCode: "FRESH-99",
+      };
+    });
+    const cancelStale = vi.fn(async (id: string, attemptId: string) => ({
+      attemptId,
+      accountId: id,
+      state: "cancelled" as const,
+      interaction: "device_code" as const,
+      expiresAt: "2026-12-26T10:05:00Z",
+      verificationState: "unverified" as const,
+      authGeneration: 2,
+      recheckRequired: true,
+    }));
+
+    const staleView = renderWithClient(
+      <ProviderAccountsSettings />,
+      {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          capabilities: {
+            schema: 1,
+            items: { "providers.multi_account_login": { state: "available" } },
+          },
+        }),
+        providerAccounts: {
+          ...baseClient.providerAccounts,
+          startLoginSession: startStaleThenFresh,
+          cancelLoginSession: cancelStale,
+          getLoginSessionStatus: vi.fn(async (id: string, attemptId: string) => ({
+            attemptId,
+            accountId: id,
+            state: "awaiting_user" as const,
+            interaction: "device_code" as const,
+            expiresAt: "2026-12-26T10:05:00Z",
+            verificationState: "needs_login" as const,
+            authGeneration: attemptId === "att-stale" ? 2 : 4,
+            deviceUserCode: attemptId === "att-stale" ? "STALE-01" : "FRESH-99",
+          })),
+          list: async () => ({
+            accounts: [makeCliAccount("acc-stale-retry", 4)],
+            hostKind: "local_mac" as const,
+            isBOff: false,
+          }),
+        },
+      },
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("provider-account-login-btn-acc-stale-retry"));
+    await screen.findByTestId("login-session-stale-notice");
+    expect(screen.queryByTestId("login-session-device-code")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
+    await waitFor(() => expect(cancelStale).toHaveBeenCalledWith("acc-stale-retry", "att-stale"));
+    fireEvent.click(await screen.findByTestId("login-session-start-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("login-session-device-code").textContent).toBe("FRESH-99"),
+    );
+    expect(screen.queryByTestId("login-session-stale-notice")).toBeNull();
+    expect(screen.getByTestId("login-session-cancel-btn")).toBeTruthy();
+    expect(staleRequestIds).toHaveLength(2);
+    expect(staleRequestIds[1]).not.toBe(staleRequestIds[0]);
+    staleView.unmount();
+
+    const retryRequestIds: string[] = [];
+    const startFailThenSucceed = vi.fn(async (id: string, requestId: string) => {
+      retryRequestIds.push(requestId);
+      if (retryRequestIds.length === 1) {
+        throw new Error("temporary network failure");
+      }
+      return {
+        attemptId: "att-retry-ok",
+        accountId: id,
+        state: "awaiting_user" as const,
+        interaction: "host_browser" as const,
+        expiresAt: "2026-12-26T10:05:00Z",
+        verificationState: "needs_login" as const,
+        authGeneration: 1,
+      };
+    });
+    const retryView = renderWithClient(
+      <ProviderAccountsSettings />,
+      {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          capabilities: {
+            schema: 1,
+            items: { "providers.multi_account_login": { state: "available" } },
+          },
+        }),
+        providerAccounts: {
+          ...baseClient.providerAccounts,
+          startLoginSession: startFailThenSucceed,
+          list: async () => ({
+            accounts: [makeCliAccount("acc-req-reuse", 1)],
+            hostKind: "local_mac" as const,
+            isBOff: false,
+          }),
+        },
+      },
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByTestId("provider-account-login-btn-acc-req-reuse"));
+    await screen.findByTestId("login-session-error");
+    fireEvent.click(await screen.findByTestId("login-session-start-btn"));
+    await screen.findByTestId("login-session-status");
+    expect(retryRequestIds).toHaveLength(2);
+    expect(retryRequestIds[1]).toBe(retryRequestIds[0]);
+    retryView.unmount();
+
+    useConnectionStore.setState({ viewOnly: true });
+    const blockedStart = vi.fn();
+    const disabledCapView = renderWithClient(
+      <ProviderAccountsSettings />,
+      {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          capabilities: {
+            schema: 1,
+            items: {
+              "providers.multi_account_login": { state: "unavailable", reason: "disabled" },
+            },
+          },
+        }),
+        providerAccounts: {
+          ...baseClient.providerAccounts,
+          startLoginSession: blockedStart,
+          list: async () => ({
+            accounts: [makeCliAccount("acc-gate-1", 1, 0), makeCliAccount("acc-gate-2", 1, 1)],
+            hostKind: "local_mac" as const,
+            isBOff: false,
+          }),
+        },
+      },
+      { withRouter: true },
+    );
+    expect(await screen.findByTestId("provider-account-row-acc-gate-2")).toBeTruthy();
+    expect(screen.queryByTestId("provider-account-set-default-btn-acc-gate-2")).toBeNull();
+    fireEvent.click(screen.getByTestId("provider-account-login-btn-acc-gate-1"));
+    await screen.findByTestId("login-host-only-notice");
+    expect(blockedStart).not.toHaveBeenCalled();
+    disabledCapView.unmount();
+  });
 });

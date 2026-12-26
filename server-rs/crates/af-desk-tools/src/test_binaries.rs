@@ -6,7 +6,346 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const SERVER_BIN_ENV: &str = "AFDESK_SERVER_BIN";
+pub const SERVER_BIN_ENV_ALIAS: &str = "AF_DESK_SERVER_BIN";
+pub const SERVER_BIN_META_SUFFIX: &str = ".meta.json";
+pub const SERVER_BIN_META_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerBinFeatures {
+    Plain,
+    TestSupport,
+    Extra(Vec<String>),
+}
+
+impl ServerBinFeatures {
+    pub fn from_list(features: &[String]) -> Self {
+        let normalized = normalize_server_features(features);
+        match normalized.as_slice() {
+            [] => Self::Plain,
+            [single] if single == "test-support" => Self::TestSupport,
+            _ => Self::Extra(normalized),
+        }
+    }
+
+    pub fn normalized(&self) -> Vec<String> {
+        match self {
+            Self::Plain => Vec::new(),
+            Self::TestSupport => vec!["test-support".to_string()],
+            Self::Extra(features) => normalize_server_features(features),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerBinMeta {
+    pub schema_version: u32,
+    pub worktree_tree: String,
+    pub cargo_lock_sha256: String,
+    pub rustc_version: String,
+    pub profile: String,
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerBinCheck {
+    Reuse(PathBuf),
+    Missing,
+    Fallback { path: PathBuf, reason: String },
+}
+
+pub fn normalize_server_features(features: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = features
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn non_empty_env_path(value: Option<&OsStr>) -> Option<&OsStr> {
+    let raw = value?;
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| OsStr::new(trimmed))
+        }
+        None => (!raw.is_empty()).then_some(raw),
+    }
+}
+
+fn same_binary_path(a: &OsStr, b: &OsStr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub fn resolve_server_bin_env_values(
+    primary: Option<&OsStr>,
+    alias: Option<&OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    match (non_empty_env_path(primary), non_empty_env_path(alias)) {
+        (Some(a), Some(b)) => {
+            if same_binary_path(a, b) {
+                Ok(Some(PathBuf::from(a)))
+            } else {
+                Err(format!(
+                    "{SERVER_BIN_ENV} ({}) and {SERVER_BIN_ENV_ALIAS} ({}) mismatch",
+                    Path::new(a).display(),
+                    Path::new(b).display()
+                ))
+            }
+        }
+        (Some(a), None) => Ok(Some(PathBuf::from(a))),
+        (None, Some(b)) => Ok(Some(PathBuf::from(b))),
+        (None, None) => Ok(None),
+    }
+}
+
+pub fn resolve_server_bin_env() -> Result<Option<PathBuf>, String> {
+    resolve_server_bin_env_values(
+        std::env::var_os(SERVER_BIN_ENV).as_deref(),
+        std::env::var_os(SERVER_BIN_ENV_ALIAS).as_deref(),
+    )
+}
+
+pub fn server_bin_meta_path(bin: &Path) -> PathBuf {
+    let mut name = bin.as_os_str().to_os_string();
+    name.push(SERVER_BIN_META_SUFFIX);
+    PathBuf::from(name)
+}
+
+fn find_server_bin_meta_path(bin: &Path) -> Option<PathBuf> {
+    let direct = server_bin_meta_path(bin);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let real = fs::canonicalize(bin).ok()?;
+    let real_meta = server_bin_meta_path(&real);
+    real_meta.is_file().then_some(real_meta)
+}
+
+pub fn cargo_lock_sha256(repo_root: &Path) -> Result<String, String> {
+    let lock_path = repo_root.join("server-rs/Cargo.lock");
+    let bytes =
+        fs::read(&lock_path).map_err(|e| format!("read `{}` failed: {e}", lock_path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn rustc_version_string() -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("rustc --version failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rustc --version exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if version.is_empty() {
+        return Err("rustc --version returned empty output".to_string());
+    }
+    Ok(version)
+}
+
+pub fn current_server_bin_meta(
+    repo_root: &Path,
+    profile: &str,
+    features: &ServerBinFeatures,
+) -> Result<ServerBinMeta, String> {
+    Ok(ServerBinMeta {
+        schema_version: SERVER_BIN_META_SCHEMA_VERSION,
+        worktree_tree: worktree_tree_hash(repo_root)?,
+        cargo_lock_sha256: cargo_lock_sha256(repo_root)?,
+        rustc_version: rustc_version_string()?,
+        profile: profile.to_string(),
+        features: features.normalized(),
+    })
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn validate_server_bin_meta(
+    meta: &ServerBinMeta,
+    expected: &ServerBinMeta,
+) -> Result<(), String> {
+    if meta.schema_version != SERVER_BIN_META_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported server binary metadata schemaVersion {} (expected {SERVER_BIN_META_SCHEMA_VERSION})",
+            meta.schema_version
+        ));
+    }
+    if !is_lower_hex(&meta.worktree_tree, 40) {
+        return Err(format!(
+            "invalid server binary worktreeTree `{}`",
+            meta.worktree_tree
+        ));
+    }
+    if meta.worktree_tree != expected.worktree_tree {
+        return Err(format!(
+            "server binary worktreeTree mismatch (built `{}`, current `{}`)",
+            meta.worktree_tree, expected.worktree_tree
+        ));
+    }
+    if !is_lower_hex(&meta.cargo_lock_sha256, 64) {
+        return Err(format!(
+            "invalid server binary cargoLockSha256 `{}`",
+            meta.cargo_lock_sha256
+        ));
+    }
+    if meta.cargo_lock_sha256 != expected.cargo_lock_sha256 {
+        return Err(format!(
+            "server binary cargoLockSha256 mismatch (built `{}`, current `{}`)",
+            meta.cargo_lock_sha256, expected.cargo_lock_sha256
+        ));
+    }
+    if meta.rustc_version.trim().is_empty()
+        || meta.rustc_version.trim() != expected.rustc_version.trim()
+    {
+        return Err(format!(
+            "server binary rustcVersion mismatch (built `{}`, current `{}`)",
+            meta.rustc_version, expected.rustc_version
+        ));
+    }
+    if meta.profile != expected.profile {
+        return Err(format!(
+            "server binary profile mismatch (built `{}`, expected `{}`)",
+            meta.profile, expected.profile
+        ));
+    }
+    let built_features = ServerBinFeatures::from_list(&meta.features);
+    let expected_features = ServerBinFeatures::from_list(&expected.features);
+    if built_features != expected_features {
+        return Err(format!(
+            "server binary features mismatch (built {:?}, expected {:?})",
+            built_features.normalized(),
+            expected_features.normalized()
+        ));
+    }
+    Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn check_server_bin_for_reuse_with_expected(
+    primary: Option<&OsStr>,
+    alias: Option<&OsStr>,
+    expected: &ServerBinMeta,
+) -> Result<ServerBinCheck, String> {
+    let Some(path) = resolve_server_bin_env_values(primary, alias)? else {
+        return Ok(ServerBinCheck::Missing);
+    };
+    if !is_executable_file(&path) {
+        return Ok(ServerBinCheck::Fallback {
+            reason: format!(
+                "prebuilt server binary is missing or not executable: {}",
+                path.display()
+            ),
+            path,
+        });
+    }
+    let Some(meta_path) = find_server_bin_meta_path(&path) else {
+        return Ok(ServerBinCheck::Reuse(path));
+    };
+    let raw = match fs::read_to_string(&meta_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Ok(ServerBinCheck::Fallback {
+                reason: format!(
+                    "read server binary metadata `{}` failed: {err}",
+                    meta_path.display()
+                ),
+                path,
+            });
+        }
+    };
+    let meta: ServerBinMeta = match serde_json::from_str(&raw) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return Ok(ServerBinCheck::Fallback {
+                reason: format!(
+                    "parse server binary metadata `{}` failed: {err}",
+                    meta_path.display()
+                ),
+                path,
+            });
+        }
+    };
+    if let Err(reason) = validate_server_bin_meta(&meta, expected) {
+        return Ok(ServerBinCheck::Fallback { path, reason });
+    }
+    Ok(ServerBinCheck::Reuse(path))
+}
+
+pub fn check_server_bin_for_reuse(
+    primary: Option<&OsStr>,
+    alias: Option<&OsStr>,
+    repo_root: &Path,
+    profile: &str,
+    features: &ServerBinFeatures,
+) -> Result<ServerBinCheck, String> {
+    let Some(path) = resolve_server_bin_env_values(primary, alias)? else {
+        return Ok(ServerBinCheck::Missing);
+    };
+    if !is_executable_file(&path) {
+        return Ok(ServerBinCheck::Fallback {
+            reason: format!(
+                "prebuilt server binary is missing or not executable: {}",
+                path.display()
+            ),
+            path,
+        });
+    }
+    if find_server_bin_meta_path(&path).is_none() {
+        return Ok(ServerBinCheck::Reuse(path));
+    }
+    let expected = match current_server_bin_meta(repo_root, profile, features) {
+        Ok(expected) => expected,
+        Err(reason) => return Ok(ServerBinCheck::Fallback { path, reason }),
+    };
+    check_server_bin_for_reuse_with_expected(
+        Some(path.as_os_str()),
+        Some(path.as_os_str()),
+        &expected,
+    )
+}
 
 #[cfg(target_os = "macos")]
 const LIBRARY_PATH_VAR: &str = "DYLD_FALLBACK_LIBRARY_PATH";
@@ -460,5 +799,268 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn sample_meta(features: &[&str]) -> super::ServerBinMeta {
+        super::ServerBinMeta {
+            schema_version: super::SERVER_BIN_META_SCHEMA_VERSION,
+            worktree_tree: "a".repeat(40),
+            cargo_lock_sha256: "b".repeat(64),
+            rustc_version: "rustc 1.88.0 (test)".to_string(),
+            profile: "debug".to_string(),
+            features: features.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn make_fake_bin(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write fake bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake bin");
+        }
+    }
+
+    #[test]
+    fn server_bin_env_consistency_accepts_match_and_rejects_mismatch() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            super::resolve_server_bin_env_values(None, None).expect("both unset"),
+            None
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(Some(OsStr::new("  ")), Some(OsStr::new("")))
+                .expect("blank ignored"),
+            None
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(Some(OsStr::new("  /a/srv  ")), None)
+                .expect("trimmed primary"),
+            Some(PathBuf::from("/a/srv"))
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(
+                Some(OsStr::new(" /same/srv ")),
+                Some(OsStr::new("/same/srv\n"))
+            )
+            .expect("trimmed exact match"),
+            Some(PathBuf::from("/same/srv"))
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(Some(OsStr::new("/a/srv")), None)
+                .expect("primary only"),
+            Some(PathBuf::from("/a/srv"))
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(None, Some(OsStr::new("/b/srv")))
+                .expect("alias only"),
+            Some(PathBuf::from("/b/srv"))
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(
+                Some(OsStr::new("/same/srv")),
+                Some(OsStr::new("/same/srv"))
+            )
+            .expect("exact match"),
+            Some(PathBuf::from("/same/srv"))
+        );
+
+        let err = super::resolve_server_bin_env_values(
+            Some(OsStr::new("/a/srv")),
+            Some(OsStr::new("/b/srv")),
+        )
+        .expect_err("mismatch must fail");
+        assert!(err.contains("AFDESK_SERVER_BIN"), "{err}");
+        assert!(err.contains("AF_DESK_SERVER_BIN"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let real = dir.path().join("af-desk-server");
+            let link = dir.path().join("af-desk-server-link");
+            make_fake_bin(&real);
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let resolved = super::resolve_server_bin_env_values(
+                Some(real.as_os_str()),
+                Some(link.as_os_str()),
+            )
+            .expect("canonical symlink match");
+            assert_eq!(resolved, Some(real));
+        }
+    }
+
+    #[test]
+    fn server_bin_meta_validation_checks_features_tree_lock_rustc_and_profile() {
+        let plain = sample_meta(&[]);
+        super::validate_server_bin_meta(&plain, &plain).expect("plain matches plain");
+
+        let mut test_support = sample_meta(&["test-support"]);
+        assert_eq!(
+            super::ServerBinFeatures::from_list(&test_support.features),
+            super::ServerBinFeatures::TestSupport
+        );
+        let err = super::validate_server_bin_meta(&test_support, &plain).expect_err("feature diff");
+        assert!(err.contains("features mismatch"), "{err}");
+
+        let synthetic = sample_meta(&["synthetic-provider"]);
+        assert!(matches!(
+            super::ServerBinFeatures::from_list(&synthetic.features),
+            super::ServerBinFeatures::Extra(_)
+        ));
+        let err = super::validate_server_bin_meta(&synthetic, &test_support)
+            .expect_err("synthetic vs test-support");
+        assert!(err.contains("features mismatch"), "{err}");
+
+        test_support.features = vec!["test-support".to_string(), "test-support".to_string()];
+        let expected_ts = sample_meta(&["test-support"]);
+        super::validate_server_bin_meta(&test_support, &expected_ts)
+            .expect("normalized duplicate feature matches");
+
+        let mut stale_tree = sample_meta(&[]);
+        stale_tree.worktree_tree = "c".repeat(40);
+        assert!(
+            super::validate_server_bin_meta(&stale_tree, &plain)
+                .expect_err("tree diff")
+                .contains("worktreeTree mismatch")
+        );
+
+        let mut stale_lock = sample_meta(&[]);
+        stale_lock.cargo_lock_sha256 = "d".repeat(64);
+        assert!(
+            super::validate_server_bin_meta(&stale_lock, &plain)
+                .expect_err("lock diff")
+                .contains("cargoLockSha256 mismatch")
+        );
+
+        let mut diff_rustc = sample_meta(&[]);
+        diff_rustc.rustc_version = "rustc 1.87.0 (other)".to_string();
+        assert!(
+            super::validate_server_bin_meta(&diff_rustc, &plain)
+                .expect_err("rustc diff")
+                .contains("rustcVersion mismatch")
+        );
+
+        let mut diff_profile = sample_meta(&[]);
+        diff_profile.profile = "release".to_string();
+        assert!(
+            super::validate_server_bin_meta(&diff_profile, &plain)
+                .expect_err("profile diff")
+                .contains("profile mismatch")
+        );
+
+        let mut bad_schema = sample_meta(&[]);
+        bad_schema.schema_version = 99;
+        assert!(
+            super::validate_server_bin_meta(&bad_schema, &plain)
+                .expect_err("schema diff")
+                .contains("schemaVersion")
+        );
+    }
+
+    #[test]
+    fn check_server_bin_for_reuse_falls_back_on_stale_or_missing_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("af-desk-server");
+        let other = dir.path().join("other-server");
+        make_fake_bin(&bin);
+        make_fake_bin(&other);
+        let expected = sample_meta(&[]);
+
+        assert_eq!(
+            super::check_server_bin_for_reuse_with_expected(None, None, &expected)
+                .expect("missing"),
+            super::ServerBinCheck::Missing
+        );
+        assert!(
+            super::check_server_bin_for_reuse_with_expected(
+                Some(bin.as_os_str()),
+                Some(other.as_os_str()),
+                &expected
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::check_server_bin_for_reuse_with_expected(Some(bin.as_os_str()), None, &expected)
+                .expect("no sidecar"),
+            super::ServerBinCheck::Reuse(bin.clone())
+        );
+
+        let missing = dir.path().join("does-not-exist");
+        assert!(matches!(
+            super::check_server_bin_for_reuse_with_expected(
+                Some(missing.as_os_str()),
+                None,
+                &expected
+            )
+            .expect("missing executable falls back"),
+            super::ServerBinCheck::Fallback { .. }
+        ));
+
+        let meta_path = super::server_bin_meta_path(&bin);
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string(&expected).expect("serialize meta"),
+        )
+        .expect("write meta");
+        assert_eq!(
+            super::check_server_bin_for_reuse_with_expected(
+                Some(bin.as_os_str()),
+                Some(bin.as_os_str()),
+                &expected
+            )
+            .expect("valid sidecar"),
+            super::ServerBinCheck::Reuse(bin.clone())
+        );
+
+        let wrong_features = sample_meta(&["synthetic-provider"]);
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string(&wrong_features).expect("serialize wrong meta"),
+        )
+        .expect("write wrong meta");
+        match super::check_server_bin_for_reuse_with_expected(
+            Some(bin.as_os_str()),
+            None,
+            &expected,
+        )
+        .expect("mismatched sidecar falls back")
+        {
+            super::ServerBinCheck::Fallback { reason, .. } => {
+                assert!(reason.contains("features mismatch"), "{reason}");
+            }
+            other => panic!("expected fallback, got {other:?}"),
+        }
+
+        std::fs::write(&meta_path, "{broken-json").expect("write broken meta");
+        assert!(matches!(
+            super::check_server_bin_for_reuse_with_expected(Some(bin.as_os_str()), None, &expected)
+                .expect("corrupt sidecar falls back"),
+            super::ServerBinCheck::Fallback { .. }
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("af-desk-server-symlink");
+            std::os::unix::fs::symlink(&bin, &link).expect("symlink");
+            std::fs::write(
+                &meta_path,
+                serde_json::to_string(&wrong_features).expect("serialize wrong meta"),
+            )
+            .expect("write wrong meta");
+            match super::check_server_bin_for_reuse_with_expected(
+                Some(link.as_os_str()),
+                None,
+                &expected,
+            )
+            .expect("symlink resolves real target sidecar")
+            {
+                super::ServerBinCheck::Fallback { reason, .. } => {
+                    assert!(reason.contains("features mismatch"), "{reason}");
+                }
+                other => panic!("expected fallback for symlink target sidecar, got {other:?}"),
+            }
+        }
     }
 }

@@ -684,6 +684,11 @@ pub const SESSION_WORK_TASK_MCP_TOOLS: [&str; 3] = [
     MCP_TOOL_WORK_ASK_OWNER,
     MCP_TOOL_WORK_REQUEST_SEND,
 ];
+pub const INLINE_REPORT_MCP_SERVER_NAME: &str = "afdesk_report";
+pub const INLINE_REPORT_TOKEN_ENV_VAR: &str = "AFDESK_REPORT_TOKEN";
+pub const INLINE_REPORT_MCP_FILE_PREFIX: &str = "afdesk-report-mcp";
+pub const MCP_TOOL_RENDER_REPORT: &str = "render_report";
+pub const INLINE_REPORT_MCP_TOOLS: [&str; 1] = [MCP_TOOL_RENDER_REPORT];
 
 #[cfg(test)]
 mod tests {
