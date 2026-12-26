@@ -3670,6 +3670,7 @@ impl DeskApp {
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
+        let moved_chat_tx = backend.ui_tx.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let backend_for_work_items = backend.clone();
@@ -3806,6 +3807,7 @@ impl DeskApp {
                             if let Some((target_label, req)) = routed {
                                 let _ = backend_for_send.ui_tx.try_send(
                                     BackendMsg::HomeProjectRequestStarted {
+                                        request: intent.id,
                                         target_label: target_label.clone(),
                                         content: req.content.clone(),
                                     },
@@ -3897,6 +3899,9 @@ impl DeskApp {
                 },
             );
             pane.home_mode_active = home_mode_active_slot.clone();
+            pane.set_on_open_moved_chat(Arc::new(move |sid| {
+                let _ = moved_chat_tx.try_send(BackendMsg::SelectSession(sid));
+            }));
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
                     backend_for_recovery.resume_session_recovery(sid);
@@ -9660,7 +9665,8 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
-                let mode_verified = self.backend.draft_connection_scope(connection).is_some();
+                let listed_by = self.backend.draft_connection_scope(connection);
+                let mode_verified = listed_by.is_some();
                 let has_snapshot = state.snapshot.is_some();
                 let bind = mode_verified
                     && has_snapshot
@@ -9669,7 +9675,7 @@ impl DeskApp {
                 if bind {
                     self.bind_snapshot_connection(connection, cx);
                 }
-                self.apply_desk_state(*state, session_slot, cx);
+                self.apply_desk_state(*state, listed_by, session_slot, cx);
                 if has_snapshot && mode_verified {
                     self.apply_verified_draft_scope(connection, true, cx);
                 }
@@ -9685,7 +9691,7 @@ impl DeskApp {
                     return;
                 }
                 let has_snapshot = state.snapshot.is_some();
-                self.apply_desk_state(*state, session_slot, cx);
+                self.apply_desk_state(*state, None, session_slot, cx);
                 if has_snapshot {
                     self.apply_verified_draft_scope(generation, true, cx);
                 }
@@ -10131,9 +10137,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HomeProjectRequestStarted {
+                request,
                 target_label,
                 content,
             } => {
+                self.thread_pane
+                    .update(cx, |pane, _| pane.sent_elsewhere(request));
                 self.home_project_request_state
                     .begin_send(target_label, content);
                 cx.notify();
@@ -11257,6 +11266,14 @@ impl DeskApp {
                     Ok(sid) => (sid, Ok(())),
                     Err(failure) => (None, Err(failure)),
                 };
+                if let Some(to) = &created
+                    && let Some(moved) = self
+                        .thread_pane
+                        .update(cx, |pane, cx| pane.finish_moved_send(request, to, cx))
+                {
+                    self.follow_moved_chat(moved, to.clone(), generation, cx);
+                    return;
+                }
                 let sent = status.is_ok();
                 let active = self
                     .thread_pane
@@ -15865,6 +15882,7 @@ impl DeskApp {
     fn apply_desk_state(
         &mut self,
         state: DeskState,
+        listed_by: Option<Arc<str>>,
         session_slot: &Arc<Mutex<Option<String>>>,
         cx: &mut Context<Self>,
     ) {
@@ -16739,8 +16757,22 @@ impl DeskApp {
             });
         }
 
+        self.thread_pane.update(cx, |pane, _| {
+            if let Some(snap) = &state.snapshot {
+                let held = snap.sessions.iter().map(|s| s.id.as_str());
+                pane.note_held(listed_by.as_ref(), held);
+            }
+            pane.note_listed(
+                listed_by.as_ref(),
+                state
+                    .snapshot
+                    .as_ref()
+                    .map(|_| sessions.iter().map(|s| s.id.as_str())),
+            )
+        });
         if let Some(active_sid) = self.active_session_id.clone()
             && !sessions.iter().any(|s| s.id == active_sid)
+            && !self.thread_pane.read(cx).awaits_listing(&active_sid)
             && !self
                 .thread_pane
                 .read(cx)
@@ -16854,7 +16886,9 @@ impl DeskApp {
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
-            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
+            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref()
+                && !self.home_chat_moved_here(cx)
+            {
                 if let Some(orch_sid) = self.orchestrator_session_id.clone() {
                     self.active_session_id = Some(orch_sid.clone());
                     *session_slot.lock().expect("sid") = Some(orch_sid.clone());
@@ -19937,6 +19971,44 @@ impl DeskApp {
         self.refresh_thread_slash_commands(cx);
         self.sync_status_bar_usage(true);
         cx.notify();
+    }
+
+    fn follow_moved_chat(
+        &mut self,
+        moved: thread_pane::moved_chat::MovedSend,
+        to: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if moved
+            .intent
+            .is_none_or(|intent| intent.generation != generation)
+        {
+            return;
+        }
+        if moved.stop {
+            self.backend.interrupt_session(to.clone());
+        }
+        if self.is_session_or_project_archived_for_persist(&to) {
+            let scope = self.backend.draft_connection_scope(generation);
+            self.thread_pane.update(cx, |pane, _| {
+                pane.note_held(scope.as_ref(), [to.as_str()].into_iter());
+            });
+            return;
+        }
+        if self.active_session_id.as_deref() == Some(moved.from.as_ref())
+            && !self.show_new_session_modal
+            && self.is_workflow_chat()
+        {
+            self.select_session(to, cx);
+        }
+    }
+
+    fn home_chat_moved_here(&self, cx: &App) -> bool {
+        self.orchestrator_session_id
+            .as_deref()
+            .zip(self.active_session_id.as_deref())
+            .is_some_and(|(home, here)| self.thread_pane.read(cx).chat_leads_to(home, here))
     }
 
     fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {
