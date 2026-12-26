@@ -741,6 +741,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **`ssh-attach` 기기 세션 교환.** 설치 토큰은 VM을 떠나지 않는다. 데스크톱 클라이언트는 포워드 전용 SSH 키(VM의 root 소유 `/etc/ssh/authorized_keys.d/afdesk`에서 `restrict,port-forwarding,permitopen="127.0.0.1:4327",command="codeden session issue --scope desktop:attach --json"`으로 제한)로 일회용 코드(120초, 1회)와 `{instanceId, version}`을 받고, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<lp>:127.0.0.1:4327` 뒤 포워드 너머 `GET /api/health`의 `instanceId`·`version`이 일치할 때만 `POST /api/auth/device/exchange`로 `HttpOnly`·`SameSite=Strict` 쿠키(12시간, 요청 `Origin` 결속, 메모리 전용 세션 파티션)를 받는다. 포워드 실패 시 로컬 서버를 대신 띄우지 않으며, SSH 프로세스가 죽으면 클라이언트가 해당 파티션의 요청을 즉시 차단한다. 데스크톱 클라이언트는 로컬에서 `af`를 실행하지 않는다(`zero-local-af`).
 - **Tailscale Serve의 수명.** 헤드리스 호스트는 "Serve를 원함"을 `<home>`에 기록해 두고, 서버 기동 시 모드(§26.4)에 따라 `normal`·`boot-hold`에서는 이전 잔여 매핑 정리 뒤 Serve를 복원하고, `quarantine`·`adopting`에서는 부팅 가드가 `tailscale serve reset`을 실행한다.
+- 저장된 LAN 비밀번호는 로컬 소유자가 DELETE /api/network/password로 지울 수 있으며, 지우기 전에도 원격 접속 인증에 쓰지 않는다.
+- **지울 때 함께 지우는 것 (`#2657`).** `DELETE /api/network/password`는 `passwordHash`와 옛 필드 `password`·`passwordSet`·`passwordSetAt`을 함께 지우고, `GET /api/network`는 `password`를 싣지 않는다.
 
 ### 7.7 공장 루프 (호스트 루프, M7 1차, H2·H3)
 
@@ -2344,6 +2346,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 - **PM 작업 세션 표지 (`#2631`, §54.8, `NotBuilt == 0` 래칫 준수).** `sessions.pm_work_tasks`(`CapabilityId::SessionsPmWorkTasks`)를 등록한다. 설정 `sessions.pmWorkTasks`(§50.1)가 `true`일 때만 `available`이다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `/api/sessions/*/work-tasks`와 그 아래다. 꺼져 있으면 `plan_slices`의 새 필드를 거절하고 작업 세션의 새 턴은 0회다. 화면 네 곳의 연결을 확인하기 전에는 기본값을 바꾸지 않는다. `capabilities.schema`는 `1`을 유지한다.
+- 실제 실행기가 연결되지 않은 스튜디오 세션은 status: "running"으로 저장·반환하지 않고 미실행 상태를 내려 주며, 화면은 서버 상태만 그대로 표시한다.
 - **인라인 시각 보고서 표지 (D17 S0, §37 제5~6항, `NotBuilt == 0` 래칫 준수).** `sessions.inline_reports`(`CapabilityId::SessionsInlineReports`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 새 HTTP 라우트가 없으므로 `routes: []`다. `afdesk_report` MCP 연결과 `render_report` 호출만 이 표지로 게이트한다. 꺼져 있어도 이미 DB에 저장된 `report.v1` 기록의 읽기 전용 표시와 재생은 막지 않는다. 같은 실제 서버로 Web·Mac GPUI·Android·iOS 4앱 통합 검증을 통과한 뒤에만 `available`로 연다. `capabilities.schema`는 `1`을 유지한다.
 - **통합 앱 내 실시간 미러링 표지 (D21 S0, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`). 기본 상태는 모두 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. `live.remote_control`은 `live.surface` 및 대상 플랫폼 표지가 함께 열린 경우에만 동작하며, 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
 
@@ -4866,6 +4869,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · 병렬 계획을 휴대폰에서도 결정(§18.4)
 
 PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유자와 SSH attach만 할 수 있었다(#2514). 소유자가 휴대폰에서도 하도록 정했다. §18.4에 표준 휴대폰과 허용 프로젝트 범위, 거절 코드를 적었다. 수정에서 `effort`를 보내지 않으면 지워지던 것을 그대로 두게 했다. 보기 전용 휴대폰, 봇, 역할 세션은 계속 결정하지 못한다. 재현 계획 승인(§27.7)은 바꾸지 않았다. 적용 대상은 `af-desk-server`다.
+
+### 2026-12-25 · #2657 LAN 비밀번호 삭제와 스튜디오 상태 (`§7.6`, `§28`)
+
+소유자 승인(2026-12-25)에 따라 저장된 LAN 비밀번호를 지울 때 옛 필드도 함께 지우고, 실행기가 없는 스튜디오 세션을 도는 중으로 보이지 않게 했다. 지운 뒤에도 옛 필드가 남았고 화면이 실제와 달랐기 때문이다. 적용 대상은 `af-desk-server`다.
 
 ### 2026-12-25 · #2874 작업 세션 계획의 작업 흐름
 

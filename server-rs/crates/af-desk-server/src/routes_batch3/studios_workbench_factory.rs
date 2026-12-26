@@ -135,6 +135,28 @@ fn is_safe_route_id(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
 }
 
+fn normalize_studio_session(session: &mut Value) {
+    if let Some(obj) = session.as_object_mut()
+        && matches!(
+            obj.get("status").and_then(Value::as_str),
+            Some("running" | "active")
+        )
+    {
+        obj.insert(
+            "status".to_string(),
+            Value::String("not_executed".to_string()),
+        );
+    }
+}
+
+fn normalize_studio_sessions(studio: &mut Value) {
+    if let Some(sessions) = studio.get_mut("sessions").and_then(Value::as_array_mut) {
+        for session in sessions {
+            normalize_studio_session(session);
+        }
+    }
+}
+
 pub(crate) fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
     if ctx.state.studios_loaded.load(Ordering::Acquire) {
         return;
@@ -148,7 +170,9 @@ pub(crate) fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
             && map.is_empty()
         {
             for (k, v) in obj {
-                map.insert(k.clone(), v.clone());
+                let mut studio = v.clone();
+                normalize_studio_sessions(&mut studio);
+                map.insert(k.clone(), studio);
             }
         }
         if let Some(obj) = parsed.get("recipes").and_then(Value::as_object)
@@ -239,6 +263,7 @@ fn handle_studios(
                     .or_insert_with(|| Value::String(now.clone()));
                 obj.insert("updatedAt".to_string(), Value::String(now));
             }
+            normalize_studio_sessions(&mut body);
             if let Ok(mut m) = ctx.state.studios.lock() {
                 m.insert(id, body.clone());
             }
@@ -509,6 +534,7 @@ fn handle_studios(
                     }
                     dst.insert("updatedAt".to_string(), Value::String(now_iso()));
                 }
+                normalize_studio_sessions(existing);
                 Some(existing.clone())
             });
             return Some(match updated {
@@ -578,10 +604,11 @@ fn handle_studio_subroute(
                 obj.insert("id".to_string(), Value::String(sid));
                 obj.insert("studioId".to_string(), Value::String(studio_id.to_string()));
                 obj.entry("status".to_string())
-                    .or_insert_with(|| Value::String("active".to_string()));
+                    .or_insert_with(|| Value::String("not_executed".to_string()));
                 obj.insert("createdAt".to_string(), Value::String(now.clone()));
                 obj.insert("updatedAt".to_string(), Value::String(now));
             }
+            normalize_studio_session(&mut body);
             let created = ctx.state.studios.lock().ok().and_then(|mut m| {
                 let studio = m.get_mut(studio_id)?;
                 let obj = studio.as_object_mut()?;
@@ -634,6 +661,7 @@ fn handle_studio_subroute(
                 }
                 dst.insert("updatedAt".to_string(), Value::String(now_iso()));
             }
+            normalize_studio_session(session);
             Some(session.clone())
         });
         return Some(match result {
