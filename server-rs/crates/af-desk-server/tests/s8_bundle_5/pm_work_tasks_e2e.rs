@@ -144,7 +144,7 @@ set -eu
 printf '%s human=%s\n' "$*" "${AF_HUMAN_SURFACE-unset}" >> "__ROOT__/af.log"
 case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
-  state-root) exit 1 ;;
+  state-root) printf '{"resolved":"__ROOT__/state-root","source":"env"}\n' ;;
   start)
     if [ -f "__ROOT__/full" ]; then
       printf '%s\n' 'af: at_capacity' >&2

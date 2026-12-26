@@ -685,6 +685,7 @@ async fn invoker_spawn_af_supervised_reaps_its_child_when_the_audit_write_fails(
     let home = root.join("home");
     fs::create_dir_all(&home).expect("create home");
     let af = FakeAf::install(&root.join("bin"));
+    af.knob("state_root", &root.join("af-state").display().to_string());
     write_lock(&home, &af);
     let run = af.start_run("card:auditfail", Some(FAKE_HOST_ID));
     let worktree = af.worktree(&run);
@@ -848,6 +849,7 @@ async fn invoker_spawn_af_supervised_outlives_its_handle_and_logs_the_call() {
     let home = root.join("home");
     fs::create_dir_all(&home).expect("create home");
     let af = FakeAf::install(&root.join("bin"));
+    af.knob("state_root", &root.join("af-state").display().to_string());
     write_lock(&home, &af);
     let run = af.start_run("card:sup1", Some(FAKE_HOST_ID));
     let worktree = af.worktree(&run);
@@ -907,6 +909,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
     let home = root.join("home");
     fs::create_dir_all(&home).expect("create home");
     let af = FakeAf::install(&root.join("bin"));
+    af.knob("state_root", &root.join("af-state").display().to_string());
     write_lock(&home, &af);
     let argv = vec!["start".to_string(), "task".to_string()];
     let err = spawn_af_supervised(AfSupervisedSpawn {
