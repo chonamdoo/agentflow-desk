@@ -34,6 +34,11 @@ public enum LiveSurfaceContract {
     public static let errorInvalidInput = "invalid_input"
     public static let errorViewerLimit = "mobile_single_surface_limit"
     public static let errorSensitiveScreen = "sensitive_screen_redacted"
+    public static let errorNotFound = "live_surface_not_found"
+    public static let errorSessionNotFound = "session_not_found"
+    public static let errorMobileReadonly = "mobile_readonly"
+    public static let errorUnauthorized = "unauthorized"
+    public static let errorForbiddenOrigin = "forbidden_origin"
 }
 
 public enum LiveSurfaceKind: String, Codable, Sendable, Equatable, Hashable {
@@ -241,6 +246,10 @@ public struct LiveSurfaceSummary: Identifiable, Codable, Sendable, Equatable, Ha
 
     public var isSensitivePaused: Bool {
         state == .paused && reasonCode == LiveSurfaceContract.errorSensitiveScreen
+    }
+
+    public var isDeviceLockedPaused: Bool {
+        state == .paused && reasonCode == LiveSurfaceContract.errorDeviceLocked
     }
 
     public init(
@@ -580,6 +589,25 @@ public enum LiveSurfaceServerEvent: Sendable, Equatable {
 }
 
 public enum LiveSurfaceMirrorCopy {
+    public static func formatLastFrameTime(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let isoWithFractional = ISO8601DateFormatter()
+        isoWithFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+        guard let date = isoWithFractional.date(from: trimmed) ?? isoPlain.date(from: trimmed) else {
+            return trimmed.count == 8 && trimmed.filter({ $0 == ":" }).count == 2 ? trimmed : nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
     public static func chipText(surfaces: [LiveSurfaceSummary], active: LiveSurfaceSummary?) -> String {
         let target = active ?? surfaces.first
         let name = target?.displayName ?? "실행 화면"
@@ -595,9 +623,16 @@ public enum LiveSurfaceMirrorCopy {
         return "실행 화면 열림 · \(name)"
     }
 
-    public static func controlStatusTitle(surface: LiveSurfaceSummary, isReadonly: Bool) -> String {
+    public static func controlStatusTitle(
+        surface: LiveSurfaceSummary,
+        isReadonly: Bool,
+        holdsLocalControlLease: Bool = false
+    ) -> String {
         if surface.isSensitivePaused {
             return "인증 화면이 있어 일시 정지됐어요"
+        }
+        if surface.isDeviceLockedPaused {
+            return "기기가 잠겨 있어요"
         }
         if surface.state == .reconnecting {
             return "다시 연결하는 중"
@@ -610,7 +645,7 @@ public enum LiveSurfaceMirrorCopy {
         }
         switch surface.controlOwner {
         case .user:
-            return "내가 다루는 중"
+            return holdsLocalControlLease ? "내가 다루는 중" : "다른 기기에서 다루는 중"
         case .agent:
             let owner = surface.controlOwnerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
             return "\(owner?.isEmpty == false ? owner! : "에이전트")가 다루는 중"
@@ -623,11 +658,14 @@ public enum LiveSurfaceMirrorCopy {
         if surface.isSensitivePaused {
             return "비밀번호·인증 화면은 원격으로 보이지 않아요."
         }
+        if surface.isDeviceLockedPaused {
+            return "기기의 잠금을 해제하면 다시 보거나 다룰 수 있어요."
+        }
         if isReadonly || !surface.canControl {
             return "조작은 허용한 컴퓨터에서 해요"
         }
         if surface.state == .reconnecting || surface.state == .error || surface.state == .ended {
-            if let last = surface.lastFrameAt, !last.isEmpty {
+            if let last = formatLastFrameTime(surface.lastFrameAt) {
                 return "마지막 화면: \(last)"
             }
             return "연결 상태를 확인하고 다시 연결하세요."

@@ -1,6 +1,7 @@
 #if os(macOS)
 @testable import AgentFlowData
 import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -153,6 +154,103 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             await assertRefused("missing session live surfaces", codes: ["session_not_found"]) {
                 _ = try await standardClient.listSurfaces(sessionId: "missing-session-id")
             }
+        }
+    }
+
+    func testCloseAndReopenAfterThreeSecondsDoesNotLoopForever() async throws {
+        try await LiveDesk.run { desk in
+            let sessionId = try await makeSession(on: desk, suffix: "reopen")
+            let phone = try await desk.pair(.standard)
+            let client = LiveSurfaceClient(
+                api: phone.api,
+                profileStore: phone.profiles,
+                boundHost: phone.profile
+            )
+            let created = try await client.createSurface(
+                sessionId: sessionId,
+                request: LiveSurfaceCreateRequest(
+                    kind: .android,
+                    targetId: "emu-reopen",
+                    viewerMode: .mobileSingle,
+                    maxFps: 15
+                )
+            )
+            let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: true, chrome: true, remoteControl: true)
+            let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+            await vm.load(sessionId: sessionId, scope: .standard, capabilities: caps, client: client)
+            XCTAssertEqual(vm.surfaces.map(\.surfaceId), [created.surfaceId])
+
+            vm.openOverlay(client: client)
+            try await desk.wait("view model ready") {
+                vm.activeSurface?.state == .live || vm.activeSurface?.state == .starting
+            }
+            vm.closeOverlay(client: client)
+            try await Task.sleep(for: .seconds(3))
+            await vm.refreshSurfaces(client: client)
+
+            vm.connect(surface: created, client: client)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertFalse(vm.isConnecting)
+            XCTAssertNotEqual(vm.activeSurface?.state, .reconnecting)
+            vm.disconnect()
+        }
+    }
+
+    func testTwoViewersDistinguishLocalAndRemoteControlLease() async throws {
+        try await LiveDesk.run { desk in
+            let sessionId = try await makeSession(on: desk, suffix: "twoviewers")
+            let phoneA = try await desk.pair(.standard)
+            let phoneB = try await desk.pair(.standard)
+            let clientA = LiveSurfaceClient(
+                api: phoneA.api,
+                profileStore: phoneA.profiles,
+                boundHost: phoneA.profile
+            )
+            let clientB = LiveSurfaceClient(
+                api: phoneB.api,
+                profileStore: phoneB.profiles,
+                boundHost: phoneB.profile
+            )
+            let created = try await clientA.createSurface(
+                sessionId: sessionId,
+                request: LiveSurfaceCreateRequest(
+                    kind: .android,
+                    targetId: "emu-two",
+                    viewerMode: .mobileSingle,
+                    maxFps: 15
+                )
+            )
+            let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: true, chrome: true, remoteControl: true)
+            let vmA = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+            let vmB = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+            await vmA.load(sessionId: sessionId, scope: .standard, capabilities: caps, client: clientA)
+            await vmB.load(sessionId: sessionId, scope: .standard, capabilities: caps, client: clientB)
+
+            vmA.openOverlay(client: clientA)
+            try await desk.wait("viewer A opened") { vmA.isShowingOverlay && vmA.activeSurface?.surfaceId == created.surfaceId }
+            try await Task.sleep(for: .milliseconds(250))
+
+            vmA.toggleControl()
+            try await desk.wait("viewer A holds control") { vmA.holdsLocalControlLease && vmA.activeSurface?.controlOwner == .user }
+
+            vmB.openOverlay(client: clientB)
+            try await desk.wait("viewer B sees user owner") { vmB.activeSurface?.controlOwner == .user }
+            XCTAssertFalse(vmB.holdsLocalControlLease)
+            XCTAssertEqual(
+                LiveSurfaceMirrorCopy.controlStatusTitle(
+                    surface: try XCTUnwrap(vmB.activeSurface),
+                    isReadonly: false,
+                    holdsLocalControlLease: vmB.holdsLocalControlLease
+                ),
+                "다른 기기에서 다루는 중"
+            )
+
+            vmB.toggleControl()
+            try await desk.wait("viewer B takes over control") { vmB.holdsLocalControlLease && vmB.activeSurface?.controlOwner == .user }
+            try await desk.wait("viewer A loses control lease") { !vmA.holdsLocalControlLease }
+
+            vmA.closeOverlay(client: clientA)
+            vmB.closeOverlay(client: clientB)
         }
     }
 }

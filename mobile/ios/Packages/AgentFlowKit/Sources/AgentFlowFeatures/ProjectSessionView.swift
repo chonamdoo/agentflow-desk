@@ -341,6 +341,7 @@ public struct ProjectSessionView: View {
         .refreshable {
             store.send(.forceRefresh)
             workItemsRefreshToken &+= 1
+            await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -378,7 +379,7 @@ public struct ProjectSessionView: View {
         .fullScreenCover(
             isPresented: Binding(
                 get: { liveSurfaceModel.isShowingOverlay },
-                set: { if !$0 { liveSurfaceModel.closeOverlay() } }
+                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
             )
         ) {
             LiveSurfaceMirrorView(
@@ -391,7 +392,7 @@ public struct ProjectSessionView: View {
         .sheet(
             isPresented: Binding(
                 get: { liveSurfaceModel.isShowingOverlay },
-                set: { if !$0 { liveSurfaceModel.closeOverlay() } }
+                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
             )
         ) {
             LiveSurfaceMirrorView(
@@ -439,6 +440,7 @@ public struct ProjectSessionView: View {
             pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
+            liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
                 workItemsRefreshToken &+= 1
             }
@@ -492,6 +494,9 @@ public struct ProjectSessionView: View {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {
                     workItemsRefreshToken &+= 1
+                    Task {
+                        await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
+                    }
                 }
             }
         }

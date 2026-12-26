@@ -7,6 +7,7 @@ import XCTest
 private final class MockLiveSurfaceSocket: LiveSurfaceWebSocketTask, @unchecked Sendable {
     enum Behavior: Sendable {
         case failSend
+        case failInputSend
         case failReceive
         case readyThenFail
         case hold
@@ -33,6 +34,9 @@ private final class MockLiveSurfaceSocket: LiveSurfaceWebSocketTask, @unchecked 
             throw URLError(.cannotConnectToHost)
         }
         if case .string(let text) = message {
+            if behavior == .failInputSend && text.contains("\"type\":\"input\"") {
+                throw URLError(.networkConnectionLost)
+            }
             lock.withLock { sentTexts.append(text) }
         }
     }
@@ -51,7 +55,7 @@ private final class MockLiveSurfaceSocket: LiveSurfaceWebSocketTask, @unchecked 
                 return .string(#"{"type":"ready","surfaceId":"surf-1","kind":"android","state":"live","generation":1,"controlEpoch":2,"controlOwner":"user","canControl":true,"actions":{"tap":true,"swipe":true,"unicodeText":true,"home":true,"back":true,"enter":true}}"#)
             }
             throw URLError(.networkConnectionLost)
-        case .failSend, .hold:
+        case .failSend, .failInputSend, .hold:
             return try await withCheckedThrowingContinuation { cont in
                 lock.withLock { holdContinuation = cont }
             }
@@ -73,15 +77,39 @@ private final class MockLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked
     private let sockets: [MockLiveSurfaceSocket]
     private var socketIndex = 0
     private var fetchCapabilitiesCount = 0
-    private let surface: LiveSurfaceSummary
+    private var listCallCount = 0
+    private var ticketCallCount = 0
+    private var listResult: Result<[LiveSurfaceSummary], Error>
+    private var ticketError: Error?
 
-    init(surface: LiveSurfaceSummary, sockets: [MockLiveSurfaceSocket]) {
-        self.surface = surface
+    init(
+        surface: LiveSurfaceSummary,
+        sockets: [MockLiveSurfaceSocket],
+        ticketError: Error? = nil
+    ) {
+        self.listResult = .success([surface])
         self.sockets = sockets
+        self.ticketError = ticketError
+    }
+
+    func setListResult(_ result: Result<[LiveSurfaceSummary], Error>) {
+        lock.withLock { listResult = result }
+    }
+
+    func setTicketError(_ error: Error?) {
+        lock.withLock { ticketError = error }
     }
 
     var capabilitiesCalls: Int {
         lock.withLock { fetchCapabilitiesCount }
+    }
+
+    var listCalls: Int {
+        lock.withLock { listCallCount }
+    }
+
+    var ticketCalls: Int {
+        lock.withLock { ticketCallCount }
     }
 
     var wsCreatedCount: Int {
@@ -94,21 +122,32 @@ private final class MockLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked
     }
 
     func listSurfaces(sessionId: String) async throws -> LiveSurfaceListResponse {
-        LiveSurfaceListResponse(surfaces: [surface], mobileSingleSurfaceEnforced: true)
+        let result = lock.withLock { () -> Result<[LiveSurfaceSummary], Error> in
+            listCallCount += 1
+            return listResult
+        }
+        return LiveSurfaceListResponse(surfaces: try result.get(), mobileSingleSurfaceEnforced: true)
     }
 
     func createSurface(sessionId: String, request: LiveSurfaceCreateRequest) async throws -> LiveSurfaceSummary {
-        surface
+        try listResult.get()[0]
     }
 
     func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary {
-        surface
+        try listResult.get()[0]
     }
 
     func deleteSurface(surfaceId: String) async throws {}
 
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
-        LiveSurfaceTicketResponse(
+        let err = lock.withLock { () -> Error? in
+            ticketCallCount += 1
+            return ticketError
+        }
+        if let err {
+            throw err
+        }
+        return LiveSurfaceTicketResponse(
             surfaceId: surfaceId,
             ticket: "lst_test",
             wsPath: "/ws/live-surface?surfaceId=\(surfaceId)",
@@ -365,12 +404,14 @@ final class LiveSurfaceTests: XCTestCase {
     @MainActor
     func testViewModelReconnectsAndKeepsDraftWhenSendFails() async {
         let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let actions = LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true)
         let userOwned = LiveSurfaceSummary(
             surfaceId: "surf-1",
             sessionId: "s-1",
             kind: .android,
             state: .live,
             displayName: "Pixel 10",
+            actions: actions,
             controlEpoch: 2,
             controlOwner: .user,
             canControl: true
@@ -388,14 +429,149 @@ final class LiveSurfaceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(client.wsCreatedCount, 2)
         vm.disconnect()
 
-        let failSocket = MockLiveSurfaceSocket(behavior: .failSend)
+        let failSocket = MockLiveSurfaceSocket(behavior: .failInputSend)
         let failClient = MockLiveSurfaceClient(surface: userOwned, sockets: [failSocket])
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: failClient)
         vm.openOverlay(client: failClient)
         try? await Task.sleep(for: .milliseconds(50))
+        vm.toggleControl()
+        vm.handleServerEvent(.controlChanged(surfaceId: "surf-1", controlEpoch: 3, controlOwner: .user, controlOwnerLabel: nil, canControl: true, previousEpoch: 2))
+        XCTAssertTrue(vm.holdsLocalControlLease)
         vm.textInputDraft = "전송 실패 초안"
         let sent = await vm.submitTextInput()
         XCTAssertFalse(sent)
         XCTAssertEqual(vm.textInputDraft, "전송 실패 초안")
         vm.disconnect()
+    }
+
+    @MainActor
+    func testTerminalTicketErrorStopsReconnectAndDiscardsFrame() async {
+        let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let surface = LiveSurfaceSummary(
+            surfaceId: "surf-404",
+            sessionId: "s-1",
+            kind: .android,
+            state: .live,
+            displayName: "Pixel 10",
+            controlEpoch: 1,
+            controlOwner: .none,
+            canControl: true
+        )
+        let client = MockLiveSurfaceClient(
+            surface: surface,
+            sockets: [MockLiveSurfaceSocket(behavior: .hold)],
+            ticketError: DomainError.serverRefused(code: LiveSurfaceContract.errorNotFound, message: "not found")
+        )
+        let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: client)
+        client.setListResult(.success([]))
+        vm.openOverlay(client: client)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(client.ticketCalls, 1)
+        XCTAssertFalse(vm.isShowingOverlay)
+        XCTAssertNil(vm.latestFrameData)
+        XCTAssertTrue(vm.surfaces.isEmpty)
+    }
+
+    @MainActor
+    func testSensitivePauseDeviceLockControlLeaseAndInputAckRules() async {
+        let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let noTextActions = LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: false, home: true, back: false, enter: false)
+        let surface = LiveSurfaceSummary(
+            surfaceId: "surf-1",
+            sessionId: "s-1",
+            kind: .android,
+            state: .live,
+            displayName: "Pixel 10",
+            actions: noTextActions,
+            controlEpoch: 1,
+            controlOwner: .user,
+            canControl: true
+        )
+        let socket = MockLiveSurfaceSocket(behavior: .hold)
+        let client = MockLiveSurfaceClient(surface: surface, sockets: [socket])
+        let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: client)
+        vm.openOverlay(client: client)
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertFalse(vm.holdsLocalControlLease)
+        XCTAssertEqual(
+            LiveSurfaceMirrorCopy.controlStatusTitle(surface: surface, isReadonly: false, holdsLocalControlLease: vm.holdsLocalControlLease),
+            "다른 기기에서 다루는 중"
+        )
+        vm.toggleControl()
+        vm.handleServerEvent(.controlChanged(surfaceId: "surf-1", controlEpoch: 2, controlOwner: .user, controlOwnerLabel: nil, canControl: true, previousEpoch: 1))
+        XCTAssertTrue(vm.holdsLocalControlLease)
+        XCTAssertEqual(
+            LiveSurfaceMirrorCopy.controlStatusTitle(surface: vm.activeSurface!, isReadonly: false, holdsLocalControlLease: vm.holdsLocalControlLease),
+            "내가 다루는 중"
+        )
+        vm.openTextInput()
+        XCTAssertFalse(vm.isShowingTextInput)
+
+        let textActions = LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true)
+        vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 2, controlOwner: .user, canControl: true, actions: textActions, geometry: nil))
+        XCTAssertFalse(vm.holdsLocalControlLease)
+        vm.toggleControl()
+        vm.handleServerEvent(.controlChanged(surfaceId: "surf-1", controlEpoch: 3, controlOwner: .user, controlOwnerLabel: nil, canControl: true, previousEpoch: 2))
+        vm.textInputDraft = "안녕하세요"
+        let sent = await vm.submitTextInput()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(vm.textInputDraft, "안녕하세요")
+        let pendingId = try! XCTUnwrap(vm.pendingTextInputId)
+        vm.handleServerEvent(.inputAck(inputId: pendingId, controlEpoch: 3, accepted: false))
+        XCTAssertEqual(vm.textInputDraft, "안녕하세요")
+        XCTAssertEqual(vm.statusToast, "글자를 넣지 못했어요")
+
+        let sentAgain = await vm.submitTextInput()
+        XCTAssertTrue(sentAgain)
+        let pendingId2 = try! XCTUnwrap(vm.pendingTextInputId)
+        vm.handleServerEvent(.inputAck(inputId: pendingId2, controlEpoch: 3, accepted: true))
+        XCTAssertEqual(vm.textInputDraft, "")
+        XCTAssertEqual(vm.statusToast, "글자를 넣었어요")
+
+        var frame = Data([0x41, 0x46, 0x4C, 0x53, 1, 2, 0, 0])
+        frame.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 1])
+        frame.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 1])
+        frame.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 10])
+        frame.append(contentsOf: [0x01, 0x00, 0x02, 0x00])
+        frame.append(contentsOf: [0x89, 0x50, 0x4E, 0x47])
+        vm.handleBinaryFrame(frame)
+        XCTAssertNotNil(vm.latestFrameData)
+        XCTAssertTrue(vm.canCaptureCurrentFrame)
+
+        vm.handleServerEvent(.state(surfaceId: "surf-1", state: .paused, generation: 1, lastFrameAt: nil, pauseReason: .sensitiveScreen, reasonCode: LiveSurfaceContract.errorSensitiveScreen, message: nil))
+        XCTAssertNil(vm.latestFrameData)
+        XCTAssertFalse(vm.canCaptureCurrentFrame)
+
+        vm.handleServerEvent(.state(surfaceId: "surf-1", state: .paused, generation: 1, lastFrameAt: nil, pauseReason: .deviceLocked, reasonCode: LiveSurfaceContract.errorDeviceLocked, message: nil))
+        XCTAssertEqual(
+            LiveSurfaceMirrorCopy.controlStatusTitle(surface: vm.activeSurface!, isReadonly: false, holdsLocalControlLease: false),
+            "기기가 잠겨 있어요"
+        )
+
+        let formatted = LiveSurfaceMirrorCopy.formatLastFrameTime("2026-12-26T13:40:15.123Z")
+        XCTAssertEqual(formatted?.count, 8)
+        XCTAssertEqual(formatted?.filter({ $0 == ":" }).count, 2)
+
+        vm.handleScenePhase(.background, client: client)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(socket.sent.contains { $0.contains("\"type\":\"pause\"") && $0.contains("backgrounded") })
+        vm.disconnect()
+    }
+
+    @MainActor
+    func testTransientRefreshFailurePreservesExistingSurfaces() async {
+        let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let surface = LiveSurfaceSummary(surfaceId: "surf-1", sessionId: "s-1", kind: .android, state: .live, displayName: "Pixel 10", canControl: true)
+        let client = MockLiveSurfaceClient(surface: surface, sockets: [MockLiveSurfaceSocket(behavior: .hold)])
+        let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: client)
+        XCTAssertEqual(vm.surfaces.count, 1)
+
+        client.setListResult(.failure(DomainError.networkFailure("offline")))
+        await vm.refreshSurfaces(client: client)
+        XCTAssertEqual(vm.surfaces.count, 1)
     }
 }
