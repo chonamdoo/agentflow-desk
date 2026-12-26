@@ -508,6 +508,32 @@ public struct RootView: View {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
+        .task(id: stores.connection.state.activeProfile?.id) {
+            guard let hostId = stores.connection.state.activeProfile?.id else {
+                stores.hostResources.send(.syncActiveHost(hostId: nil))
+                return
+            }
+            stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
+                switch event {
+                case .changed(let payload):
+                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
+                case .reconnected:
+                    stores.hostResources.send(.reconnected)
+                case .disconnected:
+                    stores.hostResources.send(.setOffline(true))
+                }
+            }
+        }
+        .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
+            let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
+            stores.hostResources.send(.setOffline(offline))
+        }
+        .onChange(of: stores.connection.state.requiresRepair) { _, requiresRepair in
+            if requiresRepair {
+                stores.hostResources.send(.setOffline(true))
+            }
+        }
         .background(
             AccountFailoverLimitSheetHost(store: stores.accountFailover) {
                 router.push(.settings)
@@ -595,6 +621,10 @@ public struct RootView: View {
                     onResume: { stores.hostMode.send(.resume) },
                     onOpenDetail: { router.push(.hostModeResume) }
                 )
+                HostResourcesBannerHostView(
+                    store: stores.hostResources,
+                    currentProjectId: currentHostProjectId
+                )
             }
         }
         AccountFailoverToastHost(store: stores.accountFailover) {
@@ -602,12 +632,30 @@ public struct RootView: View {
         }
     }
 
+    private var currentHostProjectId: String? {
+        for route in router.projectsPath.reversed() {
+            switch route {
+            case .projectSession(let projectId, _, _, _),
+                 .projectWork(let projectId),
+                 .newProjectSession(let projectId, _):
+                return projectId
+            default:
+                continue
+            }
+        }
+        return router.projectDetailId
+    }
+
     private var hasTopShellBanner: Bool {
-        stores.connection.state.requiresRepair
+        let hostResourcesVisible = !stores.hostResources.state.isOffline
+            && (stores.hostResources.state.showPressureCard
+                || stores.hostResources.state.showServerEntry(currentProjectId: currentHostProjectId))
+        return stores.connection.state.requiresRepair
             || (!stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil)
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
+            || hostResourcesVisible
     }
 
     private func open(_ card: BoardCard) {

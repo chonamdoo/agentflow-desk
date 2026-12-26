@@ -129,6 +129,7 @@ private final class ApprovalAccess {
 }
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 public typealias AccountFailoverStore = MviStore<AccountFailoverState, AccountFailoverIntent, AccountFailoverEffect>
+public typealias HostResourcesStore = MviStore<HostResourcesState, HostResourcesIntent, HostResourcesEffect>
 
 @MainActor
 public final class AppStores {
@@ -159,6 +160,7 @@ public final class AppStores {
     public let incidents: IncidentsStore
     public let evidence: EvidenceStore
     public let hostMode: HostModeStore
+    public let hostResources: HostResourcesStore
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
@@ -1363,10 +1365,25 @@ public final class AppStores {
             }
         }
 
+        let hostResources = Self.makeHostResourcesStore(
+            hostModeRepo: hostModeRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        )
+        self.hostResources = hostResources
         let hostMode = Self.makeHostModeStore(
             hostModeRepo: hostModeRepo,
             currentHost: currentHost,
             notifyIfUnauthorized: notifyIfUnauthorized,
+            onStatusLoaded: { [weak hostResources] status in
+                hostResources?.send(
+                    .statusLoaded(
+                        hostId: currentHost(),
+                        resources: status.hostResources,
+                        servers: status.servers
+                    )
+                )
+            },
             onStatusChange: { access.cancelApprovalsIfBlocked() }
         )
         self.hostMode = hostMode
@@ -1584,7 +1601,8 @@ public final class AppStores {
             notifications: notifications,
             usage: usage,
             incidents: incidents,
-            evidence: evidence
+            evidence: evidence,
+            hostResources: hostResources
         )
         syncInboxBoundary()
     }
@@ -1599,13 +1617,15 @@ public final class AppStores {
         notifications: NotificationsStore,
         usage: UsageStore,
         incidents: IncidentsStore,
-        evidence: EvidenceStore
+        evidence: EvidenceStore,
+        hostResources: HostResourcesStore? = nil
     ) {
         guard previous.lastProfileId != current.lastProfileId
             || previous.lastEnvironmentId != current.lastEnvironmentId else { return }
         if previous.lastProfileId != nil {
             halt.send(.resetForConnectionChange)
             hostMode.send(.resetForConnectionChange)
+            hostResources?.send(.resetForConnectionChange)
             qa.send(.resetForConnectionChange)
             board.send(.resetForConnectionChange)
             notifications.send(.resetForConnectionChange)
@@ -1613,6 +1633,7 @@ public final class AppStores {
         usage.send(.resetForConnectionChange)
         incidents.send(.resetForConnectionChange)
         evidence.send(.resetForConnectionChange)
+        hostResources?.send(.syncActiveHost(hostId: current.lastProfileId))
         guard current.lastProfileId != nil else { return }
         halt.send(.refresh)
         hostMode.send(.load)
@@ -1862,10 +1883,47 @@ public final class AppStores {
         }
     }
 
+    static func makeHostResourcesStore(
+        hostModeRepo: any HostModeRepository,
+        currentHost: @escaping @MainActor () -> String?,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
+    ) -> HostResourcesStore {
+        HostResourcesStore(initialState: HostResourcesState(), reducer: HostResourcesReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
+            Task {
+                switch effect {
+                case .fetchStatus:
+                    let requestedHost = currentHost()
+                    do {
+                        let status = try await hostModeRepo.fetchHostStatus()
+                        dispatch(
+                            .statusLoaded(
+                                hostId: requestedHost,
+                                resources: status.hostResources,
+                                servers: status.servers
+                            )
+                        )
+                    } catch {
+                        if case DomainError.unauthorized = error {
+                            dispatch(.unauthorized)
+                        } else {
+                            let (_, message) = refusal(error)
+                            dispatch(.loadFailed(message))
+                        }
+                        notifyIfUnauthorized(error)
+                    }
+                }
+            }
+        }
+    }
+
     static func makeHostModeStore(
         hostModeRepo: any HostModeRepository,
         currentHost: @escaping @MainActor () -> String?,
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
+        onStatusLoaded: @escaping @MainActor (HostStatus) -> Void = { _ in },
         onStatusChange: @escaping @MainActor () -> Void = {}
     ) -> HostModeStore {
         HostModeStore(initialState: HostModeState(), reducer: HostModeReducer()) { effect, send in
@@ -1876,8 +1934,12 @@ public final class AppStores {
                 switch effect {
                 case .fetchHostStatus:
                     do {
-                        dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
-                        if scope.isCurrent { onStatusChange() }
+                        let status = try await hostModeRepo.fetchHostStatus()
+                        dispatch(.statusLoaded(status))
+                        if scope.isCurrent {
+                            onStatusLoaded(status)
+                            onStatusChange()
+                        }
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = refusal(error)
@@ -2306,6 +2368,7 @@ extension AppStores {
         notifications.send(.load)
         halt.send(.refresh)
         hostMode.send(.load)
+        hostResources.send(.checkStaleness())
         qa.send(.resumeFromBackgroundOrReconnect)
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)

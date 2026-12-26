@@ -1,0 +1,327 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+public struct HostResourcesDeckCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let entry: HostResourcesDeckEntry?
+    private let serverCount: Int
+    private let onTap: () -> Void
+
+    public init(
+        entry: HostResourcesDeckEntry?,
+        serverCount: Int = 0,
+        onTap: @escaping () -> Void
+    ) {
+        self.entry = entry
+        self.serverCount = serverCount
+        self.onTap = onTap
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        Button(action: onTap) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Image(systemName: entry != nil ? "exclamationmark.triangle" : "network")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .foregroundStyle(palette.fg3)
+                    .frame(width: AgentFlowComponentSize.avatarSm, height: AgentFlowComponentSize.avatarSm)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(entry?.title ?? "실행 중인 서버 \(serverCount)")
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let metrics = entry?.metrics, !metrics.isEmpty {
+                        Text(metrics)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if entry == nil {
+                        Text("프로젝트 서버 상태 확인")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: AgentFlowSpace.u1)
+                if entry?.isStale == true {
+                    Text("이전 정보")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                }
+            }
+            .padding(AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowLegacySpace.v58, alignment: .leading)
+            .background(shape.fill(palette.hov))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(entry != nil ? "host-resource-pressure-card" : "host-server-deck-card")
+    }
+}
+
+public struct HostResourcesSheetView: View {
+    private let state: HostResourcesState
+    private let currentProjectId: String?
+    private let onClose: () -> Void
+
+    public init(
+        state: HostResourcesState,
+        currentProjectId: String?,
+        onClose: @escaping () -> Void
+    ) {
+        self.state = state
+        self.currentProjectId = currentProjectId
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        let alert = state.isOffline
+            ? nil
+            : HostResourcesFormatter.formatPressureAlert(state.hostResources, compact: false)
+        NaraSheet(title: "호스트 상태", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if let alert {
+                    let detail = [alert.reason, alert.metrics]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    NaraNote(
+                        message: alert.title,
+                        reason: detail.isEmpty ? nil : detail,
+                        tone: .neutral
+                    )
+                    .accessibilityIdentifier("host-resource-detail-note")
+                }
+                HostServersSectionView(
+                    servers: state.servers,
+                    currentProjectId: currentProjectId
+                )
+            }
+            .padding(.top, AgentFlowSpace.u2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("host-resources-sheet")
+        }
+    }
+}
+
+public struct HostServersSectionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let servers: [HostLocalServer]
+    private let currentProjectId: String?
+    @State private var userExpanded: Bool?
+    @State private var showAll = false
+    @State private var copiedServerId: String?
+
+    public init(
+        servers: [HostLocalServer],
+        currentProjectId: String?
+    ) {
+        self.servers = servers
+        self.currentProjectId = currentProjectId
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let visibleServers = HostResourcesFormatter.sortAndFilterServers(
+            servers,
+            currentProjectId: currentProjectId,
+            mobileOnly: true
+        )
+        let hasCurrentProjectServer = visibleServers.contains {
+            HostResourcesFormatter.isCurrentProjectServer($0, currentProjectId: currentProjectId)
+        }
+        let expanded = userExpanded ?? hasCurrentProjectServer
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+            if visibleServers.isEmpty {
+                NaraRow(
+                    title: "실행 중인 서버",
+                    trailingText: "없음"
+                ) {
+                    Image(systemName: "network")
+                        .font(.system(size: AgentFlowComponentSize.iconMd))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("host-servers-empty")
+            } else {
+                let initialCount = HostResourcesFormatter.initialServerCount
+                let hiddenCount = max(0, visibleServers.count - initialCount)
+                let initialSlice = Array(visibleServers.prefix(initialCount))
+                let overflowSlice = showAll ? Array(visibleServers.dropFirst(initialCount)) : []
+
+                NaraRow(
+                    title: "실행 중인 서버",
+                    trailingText: "\(visibleServers.count)",
+                    action: { userExpanded = !expanded }
+                ) {
+                    Image(systemName: "network")
+                        .font(.system(size: AgentFlowComponentSize.iconMd))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("host-servers-toggle")
+
+                if expanded {
+                    ForEach(initialSlice) { server in
+                        serverRow(server, palette: palette)
+                    }
+                    if hiddenCount > 0 {
+                        NaraRow(
+                            title: showAll ? "접기" : "더 보기 \(hiddenCount)",
+                            action: { showAll.toggle() }
+                        ) {
+                            Image(systemName: showAll ? "chevron.up" : "chevron.down")
+                                .font(.system(size: AgentFlowComponentSize.iconMd))
+                                .foregroundStyle(palette.fg3)
+                                .accessibilityHidden(true)
+                        }
+                        .accessibilityIdentifier("host-servers-more")
+                    }
+                    ForEach(overflowSlice) { server in
+                        serverRow(server, palette: palette)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("host-servers-section")
+    }
+
+    @ViewBuilder
+    private func serverRow(_ server: HostLocalServer, palette: AgentFlowPalette) -> some View {
+        let hasCurrentProjectContext = !(currentProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let isCurrent = HostResourcesFormatter.isCurrentProjectServer(server, currentProjectId: currentProjectId)
+        let copyable = isCurrent && HostResourcesFormatter.isCopyableHttpUrl(server.url)
+        let isCopied = copiedServerId == server.id
+        let otherProjectTrailing = hasCurrentProjectContext && !isCurrent ? "다른 프로젝트" : nil
+
+        HStack(spacing: AgentFlowSpace.u2) {
+            NaraRow(
+                title: HostResourcesFormatter.formatServerAddress(server),
+                subtitle: HostResourcesFormatter.formatServerSubtitle(server),
+                trailingText: otherProjectTrailing
+            ) {
+                Image(systemName: "folder")
+                    .font(.system(size: AgentFlowComponentSize.iconMd))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+            }
+
+            if copyable {
+                Button {
+                    copyToPasteboard(server.url)
+                    copiedServerId = server.id
+                } label: {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: AgentFlowComponentSize.iconMd))
+                        .foregroundStyle(isCopied ? palette.fg : palette.fg3)
+                        .frame(
+                            minWidth: AgentFlowComponentSize.controlMd,
+                            minHeight: AgentFlowComponentSize.controlMd
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCopied ? "주소 복사됨" : "서버 주소 복사")
+                .accessibilityIdentifier("host-server-copy-\(server.port)")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("host-server-row-\(server.port)")
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = value
+        #elseif canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        #endif
+    }
+}
+
+public struct HostResourcesBannerHostView: View {
+    public static let sheetId = "host-resources-sheet"
+
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    private let store: HostResourcesStore
+    private let currentProjectId: String?
+    @State private var presentsSheet = false
+
+    public init(
+        store: HostResourcesStore,
+        currentProjectId: String?
+    ) {
+        self.store = store
+        self.currentProjectId = currentProjectId
+    }
+
+    public var body: some View {
+        let state = store.state
+        let entries = state.deckEntries()
+        let visibleServers = state.visibleProjectServers(currentProjectId: currentProjectId)
+        let shouldShow = !state.isOffline && (!entries.isEmpty || state.showServerEntry(currentProjectId: currentProjectId))
+
+        Group {
+            if shouldShow {
+                HostResourcesDeckCardView(
+                    entry: entries.first,
+                    serverCount: visibleServers.count,
+                    onTap: { store.send(.openSheet) }
+                )
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, AgentFlowSpace.u1_5)
+            }
+        }
+        .onChange(of: state.isSheetOpen, initial: true) { _, isOpen in
+            if isOpen {
+                if let sheetCoordinator {
+                    if sheetCoordinator.activeSheetId == Self.sheetId || sheetCoordinator.presentSheet(id: Self.sheetId) {
+                        presentsSheet = true
+                    } else {
+                        presentsSheet = false
+                    }
+                } else {
+                    presentsSheet = true
+                }
+            } else {
+                presentsSheet = false
+                sheetCoordinator?.dismissSheet(id: Self.sheetId)
+            }
+        }
+        .onChange(of: sheetCoordinator?.activeSheetId) { _, activeId in
+            guard state.isSheetOpen, !presentsSheet, activeId == nil else { return }
+            if let sheetCoordinator, sheetCoordinator.presentSheet(id: Self.sheetId) {
+                presentsSheet = true
+            }
+        }
+        .sheet(isPresented: $presentsSheet, onDismiss: {
+            sheetCoordinator?.dismissSheet(id: Self.sheetId)
+            if store.state.isSheetOpen {
+                store.send(.closeSheet)
+            }
+        }) {
+            HostResourcesSheetView(
+                state: store.state,
+                currentProjectId: currentProjectId,
+                onClose: {
+                    presentsSheet = false
+                    sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                    store.send(.closeSheet)
+                }
+            )
+        }
+    }
+}

@@ -1,0 +1,279 @@
+@testable import AgentFlowData
+@testable import AgentFlowDesignSystem
+@testable import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Foundation
+import XCTest
+
+final class HostResourcesTests: XCTestCase {
+    func testHostStatusDecodingSupportsPresentOmittedAndEmptyServers() throws {
+        let legacyJSON = """
+        {"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-legacy"}
+        """
+        let legacyDto = try JSONDecoder().decode(HostStatusResponseDTO.self, from: Data(legacyJSON.utf8))
+        let legacyStatus = try QaDtoMapper.mapHostStatus(legacyDto)
+        XCTAssertNil(legacyStatus.hostResources)
+        XCTAssertNil(legacyStatus.servers)
+
+        let fullJSON = """
+        {
+          "mode":"normal",
+          "headlessHost":false,
+          "canResume":false,
+          "instanceId":"inst-full",
+          "hostResources":{
+            "hostName":"맥북",
+            "cpuCores":8,
+            "loadAvg1m":7.5,
+            "cpuBusyRatio":0.94,
+            "overloaded":true,
+            "pressureKind":"cpu",
+            "memoryTotalBytes":34359738368,
+            "memoryUsedBytes":25769803776,
+            "diskTotalBytes":500000000000,
+            "diskFreeBytes":1500000000,
+            "diskLow":true,
+            "waitingTasksCount":2,
+            "sampledAt":"2026-12-26T09:00:00Z"
+          },
+          "servers":[
+            {"port":5173,"host":"localhost","url":"http://localhost:5173","label":"vite","source":"project","projectId":"p1"}
+          ]
+        }
+        """
+        let fullDto = try JSONDecoder().decode(HostStatusResponseDTO.self, from: Data(fullJSON.utf8))
+        let fullStatus = try QaDtoMapper.mapHostStatus(fullDto)
+        XCTAssertEqual(fullStatus.hostResources?.hostName, "맥북")
+        XCTAssertEqual(fullStatus.hostResources?.cpuCores, 8)
+        XCTAssertEqual(fullStatus.servers?.count, 1)
+        XCTAssertEqual(fullStatus.servers?.first?.port, 5173)
+
+        let emptyServersJSON = """
+        {"mode":"normal","headlessHost":false,"canResume":false,"instanceId":"inst-empty","servers":[]}
+        """
+        let emptyDto = try JSONDecoder().decode(HostStatusResponseDTO.self, from: Data(emptyServersJSON.utf8))
+        let emptyStatus = try QaDtoMapper.mapHostStatus(emptyDto)
+        XCTAssertEqual(emptyStatus.servers, [])
+    }
+
+    func testRealtimeParserPreservesOmittedServersVsExplicitEmptyArray() {
+        let omittedFrame = """
+        {
+          "type":"events",
+          "events":[
+            {
+              "type":"host.resources.changed",
+              "payload":{
+                "hostResources":{
+                  "hostName":"남두맥",
+                  "cpuCores":10,
+                  "overloaded":true,
+                  "pressureKind":"cpu",
+                  "diskLow":false,
+                  "waitingTasksCount":1,
+                  "sampledAt":"2026-12-26T09:01:00Z"
+                }
+              }
+            }
+          ]
+        }
+        """
+        let omittedEvents = HostResourcesRealtimeParser.parseEvents(from: Data(omittedFrame.utf8))
+        XCTAssertEqual(omittedEvents.count, 1)
+        guard case .changed(let omittedPayload) = omittedEvents[0] else {
+            return XCTFail("Expected .changed event")
+        }
+        XCTAssertNil(omittedPayload.servers)
+        XCTAssertEqual(omittedPayload.hostResources.hostName, "남두맥")
+
+        let emptyFrame = """
+        {
+          "type":"host.resources.changed",
+          "payload":{
+            "hostResources":{
+              "hostName":"남두맥",
+              "cpuCores":10,
+              "overloaded":false,
+              "pressureKind":null,
+              "diskLow":false,
+              "waitingTasksCount":0,
+              "sampledAt":"2026-12-26T09:02:00Z"
+            },
+            "servers":[]
+          }
+        }
+        """
+        let emptyEvents = HostResourcesRealtimeParser.parseEvents(from: Data(emptyFrame.utf8))
+        XCTAssertEqual(emptyEvents.count, 1)
+        guard case .changed(let emptyPayload) = emptyEvents[0] else {
+            return XCTFail("Expected .changed event")
+        }
+        XCTAssertEqual(emptyPayload.servers, [])
+    }
+
+    func testFormatterHandlesKoreanParticlesNullOmissionDiskSuffixAndSorting() {
+        XCTAssertEqual(HostResourcesFormatter.koreanSubjectParticle("맥북"), "이")
+        XCTAssertEqual(HostResourcesFormatter.koreanSubjectParticle("서재"), "가")
+        XCTAssertEqual(HostResourcesFormatter.koreanSubjectParticle("Mac"), "가")
+
+        let diskFallback = HostResourcesSnapshot(
+            hostName: nil,
+            cpuCores: 8,
+            cpuBusyRatio: nil,
+            overloaded: true,
+            pressureKind: nil,
+            diskFreeBytes: 1_000_000_000,
+            diskLow: true,
+            waitingTasksCount: 0,
+            sampledAt: "2026-12-26T09:00:00Z"
+        )
+        let diskAlert = HostResourcesFormatter.formatPressureAlert(diskFallback, compact: false)
+        XCTAssertEqual(diskAlert?.kind, .disk)
+        XCTAssertEqual(diskAlert?.title, "저장 공간이 부족해요")
+        XCTAssertEqual(diskAlert?.metrics, "남은 공간 1 GB · 빌드가 멈출 수 있어요")
+
+        let cpuExplicit = HostResourcesSnapshot(
+            hostName: nil,
+            cpuCores: 8,
+            cpuBusyRatio: nil,
+            overloaded: true,
+            pressureKind: "cpu",
+            diskFreeBytes: 1_000_000_000,
+            diskLow: true,
+            waitingTasksCount: 0,
+            sampledAt: "2026-12-26T09:00:00Z"
+        )
+        let cpuAlert = HostResourcesFormatter.formatPressureAlert(cpuExplicit, compact: false)
+        XCTAssertEqual(cpuAlert?.kind, .cpu)
+        XCTAssertEqual(cpuAlert?.title, "컴퓨터가 바빠요")
+        XCTAssertEqual(cpuAlert?.reason, "작업이 평소보다 느릴 수 있어요")
+        XCTAssertEqual(cpuAlert?.metrics, "남은 공간 1 GB")
+
+        let memorySnapshot = HostResourcesSnapshot(
+            cpuCores: 8,
+            pressureKind: "memory",
+            memoryTotalBytes: 32 * 1024 * 1024 * 1024,
+            memoryUsedBytes: Int64(29.4 * 1024 * 1024 * 1024),
+            diskFreeBytes: 4_200_000_000,
+            diskLow: true,
+            sampledAt: "2026-12-26T09:00:00Z"
+        )
+        let memAlert = HostResourcesFormatter.formatPressureAlert(memorySnapshot, compact: true)
+        XCTAssertEqual(memAlert?.title, "메모리가 거의 다 찼어요")
+        XCTAssertEqual(memAlert?.metrics, "29.4 / 32 GB 사용 중 · 남은 공간 4.2 GB")
+
+        let servers = [
+            HostLocalServer(port: 8080, host: "localhost", url: "http://localhost:8080", label: "host-srv", source: "host"),
+            HostLocalServer(port: 9000, host: "localhost", url: "http://localhost:9000", label: "sccache", source: "agent"),
+            HostLocalServer(port: 3001, host: "localhost", url: "http://localhost:3001", label: "other", source: "project", projectId: "p2"),
+            HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "web", source: "project", projectId: "p1"),
+            HostLocalServer(port: 3000, host: "localhost", url: "http://localhost:3000", label: "api", source: "project", projectId: "p1")
+        ]
+        let filtered = HostResourcesFormatter.sortAndFilterServers(servers, currentProjectId: "p1", mobileOnly: true)
+        XCTAssertEqual(filtered.map(\.port), [3000, 5173, 3001])
+        XCTAssertTrue(filtered.allSatisfy { $0.source == "project" })
+    }
+
+    func testReducerHandlesOmissionOutOfOrderStalenessOfflineReconnectAndDeckPersistence() {
+        let reducer = HostResourcesReducer()
+        let t0 = Date(timeIntervalSince1970: 1_766_739_600)
+        let p1Server = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        let initialSnapshot = HostResourcesSnapshot(
+            hostName: "스튜디오",
+            cpuCores: 12,
+            cpuBusyRatio: 0.91,
+            overloaded: true,
+            pressureKind: "cpu",
+            waitingTasksCount: 2,
+            sampledAt: "2026-12-26T09:00:10Z"
+        )
+
+        var state = reducer.reduce(
+            state: HostResourcesState(hostId: "host-a"),
+            intent: .statusLoaded(hostId: "host-a", resources: initialSnapshot, servers: [p1Server], receivedAt: t0)
+        ).state
+        XCTAssertEqual(state.servers, [p1Server])
+        XCTAssertTrue(state.serversLoaded)
+        XCTAssertEqual(state.deckEntries(now: t0).first?.priority, .critical)
+
+        let olderSnapshot = HostResourcesSnapshot(
+            hostName: "오래된것",
+            cpuCores: 12,
+            overloaded: false,
+            pressureKind: nil,
+            sampledAt: "2026-12-26T09:00:05Z"
+        )
+        state = reducer.reduce(
+            state: state,
+            intent: .realtimeChanged(hostId: "host-a", payload: HostResourcesChangedPayload(hostResources: olderSnapshot, servers: []), receivedAt: t0.addingTimeInterval(5))
+        ).state
+        XCTAssertEqual(state.hostResources?.hostName, "스튜디오")
+        XCTAssertEqual(state.servers, [p1Server])
+
+        let omittedSnapshot = HostResourcesSnapshot(
+            hostName: "스튜디오",
+            cpuCores: 12,
+            cpuBusyRatio: 0.95,
+            overloaded: true,
+            pressureKind: "cpu",
+            waitingTasksCount: 3,
+            sampledAt: "2026-12-26T09:00:20Z"
+        )
+        state = reducer.reduce(
+            state: state,
+            intent: .realtimeChanged(hostId: "host-a", payload: HostResourcesChangedPayload(hostResources: omittedSnapshot, servers: nil), receivedAt: t0.addingTimeInterval(10))
+        ).state
+        XCTAssertEqual(state.servers, [p1Server])
+        XCTAssertEqual(state.hostResources?.waitingTasksCount, 3)
+
+        let staleResult = reducer.reduce(state: state, intent: .checkStaleness(now: t0.addingTimeInterval(45)))
+        XCTAssertTrue(staleResult.state.isStale(now: t0.addingTimeInterval(45)))
+        XCTAssertEqual(staleResult.effects, [.fetchStatus])
+
+        state = reducer.reduce(state: state, intent: .openSheet).state
+        XCTAssertTrue(state.isSheetOpen)
+        state = reducer.reduce(state: state, intent: .closeSheet).state
+        XCTAssertFalse(state.isSheetOpen)
+        XCTAssertEqual(state.deckEntries(now: t0.addingTimeInterval(12)).count, 1)
+
+        state = reducer.reduce(state: reducer.reduce(state: state, intent: .openSheet).state, intent: .setOffline(true)).state
+        XCTAssertTrue(state.isOffline)
+        XCTAssertFalse(state.isSheetOpen)
+        XCTAssertTrue(state.deckEntries(now: t0.addingTimeInterval(12)).isEmpty)
+
+        let reconnectResult = reducer.reduce(state: state, intent: .reconnected)
+        XCTAssertFalse(reconnectResult.state.isOffline)
+        XCTAssertEqual(reconnectResult.effects, [.fetchStatus])
+
+        let clearedSnapshot = HostResourcesSnapshot(
+            hostName: "스튜디오",
+            cpuCores: 12,
+            overloaded: false,
+            pressureKind: nil,
+            sampledAt: "2026-12-26T09:00:30Z"
+        )
+        state = reducer.reduce(
+            state: reconnectResult.state,
+            intent: .realtimeChanged(hostId: "host-a", payload: HostResourcesChangedPayload(hostResources: clearedSnapshot, servers: []), receivedAt: t0.addingTimeInterval(20))
+        ).state
+        XCTAssertEqual(state.servers, [])
+        XCTAssertTrue(state.serversLoaded)
+
+        state = reducer.reduce(state: state, intent: .syncActiveHost(hostId: "host-b")).state
+        XCTAssertEqual(state.hostId, "host-b")
+        XCTAssertNil(state.hostResources)
+        XCTAssertEqual(state.servers, [])
+        XCTAssertFalse(state.serversLoaded)
+    }
+
+    @MainActor
+    func testSheetCoordinatorProtectsSingleSlotForHostResourcesSheet() {
+        let coordinator = NaraSheetCoordinator()
+        XCTAssertTrue(coordinator.presentSheet(id: "pairing"))
+        XCTAssertFalse(coordinator.presentSheet(id: HostResourcesBannerHostView.sheetId))
+        XCTAssertEqual(coordinator.activeSheetId, "pairing")
+        coordinator.dismissSheet(id: "pairing")
+        XCTAssertTrue(coordinator.presentSheet(id: HostResourcesBannerHostView.sheetId))
+        XCTAssertEqual(coordinator.activeSheetId, HostResourcesBannerHostView.sheetId)
+    }
+}
