@@ -55,7 +55,32 @@ impl Drop for TempWorkspace {
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
     assert_eq!(releases.len(), 99);
-    let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
+    let retired_ids = [
+        "tdd",
+        "solid-architecture-review",
+        "code-generation-discipline",
+        "comment-authoring-discipline",
+    ];
+    let embedded_ids: BTreeSet<&str> = releases
+        .iter()
+        .filter(|r| !r.release.revoked)
+        .map(|r| r.id.as_str())
+        .collect();
+    for retired in retired_ids {
+        let matching: Vec<_> = releases.iter().filter(|r| r.id == retired).collect();
+        assert!(
+            !matching.is_empty(),
+            "retired skill '{retired}' missing from lock history"
+        );
+        assert!(
+            matching.iter().all(|r| r.release.revoked),
+            "retired skill '{retired}' must have all releases revoked"
+        );
+        assert!(
+            !embedded_ids.contains(retired),
+            "retired skill '{retired}' must not be active"
+        );
+    }
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
         "Bundled coding-and-review-principles skill missing from embedded skills.lock.json"
@@ -600,7 +625,7 @@ fn base_ref_rejects_git_flag_injection_and_forged_receipts_block_verification() 
         &VerifyOptions {
             loaded_receipt: vec![
                 LoadedSkillReceiptEntry::parse_pin(
-                    "code-generation-discipline@sha256:0000000000000000",
+                    "codebase-design@sha256:0000000000000000",
                     "host",
                 )
                 .unwrap(),
@@ -1601,10 +1626,6 @@ fn unhooked_discipline_skills_require_explicit_opt_in_with_negation_guard() {
             !ids.contains(&"comment-authoring-discipline"),
             "query={generic_query:?}: {ids:?}"
         );
-        assert!(
-            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(generic_query).is_empty(),
-            "query={generic_query:?} must yield empty hints"
-        );
     }
 
     for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
@@ -1615,15 +1636,11 @@ fn unhooked_discipline_skills_require_explicit_opt_in_with_negation_guard() {
             Some(&query),
             DEFAULT_MAX_AUTO_SKILLS,
         )
-        .expect("resolve explicit skill id query");
+        .expect("resolve retired skill id query");
         let queried_ids: Vec<&str> = queried.skills.iter().map(|s| s.id.as_str()).collect();
         assert!(
-            queried_ids.contains(&skill_id),
-            "skill_id={skill_id}: {queried_ids:?}"
-        );
-        assert_eq!(
-            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(&query),
-            vec![skill_id]
+            !queried_ids.contains(&skill_id),
+            "retired skill_id={skill_id} must not resolve: {queried_ids:?}"
         );
     }
 }
@@ -1777,8 +1794,7 @@ fn committed_crate_in_repo_subdir(label: &str) -> (TempWorkspace, PathBuf) {
 }
 
 fn verify_pkg(pkg: &std::path::Path) -> SkillVerifyReport {
-    let resolution =
-        resolve_auto_skills(pkg, AutoSkillTaskKind::Coding, Some("tdd"), 4).expect("resolve");
+    let resolution = resolve_auto_skills(pkg, AutoSkillTaskKind::Coding, None, 4).expect("resolve");
     let options = VerifyOptions {
         loaded_receipt: resolution
             .skills
@@ -1788,7 +1804,7 @@ fn verify_pkg(pkg: &std::path::Path) -> SkillVerifyReport {
         max_skills: Some(4),
         ..VerifyOptions::default()
     };
-    verify_workspace_diff(pkg, AutoSkillTaskKind::Coding, None, Some("tdd"), &options)
+    verify_workspace_diff(pkg, AutoSkillTaskKind::Coding, None, None, &options)
         .expect("verify workspace")
 }
 
@@ -1996,11 +2012,11 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
                 Some(query),
                 DEFAULT_MAX_AUTO_SKILLS,
             )
-            .expect("resolve explicit tdd");
+            .expect("resolve retired tdd query");
             let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
             assert!(
-                ids.contains(&"tdd"),
-                "stack={label} query={query:?} must select tdd: {ids:?}"
+                !ids.contains(&"tdd"),
+                "stack={label} query={query:?} must not select retired tdd: {ids:?}"
             );
         }
 
@@ -2039,11 +2055,11 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
                 Some(query),
                 DEFAULT_MAX_AUTO_SKILLS,
             )
-            .expect("resolve explicit solid review");
+            .expect("resolve retired solid review");
             let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
             assert!(
-                ids.contains(&"solid-architecture-review"),
-                "stack={label} query={query:?} must select solid-architecture-review: {ids:?}"
+                !ids.contains(&"solid-architecture-review"),
+                "stack={label} query={query:?} must not select retired solid-architecture-review: {ids:?}"
             );
         }
 
@@ -2059,49 +2075,5 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
                 );
             }
         }
-    }
-
-    assert_eq!(
-        af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(
-            "Implement a Rust parser with tdd unit tests"
-        ),
-        vec!["tdd"]
-    );
-    for query in [
-        "red-green-refactor",
-        "test-first",
-        "test-driven",
-        "테스트 주도 개발로 해줘",
-    ] {
-        assert_eq!(
-            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(query),
-            vec!["tdd"],
-            "query={query:?}"
-        );
-    }
-    for query in solid_positive {
-        assert_eq!(
-            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(query),
-            vec!["solid-principles"],
-            "query={query:?}"
-        );
-    }
-    for query in [
-        "Fix the control-desk selector",
-        "Fix deep-research page layout",
-        "Do not use write-for-work. Fix the parser",
-        "do not use tdd",
-        "tdd 없이 구현해줘",
-        "latest-first",
-        "my_tdd_helper",
-        "LSP 서버 오류 고쳐줘",
-        "give me a solid review of this PR",
-        "solid border color fix",
-        "do not use solid-architecture-review",
-    ] {
-        assert!(
-            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(query).is_empty(),
-            "query={query:?} must yield empty hints"
-        );
     }
 }

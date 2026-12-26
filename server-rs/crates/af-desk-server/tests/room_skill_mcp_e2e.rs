@@ -290,15 +290,21 @@ async fn wait_for_room_completed(port: u16, room_id: &str) -> Value {
     }
 }
 
-fn install_pinned_tdd_skill(data_dir: &Path, bot_id: &str) {
+fn install_pinned_design_skill(data_dir: &Path, bot_id: &str) {
     let migrations = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations)).expect("open db");
-    let rel = find_reviewed_release("tdd", "1.0.0")
+    let rel = find_reviewed_release("codebase-design", "1.0.0")
         .expect("reviewed releases")
-        .expect("tdd@1.0.0 release");
+        .expect("codebase-design@1.0.0 release");
     let bots_root = data_dir.join("bots");
-    db.install_bot_skill_release(bot_id, &bots_root, "tdd", "1.0.0", &rel.release.tree.sha256)
-        .expect("install pinned tdd skill for bot");
+    db.install_bot_skill_release(
+        bot_id,
+        &bots_root,
+        "codebase-design",
+        "1.0.0",
+        &rel.release.tree.sha256,
+    )
+    .expect("install pinned codebase-design skill for bot");
 }
 
 async fn run_room_turn_and_capture(
@@ -347,7 +353,7 @@ async fn capture_room_request(
         .await;
         assert_eq!(st, StatusCode::CREATED, "{bot}");
 
-        install_pinned_tdd_skill(&data_dir, bot_id);
+        install_pinned_design_skill(&data_dir, bot_id);
         if group_request.is_some() {
             let rel = find_reviewed_release("write-for-work", "1.0.0")
                 .unwrap()
@@ -424,7 +430,7 @@ async fn queued_message_replaces_the_previous_skill_request() {
         Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
         "read_only_explorer",
         &[],
-        Some("/skill tdd QUEUE_SKILL_TEST"),
+        Some("/skill codebase-design QUEUE_SKILL_TEST"),
     )
     .await;
     let prompt = captured["prompt"].as_str().unwrap();
@@ -438,12 +444,16 @@ async fn second_bot_loads_only_the_owners_requested_skill_once() {
     let tmp = TempDirGuard::new("af-room-owner-skill");
     let af = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     for (case, text, should_load) in [
-        ("explicit", "/skill tdd 입력 검증", true),
+        ("explicit", "/skill codebase-design 입력 검증", true),
         ("neutral", "메일 왔어?", false),
-        ("except", "/skill tdd Do not use write-for-work.", true),
+        (
+            "except",
+            "/skill codebase-design Do not use write-for-work.",
+            true,
+        ),
         (
             "except-ko",
-            "/skill tdd write-for-work 스킬 없이 진행",
+            "/skill codebase-design write-for-work 스킬 없이 진행",
             true,
         ),
         (
@@ -472,11 +482,13 @@ async fn second_bot_loads_only_the_owners_requested_skill_once() {
             "{case}"
         );
         if should_load {
-            let rel = find_reviewed_release("tdd", "1.0.0").unwrap().unwrap();
+            let rel = find_reviewed_release("codebase-design", "1.0.0")
+                .unwrap()
+                .unwrap();
             assert!(prompt.contains(std::str::from_utf8(rel.raw_skill_md).unwrap()));
         }
         if case == "decline" || case.starts_with("except") {
-            assert_eq!(captured["manifestSkills"], json!(["tdd"]));
+            assert_eq!(captured["manifestSkills"], json!(["codebase-design"]));
             assert!(
                 !captured["instructions"]
                     .as_str()
@@ -502,22 +514,21 @@ async fn room_bot_turn_attaches_skill_mcp_index_and_af_skills_server() {
 
     let instructions = capture["instructions"].as_str().unwrap_or("");
     assert!(
-        instructions.contains("<<<skill-mcp tdd "),
-        "room turn instructions must include compact <<<skill-mcp tdd ...>>> index: {instructions}"
+        instructions.contains("<<<skill-mcp codebase-design "),
+        "room turn instructions must include compact <<<skill-mcp codebase-design ...>>> index: {instructions}"
     );
     assert!(
         instructions.contains(SKILL_MCP_INDEX_RULE),
         "room turn instructions must include SKILL_MCP_INDEX_RULE: {instructions}"
     );
     assert!(
-        !instructions.contains("## Seams — where tests go"),
-        "progressive skill MCP loading must not inline full tdd SKILL.md body: {instructions}"
+        !instructions.contains("## Deep vs shallow"),
+        "progressive skill MCP loading must not inline full codebase-design SKILL.md body: {instructions}"
     );
     assert!(
-        !instructions.contains(
-            "Tests verify behavior through public interfaces, not implementation details."
-        ),
-        "progressive skill MCP loading must not inline tdd SKILL.md prose: {instructions}"
+        !instructions
+            .contains("Design **deep modules**: a lot of behaviour behind a small interface"),
+        "progressive skill MCP loading must not inline codebase-design SKILL.md prose: {instructions}"
     );
 
     let af_skills = &capture["mcpServers"][SKILL_MCP_SERVER_NAME];
@@ -544,8 +555,8 @@ async fn room_bot_turn_attaches_skill_mcp_index_and_af_skills_server() {
     );
     assert_eq!(
         capture["manifestSkills"],
-        json!(["tdd"]),
-        "pin-manifest must contain pinned bot skill tdd"
+        json!(["codebase-design"]),
+        "pin-manifest must contain pinned bot skill codebase-design"
     );
 
     let allowed_tools_joined = capture["allowedTools"]

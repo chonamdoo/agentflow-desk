@@ -1230,6 +1230,8 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
         assert!(!coding_skills_text.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID));
         assert!(!coding_skills_text.contains("code-generation-discipline@sha256:"));
         assert!(!coding_skills_text.contains("comment-authoring-discipline@sha256:"));
+        assert!(!coding_skills_text.contains("solid-architecture-review@sha256:"));
+        assert!(!coding_skills_text.contains("tdd@sha256:"));
         let explicit_cg = prepare_session_turn_context(
             &db,
             &env.data_dir,
@@ -1238,21 +1240,11 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             "/skill:code-generation-discipline Implement helper",
         )
         .await;
-        assert_eq!(explicit_cg.loaded_receipt.len(), 1);
-        assert_eq!(
-            explicit_cg.loaded_receipt[0].slug,
-            "code-generation-discipline"
+        assert!(
+            explicit_cg.loaded_receipt.is_empty(),
+            "retired code-generation-discipline must not load via slash pin: {:?}",
+            explicit_cg.loaded_receipt
         );
-        assert_eq!(explicit_cg.loaded_receipt[0].source, "owner_pin");
-        let cg_carrier = if provider == "claude" {
-            explicit_cg.effective_prompt.as_str()
-        } else {
-            explicit_cg
-                .instructions
-                .as_deref()
-                .expect("cg instructions")
-        };
-        assert!(cg_carrier.contains("code-generation-discipline@sha256:"));
         let opt_in_cg = prepare_session_turn_context(
             &db,
             &env.data_dir,
@@ -1261,24 +1253,67 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             "Use code-generation-discipline to implement helper",
         )
         .await;
-        assert_eq!(opt_in_cg.loaded_receipt.len(), 1);
-        assert_eq!(
-            opt_in_cg.loaded_receipt[0].slug,
-            "code-generation-discipline"
+        assert!(
+            opt_in_cg.loaded_receipt.is_empty(),
+            "retired code-generation-discipline must not load via opt-in query: {:?}",
+            opt_in_cg.loaded_receipt
         );
-        let opt_in_carrier = if provider == "claude" {
-            opt_in_cg.effective_prompt.as_str()
+        let explicit_active = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            "/skill:codebase-design Implement helper",
+        )
+        .await;
+        assert_eq!(explicit_active.loaded_receipt.len(), 1);
+        assert_eq!(explicit_active.loaded_receipt[0].slug, "codebase-design");
+        assert_eq!(explicit_active.loaded_receipt[0].source, "owner_pin");
+        let explicit_carrier = if provider == "claude" {
+            explicit_active.effective_prompt.as_str()
         } else {
-            opt_in_cg
+            explicit_active
                 .instructions
                 .as_deref()
-                .expect("opt-in cg instructions")
+                .expect("explicit active instructions")
         };
-        assert!(opt_in_carrier.contains("code-generation-discipline@sha256:"));
-        assert!(opt_in_carrier.contains(READONLY_STAGED_SKILLS_DIR_NAME));
-        assert!(opt_in_carrier.contains("SKILL.md"));
-        assert!(!opt_in_carrier.contains("[truncated to prompt budget]"));
-        let staged_root = opt_in_cg
+        assert!(explicit_carrier.contains("codebase-design@sha256:"));
+        let (design_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "purpose": "codebase-design",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "maxAutoSkills": 1 }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("design session");
+        let opt_in_active = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &design_sess,
+            &design_sess.cwd,
+            "Implement helper",
+        )
+        .await;
+        assert_eq!(opt_in_active.loaded_receipt.len(), 1);
+        assert_eq!(opt_in_active.loaded_receipt[0].slug, "codebase-design");
+        let active_carrier = if provider == "claude" {
+            opt_in_active.effective_prompt.as_str()
+        } else {
+            opt_in_active
+                .instructions
+                .as_deref()
+                .expect("opt-in active instructions")
+        };
+        assert!(active_carrier.contains("codebase-design@sha256:"));
+        assert!(active_carrier.contains(READONLY_STAGED_SKILLS_DIR_NAME));
+        assert!(active_carrier.contains("SKILL.md"));
+        assert!(!active_carrier.contains("[truncated to prompt budget]"));
+        let staged_root = opt_in_active
             .staged_skills_dir
             .as_ref()
             .expect("staged_skills_dir must be populated");
@@ -1286,12 +1321,12 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             staged_root
                 .join(format!(
                     "{}@{}",
-                    opt_in_cg.loaded_receipt[0].slug, opt_in_cg.loaded_receipt[0].version
+                    opt_in_active.loaded_receipt[0].slug, opt_in_active.loaded_receipt[0].version
                 ))
                 .join("SKILL.md"),
         )
         .expect("read staged coding SKILL.md");
-        assert!(staged_coding.contains(&opt_in_cg.loaded_receipt[0].slug));
+        assert!(staged_coding.contains(&opt_in_active.loaded_receipt[0].slug));
         assert!(coding_inst_text.contains(RESPONSE_STYLE_SECTION_HEADER));
         assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 

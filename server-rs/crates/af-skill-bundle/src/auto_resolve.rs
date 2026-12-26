@@ -269,30 +269,6 @@ const AFFINITIES: &[SkillAffinity] = &[
         ],
     },
     SkillAffinity {
-        id: "code-generation-discipline",
-        stacks: &[],
-        primary_for: &[],
-        coding_core: false,
-        review_core: false,
-        review_boost: false,
-        niche: true,
-        skip_slug_segment_matching: true,
-        query_primary: true,
-        keywords: &["code-generation-discipline"],
-    },
-    SkillAffinity {
-        id: "comment-authoring-discipline",
-        stacks: &[],
-        primary_for: &[],
-        coding_core: false,
-        review_core: false,
-        review_boost: false,
-        niche: true,
-        skip_slug_segment_matching: true,
-        query_primary: true,
-        keywords: &["comment-authoring-discipline"],
-    },
-    SkillAffinity {
         id: "code-review",
         stacks: &[],
         primary_for: &[],
@@ -303,18 +279,6 @@ const AFFINITIES: &[SkillAffinity] = &[
         skip_slug_segment_matching: false,
         query_primary: false,
         keywords: &["review", "pr", "diff", "audit", "branch", "standards"],
-    },
-    SkillAffinity {
-        id: "solid-architecture-review",
-        stacks: &[],
-        primary_for: &[],
-        coding_core: false,
-        review_core: false,
-        review_boost: true,
-        niche: true,
-        skip_slug_segment_matching: true,
-        query_primary: true,
-        keywords: &["solid-principles"],
     },
     SkillAffinity {
         id: "clean-architecture-core",
@@ -346,18 +310,6 @@ const AFFINITIES: &[SkillAffinity] = &[
         skip_slug_segment_matching: false,
         query_primary: false,
         keywords: &["design", "module", "interface", "boundary", "seam", "rust"],
-    },
-    SkillAffinity {
-        id: "tdd",
-        stacks: &[],
-        primary_for: &[],
-        coding_core: false,
-        review_core: false,
-        review_boost: false,
-        niche: true,
-        skip_slug_segment_matching: true,
-        query_primary: true,
-        keywords: &["tdd", "red-green-refactor", "test-first", "test-driven"],
     },
     SkillAffinity {
         id: "security-audit",
@@ -1918,161 +1870,6 @@ pub fn requests_behavior_qa(query: &str) -> bool {
         || compact.split(['.', '!', '?']).any(korean_qa_request)
 }
 
-fn is_skill_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
-}
-
-fn contains_ascii_bounded(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    haystack.match_indices(needle).any(|(start, _)| {
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_skill_word_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_skill_word_byte(bytes[end]);
-        left_ok && right_ok
-    })
-}
-
-fn declines_named_skill(query_lower: &str, name: &str) -> bool {
-    let bytes = query_lower.as_bytes();
-    query_lower.match_indices(name).any(|(start, _)| {
-        let end = start + name.len();
-        let left_ok = start == 0 || !is_skill_word_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_skill_word_byte(bytes[end]);
-        if !left_ok || !right_ok {
-            return false;
-        }
-        let prefix = query_lower[..start]
-            .trim_end()
-            .trim_end_matches('`')
-            .trim_end();
-        let prefix = prefix.strip_suffix(" the").unwrap_or(prefix);
-        let mut words = prefix.split_whitespace().rev();
-        let verb = words.next();
-        let negative = matches!(
-            verb,
-            Some("without" | "except" | "skip" | "exclude" | "no" | "avoid")
-        ) || (matches!(verb, Some("use" | "using" | "apply" | "load"))
-            && matches!(
-                words.next(),
-                Some("not" | "don't" | "never" | "without" | "don’t")
-            ));
-        let tail = query_lower[end..].trim_start_matches('`').trim_start();
-        let tail = tail.strip_prefix("스킬").unwrap_or(tail).trim_start();
-        let tail = tail
-            .strip_prefix(['을', '를', '은', '는'])
-            .unwrap_or(tail)
-            .trim_start();
-        negative
-            || [
-                "없이",
-                "사용하지",
-                "쓰지",
-                "적용하지",
-                "불러오지",
-                "제외",
-                "말고",
-                "사용 안",
-                "적용 안",
-            ]
-            .iter()
-            .any(|x| tail.starts_with(x))
-    })
-}
-
-fn requests_tdd(query: &str) -> bool {
-    let lowered = query.to_ascii_lowercase();
-    let declined = ["tdd", "red-green-refactor", "test-first", "test-driven"]
-        .iter()
-        .any(|name| declines_named_skill(&lowered, name))
-        || [
-            "테스트 주도 개발 없이",
-            "테스트 주도 없이",
-            "테스트 주도 쓰지",
-            "테스트 주도 제외",
-            "테스트 주도 말고",
-        ]
-        .iter()
-        .any(|phrase| lowered.contains(phrase));
-    if declined {
-        return false;
-    }
-    contains_ascii_bounded(&lowered, "tdd")
-        || contains_ascii_bounded(&lowered, "red-green-refactor")
-        || contains_ascii_bounded(&lowered, "test-first")
-        || contains_ascii_bounded(&lowered, "test-driven")
-        || lowered.contains("테스트 주도")
-}
-
-fn requests_solid_architecture_review(query: &str) -> bool {
-    let lowered = query.to_ascii_lowercase();
-    let declined = ["solid-architecture-review", "solid-principles", "solid"]
-        .iter()
-        .any(|name| declines_named_skill(&lowered, name))
-        || ["솔리드 원칙 없이", "솔리드 원칙 제외", "솔리드 원칙 말고"]
-            .iter()
-            .any(|phrase| lowered.contains(phrase));
-    if declined {
-        return false;
-    }
-    if contains_ascii_bounded(&lowered, "solid-architecture-review")
-        || contains_ascii_bounded(&lowered, "solid-principles")
-        || lowered.contains("솔리드 원칙")
-    {
-        return true;
-    }
-    let has_exact_solid_acronym = contains_ascii_bounded(query, "SOLID");
-    let has_solid_context = [
-        "review",
-        "design",
-        "architecture",
-        "principles",
-        "principle",
-        "srp",
-        "ocp",
-        "lsp",
-        "isp",
-        "dip",
-    ]
-    .iter()
-    .any(|kw| contains_ascii_bounded(&lowered, kw))
-        || ["리뷰", "설계", "아키텍처", "원칙", "점검", "검토"]
-            .iter()
-            .any(|kw| lowered.contains(kw));
-    let has_explicit_principle_name = [
-        "single responsibility",
-        "open-closed",
-        "open/closed",
-        "liskov substitution",
-        "interface segregation",
-        "dependency inversion",
-    ]
-    .iter()
-    .any(|phrase| lowered.contains(phrase));
-    (has_exact_solid_acronym && has_solid_context) || has_explicit_principle_name
-}
-
-fn requests_named_opt_in_skill(query_lower: &str, skill_id: &str) -> bool {
-    !declines_named_skill(query_lower, skill_id) && contains_ascii_bounded(query_lower, skill_id)
-}
-
-/// Extracts explicit opt-in hints for skills removed from default auto-injection (`tdd`, `solid-architecture-review`, `code-generation-discipline`, `comment-authoring-discipline`).
-pub fn explicit_opt_in_skill_hints(query: &str) -> Vec<String> {
-    let lowered = query.to_ascii_lowercase();
-    let mut hints = Vec::new();
-    if requests_tdd(query) {
-        hints.push("tdd".to_string());
-    }
-    if requests_solid_architecture_review(query) {
-        hints.push("solid-principles".to_string());
-    }
-    for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
-        if requests_named_opt_in_skill(&lowered, skill_id) {
-            hints.push(skill_id.to_string());
-        }
-    }
-    hints
-}
-
 fn tokenize_query(query: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     if requests_behavior_qa(query) {
@@ -2208,22 +2005,6 @@ fn tokenize_query(query: &str) -> Vec<String> {
             tokens.insert(mapped.to_string());
         }
     }
-    tokens.remove("tdd");
-    tokens.remove("solid-principles");
-    tokens.remove("solid-architecture-review");
-    tokens.remove("code-generation-discipline");
-    tokens.remove("comment-authoring-discipline");
-    if requests_tdd(query) {
-        tokens.insert("tdd".to_string());
-    }
-    if requests_solid_architecture_review(query) {
-        tokens.insert("solid-principles".to_string());
-    }
-    for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
-        if requests_named_opt_in_skill(&lowered_full, skill_id) {
-            tokens.insert(skill_id.to_string());
-        }
-    }
     tokens.into_iter().collect()
 }
 
@@ -2250,22 +2031,6 @@ fn score_candidate(
             )),
             AutoSkillTaskKind::General => None,
         };
-    }
-
-    if candidate.id == "tdd" && !query_tokens.iter().any(|t| t == "tdd") {
-        return None;
-    }
-    if candidate.id == "solid-architecture-review"
-        && !query_tokens.iter().any(|t| t == "solid-principles")
-    {
-        return None;
-    }
-    if matches!(
-        candidate.id,
-        "code-generation-discipline" | "comment-authoring-discipline"
-    ) && !query_tokens.iter().any(|t| t == candidate.id)
-    {
-        return None;
     }
 
     let affinity = find_affinity(candidate.id);

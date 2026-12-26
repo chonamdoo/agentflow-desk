@@ -695,7 +695,7 @@
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
           },
-          "revoked": false
+          "revoked": true
         },
         {
           "version": "1.1.0",
@@ -725,7 +725,7 @@
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
           },
-          "revoked": false
+          "revoked": true
         }
       ]
     },
@@ -1070,7 +1070,7 @@
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
           },
-          "revoked": false
+          "revoked": true
         }
       ]
     },
@@ -3644,7 +3644,7 @@
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
           },
-          "revoked": false
+          "revoked": true
         }
       ]
     },
@@ -3746,7 +3746,7 @@
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
           },
-          "revoked": false
+          "revoked": true
         },
         {
           "version": "1.1.0",
@@ -3786,7 +3786,7 @@
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
           },
-          "revoked": false
+          "revoked": true
         }
       ]
     },
