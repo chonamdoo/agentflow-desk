@@ -33,6 +33,15 @@ object UiFormat {
 
     fun usd(value: Double): String = String.format(Locale.US, "$%,.2f", value)
 
+    fun bytes(value: Long): String {
+        val safe = value.coerceAtLeast(0L)
+        return when {
+            safe < 1024L -> "$safe B"
+            safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+            else -> String.format(Locale.US, "%.1f MB", safe / (1024.0 * 1024.0))
+        }
+    }
+
     fun clock(epochMs: Long, zone: ZoneId = ZoneId.systemDefault()): String =
         DateTimeFormatter.ofPattern("HH:mm", Locale.KOREA).format(Instant.ofEpochMilli(epochMs).atZone(zone))
 

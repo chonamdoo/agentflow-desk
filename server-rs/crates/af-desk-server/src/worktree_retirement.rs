@@ -15,8 +15,8 @@ use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_skill_bundle::fs_no_follow::rename_no_replace;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::{JoinError, JoinHandle};
 
@@ -2387,13 +2387,53 @@ fn git_command(dir: &Path) -> Command {
     cmd
 }
 
-async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
+async fn write_git_stdin(stdin: Option<ChildStdin>, input: Option<&[u8]>) -> io::Result<()> {
+    let (Some(mut pipe), Some(bytes)) = (stdin, input) else {
+        return Ok(());
+    };
+    let written = match pipe.write_all(bytes).await {
+        Ok(()) => pipe.shutdown().await,
+        Err(err) => Err(err),
+    };
+    drop(pipe);
+    match written {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_git(cmd: Command, limit: Duration) -> io::Result<Output> {
+    run_git_with_stdin(cmd, None, limit).await
+}
+
+async fn run_git_with_stdin(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> io::Result<Output> {
+    let stdin_cfg = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let stdin_pipe = if input.is_some() {
+        let Some(pipe) = child.stdin.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "git input is unavailable and git may still be running",
+            ));
+        };
+        Some(pipe)
+    } else {
+        None
+    };
     let (Some(mut stdout_pipe), Some(mut stderr_pipe)) = (child.stdout.take(), child.stderr.take())
     else {
         return Err(io::Error::new(
@@ -2405,6 +2445,7 @@ async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
     let mut stderr = Vec::new();
     let finished = tokio::time::timeout(limit, async {
         tokio::try_join!(
+            write_git_stdin(stdin_pipe, input),
             stdout_pipe.read_to_end(&mut stdout),
             stderr_pipe.read_to_end(&mut stderr),
             child.wait(),
@@ -2412,7 +2453,7 @@ async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
     })
     .await;
     let failure = match finished {
-        Ok(Ok((_, _, status))) => {
+        Ok(Ok((_, _, _, status))) => {
             return Ok(Output {
                 status,
                 stdout,
@@ -2474,9 +2515,17 @@ fn stdout_unless_running(result: io::Result<Output>) -> io::Result<Option<Vec<u8
 }
 
 pub(crate) async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
+    git_stdout_with_stdin(dir, args, None).await
+}
+
+async fn git_stdout_with_stdin(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut cmd = git_command(dir);
     cmd.args(args);
-    stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
+    stdout_unless_running(run_git_with_stdin(cmd, stdin, GIT_COMMAND_LIMIT).await)
 }
 
 pub async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
@@ -2719,6 +2768,7 @@ async fn verify_worktree_removal(
             ));
         }
     }
+    published_work::ensure_history_preserved(canon_wt).await?;
     if worktree.binding() != PathBinding::Same || admin.binding() != PathBinding::Same {
         return Err(WorktreeRemovalOutcome::kept_with_reason(
             "identity_mismatch",
@@ -3250,6 +3300,75 @@ mod tests {
         assert!(fixture.worktree.join("draft.txt").exists());
         assert!(fixture.worktree.join("README.md").exists());
         assert_eq!(fixture.private_folders(), 0);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_head_history_only_commit_added_after_verification() {
+        let fixture = Fixture::new();
+        let path = fixture.worktree.to_str().expect("utf8 path");
+        fixture.git(&["-C", path, "checkout", "-b", "feat-late"]);
+        let verified = fixture.verified().await;
+
+        fixture.git(&["-C", path, "checkout", "--detach"]);
+        fixture.git(&["-C", path, "commit", "--allow-empty", "-m", "late"]);
+        let late_out = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("late HEAD");
+        assert!(late_out.status.success(), "{late_out:?}");
+        let late_sha = String::from_utf8_lossy(&late_out.stdout).trim().to_string();
+        fixture.git(&["-C", path, "checkout", "feat-late"]);
+
+        let outcome = verified.remove().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(
+            outcome
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("its own HEAD history")),
+            "{outcome:?}"
+        );
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(registered_admin(&fixture.worktree).is_some());
+        assert_eq!(fixture.private_folders(), 0);
+        let head_log = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.worktree)
+            .args(["log", "-g", "--format=%H", "HEAD", "--"])
+            .output()
+            .expect("HEAD reflog");
+        assert!(head_log.status.success(), "{head_log:?}");
+        assert!(
+            String::from_utf8_lossy(&head_log.stdout)
+                .lines()
+                .any(|sha| sha == late_sha),
+            "{head_log:?}"
+        );
+        let cat_file = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.repo)
+            .args(["cat-file", "-t", &late_sha])
+            .output()
+            .expect("late commit object");
+        assert!(cat_file.status.success(), "{cat_file:?}");
+        assert_eq!(String::from_utf8_lossy(&cat_file.stdout).trim(), "commit");
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_worktree_when_head_history_cannot_be_read() {
+        let fixture = Fixture::new();
+        let path = fixture.worktree.to_str().expect("utf8 path");
+        fixture.git(&["-C", path, "checkout", "--orphan", "unborn-branch"]);
+
+        let outcome = published_work::ensure_history_preserved(&fixture.worktree)
+            .await
+            .expect_err("unreadable HEAD history must fail closed");
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert_eq!(outcome.reason, Some("inspection_failed"), "{outcome:?}");
     }
 
     #[tokio::test]

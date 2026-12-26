@@ -71,6 +71,7 @@ pub use af_desk_bots::incident_store;
 pub use af_desk_bots::inline_report_mcp;
 pub use af_desk_bots::isolated_git;
 pub use af_desk_bots::limit_resume;
+pub mod live_surface_sessions;
 pub use af_desk_bots::lock;
 pub use af_desk_bots::lsp_manager;
 pub use af_desk_bots::mcp_caller;
