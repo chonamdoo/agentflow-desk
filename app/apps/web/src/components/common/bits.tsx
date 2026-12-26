@@ -6,7 +6,16 @@ import { providerHue, providerLogo } from "./provider-logos";
 
 /** Small uppercase section label used in sidebars and panels. */
 export function SectionLabel({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("t-3xs caps font-bold text-fg4", className)}>{children}</div>;
+  return (
+    <div
+      className={cn(
+        "font-sans text-[length:var(--t-2xs)] font-semibold tracking-normal text-[var(--fg3)]",
+        className,
+      )}
+    >
+      {children}
+    </div>
+  );
 }
 
 export function EmptyState({

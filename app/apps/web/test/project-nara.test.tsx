@@ -1,0 +1,345 @@
+import type { AfProjectState, Snapshot } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AppShell } from "@/components/shell/app-shell";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { createHttpClient } from "@/lib/api/http-client";
+import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { ProjectPage, type ProjectTab } from "@/routes/project";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+import { renderWithClient } from "./utils";
+
+const PROJ_ID = "proj-nara-3330";
+const CLI_OK = { code: 0, stdout: "", stderr: "", timedOut: false };
+
+async function makeProjectSnapshot(
+  overrides: {
+    afProject?: AfProjectState;
+    omitAf?: boolean;
+    withDecide?: boolean;
+    withSessions?: boolean;
+  } = {},
+): Promise<Snapshot> {
+  const base = await createMockClient().getSnapshot();
+  const template = base.projects.find((p) => p.kind === "github") ?? base.projects[0];
+  if (!template) throw new Error("Expected mock snapshot to contain a project");
+  const project = {
+    ...template,
+    id: PROJ_ID,
+    name: "운동 기록 앱",
+    slug: "workout-app",
+    path: "/repos/workout-app",
+  };
+  const afProject: AfProjectState = overrides.afProject ?? {
+    id: PROJ_ID,
+    path: project.path,
+    cards: [],
+    runs: [],
+  };
+  const sessions = overrides.withSessions
+    ? [
+        makeSession({
+          id: "s-nara-pm",
+          projectId: PROJ_ID,
+          role: "pm",
+          status: "idle",
+          provider: "unknown-future-provider",
+          purpose: "프로젝트 PM",
+          workKey: "pm:workout",
+        }),
+        makeSession({
+          id: "s-nara-agent",
+          projectId: PROJ_ID,
+          role: "agent",
+          status: "running",
+          provider: "unknown-future-provider",
+          purpose: "저장 방식 고치기",
+          workKey: "task:save-fix",
+        }),
+      ]
+    : [];
+  const inbox = overrides.withDecide
+    ? [
+        {
+          id: "inbox-decide-1",
+          kind: "approval" as const,
+          status: "open" as const,
+          priority: "high" as const,
+          notify: "needs_you" as const,
+          title: "PR #482를 머지할까요?",
+          body: "검사 12개 통과",
+          projectId: PROJ_ID,
+          sessionId: null,
+          threadId: null,
+          itemId: null,
+          requestId: null,
+          issue: null,
+          pr: null,
+          automationRunId: null,
+          createdAt: "2026-12-25T00:00:00.000Z",
+          updatedAt: "2026-12-25T00:00:00.000Z",
+          resolvedAt: null,
+          resolution: null,
+        },
+      ]
+    : [];
+
+  return {
+    ...base,
+    settings: {
+      ...base.settings,
+      appearance: { ...base.settings.appearance, language: "ko" },
+      setup: { ...base.settings.setup, completed: true },
+    },
+    projects: [project],
+    sessions,
+    inbox,
+    af: overrides.omitAf
+      ? undefined
+      : {
+          projects: [afProject],
+          cards: afProject.cards,
+          runs: afProject.runs,
+        },
+  };
+}
+
+function renderProjectInShell(client: CodeDenClient, initialPath: string) {
+  const root = createRootRoute({ component: AppShell });
+  const projectRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/projects/$projectId",
+    validateSearch: (s: Record<string, unknown>): { tab?: ProjectTab; archived?: boolean } => ({
+      ...(s.tab === "chat" || s.tab === "work" || s.tab === "settings" || s.tab === "overview"
+        ? { tab: s.tab }
+        : {}),
+      ...(s.archived ? { archived: true } : {}),
+    }),
+    component: function ProjectRouteFixture() {
+      const { projectId } = projectRoute.useParams();
+      const { tab, archived } = projectRoute.useSearch();
+      return (
+        <ProjectPage
+          projectId={projectId}
+          tab={tab ?? (archived ? "work" : "chat")}
+          sessionView={archived ? "archived" : "active"}
+        />
+      );
+    },
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([projectRoute]),
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+}
+
+describe("Project page Nara layout (#3330)", () => {
+  beforeEach(() => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 1280,
+    });
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }));
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useConnectionStore.getState().resetHostConnection();
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("renders single title, hides unchecked scope pills, orders Nara sections, and opens hold confirm from More", async () => {
+    const snapshot = await makeProjectSnapshot({
+      withDecide: true,
+      withSessions: true,
+      afProject: {
+        id: PROJ_ID,
+        path: "/repos/workout-app",
+        cards: [
+          {
+            key: "card:1",
+            origin: "card:1",
+            title: "저장 방식 고치기",
+            run: "run-1",
+            card_state: "WORKING",
+            project: PROJ_ID,
+          },
+          {
+            key: "card:2",
+            origin: "card:2",
+            title: "글자 크기 맞추기",
+            run: "run-2",
+            card_state: "QUEUED",
+            project: PROJ_ID,
+          },
+        ],
+        runs: [
+          { run: "run-1", project: PROJ_ID, card_state: "WORKING" },
+          { run: "run-2", project: PROJ_ID, card_state: "QUEUED" },
+        ],
+      },
+    });
+    const holdBodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (url.endsWith("/api/af/hold")) {
+          holdBodies.push(JSON.parse(String(init?.body)));
+          return Response.json(CLI_OK);
+        }
+        return Response.json(CLI_OK);
+      }),
+    );
+
+    const { container } = renderProjectInShell(
+      createHttpClient("http://desk"),
+      `/projects/${PROJ_ID}?tab=work`,
+    );
+
+    const headers = await waitFor(() => {
+      const found = container.querySelectorAll('[data-project-header="true"]');
+      expect(found).toHaveLength(1);
+      return found;
+    });
+    const header = headers[0] as HTMLElement;
+    expect(container.querySelectorAll('[data-testid="ambient-bar"]')).toHaveLength(1);
+    expect(within(header).getAllByText("운동 기록 앱")).toHaveLength(1);
+    expect(screen.queryByTestId("project-scope-strip")).toBeNull();
+    expect(within(header).queryByTestId("af-hold-button-cancel-trigger")).toBeNull();
+
+    const orderedSections = [
+      screen.getByTestId("project-section-decide"),
+      screen.getByTestId("project-section-pm"),
+      screen.getByTestId("project-section-conversations"),
+      screen.getByTestId("project-section-work"),
+      screen.getByTestId("project-section-assets"),
+      screen.getByTestId("project-section-more"),
+    ];
+    for (let i = 1; i < orderedSections.length; i += 1) {
+      const prev = orderedSections[i - 1];
+      const next = orderedSections[i];
+      expect(
+        prev &&
+          next &&
+          Boolean(prev.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
+    }
+
+    expect(screen.getByTestId("project-section-pm").textContent).toContain(
+      "unknown-future-provider",
+    );
+    expect(screen.getByTestId("project-scope-details").getAttribute("data-scope-status")).toBe(
+      "unchecked",
+    );
+    expect(screen.getByTestId("project-scope-details").textContent).toContain("아직 확인하지 않음");
+
+    fireEvent.click(screen.getByTestId("project-more-btn"));
+    const sheet = await screen.findByTestId("project-more-sheet");
+    fireEvent.click(within(sheet).getByTestId("project-more-hold-cancel"));
+
+    const confirmDialog = await screen.findByTestId("af-cancel-hold-dialog");
+    expect(confirmDialog.textContent).toContain("저장소 작업 끝내기 · 잠금 확인");
+    fireEvent.click(within(confirmDialog).getByTestId("af-cancel-hold-confirm"));
+
+    await waitFor(() => expect(holdBodies).toEqual([{ project: PROJ_ID, mode: "cancel" }]));
+  });
+
+  it("distinguishes unreadable scope from healthy, surfaces scope problems on first screen, and renders loading/empty/error states", async () => {
+    const firstSnapshot = Promise.withResolvers<Response>();
+    let attempt = 0;
+    const problemSnapshot = await makeProjectSnapshot({
+      afProject: {
+        id: PROJ_ID,
+        path: "/repos/workout-app",
+        scope: { grade: "C", containment: "none" },
+        recovery: { timer: false },
+        cards: [],
+        runs: [],
+      },
+    });
+    const unreadableSnapshot = await makeProjectSnapshot({ omitAf: true });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (!url.endsWith("/api/snapshot")) return Response.json(CLI_OK);
+        attempt += 1;
+        if (attempt === 1) {
+          return firstSnapshot.promise;
+        }
+        if (attempt === 2) {
+          return new Response("snapshot failed", { status: 503 });
+        }
+        if (attempt === 3) {
+          return Response.json(unreadableSnapshot);
+        }
+        return Response.json(problemSnapshot);
+      }),
+    );
+
+    const client = createHttpClient("http://desk");
+    renderWithClient(<ProjectPage projectId={PROJ_ID} tab="work" />, client, { withRouter: true });
+
+    expect(await screen.findByTestId("project-loading")).toBeTruthy();
+
+    firstSnapshot.resolve(new Response("snapshot failed", { status: 503 }));
+    const errAlert = await screen.findByTestId("project-load-error");
+    expect(errAlert.textContent).toContain("프로젝트를 불러오지 못했어요");
+
+    fireEvent.click(screen.getByTestId("project-load-error-retry"));
+    await waitFor(() => expect(attempt).toBeGreaterThanOrEqual(2));
+
+    cleanup();
+    attempt = 2;
+    renderWithClient(<ProjectPage projectId={PROJ_ID} tab="work" />, client, { withRouter: true });
+    const unreadableStrip = await screen.findByTestId("project-scope-strip");
+    expect(unreadableStrip.getAttribute("data-scope-status")).toBe("unreadable");
+    expect(unreadableStrip.textContent).toContain("확인하지 못함");
+    expect(screen.getByTestId("af-cards-empty")).toBeTruthy();
+    expect(screen.queryByTestId("project-section-decide")).toBeNull();
+
+    cleanup();
+    attempt = 3;
+    renderWithClient(<ProjectPage projectId={PROJ_ID} tab="work" />, client, { withRouter: true });
+    const problemStrip = await screen.findByTestId("project-scope-strip");
+    expect(problemStrip.getAttribute("data-scope-status")).toBe("problem");
+    expect(screen.getByTestId("af-header-grade").textContent).toContain("C");
+    expect(screen.getByTestId("af-header-recovery-timer").textContent).toContain("꺼짐");
+  });
+});
