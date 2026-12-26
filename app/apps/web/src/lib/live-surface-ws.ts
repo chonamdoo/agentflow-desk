@@ -318,6 +318,9 @@ export class LiveSurfaceConnection {
     maxFps = 15,
   ): Promise<void> {
     this.disposed = false;
+    if (this.listeners.size > 0) {
+      this.attachVisibilityListener();
+    }
     this.reconnectAttempts = 0;
     this.clearReconnectTimer();
     this.activeOpenArgs = { surfaceId, viewerMode, maxFps };

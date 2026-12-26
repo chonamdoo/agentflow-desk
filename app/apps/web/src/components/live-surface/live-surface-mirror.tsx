@@ -193,7 +193,8 @@ export function LiveSurfaceMirrorDialog({
     >
       <DialogContent
         data-testid="live-surface-dialog"
-        className="flex max-h-[92vh] w-[min(96vw,560px)] flex-col gap-0 overflow-hidden border-[var(--line)] bg-[var(--s1)] p-0"
+        showCloseButton={false}
+        className="flex max-h-[92vh] w-[min(96vw,560px)] flex-col gap-0 overflow-hidden border-[var(--line)] bg-[var(--s1)] p-0 sm:max-w-[560px]"
       >
         <DialogTitle className="sr-only">실행 화면 {activeSurface.displayName}</DialogTitle>
         <div className="relative flex items-center gap-1 border-b border-[var(--line)] px-2 py-2">
@@ -383,7 +384,7 @@ export function LiveSurfaceMirrorDialog({
               const point = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
               onScroll(point, e.deltaX, e.deltaY);
             }}
-            className="relative max-h-[62vh] w-full max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]"
+            className="relative h-[62vh] max-h-[62vh] max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]"
           >
             {sensitiveRedacted ? (
               <div
