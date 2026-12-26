@@ -53,6 +53,7 @@ import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.SentMessage
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
@@ -581,7 +582,25 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
-    ): Result<String> = runSuspendCatching {
+    ): Result<String> = deliverMessage(
+        sessionId,
+        text,
+        selection,
+        attachments,
+        quoteRefs,
+        excludeMemoryIds,
+        clientMessageId,
+    ).map { it.status }
+
+    override suspend fun deliverMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<SentMessage> = runSuspendCatching {
         val validatedQuotes = com.agentflow.mobile.core.model.ConversationRecallPolicy.validateQuoteRefsForSend(quoteRefs)
         val validatedExcludes = com.agentflow.mobile.core.model.ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
         val usesRecall = validatedQuotes.isNotEmpty() || validatedExcludes.isNotEmpty()
@@ -596,7 +615,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             classifyRecallSend = usesRecall,
         ) { request ->
             api.sendSessionMessage(sessionId, request)
-        }.status
+        }.let { SentMessage(it.status, it.sessionId) }
     }
 
     override suspend fun interruptSession(sessionId: String): Result<String> = runSuspendCatching {
