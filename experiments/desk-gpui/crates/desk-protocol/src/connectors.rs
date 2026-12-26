@@ -713,10 +713,7 @@ mod tests {
             parsed.connectors[0].transport_mode,
             ConnectorTransportMode::Socket
         );
-        assert_eq!(
-            parsed.connectors[0].state,
-            ExternalConnectorState::Connected
-        );
+        assert_eq!(parsed.connectors[0].state, ExternalConnectorState::Connected);
         assert_eq!(parsed.mcp_connectors.len(), 1);
         assert!(parsed.oauth_configured_providers.is_empty());
 

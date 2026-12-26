@@ -472,26 +472,30 @@ impl DeskApp {
                 .map(|p| (p.id.as_str(), p.name.as_str())),
         );
         body = body
-            .child(
-                render_wrap_row_between().child(
-                    render_secondary_button("evaluation-project", format!("{title}  ▾"), palette)
-                        .max_w_full()
-                        .min_h(px(space::legacy::PX40))
-                        .text_size(px(type_scale::BODY))
-                        .truncate()
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_review_project(cx))),
-                ),
-            )
-            .child(render_wrap_row().children(TABS.into_iter().enumerate().map(
-                |(i, (page, label))| {
+            .child(render_wrap_row_between().child(
+                render_secondary_button("evaluation-project", format!("{title}  ▾"), palette)
+                    .max_w_full()
+                    .min_h(px(space::legacy::PX40))
+                    .text_size(px(type_scale::BODY))
+                    .truncate()
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_review_project(cx))),
+            ))
+            .child(render_wrap_row().children(
+                TABS.into_iter().enumerate().map(|(i, (page, label))| {
                     let active = state.page == page
                         || (matches!(state.page, Page::Detail(_)) && page == Page::Candidates);
-                    chip_button(format!("evaluation-tab-{i}"), label, active, false, palette)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.show_evaluation_page(page, cx)),
-                        )
-                },
-            )));
+                    chip_button(
+                        format!("evaluation-tab-{i}"),
+                        label,
+                        active,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| this.show_evaluation_page(page, cx),
+                    ))
+                }),
+            ));
         let mut summary = render_wrap_row().gap(px(space::S1_5U));
         if let Report::Ready(value) = &state.report
             && let Some(time) = value["at"]

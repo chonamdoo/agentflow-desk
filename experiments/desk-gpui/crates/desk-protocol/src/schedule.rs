@@ -209,10 +209,7 @@ mod tests {
                 ),
                 "unexpected request line: {req}"
             );
-            assert!(
-                req.contains("authorization: Bearer test-token")
-                    || req.contains("Authorization: Bearer test-token")
-            );
+            assert!(req.contains("authorization: Bearer test-token") || req.contains("Authorization: Bearer test-token"));
 
             let resp_body = json!({
                 "timezone": "Asia/Seoul",

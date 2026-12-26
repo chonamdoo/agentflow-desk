@@ -61,9 +61,7 @@ impl TranscriptSearchQuery {
             ));
         }
         if let Some(cursor) = self.cursor.as_deref()
-            && (cursor.is_empty()
-                || cursor.len() > 16
-                || !cursor.bytes().all(|b| b.is_ascii_digit()))
+            && (cursor.is_empty() || cursor.len() > 16 || !cursor.bytes().all(|b| b.is_ascii_digit()))
         {
             return Err(DeskError::InvalidConfig(
                 "search cursor must be 1..=16 ASCII digits".to_string(),
@@ -76,12 +74,7 @@ impl TranscriptSearchQuery {
         self.validate()?;
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("q", self.q.trim());
-        if let Some(project_id) = self
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(project_id) = self.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             pairs.append_pair("projectId", project_id);
         }
         if let Some(role) = self.role {

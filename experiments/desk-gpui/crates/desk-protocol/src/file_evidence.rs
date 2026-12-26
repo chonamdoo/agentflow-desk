@@ -66,22 +66,14 @@ impl FileEvidence {
                 }
                 let action = FileAction::deserialize(record.get("action")?).ok()?;
                 let state = FileState::deserialize(record.get("state")?).ok()?;
-                let mut patch_truncated =
-                    record.get("patchTruncated").and_then(Value::as_bool) == Some(true);
+                let mut patch_truncated = record.get("patchTruncated").and_then(Value::as_bool) == Some(true);
                 let patch = record.get("patch").and_then(Value::as_str).map(|text| {
-                    let limit =
-                        text.floor_char_boundary(text.len().min(remaining).min(MAX_PATCH_BYTES));
+                    let limit = text.floor_char_boundary(text.len().min(remaining).min(MAX_PATCH_BYTES));
                     patch_truncated |= limit < text.len();
                     remaining -= limit;
                     Arc::from(&text[..limit])
                 });
-                Some(FileActivity {
-                    path: Arc::from(path),
-                    action,
-                    state,
-                    patch,
-                    patch_truncated,
-                })
+                Some(FileActivity { path: Arc::from(path), action, state, patch, patch_truncated })
             })();
             if let Some(activity) = parsed {
                 files.push(activity);
