@@ -84,7 +84,7 @@ final class StoppedRunTests: XCTestCase {
                     } catch {
                         send(.decisionFailed(key: key, message: error.localizedDescription, connection: connection, attempt: attempt))
                     }
-                case .observeApprovals, .sessionUnauthorized:
+                case .observeApprovals, .sessionUnauthorized, .executeSend:
                     break
                 }
             }
@@ -304,6 +304,32 @@ final class StoppedRunTests: XCTestCase {
         XCTAssertEqual(korean.cancel, "실행 취소")
         XCTAssertEqual(english.notice, "This run stopped when it was moved to another computer or restored from a backup. To continue, ask the bot again.")
         XCTAssertEqual(english.cancel, "Cancel run")
+    }
+
+    func testStoppedRunsAndAwaitingSendApprovalsCoexistWithoutDuplication() async throws {
+        let unsentCard = """
+        {"cardId":"card-send","approvalId":"apr-send","botId":"bot-2","botName":"발송 봇",\
+        "runId":"r-send","actionId":"act-send","actionClass":"send",\
+        "payloadSha256":"\(String(repeating: "b", count: 64))","policyEpoch":2,\
+        "status":"approved","reversible":false,"tainted":false,\
+        "sendPreview":{"connectorId":"c-1","kind":"email","accountLabel":"desk",\
+        "recipientsOrTarget":["user@example.com"],"subject":"안내","bodyPreview":"본문",\
+        "payloadSha256":"\(String(repeating: "b", count: 64))"}}
+        """
+        let listing = list(
+            [unsentCard, card(id)],
+            approvals: [
+                item("ask-5", actionClass: "write_local", runId: "r-other"),
+                item("ask-old", actionClass: "resume_run", runId: "r1"),
+            ]
+        )
+        let desk = try await desk(listing: listing)
+        let approvals = try await desk.repository.fetchPendingApprovals()
+
+        XCTAssertEqual(approvals.map(\.id), ["ask-5", "apr-send", id])
+        XCTAssertEqual(approvals.map(\.source), [.botApproval, .botApproval, .stoppedRun])
+        XCTAssertEqual(approvals.map(\.awaitingSend), [false, true, false])
+        XCTAssertNotNil(approvals[1].sendPreview?.wireJson)
     }
 
     func testCaptureStoppedRunCardSnapshotsIfRequested() throws {

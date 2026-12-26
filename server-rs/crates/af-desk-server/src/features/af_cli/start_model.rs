@@ -81,7 +81,7 @@ pub(crate) fn select_start_model(
 }
 
 pub(crate) fn managed_cost_is_unobserved(provider: SupportedProvider) -> bool {
-    provider == SupportedProvider::Codex
+    provider.descriptor().af_worker.managed_cost_unobserved
 }
 
 pub(crate) fn codex_managed_start_refusal(argv: &[String]) -> Option<StartModelRefusal> {

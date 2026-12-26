@@ -113,6 +113,7 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
     public let attachmentSha256s: [String]
     public let threadId: String?
     public let payloadSha256: String
+    public let wireJson: String?
 
     public init(
         connectorId: String,
@@ -124,7 +125,8 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
         attachmentCount: Int = 0,
         attachmentSha256s: [String] = [],
         threadId: String? = nil,
-        payloadSha256: String
+        payloadSha256: String,
+        wireJson: String? = nil
     ) {
         self.connectorId = connectorId
         self.kind = kind
@@ -136,6 +138,7 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
         self.attachmentSha256s = attachmentSha256s
         self.threadId = threadId
         self.payloadSha256 = payloadSha256
+        self.wireJson = wireJson
     }
 
     public var kindDisplayLabelKo: String {
@@ -183,6 +186,9 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let summary: ApprovalSummary?
     /// Structured external send details authored by the server when confirming an outbound message.
     public let sendPreview: OutboundSendPreview?
+    public let runAction: RunActionTarget?
+    public let needsRunScreen: Bool
+    public let awaitingSend: Bool
 
     public init(
         id: String,
@@ -205,7 +211,10 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         expiresAt: Date,
         summary: ApprovalSummary? = nil,
         sendPreview: OutboundSendPreview? = nil,
-        sessionTool: SessionToolBinding? = nil
+        sessionTool: SessionToolBinding? = nil,
+        runAction: RunActionTarget? = nil,
+        needsRunScreen: Bool = false,
+        awaitingSend: Bool = false
     ) {
         self.id = id
         self.cardId = cardId
@@ -228,6 +237,9 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.expiresAt = expiresAt
         self.summary = summary
         self.sendPreview = sendPreview
+        self.runAction = runAction
+        self.needsRunScreen = needsRunScreen
+        self.awaitingSend = awaitingSend
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.
@@ -259,7 +271,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public func isExpired(at now: Date) -> Bool {
-        now >= expiresAt
+        runAction == nil && now >= expiresAt
     }
 
     public func isIdentical(to other: ApprovalRequest) -> Bool {
