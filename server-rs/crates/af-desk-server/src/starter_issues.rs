@@ -39,7 +39,7 @@ fn decode_project_id(
     ctx: &Batch2Context<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
+        .map_err(|_| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
     let trimmed = decoded.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
@@ -169,19 +169,21 @@ fn enforce_project_read_access(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == project_id)
-        {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "project_forbidden",
-                "This session is not permitted to access this project.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
+        if !verified.allowed_project_ids.is_empty() {
+            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ));
+            let aliases =
+                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+            if !scope.allows(Some(project_id), &aliases) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "project_forbidden",
+                    "This session is not permitted to access this project.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
         }
     }
     Ok(())

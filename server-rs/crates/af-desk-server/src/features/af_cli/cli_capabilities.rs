@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -12,9 +12,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
+use crate::af_exec::{AfInvokeError, read_effective_af_env, resolve_af_launch_for_probe_with_env};
+pub use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
 use crate::publish_credential::strip_publish_credential_env_with_isolation;
 
+#[cfg(test)]
 use super::cli::{default_xdg_af_state_root_if_locked_from, resolve_af_executable_with_env};
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -51,15 +53,17 @@ pub(crate) struct AfCliCapabilities {
     pub(crate) effort_max: FeatureSupport,
     pub(crate) effort_max_syntax: Option<EffortMaxSyntax>,
     pub(crate) managed_cost_observation: FeatureSupport,
+    pub(crate) gc_run: FeatureSupport,
 }
 
 impl AfCliCapabilities {
-    pub(crate) fn summary(&self) -> AfCliCapabilitySummary {
+    pub fn summary(&self) -> AfCliCapabilitySummary {
         AfCliCapabilitySummary {
             stage_models: self.stage_models,
             parallel_review: self.parallel_review,
             effort_max: self.effort_max,
             managed_cost_observation: self.managed_cost_observation,
+            gc_run: self.gc_run,
         }
     }
     pub(crate) fn unavailable_all(
@@ -78,6 +82,7 @@ impl AfCliCapabilities {
             effort_max: support,
             effort_max_syntax: None,
             managed_cost_observation: support,
+            gc_run: support,
         }
     }
 
@@ -87,6 +92,7 @@ impl AfCliCapabilities {
             self.parallel_review,
             self.effort_max,
             self.managed_cost_observation,
+            self.gc_run,
         ]
         .into_iter()
         .any(|s| {
@@ -266,12 +272,28 @@ impl Drop for RefreshGuard {
     }
 }
 
-pub(crate) struct AfCliCapabilityProbe {
+struct PrimaryKeyState {
+    key: Option<CacheKey>,
+    generation: u64,
+}
+
+struct ResolvedProbe<'a> {
+    home_dir: &'a Path,
+    cwd: &'a Path,
+    exe_path: &'a Path,
+    state_root: Option<PathBuf>,
+    isolation_active: bool,
+    force_refresh: bool,
+    generation: u64,
+}
+
+pub struct AfCliCapabilityProbe {
     data_dir: Option<PathBuf>,
     publish_isolation: bool,
     runner: Arc<dyn AfProbeRunner>,
     cache: Mutex<HashMap<CacheKey, CacheEntry>>,
-    last_primary_key: Mutex<Option<CacheKey>>,
+    last_primary_key: Mutex<PrimaryKeyState>,
+    next_refresh_gen: AtomicU64,
     refreshing: Arc<AtomicBool>,
     in_flight: Mutex<HashMap<InFlightKey, Arc<tokio::sync::Mutex<()>>>>,
     timeout: Duration,
@@ -280,6 +302,7 @@ pub(crate) struct AfCliCapabilityProbe {
     negative_ttl: Duration,
 }
 
+#[cfg(test)]
 pub(crate) struct ProbeRequest<'a> {
     pub(crate) home_dir: &'a Path,
     pub(crate) cwd: &'a Path,
@@ -291,7 +314,7 @@ pub(crate) struct ProbeRequest<'a> {
 }
 
 impl AfCliCapabilityProbe {
-    pub(crate) fn new(data_dir: Option<PathBuf>) -> Self {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
         Self::with_runner(data_dir, Arc::new(ProcessAfProbeRunner))
     }
 
@@ -301,7 +324,11 @@ impl AfCliCapabilityProbe {
             publish_isolation: false,
             runner,
             cache: Mutex::new(HashMap::new()),
-            last_primary_key: Mutex::new(None),
+            last_primary_key: Mutex::new(PrimaryKeyState {
+                key: None,
+                generation: 0,
+            }),
+            next_refresh_gen: AtomicU64::new(0),
             refreshing: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(HashMap::new()),
             timeout: PROBE_TIMEOUT,
@@ -311,7 +338,7 @@ impl AfCliCapabilityProbe {
         }
     }
 
-    pub(crate) fn with_publish_isolation(mut self, active: bool) -> Self {
+    pub fn with_publish_isolation(mut self, active: bool) -> Self {
         self.publish_isolation = active;
         self
     }
@@ -336,6 +363,7 @@ impl AfCliCapabilityProbe {
             .last_primary_key
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .key
             .clone()?;
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get(&key)?;
@@ -352,7 +380,7 @@ impl AfCliCapabilityProbe {
         Some(entry.caps.clone())
     }
 
-    pub(crate) fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
+    pub fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
         let summary = self.cached_capabilities().map(|caps| caps.summary());
         if summary.is_none() {
             self.spawn_refresh();
@@ -360,7 +388,11 @@ impl AfCliCapabilityProbe {
         summary
     }
 
-    pub(crate) fn spawn_refresh(self: &Arc<Self>) {
+    fn allocate_generation(&self) -> u64 {
+        self.next_refresh_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn spawn_refresh(self: &Arc<Self>) {
         let Some(data_dir) = self.data_dir.clone() else {
             return;
         };
@@ -374,36 +406,134 @@ impl AfCliCapabilityProbe {
         {
             return;
         }
+        let generation = self.allocate_generation();
         let guard = RefreshGuard(Arc::clone(&self.refreshing));
         let probe = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = guard;
-            let isolation_active = probe.publish_isolation;
-            if let Ok((exe_path, state_root)) = super::cli::resolve_af_launch_for_probe(
-                &data_dir,
-                &data_dir,
-                None,
-                isolation_active,
-            )
-            .await
-            {
-                let _ = probe
-                    .probe_or_cached_with_launch(
-                        &data_dir,
-                        &data_dir,
-                        &exe_path,
-                        state_root.as_deref(),
-                        isolation_active,
-                    )
-                    .await;
-            } else {
-                let _ = probe
-                    .probe_or_cached(&data_dir, &data_dir, isolation_active)
-                    .await;
-            }
+            probe
+                .refresh_from_with_generation(&data_dir, generation)
+                .await;
         });
     }
 
+    pub async fn refresh(&self) {
+        if let Some(data_dir) = self.data_dir.clone() {
+            let generation = self.allocate_generation();
+            self.refresh_from_with_generation(&data_dir, generation)
+                .await;
+        }
+    }
+
+    async fn refresh_from_with_generation(&self, data_dir: &Path, generation: u64) {
+        let isolation_active = self.publish_isolation;
+        match read_effective_af_env(data_dir, None) {
+            Ok((af_bin_env, state_root_env)) => {
+                self.refresh_from_with_env_and_generation(
+                    data_dir,
+                    af_bin_env.as_deref(),
+                    state_root_env.as_deref(),
+                    isolation_active,
+                    generation,
+                )
+                .await;
+            }
+            Err(err) => {
+                self.store_launch_unavailable(&err, generation);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn refresh_from_with_env(
+        &self,
+        data_dir: &Path,
+        af_bin_env: Option<&str>,
+        state_root_env: Option<&str>,
+        isolation_active: bool,
+    ) {
+        let generation = self.allocate_generation();
+        self.refresh_from_with_env_and_generation(
+            data_dir,
+            af_bin_env,
+            state_root_env,
+            isolation_active,
+            generation,
+        )
+        .await;
+    }
+
+    async fn refresh_from_with_env_and_generation(
+        &self,
+        data_dir: &Path,
+        af_bin_env: Option<&str>,
+        state_root_env: Option<&str>,
+        isolation_active: bool,
+        generation: u64,
+    ) {
+        match resolve_af_launch_for_probe_with_env(
+            data_dir,
+            data_dir,
+            None,
+            af_bin_env,
+            state_root_env,
+            isolation_active,
+        )
+        .await
+        {
+            Ok((exe_path, state_root)) => {
+                let _ = self
+                    .probe_resolved_executable(ResolvedProbe {
+                        home_dir: data_dir,
+                        cwd: data_dir,
+                        exe_path: &exe_path,
+                        state_root: state_root.clone(),
+                        isolation_active,
+                        force_refresh: false,
+                        generation,
+                    })
+                    .await;
+                let mut primary = self
+                    .last_primary_key
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if generation >= primary.generation {
+                    primary.key = Some(CacheKey {
+                        executable_path: exe_path,
+                        state_root,
+                    });
+                    primary.generation = generation;
+                }
+            }
+            Err(err) => {
+                self.store_launch_unavailable(&err, generation);
+            }
+        }
+    }
+
+    fn store_launch_unavailable(&self, err: &AfInvokeError, generation: u64) {
+        let support = if matches!(
+            err.code,
+            "state_root_resolution_failed" | "af_invoke_failed"
+        ) {
+            FeatureSupport::ProbeFailed
+        } else {
+            FeatureSupport::MissingDependency
+        };
+        let caps = AfCliCapabilities::unavailable_all(
+            PathBuf::new(),
+            String::new(),
+            String::new(),
+            support,
+        );
+        let key = CacheKey {
+            executable_path: PathBuf::new(),
+            state_root: None,
+        };
+        self.store_cache(key, None, caps, generation);
+    }
+
+    #[cfg(test)]
     pub(crate) async fn probe_or_cached(
         &self,
         home_dir: &Path,
@@ -442,21 +572,25 @@ impl AfCliCapabilityProbe {
         state_root: Option<&Path>,
         isolation_active: bool,
     ) -> AfCliCapabilities {
-        self.probe_resolved_executable(
+        let generation = self.allocate_generation();
+        self.probe_resolved_executable(ResolvedProbe {
             home_dir,
             cwd,
             exe_path,
-            state_root.map(Path::to_path_buf),
+            state_root: state_root.map(Path::to_path_buf),
             isolation_active,
-            false,
-        )
+            force_refresh: false,
+            generation,
+        })
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn probe_or_cached_with_env(
         &self,
         req: ProbeRequest<'_>,
     ) -> AfCliCapabilities {
+        let generation = self.allocate_generation();
         let exe_path = match resolve_af_executable_with_env(
             req.home_dir,
             req.state_root_hint,
@@ -475,7 +609,7 @@ impl AfCliCapabilityProbe {
                     executable_path: PathBuf::new(),
                     state_root: req.state_root_hint.map(Path::to_path_buf),
                 };
-                self.store_cache(key, None, caps.clone());
+                self.store_cache(key, None, caps.clone(), generation);
                 return caps;
             }
         };
@@ -485,26 +619,28 @@ impl AfCliCapabilityProbe {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         });
-        self.probe_resolved_executable(
-            req.home_dir,
-            req.cwd,
-            &exe_path,
+        self.probe_resolved_executable(ResolvedProbe {
+            home_dir: req.home_dir,
+            cwd: req.cwd,
+            exe_path: &exe_path,
             state_root,
-            req.isolation_active,
-            req.force_refresh,
-        )
+            isolation_active: req.isolation_active,
+            force_refresh: req.force_refresh,
+            generation,
+        })
         .await
     }
 
-    async fn probe_resolved_executable(
-        &self,
-        home_dir: &Path,
-        cwd: &Path,
-        exe_path: &Path,
-        state_root: Option<PathBuf>,
-        isolation_active: bool,
-        force_refresh: bool,
-    ) -> AfCliCapabilities {
+    async fn probe_resolved_executable(&self, req: ResolvedProbe<'_>) -> AfCliCapabilities {
+        let ResolvedProbe {
+            home_dir,
+            cwd,
+            exe_path,
+            state_root,
+            isolation_active,
+            force_refresh,
+            generation,
+        } = req;
         let cache_key = CacheKey {
             executable_path: exe_path.to_path_buf(),
             state_root: state_root.clone(),
@@ -529,7 +665,7 @@ impl AfCliCapabilityProbe {
                     String::new(),
                     FeatureSupport::MissingDependency,
                 );
-                self.store_cache(cache_key, None, caps.clone());
+                self.store_cache(cache_key, None, caps.clone(), generation);
                 return caps;
             }
         };
@@ -557,7 +693,7 @@ impl AfCliCapabilityProbe {
             cached
         } else {
             let caps = self.execute_probe(&fp, cwd, isolation_active).await;
-            self.store_cache(cache_key, Some(fp), caps.clone());
+            self.store_cache(cache_key, Some(fp), caps.clone(), generation);
             caps
         };
 
@@ -602,6 +738,7 @@ impl AfCliCapabilityProbe {
         key: CacheKey,
         fingerprint: Option<BinaryFingerprint>,
         caps: AfCliCapabilities,
+        generation: u64,
     ) {
         let ttl = if caps.has_probe_failure() {
             self.negative_ttl
@@ -609,6 +746,13 @@ impl AfCliCapabilityProbe {
             self.positive_ttl
         };
         let now = Instant::now();
+        let mut primary = self
+            .last_primary_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if generation < primary.generation {
+            return;
+        }
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&key)
             && guard.len() >= MAX_CACHE_ENTRIES
@@ -629,10 +773,8 @@ impl AfCliCapabilityProbe {
             },
         );
         drop(guard);
-        *self
-            .last_primary_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(key);
+        primary.key = Some(key);
+        primary.generation = generation;
     }
 
     async fn execute_probe(
@@ -826,6 +968,7 @@ impl AfCliCapabilityProbe {
             effort_max,
             effort_max_syntax,
             managed_cost_observation: FeatureSupport::Unsupported,
+            gc_run: parse_gc_run_from_help(&top_help),
         }
     }
 }
@@ -969,6 +1112,16 @@ fn parse_capabilities_json(
         Some(_) => return JsonCapsOutcome::Invalid,
     };
 
+    let gc_run = match caps_obj.get("gc_run") {
+        None => FeatureSupport::Unsupported,
+        Some(Value::Object(entry)) => match entry.get("supported").and_then(Value::as_bool) {
+            Some(true) => FeatureSupport::Supported,
+            Some(false) => FeatureSupport::Unsupported,
+            None => return JsonCapsOutcome::Invalid,
+        },
+        Some(_) => return JsonCapsOutcome::Invalid,
+    };
+
     JsonCapsOutcome::Parsed(AfCliCapabilities {
         executable_path: executable_path.to_path_buf(),
         executable_sha256: sha256.to_string(),
@@ -979,6 +1132,7 @@ fn parse_capabilities_json(
         effort_max,
         effort_max_syntax,
         managed_cost_observation,
+        gc_run,
     })
 }
 
@@ -1031,6 +1185,20 @@ fn segment_has_exact_flag(segment: &str, flag: &str) -> bool {
     segment
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .any(|word| word == flag)
+}
+
+fn parse_gc_run_from_help(out: &AfProbeOutput) -> FeatureSupport {
+    if out.timed_out || out.truncated {
+        return FeatureSupport::ProbeFailed;
+    }
+    let listed = usage_segments(help_text_for_usage(out), "gc")
+        .iter()
+        .any(|segment| segment_has_exact_flag(segment, "--run"));
+    if listed {
+        FeatureSupport::Supported
+    } else {
+        FeatureSupport::Unsupported
+    }
 }
 
 fn parse_parallel_review_from_help(out: &AfProbeOutput) -> FeatureSupport {
@@ -1247,6 +1415,45 @@ mod tests {
             timed_out: false,
             truncated: false,
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_answers_for_the_installed_core_after_another_project_was_probed() {
+        let dir = temp_dir("refresh-installed");
+        let af_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}/state-root\"}}\\n'; exit 0; fi\necho ok\n",
+            dir.display()
+        );
+        let _exe = write_locked_fake_af(&dir, &af_script);
+        let other = temp_dir("refresh-other-project");
+        let other_exe = write_locked_fake_af(&other, "#!/bin/sh\necho ok\n");
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::new(AtomicUsize::new(0)),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(dir.clone()), runner);
+        let current = || {
+            probe
+                .cached_capabilities()
+                .expect("cached capabilities")
+                .executable_path
+        };
+
+        probe.refresh().await;
+        let installed = current();
+        probe
+            .probe_or_cached_with_launch(&other, &other, &other_exe, None, false)
+            .await;
+        assert_ne!(current(), installed);
+        probe.refresh().await;
+        assert_eq!(current(), installed);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[tokio::test]
@@ -1550,7 +1757,11 @@ mod tests {
     #[tokio::test]
     async fn cached_summary_triggers_background_refresh_after_ttl_expiry() {
         let dir = temp_dir("ttl-refresh");
-        let _exe = write_locked_fake_af(&dir, "#!/bin/sh\necho ok\n");
+        let af_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}/state-root\"}}\\n'; exit 0; fi\necho ok\n",
+            dir.display()
+        );
+        let _exe = write_locked_fake_af(&dir, &af_script);
         let caps_calls = Arc::new(AtomicUsize::new(0));
         let runner = Arc::new(FakeRunner {
             calls: Arc::new(AtomicUsize::new(0)),
@@ -1710,6 +1921,217 @@ mod tests {
             assert_eq!(res.expect("join").effort_max, FeatureSupport::Supported);
         }
         assert_eq!(caps_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_run_is_supported_only_when_the_usage_lists_the_run_flag() {
+        let listed = ok_out("usage: af gc [--apply] | af gc --run <uuidv7> | af doctor");
+        assert_eq!(parse_gc_run_from_help(&listed), FeatureSupport::Supported);
+        let unlisted = ok_out("usage: af gc [--apply] | af start --run <uuidv7> | af doctor");
+        assert_eq!(
+            parse_gc_run_from_help(&unlisted),
+            FeatureSupport::Unsupported
+        );
+        let cut = AfProbeOutput {
+            truncated: true,
+            ..ok_out("usage: af gc [--apply]")
+        };
+        assert_eq!(parse_gc_run_from_help(&cut), FeatureSupport::ProbeFailed);
+    }
+
+    #[tokio::test]
+    async fn refresh_marks_capabilities_unavailable_without_running_unverified_binary() {
+        let dir = temp_dir("refresh-fail-closed");
+        let empty_home = dir.join("empty-home");
+        let state_root = dir.join("state-root");
+        std::fs::create_dir_all(&empty_home).expect("empty_home");
+        std::fs::create_dir_all(&state_root).expect("state_root");
+
+        let expected_af = dir.join("af-expected");
+        std::fs::write(&expected_af, "#!/bin/sh\necho ok\n").expect("write expected af");
+        std::fs::set_permissions(&expected_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod expected af");
+        std::fs::write(
+            state_root.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": expected_af.display().to_string() } }).to_string(),
+        )
+        .expect("write state root lock");
+
+        let failing_af = dir.join("af-state-root-fail");
+        std::fs::write(&failing_af, "#!/bin/sh\nexit 1\n").expect("write failing af");
+        std::fs::set_permissions(&failing_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod failing af");
+
+        let mismatched_af = dir.join("af-lock-mismatch");
+        std::fs::write(
+            &mismatched_af,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}\"}}\\n'; exit 0; fi\necho ok\n",
+                state_root.display()
+            ),
+        )
+        .expect("write mismatched af");
+        std::fs::set_permissions(&mismatched_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mismatched af");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::clone(&calls),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                ["capabilities", "--json"] => ok_out(
+                    r#"{"schema":1,"version":"2.9.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"},"gc_run":{"supported":true}}}"#,
+                ),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(empty_home.clone()), runner);
+
+        let expected_af_str = expected_af.display().to_string();
+        let state_root_str = state_root.display().to_string();
+        probe
+            .refresh_from_with_env(
+                &empty_home,
+                Some(&expected_af_str),
+                Some(&state_root_str),
+                false,
+            )
+            .await;
+        assert_eq!(
+            probe
+                .cached_capabilities()
+                .expect("warmed capabilities")
+                .gc_run,
+            FeatureSupport::Supported
+        );
+        calls.store(0, Ordering::SeqCst);
+
+        let failing_af_str = failing_af.display().to_string();
+        probe
+            .refresh_from_with_env(&empty_home, Some(&failing_af_str), None, false)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after_state_root_err = probe
+            .cached_capabilities()
+            .expect("cached unavailable entry after state-root error");
+        assert!(after_state_root_err.executable_path.as_os_str().is_empty());
+        assert_eq!(after_state_root_err.gc_run, FeatureSupport::ProbeFailed);
+        assert_eq!(after_state_root_err.effort_max, FeatureSupport::ProbeFailed);
+        assert_eq!(
+            after_state_root_err.stage_models,
+            FeatureSupport::ProbeFailed
+        );
+
+        probe
+            .refresh_from_with_env(
+                &empty_home,
+                Some(&expected_af_str),
+                Some(&state_root_str),
+                false,
+            )
+            .await;
+        assert_eq!(
+            probe
+                .cached_capabilities()
+                .expect("rewarmed capabilities")
+                .gc_run,
+            FeatureSupport::Supported
+        );
+        calls.store(0, Ordering::SeqCst);
+
+        let mismatched_af_str = mismatched_af.display().to_string();
+        probe
+            .refresh_from_with_env(&empty_home, Some(&mismatched_af_str), None, false)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after_lock_err = probe
+            .cached_capabilities()
+            .expect("cached unavailable entry after lock mismatch");
+        assert!(after_lock_err.executable_path.as_os_str().is_empty());
+        assert_eq!(after_lock_err.gc_run, FeatureSupport::MissingDependency);
+        assert_eq!(after_lock_err.effort_max, FeatureSupport::MissingDependency);
+        assert_eq!(
+            after_lock_err.stage_models,
+            FeatureSupport::MissingDependency
+        );
+
+        probe
+            .refresh_from_with_env(&empty_home, None, None, false)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after_missing = probe
+            .cached_capabilities()
+            .expect("cached missing dependency entry");
+        assert!(after_missing.executable_path.as_os_str().is_empty());
+        assert_eq!(after_missing.gc_run, FeatureSupport::MissingDependency);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_failure_does_not_overwrite_newer_success() {
+        let dir = temp_dir("refresh-gen-order");
+        let empty_home = dir.join("empty-home");
+        let state_root = dir.join("state-root");
+        std::fs::create_dir_all(&empty_home).expect("empty_home");
+        std::fs::create_dir_all(&state_root).expect("state_root");
+
+        let expected_af = dir.join("af-expected");
+        std::fs::write(&expected_af, "#!/bin/sh\necho ok\n").expect("write expected af");
+        std::fs::set_permissions(&expected_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod expected af");
+        std::fs::write(
+            state_root.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": expected_af.display().to_string() } }).to_string(),
+        )
+        .expect("write state root lock");
+
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::new(AtomicUsize::new(0)),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                ["capabilities", "--json"] => ok_out(
+                    r#"{"schema":1,"version":"2.9.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"},"gc_run":{"supported":true}}}"#,
+                ),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(empty_home.clone()), runner);
+
+        let stale_gen = probe.allocate_generation();
+        let newer_gen = probe.allocate_generation();
+        let expected_af_str = expected_af.display().to_string();
+        let state_root_str = state_root.display().to_string();
+        probe
+            .refresh_from_with_env_and_generation(
+                &empty_home,
+                Some(&expected_af_str),
+                Some(&state_root_str),
+                false,
+                newer_gen,
+            )
+            .await;
+        assert_eq!(
+            probe.cached_capabilities().expect("newer success").gc_run,
+            FeatureSupport::Supported
+        );
+
+        let stale_err = AfInvokeError {
+            code: "state_root_resolution_failed",
+            message: "stale failure".to_string(),
+        };
+        probe.store_launch_unavailable(&stale_err, stale_gen);
+        let after_stale = probe
+            .cached_capabilities()
+            .expect("newer success must remain after stale failure");
+        assert_eq!(after_stale.executable_path, expected_af);
+        assert_eq!(after_stale.gc_run, FeatureSupport::Supported);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

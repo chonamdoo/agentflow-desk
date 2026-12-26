@@ -1,4 +1,5 @@
 import type { FollowupSuggestion, Item, ItemOf, ToolCallItem, ToolKind } from "@codeden/contracts";
+import { type MessageKey, t } from "@/lib/i18n";
 import type { ItemEntry, TranscriptState, TurnState } from "./reducer";
 import { threadItems } from "./reducer";
 
@@ -17,6 +18,7 @@ export type TimelineRow =
   | {
       key: string;
       type: "assistant";
+      turnId: string;
       item: ItemOf<"assistant_message">;
       streaming: boolean;
       timestamp?: string;
@@ -29,8 +31,16 @@ export type TimelineRow =
       key: string;
       type: "turn-end";
       turn: TurnState;
-      hasAuthCard?: boolean;
+      cardErrorCode?: string;
       filesChanged: number;
+      changedFilePaths?: readonly string[];
+      toolCount?: number;
+      stepCount?: number;
+      steps?: readonly {
+        readonly id: string;
+        readonly label: string;
+        readonly durationMs: number | null;
+      }[];
       durationMs: number | null;
       /** The thread's latest turn (forking from it copies the whole conversation, §9). */
       latest: boolean;
@@ -46,6 +56,8 @@ const CARD_KINDS = new Set<Item["kind"]>([
   "notice",
   "error",
 ]);
+
+const OWN_CARD_ERRORS = new Set(["account_unavailable", "auth_required", "usage_limit_reached"]);
 
 /** True for a hook run that failed or blocked something: it gets a row of its own. */
 export function hookStandsOut(run: HookRun): boolean {
@@ -71,6 +83,8 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
   const rows: TimelineRow[] = [];
   let group: { turnId: string; entries: WorkStep[]; firstId: string } | null = null;
   const filesByTurn = new Map<string, Set<string>>();
+  const toolsByTurn = new Map<string, number>();
+  const stepsByTurn = new Map<string, { id: string; label: string; durationMs: number | null }[]>();
 
   const flush = () => {
     if (!group) return;
@@ -85,7 +99,8 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
     group = null;
   };
 
-  let authTurn: string | null = null;
+  let cardTurn: string | null = null;
+  let cardCode: string | undefined;
   const lastTurnRows = (turnId: string | null) => {
     if (!turnId) return;
     const turn = state.turns[turnId];
@@ -98,18 +113,25 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       turn.completedAt && turn.startedAt
         ? Date.parse(turn.completedAt) - Date.parse(turn.startedAt)
         : null;
+    const turnFiles = Array.from(filesByTurn.get(turnId) ?? []);
+    const turnSteps = stepsByTurn.get(turnId) ?? [];
     rows.push({
       key: `end:${turnId}`,
       type: "turn-end",
       turn,
-      ...(authTurn === turnId ? { hasAuthCard: true } : {}),
-      filesChanged: filesByTurn.get(turnId)?.size ?? 0,
+      ...(cardTurn === turnId ? { cardErrorCode: cardCode } : {}),
+      filesChanged: turnFiles.length,
+      changedFilePaths: turnFiles,
+      toolCount: toolsByTurn.get(turnId) ?? 0,
+      stepCount: turnSteps.length,
+      steps: turnSteps,
       durationMs: duration,
       latest: state.threads[threadId]?.turnIds.at(-1) === turnId,
     });
   };
 
   let currentTurn: string | null = null;
+  const completionCheckRowByChain = new Map<string, number>();
   for (const entry of entries) {
     const { item, turnId } = entry;
     // Follow-ups are no rows, and the server's own suggestions for a turn can arrive after the
@@ -120,10 +142,28 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       lastTurnRows(currentTurn);
     }
     currentTurn = turnId;
-    if (item.kind === "tool_call" && item.toolKind === "file_edit") {
-      const set = filesByTurn.get(turnId) ?? new Set<string>();
-      for (const c of item.changes) set.add(c.path);
-      filesByTurn.set(turnId, set);
+    if (item.kind === "tool_call") {
+      toolsByTurn.set(turnId, (toolsByTurn.get(turnId) ?? 0) + 1);
+      const list = stepsByTurn.get(turnId) ?? [];
+      list.push({
+        id: item.id,
+        label: item.title || item.toolKind,
+        durationMs: item.durationMs ?? null,
+      });
+      stepsByTurn.set(turnId, list);
+      if (item.toolKind === "file_edit") {
+        const set = filesByTurn.get(turnId) ?? new Set<string>();
+        for (const c of item.changes) set.add(c.path);
+        filesByTurn.set(turnId, set);
+      }
+    } else if (item.kind === "reasoning") {
+      const list = stepsByTurn.get(turnId) ?? [];
+      list.push({
+        id: item.id,
+        label: t("thread.work.thought"),
+        durationMs: null,
+      });
+      stepsByTurn.set(turnId, list);
     }
     if (item.kind === "hook_run" && hookStandsOut(item)) {
       flush();
@@ -155,16 +195,39 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       rows.push({
         key: item.id,
         type: "assistant",
+        turnId,
         item,
         streaming: item.status === "in_progress",
         ...(timestamp ? { timestamp } : {}),
       });
-    } else if (item.kind === "error" && item.error.code === "auth_required") {
-      if (authTurn === turnId) continue;
-      authTurn = turnId;
+    } else if (item.kind === "error" && OWN_CARD_ERRORS.has(item.error.code ?? "")) {
       const latest =
         state.rootThreadId === threadId && state.threads[threadId]?.turnIds.at(-1) === turnId;
+      if (item.error.code === "account_unavailable" && !latest) {
+        rows.push({ key: item.id, type: "card", item });
+        continue;
+      }
+      if (cardTurn === turnId) continue;
+      cardTurn = turnId;
+      cardCode = item.error.code;
       rows.push({ key: item.id, type: "card", item, retryTurnId: latest ? turnId : null });
+    } else if (
+      item.kind === "notice" &&
+      item.code === "completion_check" &&
+      item.data &&
+      typeof item.data === "object" &&
+      !Array.isArray(item.data) &&
+      typeof (item.data as Record<string, unknown>).chainId === "string"
+    ) {
+      const chainId = (item.data as Record<string, unknown>).chainId as string;
+      const existingIndex = completionCheckRowByChain.get(chainId);
+      const nextRow: TimelineRow = { key: `cc:${chainId}`, type: "card", item };
+      if (existingIndex !== undefined) {
+        rows[existingIndex] = nextRow;
+      } else {
+        completionCheckRowByChain.set(chainId, rows.length);
+        rows.push(nextRow);
+      }
     } else if (CARD_KINDS.has(item.kind)) rows.push({ key: item.id, type: "card", item });
   }
   flush();
@@ -221,15 +284,47 @@ export function finalAssistantText(state: TranscriptState, turnId: string): stri
   return fallback;
 }
 
-const KIND_VERBS: Record<ToolKind, [string, string, string]> = {
-  command: ["Ran", "command", "commands"],
-  file_edit: ["Edited", "file", "files"],
-  file_read: ["Read", "file", "files"],
-  search: ["Searched", "time", "times"],
-  web: ["Fetched", "page", "pages"],
-  mcp: ["Called", "tool", "tools"],
-  browser: ["Used the browser", "time", "times"],
-  other: ["Ran", "action", "actions"],
+const KIND_VERBS: Record<ToolKind, { verb: MessageKey; one: MessageKey; many: MessageKey }> = {
+  command: {
+    verb: "thread.work.ran",
+    one: "thread.work.summary.commandOne",
+    many: "thread.work.summary.commandMany",
+  },
+  file_edit: {
+    verb: "thread.work.edited",
+    one: "thread.work.summary.file_editOne",
+    many: "thread.work.summary.file_editMany",
+  },
+  file_read: {
+    verb: "thread.work.read",
+    one: "thread.work.summary.file_readOne",
+    many: "thread.work.summary.file_readMany",
+  },
+  search: {
+    verb: "thread.work.searched",
+    one: "thread.work.summary.searchOne",
+    many: "thread.work.summary.searchMany",
+  },
+  web: {
+    verb: "thread.work.fetched",
+    one: "thread.work.summary.webOne",
+    many: "thread.work.summary.webMany",
+  },
+  mcp: {
+    verb: "thread.work.summary.called",
+    one: "thread.work.summary.mcpOne",
+    many: "thread.work.summary.mcpMany",
+  },
+  browser: {
+    verb: "thread.work.summary.usedBrowser",
+    one: "thread.work.summary.browserOne",
+    many: "thread.work.summary.browserMany",
+  },
+  other: {
+    verb: "thread.work.ran",
+    one: "thread.work.summary.otherOne",
+    many: "thread.work.summary.otherMany",
+  },
 };
 
 const KIND_PRIORITY: ToolKind[] = [
@@ -258,24 +353,31 @@ export function summarizeWork(steps: WorkStep[]): string {
       counts.set("file_edit", (counts.get("file_edit") ?? 0) + Math.max(1, e.changes.length));
     } else counts.set(e.toolKind, (counts.get(e.toolKind) ?? 0) + 1);
   }
-  if (counts.size === 0) return thoughts > 1 ? `Thought ${thoughts} times` : "Thought";
+  if (counts.size === 0) {
+    return thoughts > 1
+      ? t("thread.work.thoughtTimes", { count: thoughts })
+      : t("thread.work.thought");
+  }
   const kinds = KIND_PRIORITY.filter((k) => counts.has(k));
   const parts = kinds.slice(0, 2).map((k, i) => {
     const n = counts.get(k) ?? 0;
-    const [verb, one, many] = KIND_VERBS[k];
-    const v = i === 0 ? verb : verb.toLowerCase();
-    return k === "browser"
-      ? `${v} ${n > 1 ? `${n} ${many}` : ""}`.trim()
-      : `${v} ${n} ${n === 1 ? one : many}`;
+    const spec = KIND_VERBS[k];
+    const rawVerb = t(spec.verb);
+    const verb = i === 0 ? rawVerb : rawVerb.toLowerCase();
+    return t(n === 1 ? spec.one : spec.many, { verb, count: n });
   });
   const rest = kinds.slice(2).reduce((sum, k) => sum + (counts.get(k) ?? 0), 0);
-  if (rest > 0) return `${parts.join(", ")} and ${rest} more`;
-  return parts.join(" and ").replace(/^(\w)/, (m) => m.toUpperCase());
+  if (rest > 0) return t("thread.work.summary.andMore", { parts: parts.join(", "), count: rest });
+  const joined =
+    parts.length === 2
+      ? t("thread.work.summary.and", { a: parts[0] ?? "", b: parts[1] ?? "" })
+      : (parts[0] ?? "");
+  return joined.replace(/^(\w)/, (m) => m.toUpperCase());
 }
 
 /** "1 hook ran", "3 hooks ran". */
 export function hooksRan(n: number): string {
-  return `${n} ${n === 1 ? "hook" : "hooks"} ran`;
+  return n === 1 ? t("thread.work.hooksRanOne") : t("thread.work.hooksRanMany", { count: n });
 }
 
 /** What a work group shows, in order: a step, or a run of hooks that succeeded one after another. */

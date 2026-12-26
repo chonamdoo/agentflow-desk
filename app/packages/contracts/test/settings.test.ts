@@ -134,6 +134,22 @@ describe("speechExcerpt", () => {
   });
 });
 
+describe("Settings.skills", () => {
+  it("keeps the saved switch and stays unset when nothing was saved", () => {
+    expect(defaultSettings().skills).toBeUndefined();
+    const off = Settings.parse({ skills: { autoLoad: false } });
+    expect(off.skills?.autoLoad).toBe(false);
+    expect(Settings.parse(JSON.parse(JSON.stringify(off)))).toEqual(off);
+  });
+
+  it("still loads the other settings when the stored switch is not a boolean", () => {
+    const odd = Settings.parse({ skills: { autoLoad: "no" }, sessions: { autoRetry: false } });
+    expect(odd.skills?.autoLoad).toBeUndefined();
+    expect(odd.sessions.autoRetry).toBe(false);
+    expect(Settings.parse({ skills: "off" }).skills).toBeUndefined();
+  });
+});
+
 describe("Settings.sessions", () => {
   it("turns PR feedback on by default, so settings files from before it existed still load", () => {
     expect(defaultSettings().sessions).toEqual({ prFeedback: true, autoRetry: true });
@@ -147,6 +163,9 @@ describe("Settings.sessions", () => {
     expect(Settings.parse(JSON.parse(JSON.stringify(off)))).toEqual(off);
     expect(off.sessions.prFeedback).toBe(false);
     expect(Settings.safeParse({ sessions: { prFeedback: "yes" } }).success).toBe(false);
+    expect(Settings.parse({ sessions: { pmWorkTasks: true } }).sessions.pmWorkTasks).toBe(true);
+    expect(Settings.parse({}).sessions.pmWorkTasks).toBeUndefined();
+    expect(Settings.safeParse({ sessions: { pmWorkTasks: "yes" } }).success).toBe(false);
   });
 });
 
@@ -317,6 +336,20 @@ describe("Settings.af.workflowDefaults", () => {
           "core-stage1": { provider: "claude", model: "  opus  ", effort: "high" },
           "fast-flow": { provider: "codex", model: null, effort: "max" },
           bugfix: { provider: "codex", model: "default", effort: "medium" },
+          "agy-flow": {
+            provider: "agy",
+            model: "gemini-2.5-pro",
+            effort: "high",
+            steps: {
+              plan: { provider: "agy", model: "gemini-2.5-flash", effort: "medium" },
+              review: { provider: "future-provider-x", model: null, effort: "high" },
+            },
+          },
+          "future-flow": {
+            provider: "future-provider-x",
+            model: "fx-model-1",
+            effort: "low",
+          },
         },
       },
     });
@@ -324,11 +357,32 @@ describe("Settings.af.workflowDefaults", () => {
       "core-stage1": { provider: "claude", model: "opus", effort: "high" },
       "fast-flow": { provider: "codex", model: null, effort: null },
       bugfix: { provider: "codex", model: null, effort: null },
+      "agy-flow": {
+        provider: "agy",
+        model: "gemini-2.5-pro",
+        effort: "high",
+        steps: {
+          plan: { provider: "agy", model: "gemini-2.5-flash", effort: "medium" },
+          review: { provider: "future-provider-x", model: null, effort: null },
+        },
+      },
+      "future-flow": {
+        provider: "future-provider-x",
+        model: "fx-model-1",
+        effort: "low",
+      },
     });
     expect(Settings.parse(JSON.parse(JSON.stringify(full)))).toEqual(full);
 
     expect(AfWorkflowModelDefault.safeParse({ model: "   " }).success).toBe(false);
-    expect(AfWorkflowModelDefault.safeParse({ provider: "other" }).success).toBe(false);
+    for (const invalidProvider of ["Not A Provider", "", "UPPER", "1abc", "a_b", "a".repeat(41)]) {
+      expect(AfWorkflowModelDefault.safeParse({ provider: invalidProvider }).success).toBe(false);
+      expect(
+        AfWorkflowModelDefault.safeParse({
+          steps: { plan: { provider: invalidProvider } },
+        }).success,
+      ).toBe(false);
+    }
   });
 });
 
@@ -520,5 +574,28 @@ describe("Settings §50.1 opt-in feature preferences", () => {
       expect(Settings.safeParse({ sessions: badParent }).success).toBe(false);
       expect(Settings.safeParse({ providers: badParent }).success).toBe(false);
     }
+  });
+});
+
+describe("desktop settings", () => {
+  it("defaults to close-to-tray and keep-awake, not launch at login", () => {
+    expect(defaultSettings().desktop).toEqual({
+      launchAtLogin: false,
+      closeToTray: true,
+      keepAwake: true,
+      nativeBrowser: true,
+    });
+  });
+
+  it("keeps older settings files valid and round-trips changes", () => {
+    const parsed = Settings.parse({ desktop: { launchAtLogin: true } });
+    expect(parsed.desktop).toEqual({
+      launchAtLogin: true,
+      closeToTray: true,
+      keepAwake: true,
+      nativeBrowser: true,
+    });
+    expect(Settings.parse({ desktop: { nativeBrowser: false } }).desktop.nativeBrowser).toBe(false);
+    expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
   });
 });

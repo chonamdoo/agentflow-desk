@@ -1,7 +1,12 @@
 import type { Session, Snapshot } from "@codeden/contracts";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 
 /** Which of a project's sessions the project home lists. */
 export type SessionView = "active" | "archived";
+
+export function isWorkSession(session: Pick<Session, "role">): boolean {
+  return session.role === "agent" || session.role === "worker";
+}
 
 /**
  * A project's active agent sessions, most recently updated first. Archived ones are paged from
@@ -9,7 +14,10 @@ export type SessionView = "active" | "archived";
  */
 export function activeSessions(sessions: readonly Session[], projectId: string): Session[] {
   return sessions
-    .filter((s) => s.projectId === projectId && s.role === "agent" && !s.archivedAt)
+    .filter(
+      (s) =>
+        s.projectId === projectId && s.role === "agent" && !s.archivedAt && !isWorkTaskSession(s),
+    )
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 

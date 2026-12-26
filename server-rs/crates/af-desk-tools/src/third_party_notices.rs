@@ -9,7 +9,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const NOTICES_TITLE: &str = "AgentFlow Third-Party Notices";
+const NOTICES_TITLE: &str = "Nara Third-Party Notices";
 const NOTICES_TITLE_RULE: &str = "==================================";
 const NOTICES_INTRO_LINE_1: &str =
     "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source";
@@ -402,13 +402,6 @@ fn resolve_default_app_root(cwd: &Path, runner: &dyn ToolRunner) -> PathBuf {
     cwd.join("app")
 }
 
-pub fn collect_third_party_notices(opts: &CollectOptions) -> Result<String, String> {
-    let cwd =
-        env::current_dir().map_err(|err| format!("failed to read current directory: {err}"))?;
-    let env_core_dir = env::var_os(AGENTFLOW_CORE_DIR_ENV);
-    collect_third_party_notices_with(opts, &cwd, env_core_dir.as_deref(), &SystemToolRunner)
-}
-
 pub fn collect_third_party_notices_with(
     opts: &CollectOptions,
     cwd: &Path,
@@ -682,7 +675,7 @@ mod tests {
             cargo_metadata_json: &cargo,
         });
         let expected = concat!(
-            "AgentFlow Third-Party Notices\n==================================\n\n",
+            "Nara Third-Party Notices\n==================================\n\n",
             "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source\n",
             "JavaScript/Node and Rust packages listed below.\n\n",
             "CodeDen Upstream Notice\n-----------------------\n",
@@ -736,7 +729,7 @@ mod tests {
             cargo_metadata_json: &cargo,
         });
         let expected = concat!(
-            "AgentFlow Third-Party Notices\n==================================\n\n",
+            "Nara Third-Party Notices\n==================================\n\n",
             "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source\n",
             "JavaScript/Node and Rust packages listed below.\n\n",
             "CodeDen Upstream Notice\n-----------------------\n",

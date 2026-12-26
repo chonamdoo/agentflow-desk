@@ -1,5 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod acp_todos;
+pub mod acp_tool_calls;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -9,9 +11,18 @@ pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod codex_auth;
+mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
+pub mod feature_flags;
 pub mod live_progress;
+pub mod login_dirs;
+mod stream_tool_calls;
+#[cfg(feature = "synthetic-provider")]
+pub mod synthetic;
+pub mod tool_calls;
+
+pub use feature_flags::{SkillOverrideStore, SkillSpec, SubagentFormat};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -19,34 +30,55 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
+pub use af_protocol::ProviderAccountCapabilities;
+use af_protocol::pm_delegation::{ModelOrchestrationMode, OrchestrationCapability};
+use af_protocol::policy::ConfigWriteRoot;
+pub use af_protocol::providers::UsageMode;
+use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
+use crate::agent_instructions::RepoInstructionFiles;
+use crate::agy_acp::AcpTurnPlan;
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
-use crate::session_runner::{
-    CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
-    effective_tool_profile_for_policy,
-};
+use crate::cli_output::{effective_permission_policy, effective_tool_profile_for_policy};
+use crate::cli_turn_types::{CliUsageSnapshot, ToolProfile, TurnPermissionPolicy};
+pub use crate::provider_kinds::IsolationScope;
 use crate::setup_status::{SetupCheck, SetupProbeEnv};
 
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
-use self::codex::CodexAdapter;
+pub use self::codex::CodexAdapter;
 pub use self::live_progress::StructuredProgressSupport;
+#[cfg(feature = "synthetic-provider")]
+use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
 
 macro_rules! supported_providers {
-    ($($variant:ident => $adapter:ident),+ $(,)?) => {
+    ($($(#[$meta:meta])* $variant:ident => $adapter:ident),+ $(,)?) => {
         /// Closed set of official runtime conversation providers supported by AgentFlow Desk.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[repr(usize)]
-        pub enum SupportedProvider { $($variant),+ }
+        pub enum SupportedProvider { $($(#[$meta])* $variant),+ }
 
         impl SupportedProvider {
             /// Canonical ordered list of all supported providers.
-            pub const ALL: [SupportedProvider; [$(stringify!($variant)),+].len()] =
-                [$(SupportedProvider::$variant),+];
+            pub const ALL: [SupportedProvider; ProviderId::ALL.len()] =
+                [$($(#[$meta])* SupportedProvider::$variant),+];
+
+            /// Returns the shared registration this provider was built from.
+            pub const fn provider_id(self) -> ProviderId {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => ProviderId::$variant),+
+                }
+            }
+
+            /// Returns the adapter side of a shared registration.
+            pub const fn from_provider_id(id: ProviderId) -> Self {
+                match id {
+                    $($(#[$meta])* ProviderId::$variant => SupportedProvider::$variant),+
+                }
+            }
 
             /// Zero-based index into `SupportedProvider::ALL` for fixed-size per-provider arrays.
             pub const fn ordinal(self) -> usize {
@@ -56,31 +88,75 @@ macro_rules! supported_providers {
             /// Returns the static descriptor for this provider.
             pub const fn descriptor(self) -> &'static ProviderDescriptor {
                 match self {
-                    $(SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
+                    $($(#[$meta])* SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
                 }
             }
 
             pub fn skill_transport(self) -> SkillTransport {
                 match self {
-                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
                 }
             }
 
-            pub const fn multi_account_capabilities(self) -> MultiAccountCapabilities {
+            pub const fn orchestration_transport(self) -> OrchestrationTransport {
                 match self {
-                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::ORCHESTRATION_TRANSPORT),+
                 }
+            }
+
+            pub fn resolve_model_orchestration(
+                self,
+                query: &ModelOrchestrationQuery<'_>,
+            ) -> OrchestrationCapability {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.resolve_model_orchestration(query)),+
+                }
+            }
+
+            pub const fn account_capabilities(self) -> ProviderAccountCapabilities {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::ACCOUNT_CAPABILITIES),+
+                }
+            }
+
+            pub const fn multi_account_capabilities(self) -> ProviderAccountCapabilities {
+                self.account_capabilities()
             }
 
             pub const fn supports_individual_logout(self) -> bool {
-                matches!(self, SupportedProvider::Claude | SupportedProvider::Codex)
-                    || self.multi_account_capabilities().individual_logout
+                self.account_capabilities().supports_individual_logout()
             }
 
-            pub fn min_usage_fetch_interval_secs(self) -> u64 {
+            pub const fn resets_bound_identity_on_rebind(self) -> bool {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.min_usage_fetch_interval_secs()),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::RESET_BOUND_IDENTITY_ON_REBIND),+
                 }
+            }
+
+            pub fn reset_bound_identity_for_rebind(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                auth_generation: i64,
+            ) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.reset_bound_identity_for_rebind(data_dir, account_id, auth_generation)),+
+                }
+            }
+
+            pub fn login_command_payload(
+                self,
+                account_id: &str,
+                data_dir: &Path,
+                validated_profile_dir: Option<&Path>,
+            ) -> Option<Value> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.build_login_command_payload(account_id, data_dir, validated_profile_dir)),+
+                }
+            }
+
+            pub const fn min_usage_fetch_interval_secs(self) -> u64 {
+                self.descriptor().min_usage_interval_secs
             }
 
             pub async fn probe_account_identity(
@@ -88,7 +164,7 @@ macro_rules! supported_providers {
                 ctx: &AccountIdentityProbeContext<'_>,
             ) -> AccountIdentityProbeOutcome {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
                 }
             }
 
@@ -97,14 +173,14 @@ macro_rules! supported_providers {
                 ctx: &AccountLogoutContext<'_>,
             ) -> Result<AccountLogoutResult, AccountLogoutError> {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
                 }
             }
 
             /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
             pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.launch(request)),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.launch(request)),+
                 }
             }
 
@@ -112,17 +188,17 @@ macro_rules! supported_providers {
                 self.try_launch_in(None, request)
             }
 
-            pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+            pub fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
-                    $(SupportedProvider::$variant => $adapter.checked_launch(request)),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.checked_launch(request)),+
                 }
             }
 
             /// Probes installation and authentication status for this provider.
             pub async fn probe_setup(self, env: &SetupProbeEnv) -> SetupCheck {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.probe(env).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe(env).await),+
                 }
             }
 
@@ -132,7 +208,7 @@ macro_rules! supported_providers {
                 ctx: &DiscoveryContext<'_>,
             ) -> Result<Vec<Value>, String> {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.discover(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.discover(ctx).await),+
                 }
             }
 
@@ -143,9 +219,10 @@ macro_rules! supported_providers {
                 home: &Path,
                 env_path: Option<&str>,
                 account: Option<&Value>,
-            ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
                 match self {
                     $(
+                        $(#[$meta])*
                         SupportedProvider::$variant => {
                             $adapter.probe_quota(data_dir, home, env_path, account).await
                         }
@@ -160,11 +237,15 @@ supported_providers! {
     Claude => ClaudeAdapter,
     Codex => CodexAdapter,
     Agy => AgyAdapter,
+    #[cfg(feature = "synthetic-provider")]
+    Synthetic => SyntheticAdapter,
+    #[cfg(feature = "synthetic-provider")]
+    SyntheticLocal => SyntheticLocalAdapter,
 }
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
 
-pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead.";
+pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only).";
 
 pub const fn is_read_only_or_unattended_permission(
     profile: ToolProfile,
@@ -179,6 +260,10 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
+pub fn agy_read_only_unavailable_message() -> String {
+    feature_flags::read_only_refusal(AGY_READ_ONLY_UNAVAILABLE_MESSAGE)
+}
+
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
     match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
@@ -190,7 +275,7 @@ pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError 
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
         reason: agy_read_only_lock_reason(data_dir),
-        message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: agy_read_only_unavailable_message(),
     }
 }
 
@@ -225,7 +310,7 @@ fn lock_state_for_support(
     )
 }
 
-pub(crate) fn lock_state_for_probe(
+pub fn lock_state_for_probe(
     support: ReadOnlySupport,
     probe: &crate::capability::ProbeCtx<'_>,
 ) -> Option<ReadOnlyLockState> {
@@ -298,7 +383,7 @@ pub fn read_only_lock_rejection(
         ProviderError::CapabilityUnavailable {
             capability: spec.capability,
             reason,
-            message: spec.unavailable_message.to_string(),
+            message: feature_flags::read_only_refusal(spec.unavailable_message),
         }
     })
 }
@@ -434,7 +519,7 @@ pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
     let key = role.trim();
     key.eq_ignore_ascii_case("pm")
         || matches!(
-            crate::session_runner::tool_profile_for_session_role(key),
+            crate::cli_output::tool_profile_for_session_role(key),
             ToolProfile::ReadOnlyExplorer | ToolProfile::NoTools
         )
 }
@@ -586,7 +671,7 @@ pub fn agy_read_only_unavailable_response(
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
         data_dir,
-        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        &agy_read_only_unavailable_message(),
         csp_host,
         skip_csp,
     )
@@ -664,7 +749,7 @@ pub struct TurnExecutionEvidence {
     pub permission_requests: u64,
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
-    pub readonly_mcp_calls: Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord>,
+    pub readonly_mcp_calls: Vec<crate::mcp_http::ReadOnlyMcpCallRecord>,
     pub claude_permission: crate::providers::claude::ClaudePermissionObservation,
 }
 
@@ -674,6 +759,10 @@ impl TurnExecutionEvidence {
             resume_requested,
             ..Self::default()
         }
+    }
+
+    pub fn produced_nothing(&self) -> bool {
+        self.tool_use_count == 0 && self.output_text_bytes == 0
     }
 
     pub fn is_side_effect_free(&self) -> bool {
@@ -690,7 +779,7 @@ impl TurnExecutionEvidence {
 
     pub fn absorb_readonly_mcp_audit(
         &mut self,
-        records: &[crate::readonly_brief_mcp::ReadOnlyMcpCallRecord],
+        records: &[crate::mcp_http::ReadOnlyMcpCallRecord],
     ) {
         self.readonly_mcp_calls.extend(records.iter().cloned());
     }
@@ -732,23 +821,90 @@ pub struct ProviderDescriptor {
     pub instructions: InstructionPolicy,
     pub models: ModelPolicy,
     pub quota_refresh: QuotaRefreshPolicy,
+    pub limit_scope: LimitScope,
+    pub min_usage_interval_secs: u64,
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
+    pub login_store: Option<LoginStoreSpec>,
+    pub login_dir_rule: login_dirs::LoginDirRule,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
+    pub af_worker: AfWorkerSpec,
+    pub isolation_args: IsolationArgs,
+    pub unrecorded_worker: bool,
     pub cli_update: CliUpdateSpec,
+    pub skills: SkillSpec,
 }
 
 impl ProviderDescriptor {
-    /// Returns `true` when `raw` matches the canonical id or any alias case-insensitively.
-    pub fn matches(&self, raw: &str) -> bool {
-        let key = raw.trim();
-        self.id.eq_ignore_ascii_case(key)
-            || self
-                .aliases
+    /// Returns the settings directories this provider keeps under a home or project root.
+    pub fn settings_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let config_dir = self.config_root.map(|spec| spec.dir);
+        let sync_dir = self
+            .cli_sync
+            .map(|spec| spec.user_dir)
+            .filter(|dir| Some(*dir) != config_dir);
+        config_dir.into_iter().chain(sync_dir)
+    }
+
+    /// Returns home-relative directories that hold this provider's settings or login.
+    pub fn private_home_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let settings_dirs: Vec<&str> = self.settings_dirs().collect();
+        let login_dirs = self.login_store.map_or(&[][..], |spec| spec.home_dirs);
+        self.settings_dirs()
+            .chain(login_dirs.iter().copied().filter(move |dir| {
+                !settings_dirs
+                    .iter()
+                    .any(|root| Path::new(dir).starts_with(root))
+            }))
+    }
+
+    /// Returns credential files as home-relative `<dir>/<file>` paths.
+    pub fn credential_files(&self) -> impl Iterator<Item = String> + use<> {
+        let in_config_root = self.config_root.into_iter().flat_map(|spec| {
+            spec.blocked_files
                 .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(key))
+                .map(move |file| format!("{}/{file}", spec.dir))
+        });
+        let in_login_store = self.login_store.into_iter().flat_map(|spec| {
+            spec.home_dirs
+                .iter()
+                .flat_map(move |dir| spec.files.iter().map(move |file| format!("{dir}/{file}")))
+        });
+        in_config_root.chain(in_login_store)
+    }
+
+    /// Returns the bare names of this provider's credential files.
+    pub fn credential_file_names(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let blocked_files = self.config_root.map_or(&[][..], |spec| spec.blocked_files);
+        let login_files = self.login_store.map_or(&[][..], |spec| spec.files);
+        blocked_files.iter().chain(login_files).copied()
+    }
+
+    /// Returns environment variables that can carry this provider's credentials or billing route.
+    pub fn credential_env_vars(&self) -> impl Iterator<Item = &'static str> + use<> {
+        self.account_env
+            .subscription_env_removals
+            .iter()
+            .copied()
+            .chain(
+                self.account_env
+                    .isolated_only_subscription_removals
+                    .iter()
+                    .copied(),
+            )
+            .chain([self.account_env.api_key.api_key_var])
+            .chain(self.account_env.api_key.base_url_var)
+            .chain(
+                self.account_env
+                    .api_key
+                    .clear_vars_without_endpoint
+                    .iter()
+                    .copied(),
+            )
+            .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+            .filter(|key| !key.is_empty())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
@@ -764,19 +920,21 @@ impl ProviderDescriptor {
         enabled: bool,
         lock: Option<ReadOnlyLockState>,
     ) -> ProviderDescriptorDto {
-        let multi = SupportedProvider::from_id(self.id)
-            .map(SupportedProvider::multi_account_capabilities)
-            .unwrap_or(MultiAccountCapabilities::DEFAULT_DISABLED);
+        let multi = account_capabilities_for_provider_id(self.id);
         ProviderDescriptorDto {
             id: self.id.to_string(),
+            bot_binding_harness: ProviderId::resolve(self.id)
+                .map(|provider| provider.registration().bot_binding_harness)
+                .unwrap_or(self.id)
+                .to_string(),
             display_name: self.display_name.to_string(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             enabled,
             setup_label: self.setup.label.to_string(),
             setup_subtitle: self.setup.subtitle.to_string(),
-            login_command: Some(self.setup.login_command.to_string()),
+            login_command: self.setup.sign_in_command().map(ToString::to_string),
             login_deferred_to_session: match self.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             },
             manual_refresh_only: match self.quota_refresh {
@@ -806,7 +964,28 @@ impl ProviderDescriptor {
                 per_account_usage_source: multi.per_account_usage_source,
                 latest_version_check: multi.latest_version_check,
                 opt_in_auto_update: multi.opt_in_auto_update,
+                interactive_question: self.capabilities.interactive_question,
+                subagent_stop: self.capabilities.subagent_stop,
+                history_hide: self.capabilities.history_hide,
+                hooks: self.capabilities.hooks,
+                skill_switches: self.capabilities.skill_switches,
+                mcp_sse: self.capabilities.mcp_sse,
+                visual_decision: self.models.visual_decision,
             },
+            skills_dir: self.skills.user_dir.map(ToString::to_string),
+            project_skills_dir: self.skills.project_dir.map(ToString::to_string),
+            subagent_dir: self.skills.subagent_dir.map(ToString::to_string),
+            subagent_format: self.skills.subagent_format,
+            limit_scope: self.limit_scope.as_str().to_string(),
+            usage_mode: self.capabilities.usage_mode.as_str().to_string(),
+            usage_tokens: UsageTokensDto {
+                input_includes_cache_writes: self
+                    .capabilities
+                    .usage_tokens
+                    .input_includes_cache_writes,
+                reasoning_outside_output: self.capabilities.usage_tokens.reasoning_outside_output,
+            },
+            min_usage_interval_secs: self.min_usage_interval_secs,
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
                 .cli_sync
@@ -826,9 +1005,19 @@ pub struct SetupSpec {
     pub login_args: &'static [&'static str],
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
+    pub sdk_required: bool,
 }
 
 impl SetupSpec {
+    pub const fn sign_in_command(&self) -> Option<&'static str> {
+        match self.login_verification {
+            LoginVerification::CliStatusCommand | LoginVerification::DeferredToSession => {
+                Some(self.login_command)
+            }
+            LoginVerification::NotRequired => None,
+        }
+    }
+
     /// Returns `true` when `raw` matches a legacy synthetic account alias for this provider.
     pub fn matches_legacy_account_alias(&self, raw: &str) -> bool {
         let key = raw.trim();
@@ -909,6 +1098,7 @@ pub struct CliUpdateSpec {
 pub enum LoginVerification {
     CliStatusCommand,
     DeferredToSession,
+    NotRequired,
 }
 
 /// How role and shared `INSTRUCTIONS.md` prompts are injected across initial and resumed turns.
@@ -917,6 +1107,8 @@ pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
     pub reports_compaction: bool,
+    pub session_self_read_root_files: &'static [&'static str],
+    pub bot_self_read_root_files: &'static [&'static str],
 }
 
 /// What Desk last delivered as the response style for a resumed conversation.
@@ -1005,6 +1197,16 @@ impl InstructionChannel {
 pub struct ModelPolicy {
     pub refresh: ModelRefreshPolicy,
     pub reasoning_effort: bool,
+    pub visual_decision: VisualDecisionSupport,
+}
+
+/// Which of a provider's models may choose the next action from a screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualDecisionSupport {
+    EveryModel,
+    ListedModels,
+    Unsupported,
 }
 
 /// Whether live model discovery refreshes automatically in the background or only on manual trigger.
@@ -1035,6 +1237,15 @@ pub struct CliSyncSpec {
 pub struct ConfigRootSpec {
     pub dir: &'static str,
     pub blocked_files: &'static [&'static str],
+    pub write_root: ConfigWriteRoot,
+}
+
+/// Login locations of a CLI whose credentials are not covered by `config_root`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginStoreSpec {
+    pub home_dirs: &'static [&'static str],
+    pub files: &'static [&'static str],
+    pub data_dirs: &'static [&'static str],
 }
 
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
@@ -1044,6 +1255,14 @@ pub struct AccountEnvSpec {
     pub subscription_env_removals: &'static [&'static str],
     pub isolated_only_subscription_removals: &'static [&'static str],
     pub api_key: ApiKeyEnv,
+    pub subscription_guard: SubscriptionGuard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubscriptionGuard {
+    #[default]
+    Off,
+    StripEnvAndPreflight,
 }
 
 impl AccountEnvSpec {
@@ -1063,6 +1282,8 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
+    #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
+    Custom(&'static str),
 }
 
 impl ProfileDirEnv {
@@ -1072,6 +1293,8 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
+            #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
+            Self::Custom(name) => name,
         }
     }
 }
@@ -1089,6 +1312,14 @@ pub struct ApiKeyEnv {
 #[derive(Debug, Clone, Copy)]
 pub struct TurnSpec {
     pub startup_timeout: StartupTimeout,
+    pub output: TurnOutput,
+}
+
+/// Format of the text a provider process writes during a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutput {
+    Stream(StreamDialect),
+    AcpEvents,
 }
 
 /// Whether a provider uses standard turn timeout or an initial output startup guard.
@@ -1096,14 +1327,6 @@ pub struct TurnSpec {
 pub enum StartupTimeout {
     Standard,
     CodexAppServer,
-}
-
-/// How turn usage accounting aggregates token/cost records across turns in a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UsageMode {
-    PerTurnDelta,
-    CumulativeThread,
-    DeduplicatedAcpSession,
 }
 
 /// Behavioral feature flags advertised to callers and the GPUI client.
@@ -1116,10 +1339,88 @@ pub struct Capabilities {
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
+    pub supports_session_continuation: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
+    pub usage_tokens: UsageTokenOverlap,
     pub live_todo_stream: StructuredProgressSupport,
     pub live_subagent_stream: StructuredProgressSupport,
+    pub live_tool_approval: bool,
+    pub interactive_question: bool,
+    pub subagent_stop: bool,
+    pub history_hide: bool,
+    pub hooks: bool,
+    pub skill_switches: bool,
+    pub mcp_sse: bool,
+    pub forbids_supervised_mutating_mcp: bool,
+    pub cli_memory: CliMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExecArgs {
+    pub workspace_auto: &'static [&'static str],
+    pub full_bypass: &'static [&'static str],
+}
+
+impl WorkerExecArgs {
+    pub const NONE: Self = Self {
+        workspace_auto: &[],
+        full_bypass: &[],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortArgFormat {
+    None,
+    Flag(&'static str),
+    TomlConfig(&'static str),
+}
+
+pub fn never_non_interactive_exec_args(_exec_args: &[String]) -> bool {
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AfWorkerSpec {
+    pub exec_args: WorkerExecArgs,
+    pub managed_cost_unobserved: bool,
+    pub model_flag: Option<&'static str>,
+    pub effort_arg: EffortArgFormat,
+    pub non_interactive_exec_args: fn(&[String]) -> bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationArgs {
+    pub session: &'static [&'static str],
+    pub bot_extra: &'static [&'static str],
+    pub af_worker: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CliMemory {
+    NeverSaves,
+    AutoSaves {
+        turn_off: fn(&mut TurnTransport) -> Result<(), ProviderError>,
+    },
+    Unknown,
+}
+
+impl CliMemory {
+    pub fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
+        match self {
+            Self::NeverSaves => Ok(()),
+            Self::AutoSaves { turn_off } => turn_off(transport),
+            Self::Unknown => Err(cli_memory_not_off()),
+        }
+    }
+}
+
+pub fn cli_memory_not_off() -> ProviderError {
+    ProviderError::CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId::PersonalDeviceQuery,
+        reason: crate::capability::Reason::MissingDependency,
+        message: "휴대폰에서 받은 글을 이 AI에 보내지 않았습니다. 이 AI가 대화를 따로 기억하지 않게 막을 수 있는지 확인되지 않았습니다. 다른 AI를 고르거나 새 대화를 시작하세요.".to_string(),
+    }
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -1134,6 +1435,7 @@ pub enum BotRouting {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderDescriptorDto {
     pub id: String,
+    pub bot_binding_harness: String,
     pub display_name: String,
     pub aliases: Vec<String>,
     pub enabled: bool,
@@ -1144,9 +1446,25 @@ pub struct ProviderDescriptorDto {
     pub manual_refresh_only: bool,
     pub model_refresh: ModelRefreshDto,
     pub capabilities: ProviderCapabilitiesDto,
+    pub skills_dir: Option<String>,
+    pub project_skills_dir: Option<String>,
+    pub subagent_dir: Option<String>,
+    pub subagent_format: SubagentFormat,
     pub cli_sync_supported: bool,
     pub cli_sync_path: Option<String>,
     pub config_root: Option<String>,
+    pub limit_scope: String,
+    pub usage_mode: String,
+    pub usage_tokens: UsageTokensDto,
+    pub min_usage_interval_secs: u64,
+}
+
+/// Wire form of `UsageTokenOverlap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTokensDto {
+    pub input_includes_cache_writes: bool,
+    pub reasoning_outside_output: bool,
 }
 
 /// Wire enum for `ProviderDescriptorDto.modelRefresh`.
@@ -1157,30 +1475,46 @@ pub enum ModelRefreshDto {
     Manual,
 }
 
-/// Wire capabilities object inside `ProviderDescriptorDto`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MultiAccountCapabilities {
-    pub official_login: bool,
-    pub identity_verification: bool,
-    pub isolated_multi_profile: bool,
-    pub individual_logout: bool,
-    pub concurrent_multi_account: bool,
-    pub per_account_usage_source: bool,
-    pub latest_version_check: bool,
-    pub opt_in_auto_update: bool,
+pub fn account_capabilities_for_provider_id(raw_id: &str) -> ProviderAccountCapabilities {
+    SupportedProvider::from_id(raw_id)
+        .map(SupportedProvider::account_capabilities)
+        .unwrap_or(ProviderAccountCapabilities::DEFAULT_DISABLED)
 }
 
-impl MultiAccountCapabilities {
-    pub const DEFAULT_DISABLED: Self = Self {
-        official_login: false,
-        identity_verification: false,
-        isolated_multi_profile: false,
-        individual_logout: false,
-        concurrent_multi_account: false,
-        per_account_usage_source: false,
-        latest_version_check: false,
-        opt_in_auto_update: false,
+pub fn build_default_login_command_payload(
+    desc: &ProviderDescriptor,
+    account_id: &str,
+    data_dir: &Path,
+    validated_profile_dir: Option<&Path>,
+) -> Option<Value> {
+    let login_command = desc.setup.sign_in_command()?;
+    let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
+    argv.push(desc.binary_name);
+    argv.extend_from_slice(desc.setup.login_args);
+    let env_key = desc.account_env.profile_dir.env_var_name();
+    let mut env = BTreeMap::new();
+    let mut env_keys = Vec::new();
+    let dir = if let Some(pdir) = validated_profile_dir {
+        let s = pdir.display().to_string();
+        if !env_key.is_empty() {
+            env.insert(env_key.to_string(), s.clone());
+            env_keys.push(env_key.to_string());
+        }
+        s
+    } else {
+        crate::agy_account::resolve_user_home_dir(data_dir)
+            .display()
+            .to_string()
     };
+    Some(json!({
+        "accountId": account_id,
+        "command": login_command,
+        "argv": argv,
+        "envKeys": env_keys,
+        "env": env,
+        "cwd": dir,
+        "profileDir": dir,
+    }))
 }
 
 pub struct AccountIdentityProbeContext<'a> {
@@ -1201,6 +1535,7 @@ pub struct AccountIdentityProbeOutcome {
     pub identity_org: Option<String>,
     pub failure_class: Option<crate::account_auth_runtime::AccountFailureClass>,
     pub error_message: Option<String>,
+    pub snapshot: Option<crate::provider_secrets_store::AccountProbeSnapshot>,
 }
 
 pub struct AccountLogoutContext<'a> {
@@ -1248,6 +1583,151 @@ pub struct ProviderCapabilitiesDto {
     pub latest_version_check: bool,
     #[serde(default)]
     pub opt_in_auto_update: bool,
+    pub interactive_question: bool,
+    pub subagent_stop: bool,
+    pub history_hide: bool,
+    pub hooks: bool,
+    pub skill_switches: bool,
+    #[serde(default)]
+    pub mcp_sse: bool,
+    pub visual_decision: VisualDecisionSupport,
+}
+
+const fn is_guardable_login_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'.' {
+        return false;
+    }
+    let mut segment_start = 0;
+    let mut index = 0;
+    while index <= bytes.len() {
+        if index == bytes.len() || bytes[index] == b'/' {
+            let is_relative_segment = match index - segment_start {
+                0 => true,
+                1 => bytes[segment_start] == b'.',
+                2 => bytes[segment_start] == b'.' && bytes[segment_start + 1] == b'.',
+                _ => false,
+            };
+            if is_relative_segment {
+                return false;
+            }
+            segment_start = index + 1;
+        } else if matches!(
+            bytes[index],
+            0..=b' ' | 0x7f | b'\\' | b'A'..=b'Z' | b'*' | b'?'
+        ) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn is_guardable_settings_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' {
+            return false;
+        }
+        index += 1;
+    }
+    is_guardable_login_dir(dir)
+}
+
+const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let config_ok = match descriptor.config_root {
+        Some(spec) => is_guardable_settings_dir(spec.dir),
+        None => true,
+    };
+    let sync_ok = match descriptor.cli_sync {
+        Some(spec) => is_guardable_settings_dir(spec.user_dir),
+        None => true,
+    };
+    config_ok && sync_ok
+}
+
+const fn is_guardable_data_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    !bytes.is_empty()
+}
+
+const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let Some(spec) = descriptor.login_store else {
+        return true;
+    };
+    let mut index = 0;
+    while index < spec.home_dirs.len() {
+        if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    let mut index = 0;
+    while index < spec.data_dirs.len() {
+        if !is_guardable_data_dir(spec.data_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn declares_one_login_rule(setup: &SetupSpec) -> bool {
+    match setup.login_verification {
+        LoginVerification::CliStatusCommand | LoginVerification::DeferredToSession => {
+            !setup.login_command.is_empty()
+        }
+        LoginVerification::NotRequired => {
+            setup.login_command.is_empty() && setup.login_args.is_empty()
+        }
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < SupportedProvider::ALL.len() {
+        assert!(
+            declares_one_login_rule(&SupportedProvider::ALL[index].descriptor().setup),
+            "a provider without a sign-in uses LoginVerification::NotRequired and no login command"
+        );
+        assert!(
+            has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
+            "config_root and cli_sync must use a lowercase single-segment dot directory"
+        );
+        assert!(
+            has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments, and data_dirs must be single lowercase names"
+        );
+        index += 1;
+    }
+};
+
+pub fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
+    let registered = SupportedProvider::ALL
+        .into_iter()
+        .map(SupportedProvider::descriptor);
+    #[cfg(any(test, feature = "test-support"))]
+    let registered = registered.chain([
+        &test_descriptors::SYNTHETIC_DESCRIPTOR,
+        &test_descriptors::LOCAL_DESCRIPTOR,
+    ]);
+    registered
+}
+
+pub(crate) fn private_home_dirs_of_other_providers(
+    owner: SupportedProvider,
+) -> impl Iterator<Item = &'static str> {
+    registered_descriptors()
+        .filter(move |descriptor| descriptor.id != owner.descriptor().id)
+        .flat_map(ProviderDescriptor::private_home_dirs)
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -1304,7 +1784,7 @@ pub trait QuotaProbe {
         home: &Path,
         env_path: Option<&str>,
         account: Option<&Value>,
-    ) -> impl Future<Output = Option<Vec<crate::session_runner::CliRateLimitWindow>>> + Send;
+    ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
 }
 
 /// Combined adapter contract implemented by every variant of `SupportedProvider`.
@@ -1312,19 +1792,37 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
-    const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
-        MultiAccountCapabilities::DEFAULT_DISABLED;
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
+    const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
+        ProviderAccountCapabilities::DEFAULT_DISABLED;
+    const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
 
-    fn min_usage_fetch_interval_secs(&self) -> u64 {
-        if matches!(
-            SupportedProvider::from_id(Self::DESCRIPTOR.id),
-            Ok(SupportedProvider::Agy)
-        ) {
-            crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS
-        } else {
-            crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
-        }
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability;
+
+    fn reset_bound_identity_for_rebind(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _auth_generation: i64,
+    ) {
+    }
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        build_default_login_command_payload(
+            &Self::DESCRIPTOR,
+            account_id,
+            data_dir,
+            validated_profile_dir,
+        )
     }
 
     fn probe_account_identity(
@@ -1341,6 +1839,7 @@ pub trait ProviderAdapter:
                 identity_org: None,
                 failure_class: None,
                 error_message: None,
+                snapshot: None,
             }
         }
     }
@@ -1359,6 +1858,149 @@ pub enum SkillTransport {
     Stdio,
     StdioConfig,
     SandboxedStdio,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrchestrationTransport {
+    StreamJson,
+    AppServerJsonRpc,
+    AcpStdio,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservedNativeOrchestrationSignal {
+    None,
+    NativeSwarmObserved,
+    NativeSubagentsObserved,
+    SingleAgentObserved,
+    ProbeFailed,
+    Conflicting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModelOrchestrationQuery<'a> {
+    pub model_id: Option<&'a str>,
+    pub resolved_model_id: Option<&'a str>,
+    pub cli_version: Option<&'a str>,
+    pub fingerprint_matched: bool,
+    pub transport: OrchestrationTransport,
+    pub probe_ok: bool,
+    pub observed_signal: ObservedNativeOrchestrationSignal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModelOrchestrationEntry {
+    pub model_id: &'static str,
+    pub transport: OrchestrationTransport,
+    pub verified_cli_version: Option<&'static str>,
+    pub capability: OrchestrationCapability,
+}
+
+fn is_unresolved_model_token(raw: &str, is_alias: fn(&str) -> bool) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || is_alias(trimmed)
+}
+
+fn effective_concrete_model_id<'a>(
+    model_id: Option<&'a str>,
+    resolved_model_id: Option<&'a str>,
+    is_alias: fn(&str) -> bool,
+) -> Option<&'a str> {
+    if let Some(resolved) = resolved_model_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return (!is_unresolved_model_token(resolved, is_alias)).then_some(resolved);
+    }
+    let raw = model_id.map(str::trim).filter(|value| !value.is_empty())?;
+    (!is_unresolved_model_token(raw, is_alias)).then_some(raw)
+}
+
+fn orchestration_signal_conflicts(
+    signal: ObservedNativeOrchestrationSignal,
+    mode: ModelOrchestrationMode,
+) -> bool {
+    match (signal, mode) {
+        (ObservedNativeOrchestrationSignal::None, _) => false,
+        (
+            ObservedNativeOrchestrationSignal::ProbeFailed
+            | ObservedNativeOrchestrationSignal::Conflicting,
+            _,
+        ) => true,
+        (
+            ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+            ModelOrchestrationMode::NativeSwarm,
+        ) => false,
+        (
+            ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+            ModelOrchestrationMode::NativeSubagents
+            | ModelOrchestrationMode::SingleAgentHarnessEligible
+            | ModelOrchestrationMode::Unknown,
+        ) => true,
+        (
+            ObservedNativeOrchestrationSignal::NativeSubagentsObserved,
+            ModelOrchestrationMode::NativeSubagents,
+        ) => false,
+        (
+            ObservedNativeOrchestrationSignal::NativeSubagentsObserved,
+            ModelOrchestrationMode::NativeSwarm
+            | ModelOrchestrationMode::SingleAgentHarnessEligible
+            | ModelOrchestrationMode::Unknown,
+        ) => true,
+        (
+            ObservedNativeOrchestrationSignal::SingleAgentObserved,
+            ModelOrchestrationMode::SingleAgentHarnessEligible,
+        ) => false,
+        (
+            ObservedNativeOrchestrationSignal::SingleAgentObserved,
+            ModelOrchestrationMode::NativeSwarm
+            | ModelOrchestrationMode::NativeSubagents
+            | ModelOrchestrationMode::Unknown,
+        ) => true,
+    }
+}
+
+pub fn resolve_model_orchestration_from_table(
+    table: &[ModelOrchestrationEntry],
+    query: &ModelOrchestrationQuery<'_>,
+    expected_transport: OrchestrationTransport,
+    is_alias: fn(&str) -> bool,
+) -> OrchestrationCapability {
+    if !query.fingerprint_matched
+        || !query.probe_ok
+        || query.transport == OrchestrationTransport::Unknown
+        || query.transport != expected_transport
+        || matches!(
+            query.observed_signal,
+            ObservedNativeOrchestrationSignal::ProbeFailed
+                | ObservedNativeOrchestrationSignal::Conflicting
+        )
+    {
+        return OrchestrationCapability::UNKNOWN_FAIL_CLOSED;
+    }
+    let Some(concrete_model) =
+        effective_concrete_model_id(query.model_id, query.resolved_model_id, is_alias)
+    else {
+        return OrchestrationCapability::UNKNOWN_FAIL_CLOSED;
+    };
+    let Some(entry) = table.iter().find(|candidate| {
+        candidate.model_id == concrete_model && candidate.transport == query.transport
+    }) else {
+        return OrchestrationCapability::UNKNOWN_FAIL_CLOSED;
+    };
+    if let Some(expected_version) = entry.verified_cli_version
+        && query.cli_version.map(str::trim) != Some(expected_version)
+    {
+        return OrchestrationCapability::UNKNOWN_FAIL_CLOSED;
+    }
+    if orchestration_signal_conflicts(query.observed_signal, entry.capability.mode) {
+        return OrchestrationCapability::UNKNOWN_FAIL_CLOSED;
+    }
+    entry.capability
 }
 
 /// Clamped, non-bypassable permission state resolved for a single turn.
@@ -1438,7 +2080,7 @@ impl ResolvedPermission {
         input: Option<&af_protocol::policy::AutonomyInput>,
     ) -> Self {
         use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel, ElevationGrant};
-        let base_profile = crate::session_runner::tool_profile_for_session_role(&session.role);
+        let base_profile = crate::cli_output::tool_profile_for_session_role(&session.role);
         let rejects_asks = ask == ApprovalAskPolicy::Reject;
         let mut perm = match base_profile {
             ToolProfile::ReadOnlyExplorer => Self::from_parts(
@@ -1672,6 +2314,17 @@ impl ResolvedPermission {
         }
     }
 
+    pub const fn allows_inline_report_mcp(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker | IsolationScope::Bot => false,
+            IsolationScope::Session => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+                    && !self.unattended_non_full
+            }
+        }
+    }
+
     /// Returns `true` when this permission and isolation scope allow attaching read-only `af skill mcp`.
     pub const fn allows_skill_mcp(self, isolation: IsolationScope) -> bool {
         match isolation {
@@ -1716,7 +2369,10 @@ impl ResolvedPermission {
         if !self.allows_mutating_external_mcp {
             return false;
         }
-        !(matches!(provider, SupportedProvider::Codex)
+        !(provider
+            .descriptor()
+            .capabilities
+            .forbids_supervised_mutating_mcp
             && matches!(self.policy, TurnPermissionPolicy::Supervised))
     }
 
@@ -1775,7 +2431,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            outside_checkout,
+            &RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -1784,14 +2440,14 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
             data_dir,
             project_dir,
             project_id,
-            outside_checkout,
+            repo_instruction_files,
             include_response_style,
         );
         Self {
@@ -1804,7 +2460,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
@@ -1812,7 +2468,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             role,
             project_id,
         );
@@ -1822,7 +2478,7 @@ impl EffectiveInstructions {
         }
     }
 
-    pub(crate) fn empty_for_compat() -> Self {
+    pub fn empty_for_compat() -> Self {
         Self {
             rendered: None,
             prior_units: Vec::new(),
@@ -1885,8 +2541,8 @@ impl TurnInstructions {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(role_prompt: Option<&str>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(role_prompt: Option<&str>) -> Self {
         Self::compose(
             role_prompt.map(ToOwned::to_owned),
             EffectiveInstructions::empty_for_compat(),
@@ -1899,14 +2555,6 @@ impl TurnInstructions {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
-}
-
-/// Whether a turn runs with session-level or bot-level isolation flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IsolationScope {
-    Session,
-    Bot,
-    AfWorker,
 }
 
 /// Resolved environment additions and removals for a provider account.
@@ -2011,9 +2659,17 @@ impl std::fmt::Debug for SessionWorkItemsMcpAttachment {
 }
 
 impl SessionWorkItemsMcpAttachment {
-    pub(crate) fn is_report_only(&self) -> bool {
-        self.allowed_tool_names == [crate::self_improvement::REPORT_HARNESS_ISSUE]
+    pub fn is_report_only(&self) -> bool {
+        self.allowed_tool_names == [crate::harness_issue_tool::REPORT_HARNESS_ISSUE]
             && !crate::mcp_schema_compat::is_class_b_off()
+    }
+
+    pub fn allowed_when_read_only(&self) -> bool {
+        self.is_report_only()
+            || self
+                .allowed_tool_names
+                .iter()
+                .any(|name| name == crate::harness_issue_tool::SUBMIT_RESULT)
     }
 
     /// Returns the ACP `mcpServers` HTTP entry object for AGY sessions.
@@ -2310,6 +2966,7 @@ pub struct TurnRequest<'a> {
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     pub lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
+    pub inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
     pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
@@ -2320,9 +2977,12 @@ pub struct TurnRequest<'a> {
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
+    pub login_guard: login_dirs::LoginDirGuard,
+    pub settings_at: Option<usize>,
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.
@@ -2354,8 +3014,8 @@ pub enum TurnTransport {
 
 impl TurnTransport {
     /// Returns `true` when this turn runs over a persistent ACP stdio connection.
-    #[cfg(test)]
-    pub(crate) const fn is_acp(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn is_acp(&self) -> bool {
         match self {
             Self::OneShotCli { .. } => false,
             Self::AcpSession { .. } => true,
@@ -2363,7 +3023,7 @@ impl TurnTransport {
     }
 
     /// Attaches invocation trace environment variables to the spawned process specification.
-    pub fn with_trace(mut self, trace: &crate::session_runner::InvocationTrace) -> Self {
+    pub fn with_trace(mut self, trace: &crate::cli_output::InvocationTrace) -> Self {
         let env = match &mut self {
             Self::OneShotCli { spawn, .. } => &mut spawn.env,
             Self::AcpSession { spawn, .. } => &mut spawn.env,
@@ -2408,6 +3068,29 @@ impl SupportedProvider {
         self.descriptor().capabilities.supports_isolated_bot_resume
     }
 
+    /// Returns the CLI output dialect, or `None` when turns run over ACP.
+    pub const fn stream_dialect(self) -> Option<StreamDialect> {
+        match self.descriptor().turn.output {
+            TurnOutput::Stream(dialect) => Some(dialect),
+            TurnOutput::AcpEvents => None,
+        }
+    }
+
+    /// Returns `true` when `model` may choose the next action from a screenshot.
+    pub fn supports_visual_decision(self, model: &str) -> bool {
+        match self.descriptor().models.visual_decision {
+            VisualDecisionSupport::EveryModel => true,
+            VisualDecisionSupport::ListedModels => {
+                af_protocol::providers::model_traits(model).visual_decision
+            }
+            VisualDecisionSupport::Unsupported => false,
+        }
+    }
+
+    pub const fn supports_session_continuation(self) -> bool {
+        self.descriptor().capabilities.supports_session_continuation
+    }
+
     pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
         self.descriptor().capabilities.live_todo_stream
     }
@@ -2418,13 +3101,17 @@ impl SupportedProvider {
 
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.
     pub fn from_id(raw: &str) -> Result<Self, ProviderError> {
-        let key = raw.trim();
+        ProviderId::resolve(raw)
+            .map(Self::from_provider_id)
+            .ok_or_else(|| ProviderError::Unsupported {
+                raw: raw.trim().to_owned(),
+            })
+    }
+
+    pub fn unrecorded_worker() -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|provider| provider.descriptor().matches(key))
-            .ok_or_else(|| ProviderError::Unsupported {
-                raw: key.to_owned(),
-            })
+            .find(|provider| provider.descriptor().unrecorded_worker)
     }
 
     /// Finds a provider and its config root specification by root identifier (`"claude"`, `"codex"`).
@@ -2438,33 +3125,190 @@ impl SupportedProvider {
     }
 
     pub fn isolation_binding_args(self, isolation: IsolationScope) -> Vec<&'static str> {
-        match self {
-            Self::Claude => match isolation {
-                IsolationScope::Session => claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec(),
-                IsolationScope::Bot => {
-                    let mut args = claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec();
-                    args.extend_from_slice(claude::CLAUDE_BOT_ISOLATION_ARGS);
-                    args
-                }
-                IsolationScope::AfWorker => claude::CLAUDE_AF_WORKER_ISOLATION_ARGS.to_vec(),
-            },
-            Self::Codex => match isolation {
-                IsolationScope::Session => codex::CODEX_SESSION_ISOLATION_ARGS.to_vec(),
-                IsolationScope::Bot => {
-                    let mut args = codex::CODEX_SESSION_ISOLATION_ARGS.to_vec();
-                    args.extend_from_slice(codex::CODEX_BOT_ISOLATION_ARGS);
-                    args
-                }
-                IsolationScope::AfWorker => codex::CODEX_AF_WORKER_ISOLATION_ARGS.to_vec(),
-            },
-            Self::Agy => AGY_ACP_ARGS.to_vec(),
+        let spec = self.descriptor().isolation_args;
+        match isolation {
+            IsolationScope::Session => spec.session.to_vec(),
+            IsolationScope::Bot => {
+                let mut args = spec.session.to_vec();
+                args.extend_from_slice(spec.bot_extra);
+                args
+            }
+            IsolationScope::AfWorker => spec.af_worker.to_vec(),
         }
     }
 }
 
+pub fn should_retry_bot_session_not_found(
+    evidence: &TurnExecutionEvidence,
+    error: &ProviderError,
+    cancelled: bool,
+    estop_active: bool,
+    attempt: u8,
+) -> bool {
+    evidence.resume_requested
+        && matches!(error, ProviderError::SessionNotFound { .. })
+        && evidence.is_side_effect_free()
+        && !cancelled
+        && !estop_active
+        && attempt == 0
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "test_descriptors_tests.rs"]
+pub mod test_descriptors;
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod chat_text;
+    use super::test_descriptors::LOCAL_DESCRIPTOR;
+
+    #[test]
+    fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
+        for descriptor in registered_descriptors() {
+            assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
+            assert!(has_guardable_login_dirs(descriptor), "{}", descriptor.id);
+            let is_local = descriptor.id == LOCAL_DESCRIPTOR.id;
+            assert_eq!(
+                descriptor.settings_dirs().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                descriptor.credential_files().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
+            assert_eq!(
+                env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                !is_local,
+                "{}",
+                descriptor.id
+            );
+            assert!(!env_vars.contains(&""), "{}", descriptor.id);
+            for key in descriptor.account_env.isolated_only_subscription_removals {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            if let Some(base_url_var) = descriptor.account_env.api_key.base_url_var {
+                assert!(
+                    env_vars.contains(&base_url_var),
+                    "{} {base_url_var}",
+                    descriptor.id
+                );
+            }
+            for key in descriptor.account_env.api_key.clear_vars_without_endpoint {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            for key in descriptor.account_env.api_key.always_clear_vars {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+        }
+        assert_eq!(
+            registered_descriptors().count(),
+            SupportedProvider::ALL.len() + 2
+        );
+        let unguardable = ProviderDescriptor {
+            config_root: Some(ConfigRootSpec {
+                dir: "plain",
+                blocked_files: &[],
+                write_root: ConfigWriteRoot::Home,
+            }),
+            ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+        };
+        assert!(!has_guardable_settings_dirs(&unguardable));
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "plain",
+            ".config/nested",
+            ".config\\nested",
+            ".Mixed",
+            ".glob*",
+            ".wild?",
+            ".with space",
+            ".tab\tname",
+        ] {
+            assert!(!is_guardable_settings_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_settings_dir(".synthetic-cli"));
+        for rejected in [
+            "",
+            "synthetic/login",
+            "/.synthetic",
+            ".synthetic/",
+            ".synthetic//login",
+            ".synthetic/./login",
+            ".synthetic/../login",
+            ".synthetic/Login",
+            ".Synthetic/login",
+            ".synthetic\\login",
+            ".synthetic/*",
+        ] {
+            assert!(!is_guardable_login_dir(rejected), "{rejected}");
+        }
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "../synthetic",
+            "a/b",
+            "/a",
+            "Synthetic",
+            "a b",
+            "*",
+        ] {
+            assert!(!is_guardable_data_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_data_dir("synthetic-gated"));
+        for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
+            assert!(is_guardable_login_dir(accepted), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn every_descriptor_repeats_its_shared_registration() {
+        let registered: Vec<SupportedProvider> = ProviderId::ALL
+            .iter()
+            .copied()
+            .map(SupportedProvider::from_provider_id)
+            .collect();
+        assert_eq!(registered, SupportedProvider::ALL);
+        for provider in SupportedProvider::ALL {
+            let registration = provider.provider_id().registration();
+            let descriptor = provider.descriptor();
+            assert_eq!(descriptor.id, registration.id);
+            assert_eq!(descriptor.aliases, registration.aliases);
+            assert_eq!(descriptor.display_name, registration.display_name);
+            assert_eq!(descriptor.limit_scope, registration.limit_scope);
+            assert_eq!(descriptor.capabilities.usage_mode, registration.usage_mode);
+            assert_eq!(
+                descriptor.capabilities.usage_tokens,
+                registration.usage_tokens
+            );
+            assert_eq!(
+                descriptor.cli_update.managed_local_cli,
+                registration.managed_local_cli
+            );
+        }
+    }
+
+    #[cfg(not(feature = "synthetic-provider"))]
+    #[test]
+    fn default_server_build_excludes_synthetic_provider() {
+        assert!(SupportedProvider::from_id("synthetic").is_err());
+        assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+        assert!(
+            all_provider_dtos(None, &[])
+                .iter()
+                .all(|dto| dto.id != "synthetic")
+        );
+    }
 
     #[test]
     fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {
@@ -2503,6 +3347,8 @@ mod tests {
                         (SupportedProvider::Codex | SupportedProvider::Agy, true) => {
                             resumed_without_compaction_report[index]
                         }
+                        #[cfg(feature = "synthetic-provider")]
+                        (_, true) => resumed_without_compaction_report[index],
                     };
                     assert_eq!(
                         got, want,
@@ -2516,6 +3362,8 @@ mod tests {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         };
         for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
             let got = reporting.response_style_delivery(ResponseStyleTurnInput {
@@ -2530,6 +3378,288 @@ mod tests {
                 states[index]
             );
         }
+    }
+
+    #[test]
+    fn account_capabilities_match_fixture_and_synthetic_adapters_fail_closed() {
+        let fixture_raw = include_str!(
+            "../../../../../design/fixtures/provider-login/v1/05-capabilities-n-account.json"
+        );
+        let fixture: Value = serde_json::from_str(fixture_raw).expect("fixture json");
+        let profiles = fixture["profiles"].as_array().expect("profiles");
+        let expected_keys: std::collections::BTreeSet<&str> = profiles[0]["capabilities"]
+            .as_object()
+            .expect("caps obj")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        for provider in SupportedProvider::ALL {
+            let caps = provider.account_capabilities();
+            let encoded = serde_json::to_value(caps).expect("encode caps");
+            let actual_keys: std::collections::BTreeSet<&str> = encoded
+                .as_object()
+                .expect("encoded obj")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(actual_keys, expected_keys, "keys for {}", provider.id());
+            assert_eq!(
+                account_capabilities_for_provider_id(provider.id()),
+                caps,
+                "lookup for {}",
+                provider.id()
+            );
+            assert_eq!(
+                provider.supports_individual_logout(),
+                caps.supports_individual_logout(),
+                "logout for {}",
+                provider.id()
+            );
+        }
+
+        assert_eq!(
+            account_capabilities_for_provider_id("provider-unconfigured"),
+            ProviderAccountCapabilities::DEFAULT_DISABLED
+        );
+        assert_eq!(
+            account_capabilities_for_provider_id("ollama"),
+            ProviderAccountCapabilities::DEFAULT_DISABLED
+        );
+
+        let claude = SupportedProvider::Claude.account_capabilities();
+        assert!(claude.supports_multi_account());
+        assert!(claude.supports_individual_logout());
+        assert!(claude.supports_concurrent_multi_account());
+        assert!(!claude.per_account_usage_source);
+        assert!(claude.latest_version_check);
+        assert!(!claude.opt_in_auto_update);
+
+        let codex = SupportedProvider::Codex.account_capabilities();
+        assert!(codex.supports_multi_account());
+        assert!(codex.supports_individual_logout());
+        assert!(codex.supports_concurrent_multi_account());
+        assert!(codex.per_account_usage_source);
+        assert!(codex.latest_version_check);
+        assert!(!codex.opt_in_auto_update);
+
+        let agy = SupportedProvider::Agy.account_capabilities();
+        assert!(agy.official_login);
+        assert!(!agy.identity_verification);
+        assert!(!agy.isolated_multi_profile);
+        assert!(!agy.supports_multi_account());
+        assert!(!agy.supports_individual_logout());
+        assert!(!agy.supports_concurrent_multi_account());
+        assert!(!agy.per_account_usage_source);
+        assert!(!agy.latest_version_check);
+        assert!(!agy.opt_in_auto_update);
+        assert_eq!(
+            agy.official_login,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.official_login
+        );
+        assert_eq!(
+            agy.identity_verification,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.identity_verification
+        );
+        assert_eq!(
+            agy.isolated_multi_profile,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.isolated_multi_profile
+        );
+
+        struct FourthDisabledAdapter;
+        impl PermissionMapping for FourthDisabledAdapter {
+            type Plan = ();
+            fn permission_plan(&self, _permission: ResolvedPermission) {}
+        }
+        impl TurnLauncher for FourthDisabledAdapter {
+            fn launch(&self, _request: &TurnRequest<'_>) -> TurnTransport {
+                unreachable!("not launched")
+            }
+        }
+        impl SetupProbe for FourthDisabledAdapter {
+            async fn probe(&self, _env: &SetupProbeEnv) -> SetupCheck {
+                unreachable!("not probed")
+            }
+        }
+        impl ModelDiscoverer for FourthDisabledAdapter {
+            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl QuotaProbe for FourthDisabledAdapter {
+            async fn probe_quota(
+                &self,
+                _data_dir: &Path,
+                _home: &Path,
+                _env_path: Option<&str>,
+                _account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                None
+            }
+        }
+        impl ProviderAdapter for FourthDisabledAdapter {
+            const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
+                OrchestrationTransport::StreamJson;
+            const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+                id: "provider-next-disabled",
+                aliases: &[],
+                binary_name: "next-cli",
+                display_name: "Next Disabled",
+                setup: SetupSpec {
+                    label: "Next Disabled",
+                    subtitle: "Synthetic",
+                    install: InstallHint {
+                        command: "next-cli install",
+                        docs_url: None,
+                    },
+                    login_command: "next-cli login",
+                    login_args: &["login"],
+                    login_verification: LoginVerification::DeferredToSession,
+                    legacy_account_aliases: &[],
+                    sdk_required: false,
+                },
+                ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+            };
+
+            fn resolve_model_orchestration(
+                &self,
+                _query: &ModelOrchestrationQuery<'_>,
+            ) -> OrchestrationCapability {
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+            }
+        }
+
+        struct FourthMultiAdapter;
+        impl PermissionMapping for FourthMultiAdapter {
+            type Plan = ();
+            fn permission_plan(&self, _permission: ResolvedPermission) {}
+        }
+        impl TurnLauncher for FourthMultiAdapter {
+            fn launch(&self, _request: &TurnRequest<'_>) -> TurnTransport {
+                unreachable!("not launched")
+            }
+        }
+        impl SetupProbe for FourthMultiAdapter {
+            async fn probe(&self, _env: &SetupProbeEnv) -> SetupCheck {
+                unreachable!("not probed")
+            }
+        }
+        impl ModelDiscoverer for FourthMultiAdapter {
+            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl QuotaProbe for FourthMultiAdapter {
+            async fn probe_quota(
+                &self,
+                _data_dir: &Path,
+                _home: &Path,
+                _env_path: Option<&str>,
+                _account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                None
+            }
+        }
+        impl ProviderAdapter for FourthMultiAdapter {
+            const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
+                OrchestrationTransport::StreamJson;
+            const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities = ProviderAccountCapabilities {
+                official_login: true,
+                identity_verification: true,
+                isolated_multi_profile: true,
+                individual_logout: false,
+                concurrent_multi_account: true,
+                per_account_usage_source: false,
+                latest_version_check: false,
+                opt_in_auto_update: false,
+            };
+            const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+                id: "provider-next",
+                aliases: &[],
+                binary_name: "next-cli",
+                display_name: "Next Multi",
+                setup: SetupSpec {
+                    label: "Next Multi",
+                    subtitle: "Synthetic",
+                    install: InstallHint {
+                        command: "next-cli install",
+                        docs_url: None,
+                    },
+                    login_command: "next-cli login",
+                    login_args: &["login"],
+                    login_verification: LoginVerification::DeferredToSession,
+                    legacy_account_aliases: &[],
+                    sdk_required: false,
+                },
+                account_env: AccountEnvSpec {
+                    profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),
+                    subscription_env_removals: &[],
+                    isolated_only_subscription_removals: &[],
+                    subscription_guard: SubscriptionGuard::Off,
+                    api_key: ApiKeyEnv {
+                        api_key_var: "",
+                        base_url_var: None,
+                        clear_vars_without_endpoint: &[],
+                        always_clear_vars: &[],
+                    },
+                },
+                ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+            };
+
+            fn resolve_model_orchestration(
+                &self,
+                _query: &ModelOrchestrationQuery<'_>,
+            ) -> OrchestrationCapability {
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+            }
+        }
+
+        let disabled_caps = <FourthDisabledAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES;
+        assert_eq!(disabled_caps, ProviderAccountCapabilities::DEFAULT_DISABLED);
+        assert!(!disabled_caps.official_login);
+        assert!(!disabled_caps.supports_multi_account());
+
+        let future_profile = profiles
+            .iter()
+            .find(|p| p["name"] == "future_custom_provider")
+            .expect("future_custom_provider fixture");
+        let fixture_caps: ProviderAccountCapabilities =
+            serde_json::from_value(future_profile["capabilities"].clone()).expect("fixture caps");
+        let multi_caps = <FourthMultiAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES;
+        assert_eq!(multi_caps, fixture_caps);
+        assert!(multi_caps.supports_multi_account());
+        assert!(multi_caps.supports_concurrent_multi_account());
+        assert!(!multi_caps.supports_individual_logout());
+        assert!(
+            future_profile["sampleAccounts"]
+                .as_array()
+                .expect("sampleAccounts")
+                .len()
+                >= 3
+        );
+
+        let fake_data = std::env::temp_dir().join("af-d20-s2-fourth-login-test");
+        let profile_dir = fake_data.join("profiles/next-03");
+        let payload = FourthMultiAdapter
+            .build_login_command_payload("next-03", &fake_data, Some(&profile_dir))
+            .expect("default login command payload");
+        assert_eq!(payload["accountId"], "next-03");
+        assert_eq!(payload["command"], "next-cli login");
+        assert_eq!(payload["argv"], json!(["next-cli", "login"]));
+        assert_eq!(payload["envKeys"], json!(["NEXT_HOME"]));
+        assert_eq!(
+            payload["env"]["NEXT_HOME"],
+            profile_dir.display().to_string()
+        );
+
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("cli_auth_expired"),
+            Some(crate::account_auth_runtime::AccountFailureClass::CliAuthExpired)
+        );
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("unknown_class"),
+            None
+        );
     }
 
     #[test]
@@ -2558,6 +3688,25 @@ mod tests {
         let ro_dbg = format!("{ro:?}");
         assert!(ro_dbg.contains("[REDACTED]"));
         assert!(!ro_dbg.contains(secret));
+    }
+
+    #[test]
+    fn a_read_only_turn_keeps_only_work_task_and_report_tools() {
+        for (tool, allowed) in [
+            (crate::harness_issue_tool::SUBMIT_RESULT, true),
+            (crate::harness_issue_tool::REPORT_HARNESS_ISSUE, true),
+            ("desk.session.work_items.list", false),
+        ] {
+            let attachment = SessionWorkItemsMcpAttachment {
+                url: "http://127.0.0.1:45123/mcp".to_string(),
+                token: "token".to_string(),
+                server_name: "afdesk_work_items".to_string(),
+                token_env_var: "AFDESK_WORK_ITEMS_TOKEN".to_string(),
+                allowed_tool_names: vec![tool.to_string()],
+                mcp_config_path: None,
+            };
+            assert_eq!(attachment.allowed_when_read_only(), allowed, "{tool}");
+        }
     }
 
     #[test]
@@ -2639,6 +3788,43 @@ mod tests {
         assert!(!no_tools.allows_lsp_bridge(IsolationScope::Session));
         assert!(!unattended_reject.allows_lsp_bridge(IsolationScope::Session));
         assert!(!unattended_non_full.allows_lsp_bridge(IsolationScope::Session));
+    }
+
+    #[test]
+    fn resolved_permission_gates_inline_report_mcp_strictly_to_allowed_sessions() {
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+        let unattended_non_full = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        );
+
+        assert!(writable.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(readonly.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!writable.allows_inline_report_mcp(IsolationScope::AfWorker));
+        assert!(!writable.allows_inline_report_mcp(IsolationScope::Bot));
+        assert!(!no_tools.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!unattended_reject.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!unattended_non_full.allows_inline_report_mcp(IsolationScope::Session));
     }
 
     #[test]
@@ -2904,7 +4090,7 @@ mod tests {
                             ),
                             "{cell}"
                         );
-                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
+                        assert_ne!(err.message(), agy_read_only_unavailable_message());
                     } else {
                         assert!(verdict.is_ok(), "{cell}");
                     }
@@ -3003,143 +4189,202 @@ mod tests {
     }
 
     #[test]
-    fn interactive_supervised_external_mcp_excludes_mutating_only_for_codex() {
-        let installs = vec![
-            json!({
-                "installId": "ext-ro",
-                "name": "ext-ro",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "read_only",
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-mut",
-                "name": "ext-mut",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "mutating_requires_approval",
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-http-mut",
-                "name": "ext-http-mut",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "mutating_requires_approval",
-                "transport": "streamable-http",
-                "specWithoutSecrets": {
-                    "type": "streamable-http",
-                    "url": "https://mcp.example.test/http"
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-missing-risk",
-                "name": "ext-missing-risk",
-                "enabled": true,
-                "lastTestOk": true,
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-unknown-risk",
-                "name": "ext-unknown-risk",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "custom_unknown",
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-        ];
-        let interactive_sup = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::Supervised,
-            false,
-        );
-        let unattended_sup = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::Supervised,
-            true,
-        );
-        let auto_perm = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            false,
-        );
+    fn resolve_model_orchestration_distinguishes_models_and_fails_closed() {
+        use af_protocol::pm_delegation::{NativeControlSupport, OrchestrationEvidenceKind};
 
-        let ids = |provider: SupportedProvider, perm: ResolvedPermission| -> Vec<String> {
-            crate::mcp_marketplace_runtime::build_external_mcp_servers_from_installs_with_class_b_off(
-                &installs,
-                None,
-                provider,
-                IsolationScope::Session,
-                perm,
-                None,
-                false,
-            )
-            .into_iter()
-            .map(|srv| srv.install_id)
-            .collect()
+        fn test_alias(raw: &str) -> bool {
+            raw.eq_ignore_ascii_case("latest")
+        }
+
+        let swarm_cap = OrchestrationCapability {
+            mode: ModelOrchestrationMode::NativeSwarm,
+            evidence: OrchestrationEvidenceKind::VerifiedDescriptor,
+            native_control: NativeControlSupport {
+                can_block_native_spawn: true,
+                inherits_parent_permissions: true,
+                enforces_budget_cap: true,
+                observable_progress: true,
+                cancels_with_parent: true,
+                supports_individual_cancel: true,
+            },
+            host_channel_available: false,
+            max_children: 2,
+            max_depth: 1,
         };
+        let single_cap = OrchestrationCapability {
+            mode: ModelOrchestrationMode::SingleAgentHarnessEligible,
+            evidence: OrchestrationEvidenceKind::VerifiedDescriptor,
+            native_control: NativeControlSupport::ALL_DISABLED,
+            host_channel_available: true,
+            max_children: 2,
+            max_depth: 1,
+        };
+        let candidate_cap = OrchestrationCapability {
+            mode: ModelOrchestrationMode::Unknown,
+            evidence: OrchestrationEvidenceKind::Candidate,
+            native_control: NativeControlSupport::ALL_DISABLED,
+            host_channel_available: false,
+            max_children: 0,
+            max_depth: 0,
+        };
+        let table = [
+            ModelOrchestrationEntry {
+                model_id: "model-swarm-v1",
+                transport: OrchestrationTransport::StreamJson,
+                verified_cli_version: Some("2.0.0"),
+                capability: swarm_cap,
+            },
+            ModelOrchestrationEntry {
+                model_id: "model-single-v1",
+                transport: OrchestrationTransport::StreamJson,
+                verified_cli_version: Some("2.0.0"),
+                capability: single_cap,
+            },
+            ModelOrchestrationEntry {
+                model_id: "model-candidate-v1",
+                transport: OrchestrationTransport::StreamJson,
+                verified_cli_version: None,
+                capability: candidate_cap,
+            },
+        ];
+        fn base(model_id: Option<&str>) -> ModelOrchestrationQuery<'_> {
+            ModelOrchestrationQuery {
+                model_id,
+                resolved_model_id: None,
+                cli_version: Some("2.0.0"),
+                fingerprint_matched: true,
+                transport: OrchestrationTransport::StreamJson,
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            }
+        }
 
         assert_eq!(
-            ids(SupportedProvider::Codex, interactive_sup),
-            vec!["ext-ro".to_string()],
-            "codex interactive supervised must keep read_only external MCP and exclude mutating, streamable-http, missing, and unknown risk tiers"
-        );
-        let expected_all = vec![
-            "ext-ro".to_string(),
-            "ext-mut".to_string(),
-            "ext-http-mut".to_string(),
-            "ext-missing-risk".to_string(),
-            "ext-unknown-risk".to_string(),
-        ];
-        assert_eq!(
-            ids(SupportedProvider::Claude, interactive_sup),
-            expected_all,
-            "claude interactive supervised must keep read_only and mutating external MCP"
+            resolve_model_orchestration_from_table(
+                &table,
+                &base(Some("model-swarm-v1")),
+                OrchestrationTransport::StreamJson,
+                test_alias,
+            ),
+            swarm_cap
         );
         assert_eq!(
-            ids(SupportedProvider::Agy, interactive_sup),
-            expected_all,
-            "agy interactive supervised must keep read_only and mutating external MCP"
+            resolve_model_orchestration_from_table(
+                &table,
+                &base(Some("model-single-v1")),
+                OrchestrationTransport::StreamJson,
+                test_alias,
+            ),
+            single_cap
         );
         assert_eq!(
-            ids(SupportedProvider::Codex, auto_perm),
-            expected_all,
-            "codex auto must keep read_only and mutating external MCP"
+            resolve_model_orchestration_from_table(
+                &table,
+                &ModelOrchestrationQuery {
+                    model_id: Some("default"),
+                    resolved_model_id: Some("model-single-v1"),
+                    ..base(None)
+                },
+                OrchestrationTransport::StreamJson,
+                test_alias,
+            ),
+            single_cap
         );
-        assert!(
-            ids(SupportedProvider::Codex, unattended_sup).is_empty(),
-            "codex unattended supervised must not attach external MCP"
+        assert_eq!(
+            resolve_model_orchestration_from_table(
+                &table,
+                &ModelOrchestrationQuery {
+                    model_id: Some("default"),
+                    resolved_model_id: Some("latest"),
+                    ..base(None)
+                },
+                OrchestrationTransport::StreamJson,
+                test_alias,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
         );
+
+        for failing in [
+            base(None),
+            base(Some("")),
+            base(Some("default")),
+            base(Some("latest")),
+            base(Some("model-swarm-v1-extra")),
+            base(Some("model-unknown")),
+            ModelOrchestrationQuery {
+                fingerprint_matched: false,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                probe_ok: false,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                cli_version: Some("2.0.1"),
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                cli_version: None,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                transport: OrchestrationTransport::AcpStdio,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                transport: OrchestrationTransport::Unknown,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                observed_signal: ObservedNativeOrchestrationSignal::ProbeFailed,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                observed_signal: ObservedNativeOrchestrationSignal::Conflicting,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                observed_signal: ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                observed_signal: ObservedNativeOrchestrationSignal::NativeSubagentsObserved,
+                ..base(Some("model-single-v1"))
+            },
+            ModelOrchestrationQuery {
+                observed_signal: ObservedNativeOrchestrationSignal::SingleAgentObserved,
+                ..base(Some("model-swarm-v1"))
+            },
+            ModelOrchestrationQuery {
+                observed_signal: ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+                ..base(Some("model-candidate-v1"))
+            },
+        ] {
+            assert_eq!(
+                resolve_model_orchestration_from_table(
+                    &table,
+                    &failing,
+                    OrchestrationTransport::StreamJson,
+                    test_alias,
+                ),
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+                "{failing:?}"
+            );
+        }
+
+        for provider in SupportedProvider::ALL {
+            let cap = provider.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id: Some("unverified-model"),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport: provider.orchestration_transport(),
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            });
+            assert_eq!(cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+            assert!(!cap.allows_native_exclusive());
+            assert!(!cap.allows_host_exclusive());
+        }
     }
 }

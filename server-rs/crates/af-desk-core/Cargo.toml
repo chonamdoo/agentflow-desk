@@ -1,0 +1,47 @@
+[package]
+name = "af-desk-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "af_desk_core"
+path = "../af-desk-server/src/core_root.rs"
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+skills-sync = []
+
+[dependencies]
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
+af-adr-lint = { path = "../af-adr-lint" }
+af-desk-db = { path = "../af-desk-db" }
+af-protocol = { path = "../af-protocol" }
+af-redact = { path = "../af-redact" }
+af-vault = { path = "../af-vault" }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+futures-util = { version = "0.3", features = ["sink", "std"] }
+getrandom = { version = "0.4", features = ["std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+libc = "0.2"
+mime_guess = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

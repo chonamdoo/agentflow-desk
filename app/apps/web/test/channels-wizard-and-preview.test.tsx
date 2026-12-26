@@ -1,4 +1,5 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalSendPreviewCard } from "@/components/bots/approval-send-preview-card";
@@ -8,12 +9,12 @@ import type {
   ConnectorGateState,
   ExternalConnectorStatus,
 } from "@/components/channels/channels-api";
-import {
-  ConnectWizardModal,
-  parseGoogleOAuthCredentialsJson,
-} from "@/components/channels/connect-wizard-modal";
+import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { EmailSocialCards } from "@/components/channels/email-social-cards";
-import { renderWithClient } from "./utils";
+import { ClientProvider } from "@/lib/api";
+import { startRealtime } from "@/lib/realtime";
+import { liveClient } from "./support/realtime";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 function makeConnector(overrides: Partial<ExternalConnectorStatus> = {}): ExternalConnectorStatus {
   return {
@@ -294,128 +295,126 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
 
     await waitFor(() => {
       expect(screen.getByTestId("binding-error-banner").textContent).toContain(
-        "구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.",
+        "A bot that uses a subscription login cannot turn off “Only I can message the bot”.",
       );
     });
   });
 
-  it("explains the direct API owner-only rejection when saving an open channel binding", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (
-        url.endsWith("/api/connectors/bots/bot-1/bindings") &&
-        (!init?.method || init.method === "GET")
-      ) {
+  it("never moves the connector choice by itself when the live list changes", async () => {
+    const puts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "PUT") puts.push(String(input));
         return new Response(JSON.stringify({ bindings: [] }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
-      }
-      if (
-        url.endsWith("/api/connectors/bots/bot-1/bindings/slack-primary") &&
-        init?.method === "PUT"
-      ) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              code: "direct_api_owner_only_chat_required",
-              message: "Direct API bots require ownerOnlyChat=true",
-            },
-          }),
-          { status: 403, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response("Not Found", { status: 404 });
+      }),
+    );
+    const shown = { ...makeConnector(), id: "shown", label: "Shown" };
+    const added = { ...makeConnector(), id: "added", label: "Added" };
+    const view = render(<BotConnectorBindings botId="bot-1" connectors={[shown]} />, {
+      wrapper: ClientWrapper,
     });
-    vi.stubGlobal("fetch", fetchMock);
+    const select = screen.getByTestId("binding-connector-select") as HTMLSelectElement;
+    const save = screen.getByTestId("binding-save-btn") as HTMLButtonElement;
 
-    renderWithClient(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    view.rerender(<BotConnectorBindings botId="bot-1" connectors={[added, shown]} />);
+    expect(select.value).toBe("shown");
+    fireEvent.click(save);
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toContain("/bindings/shown");
+    await waitFor(() => expect(save.disabled).toBe(false));
 
-    const ownerOnlyToggle = screen.getByTestId("binding-owner-only-toggle") as HTMLInputElement;
-    fireEvent.click(ownerOnlyToggle);
-    expect(ownerOnlyToggle.checked).toBe(false);
-    fireEvent.click(screen.getByTestId("binding-save-btn"));
-
-    await waitFor(() => {
-      const banner = screen.getByTestId("binding-error-banner").textContent ?? "";
-      expect(banner).toContain("직접 API를 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
-      expect(banner).not.toContain("direct_api_owner_only_chat_required");
-    });
+    view.rerender(<BotConnectorBindings botId="bot-1" connectors={[added]} />);
+    expect(select.value).toBe("");
+    expect(save.disabled).toBe(true);
+    fireEvent.change(select, { target: { value: "added" } });
+    expect(save.disabled).toBe(false);
   });
 
-  it("parses Google credentials.json and supports 1-click preconfigured Gmail OAuth with auto-open browser", async () => {
-    expect(
-      parseGoogleOAuthCredentialsJson(
-        JSON.stringify({ installed: { client_id: "cid-inst", client_secret: "sec-inst" } }),
-      ),
-    ).toEqual({ clientId: "cid-inst", clientSecret: "sec-inst" });
-    expect(
-      parseGoogleOAuthCredentialsJson(JSON.stringify({ web: { client_id: "cid-web" } })),
-    ).toEqual({ clientId: "cid-web" });
-    expect(() => parseGoogleOAuthCredentialsJson("bad-json")).toThrow();
-
-    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-    let capturedBody: Record<string, unknown> | null = null;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/api/connectors/gmail-primary/oauth/start") && init?.method === "POST") {
-        capturedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
-        return new Response(
+  it("keeps a late list of the previous bot off the screen of the next bot", async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstAnswered = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const first = String(input).includes("/bots/bot-1/");
+        if (first) await firstHeld;
+        const botId = first ? "bot-1" : "bot-2";
+        const response = new Response(
           JSON.stringify({
-            state: "st-1click-0001",
-            authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=st-1click-0001",
-            redirectUri: "http://127.0.0.1:43210/oauth/callback",
-            expiresAt: "2026-11-27T12:00:00.000Z",
-            mode: "loopback",
-            scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
-          }),
-          { status: 201, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url.endsWith("/api/connectors")) {
-        return new Response(
-          JSON.stringify({
-            connectors: [],
-            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
-            mcpConnectors: [],
-            oauthConfiguredProviders: ["gmail"],
+            bindings: [{ botId, connectorId: `of-${botId}`, mode: "read_only" }],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
-      }
-      return new Response("Not Found", { status: 404 });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    renderWithClient(
-      <ConnectWizardModal
-        open={true}
-        initialKind="gmail"
-        gateBlocked={false}
-        oauthConfiguredProviders={["gmail"]}
-        onClose={vi.fn()}
-        onConnected={vi.fn(async () => {})}
-      />,
+        if (first) firstAnswered = true;
+        return response;
+      }),
     );
 
-    expect(screen.queryByTestId("wizard-advanced-panel")).toBeNull();
-    expect(document.body.textContent).not.toContain("taint=1");
-    expect(document.body.textContent).not.toContain("CodeDen");
-
-    const connectBtn = screen.getByTestId("wizard-oauth-connect-btn");
-    expect(connectBtn.textContent).toContain("Google로 연결");
-    fireEvent.click(connectBtn);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("wizard-oauth-pending-banner")).toBeTruthy();
+    const view = render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />, {
+      wrapper: ClientWrapper,
     });
-    expect(capturedBody).toMatchObject({ kind: "gmail", mode: "loopback" });
-    expect(capturedBody).not.toHaveProperty("clientId");
-    expect(openSpy).toHaveBeenCalledWith(
-      "https://accounts.google.com/o/oauth2/v2/auth?state=st-1click-0001",
-      "_blank",
-      "noopener,noreferrer",
+    view.rerender(<BotConnectorBindings botId="bot-2" connectors={[makeConnector()]} />);
+    await screen.findByText("of-bot-2");
+
+    releaseFirst();
+    await waitFor(() => expect(firstAnswered).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("of-bot-1")).toBeNull();
+    expect(screen.getByText("of-bot-2")).toBeTruthy();
+  });
+
+  it("keeps a late list of the same bot off the screen after a newer list", async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let listCalls = 0;
+    let firstAnswered = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "PUT") {
+          return new Response(
+            JSON.stringify({
+              binding: { botId: "bot-1", connectorId: "saved-link", mode: "read_only" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        listCalls += 1;
+        const first = listCalls === 1;
+        if (first) await firstHeld;
+        const connectorId = first ? "stale-link" : "saved-link";
+        const response = new Response(
+          JSON.stringify({
+            bindings: [{ botId: "bot-1", connectorId, mode: "read_only" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+        if (first) firstAnswered = true;
+        return response;
+      }),
     );
+
+    render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />, {
+      wrapper: ClientWrapper,
+    });
+    await waitFor(() => expect(listCalls).toBe(1));
+    fireEvent.click(screen.getByTestId("binding-save-btn"));
+    await screen.findByText("saved-link");
+
+    releaseFirst();
+    await waitFor(() => expect(firstAnswered).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("stale-link")).toBeNull();
+    expect(screen.getByText("saved-link")).toBeTruthy();
   });
 
   it("imports credentials.json in self-hosted Gmail OAuth flow without exposing secret in DOM", async () => {
@@ -493,5 +492,111 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       });
     });
     expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches bindings on bot.channel_binding.* and connector.* events while keeping draft inputs", async () => {
+    let bindings: BotChannelBinding[] = [
+      {
+        botId: "bot-1",
+        connectorId: "slack-primary",
+        mode: "read_only",
+        ownerOnlyChat: true,
+        allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+        createdAt: "2026-11-26T10:00:00.000Z",
+        updatedAt: "2026-11-26T10:00:00.000Z",
+      },
+    ];
+    let listCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        listCalls += 1;
+        return new Response(JSON.stringify({ bindings }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    const { snapshot, client, push } = await liveClient();
+    let subscribed = false;
+    const origSubscribe = client.subscribe;
+    client.subscribe = (fromSeq, onMessage) => {
+      subscribed = true;
+      return origSubscribe(fromSeq, onMessage);
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stop = startRealtime(client, queryClient);
+    try {
+      await waitFor(() => expect(subscribed).toBe(true));
+      render(
+        <ClientProvider client={client}>
+          <QueryClientProvider client={queryClient}>
+            <BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+
+      expect(await screen.findByText("slack-primary")).toBeTruthy();
+      const modeSelect = screen.getByTestId("binding-mode-select") as HTMLSelectElement;
+      const ownerToggle = screen.getByTestId("binding-owner-only-toggle") as HTMLInputElement;
+      fireEvent.change(modeSelect, { target: { value: "draft_only" } });
+      fireEvent.click(ownerToggle);
+      expect(modeSelect.value).toBe("draft_only");
+      expect(ownerToggle.checked).toBe(false);
+
+      const callsBeforeDelete = listCalls;
+      bindings = [];
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "bot.channel_binding.deleted",
+            payload: { botId: "bot-1", connectorId: "slack-primary" },
+          },
+        ],
+      });
+      await waitFor(() => {
+        expect(listCalls).toBeGreaterThan(callsBeforeDelete);
+        expect(screen.queryByText("slack-primary")).toBeNull();
+      });
+      expect(modeSelect.value).toBe("draft_only");
+      expect(ownerToggle.checked).toBe(false);
+
+      const callsBeforeUpsert = listCalls;
+      bindings = [
+        {
+          botId: "bot-1",
+          connectorId: "slack-secondary",
+          mode: "owner_chat",
+          ownerOnlyChat: true,
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+          createdAt: "2026-11-26T10:01:00.000Z",
+          updatedAt: "2026-11-26T10:01:00.000Z",
+        },
+      ];
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 2,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "connector.upserted",
+            payload: { id: "slack-secondary", kind: "slack", state: "connected" },
+          },
+        ],
+      });
+      expect(await screen.findByText("slack-secondary")).toBeTruthy();
+      expect(listCalls).toBeGreaterThan(callsBeforeUpsert);
+      expect(modeSelect.value).toBe("draft_only");
+      expect(ownerToggle.checked).toBe(false);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
   });
 });

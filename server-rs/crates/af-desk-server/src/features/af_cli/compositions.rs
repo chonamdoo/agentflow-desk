@@ -2,11 +2,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_db::write::sha256_lower_hex;
-use af_desk_db::{DbError, ProjectionReader, read_settings_json};
+use af_desk_db::{DbError, DeskDb, ProjectionReader, read_settings_json};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -14,8 +15,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body};
+use crate::features::af_cli::context::AfHttpContext;
+use crate::http_primitives::parse_json_body_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::resolve_workflow_models;
 
@@ -456,16 +458,35 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
 pub async fn handle(
     method: &Method,
     path: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/compositions" && *method == Method::GET {
+        let b1 = ctx.as_batch1();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("project").map(String::as_str).unwrap_or("");
+        if scope.is_restricted() {
+            let pid_check = project_id.to_string();
+            let allowed = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                Ok(scope.allows(Some(&pid_check), &aliases))
+            })
+            .await
+            .unwrap_or(false);
+            if !allowed {
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "compositions": [] }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
         return Some(handle_list(project_id, ctx).await);
     }
 
     if path == "/af/compositions/check" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -473,7 +494,7 @@ pub async fn handle(
     }
 
     if path == "/af/compositions/resolve-models" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -492,12 +513,31 @@ pub async fn handle(
         }
         return match *method {
             Method::GET => {
+                let b1 = ctx.as_batch1();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let q = parse_query_map(ctx.raw_query);
                 let project_id = q.get("project").map(String::as_str).unwrap_or("");
+                if scope.is_restricted() {
+                    let pid_check = project_id.to_string();
+                    let allowed = run_db(ctx.db, move |db| {
+                        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                        Ok(scope.allows(Some(&pid_check), &aliases))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !allowed {
+                        return Some(comp_error(
+                            StatusCode::NOT_FOUND,
+                            "composition_not_found",
+                            &format!("Composition not found: {id}"),
+                            ctx,
+                        ));
+                    }
+                }
                 Some(handle_get(project_id, id, ctx).await)
             }
             Method::PUT => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
@@ -551,17 +591,17 @@ fn comp_error(
     status: StatusCode,
     code: &str,
     message: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     json_error_opts(status, code, message, ctx.csp_host, ctx.skip_csp)
 }
 
 pub(super) async fn resolve_project_root(
     raw_project_id: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
-    let project_id = raw_project_id.trim().to_string();
-    if !is_valid_project_id(&project_id) {
+    let project_id = raw_project_id.trim();
+    if !is_valid_project_id(project_id) {
         return Err(comp_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -569,8 +609,19 @@ pub(super) async fn resolve_project_root(
             ctx,
         ));
     }
-    let reader = ProjectionReader::for_data_dir(ctx.data_dir);
-    run_db(ctx.db, move |db| {
+    find_project(ctx.db, ctx.data_dir, project_id)
+        .await
+        .map_err(|err| crate::batch1_context::db_error_response(err, &ctx.as_batch1()))
+}
+
+pub(crate) async fn find_project(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+) -> Result<(String, PathBuf), DbError> {
+    let project_id = project_id.to_string();
+    let reader = ProjectionReader::for_data_dir(data_dir);
+    run_db(db, move |db| {
         let ambiguous = || DbError::Conflict {
             code: "ambiguous_project",
             message: format!("Multiple projects match: {project_id}"),
@@ -633,7 +684,6 @@ pub(super) async fn resolve_project_root(
         Ok((id, root))
     })
     .await
-    .map_err(|err| crate::routes_batch1::db_error_response(err, &ctx.as_batch1()))
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
@@ -724,6 +774,15 @@ fn read_kit_and_active_runs(
         "differsFromMachine": differs,
     });
     (kit, active_count)
+}
+
+pub(crate) fn supports_custom_workflows(
+    data_dir: &Path,
+    project_id: &str,
+    project_root: &Path,
+) -> bool {
+    read_kit_and_active_runs(data_dir, project_id, project_root).0["supportsCustomWorkflows"]
+        == true
 }
 
 fn summarize_nodes(nodes: &Value) -> Value {
@@ -1324,61 +1383,94 @@ async fn read_custom_item(
     }
 }
 
-async fn handle_list(project_id: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+fn custom_compositions_dir(
+    real_project_root: &Path,
+) -> Result<Option<PathBuf>, (&'static str, String)> {
+    let af_dir = real_project_root.join(".agent-flow");
+    let comp_dir = af_dir.join("compositions");
+    if !check_dir_not_symlink(&af_dir)? || !check_dir_not_symlink(&comp_dir)? {
+        return Ok(None);
+    }
+    assert_contained_compositions_dir(real_project_root, &comp_dir)?;
+    Ok(Some(comp_dir))
+}
+
+pub(crate) async fn list_items(
+    data_dir: &Path,
+    real_project_root: &Path,
+    has_live_runs: bool,
+) -> Result<(Vec<Value>, Vec<Value>), (&'static str, String)> {
+    let builtins = BUILTIN_SEEDS
+        .iter()
+        .map(|seed| build_builtin_item(seed, has_live_runs))
+        .collect();
+    let mut customs = Vec::new();
+    if let Some(comp_dir) = custom_compositions_dir(real_project_root)?
+        && let Ok(rd) = fs::read_dir(&comp_dir)
+    {
+        let mut ids: Vec<String> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let slug = name.strip_suffix(".yaml")?;
+                if is_valid_composition_slug(slug) && !is_builtin_id(slug) {
+                    Some(slug.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ids.sort();
+        for id in ids {
+            if let Ok(item) =
+                read_custom_item(data_dir, real_project_root, &id, has_live_runs).await
+            {
+                customs.push(item);
+            }
+        }
+    }
+    Ok((builtins, customs))
+}
+
+pub(crate) async fn find_item(
+    data_dir: &Path,
+    real_project_root: &Path,
+    selector: &str,
+) -> Result<Option<Value>, (&'static str, String)> {
+    if let Some(seed) = BUILTIN_SEEDS.iter().find(|seed| seed.id == selector) {
+        return Ok(Some(build_builtin_item(seed, false)));
+    }
+    let Some(id) = selector
+        .strip_prefix(".agent-flow/compositions/")
+        .and_then(|name| name.strip_suffix(".yaml"))
+        .filter(|id| is_valid_composition_slug(id) && !is_builtin_id(id))
+    else {
+        return Ok(None);
+    };
+    if custom_compositions_dir(real_project_root)?.is_none() {
+        return Ok(None);
+    }
+    match read_custom_item(data_dir, real_project_root, id, false).await {
+        Ok(item) => Ok(Some(item)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(("read_failed", format!("Failed to read composition: {err}"))),
+    }
+}
+
+async fn handle_list(project_id: &str, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
     let (kit, active_run_count) = read_kit_and_active_runs(ctx.data_dir, &pid, &real_root);
     let has_live_runs = active_run_count > 0;
-    let builtins: Vec<Value> = BUILTIN_SEEDS
-        .iter()
-        .map(|seed| build_builtin_item(seed, has_live_runs))
-        .collect();
-
-    let af_dir = real_root.join(".agent-flow");
-    let comp_dir = af_dir.join("compositions");
-    let mut customs = Vec::new();
-    let af_ok = check_dir_not_symlink(&af_dir);
-    let comp_ok = match af_ok {
-        Ok(true) => check_dir_not_symlink(&comp_dir),
-        Ok(false) => Ok(false),
-        Err(e) => Err(e),
-    };
-    match comp_ok {
-        Ok(true) => {
-            if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-                return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
-            }
-            if let Ok(rd) = fs::read_dir(&comp_dir) {
-                let mut ids: Vec<String> = rd
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name.starts_with('.') {
-                            return None;
-                        }
-                        let slug = name.strip_suffix(".yaml")?;
-                        if is_valid_composition_slug(slug) && !is_builtin_id(slug) {
-                            Some(slug.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                ids.sort();
-                for id in ids {
-                    if let Ok(item) =
-                        read_custom_item(ctx.data_dir, &real_root, &id, has_live_runs).await
-                    {
-                        customs.push(item);
-                    }
-                }
-            }
-        }
-        Ok(false) => {}
+    let (builtins, customs) = match list_items(ctx.data_dir, &real_root, has_live_runs).await {
+        Ok(items) => items,
         Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-    }
+    };
 
     json_response_opts(
         StatusCode::OK,
@@ -1395,7 +1487,7 @@ async fn handle_list(project_id: &str, ctx: &Batch2Context<'_>) -> Response<Full
     )
 }
 
-async fn handle_get(project_id: &str, id: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     if !is_valid_composition_slug(id) {
         return comp_error(
             StatusCode::BAD_REQUEST,
@@ -1426,30 +1518,17 @@ async fn handle_get(project_id: &str, id: &str, ctx: &Batch2Context<'_>) -> Resp
         );
     }
 
-    let af_dir = real_root.join(".agent-flow");
-    let comp_dir = af_dir.join("compositions");
-    let af_exists = match check_dir_not_symlink(&af_dir) {
-        Ok(b) => b,
-        Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-    };
-    let comp_exists = if af_exists {
-        match check_dir_not_symlink(&comp_dir) {
-            Ok(b) => b,
-            Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
+    match custom_compositions_dir(&real_root) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return comp_error(
+                StatusCode::NOT_FOUND,
+                "composition_not_found",
+                &format!("Composition not found: {id}"),
+                ctx,
+            );
         }
-    } else {
-        false
-    };
-    if !comp_exists {
-        return comp_error(
-            StatusCode::NOT_FOUND,
-            "composition_not_found",
-            &format!("Composition not found: {id}"),
-            ctx,
-        );
-    }
-    if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-        return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
+        Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
     }
 
     match read_custom_item(ctx.data_dir, &real_root, id, has_live_runs).await {
@@ -1540,7 +1619,7 @@ async fn check_yaml_via_temp_file(
     check_res
 }
 
-async fn handle_check(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_check(body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let Some(project_raw) = body.get("project").and_then(Value::as_str) else {
         return comp_error(
             StatusCode::BAD_REQUEST,
@@ -1570,7 +1649,7 @@ async fn handle_check(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<By
     }
 }
 
-async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     if is_builtin_id(id) {
         return comp_error(
             StatusCode::FORBIDDEN,
@@ -1823,7 +1902,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
 async fn handle_delete(
     project_id: &str,
     id: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     if is_builtin_id(id) {
         return comp_error(
@@ -1845,31 +1924,18 @@ async fn handle_delete(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let af_dir = real_root.join(".agent-flow");
-    let comp_dir = af_dir.join("compositions");
-    let af_exists = match check_dir_not_symlink(&af_dir) {
-        Ok(b) => b,
+    let comp_dir = match custom_compositions_dir(&real_root) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => {
+            return comp_error(
+                StatusCode::NOT_FOUND,
+                "composition_not_found",
+                &format!("Composition not found: {id}"),
+                ctx,
+            );
+        }
         Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
     };
-    let comp_exists = if af_exists {
-        match check_dir_not_symlink(&comp_dir) {
-            Ok(b) => b,
-            Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-        }
-    } else {
-        false
-    };
-    if !comp_exists {
-        return comp_error(
-            StatusCode::NOT_FOUND,
-            "composition_not_found",
-            &format!("Composition not found: {id}"),
-            ctx,
-        );
-    }
-    if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-        return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
-    }
 
     let target_path = comp_dir.join(format!("{id}.yaml"));
     match fs::symlink_metadata(&target_path) {
@@ -1942,7 +2008,7 @@ struct CompositionUpdatedEvent<'a> {
 }
 
 async fn emit_composition_updated_event(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     event: &CompositionUpdatedEvent<'_>,
 ) {
     let payload = json!({
@@ -1958,7 +2024,7 @@ async fn emit_composition_updated_event(
     .await;
 }
 
-fn handle_resolve_models(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+fn handle_resolve_models(body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let flow_key = body
         .get("flowKey")
         .and_then(Value::as_str)

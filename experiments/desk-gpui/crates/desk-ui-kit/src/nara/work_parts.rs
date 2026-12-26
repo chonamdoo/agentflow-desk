@@ -1,0 +1,696 @@
+use gpui::{
+    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
+
+use super::{
+    NaraDisplayLang, PartState, RowState, apply_nara_row_style, render_action_button,
+    render_card_shell, render_part_label, render_skeleton_bar,
+};
+
+pub struct NaraRow {
+    pub title: String,
+    pub subtitle: String,
+    pub trailing: String,
+    pub state: RowState,
+    pub waiting: bool,
+    pub part_state: PartState,
+    pub trailing_slot: Option<AnyElement>,
+}
+
+pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
+    if row.part_state == PartState::Loading {
+        return div()
+            .w_full()
+            .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .flex()
+            .items_center()
+            .child(render_skeleton_bar(palette));
+    }
+    let trailing_el = match row.trailing_slot {
+        Some(slot) => div().flex_shrink_0().child(slot),
+        None => div()
+            .flex_shrink_0()
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(if row.waiting {
+                rgb(palette.needs)
+            } else {
+                rgb(palette.fg3)
+            })
+            .child(row.trailing),
+    };
+    let base = div()
+        .w_full()
+        .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
+        .px(px(space::S2_5U))
+        .py(px(space::S1_5U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .size(px(nara_layout::STATUS_DOT_PX))
+                .flex_shrink_0()
+                .rounded(px(radius::PILL))
+                .bg(if row.part_state == PartState::Failed {
+                    rgb(palette.failed)
+                } else if row.waiting {
+                    rgb(palette.needs)
+                } else {
+                    rgb(palette.fg4)
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(row.state.text_color(palette, row.waiting))
+                        .child(row.title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(row.subtitle),
+                ),
+        )
+        .child(trailing_el);
+    apply_nara_row_style(base, row.state, palette)
+}
+
+pub struct NaraViewFrame {
+    pub title: String,
+    pub body: AnyElement,
+    pub quote_label: String,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+}
+
+pub fn nara_view(view: NaraViewFrame, palette: &ThemePalette) -> Div {
+    let body = match view.state {
+        PartState::Empty => div()
+            .p(px(space::S4U))
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .text_color(rgb(palette.fg3))
+            .child(view.lang.text("볼 것이 없어요.", "Nothing to show."))
+            .into_any_element(),
+        PartState::Loading => div()
+            .p(px(space::S4U))
+            .child(render_skeleton_bar(palette))
+            .into_any_element(),
+        _ => view.body,
+    };
+
+    render_card_shell(palette, false)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(view.title),
+                )
+                .child(render_action_button(
+                    &view.quote_label,
+                    false,
+                    false,
+                    palette,
+                )),
+        )
+        .child(body)
+}
+
+pub struct NaraSiftCard {
+    pub title: String,
+    pub reason: String,
+    pub remaining: usize,
+    pub ai_guess: bool,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+}
+
+pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
+    let lang = sift.lang;
+    let offline = sift.state == PartState::Offline;
+    let actions = div()
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .child(render_action_button(
+            lang.text("확정", "Confirm"),
+            true,
+            offline,
+            palette,
+        ))
+        .child(render_action_button(
+            lang.text("보류", "Hold"),
+            false,
+            false,
+            palette,
+        ))
+        .into_any_element();
+    nara_sift_with_actions(sift, false, Some(actions), palette)
+}
+
+pub fn nara_sift_with_actions(
+    sift: NaraSiftCard,
+    focused: bool,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut card = render_card_shell(palette, focused)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(sift.title),
+                )
+                .child(render_part_label(
+                    &format!("{} {}", sift.lang.text("남은", "Remaining"), sift.remaining),
+                    palette,
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(if sift.ai_guess {
+                    format!("{} · {}", sift.lang.text("추측", "Estimate"), sift.reason)
+                } else {
+                    sift.reason
+                }),
+        );
+    if let Some(slot) = actions_slot {
+        card = card.child(div().flex().items_center().gap(px(space::S2U)).child(slot));
+    }
+    card
+}
+
+pub struct NaraSentRow {
+    pub recipient: String,
+    pub summary: String,
+    pub delivery_status: String,
+    pub action_label: String,
+    pub state: PartState,
+}
+
+pub fn nara_sent(sent: NaraSentRow, palette: &ThemePalette) -> Div {
+    let fallback = (!sent.action_label.trim().is_empty()).then(|| {
+        render_action_button(
+            &sent.action_label,
+            false,
+            sent.state == PartState::Offline,
+            palette,
+        )
+        .into_any_element()
+    });
+    nara_sent_with_actions(sent, None, false, fallback, palette)
+}
+
+pub fn nara_sent_with_actions(
+    sent: NaraSentRow,
+    blocked_reason: Option<String>,
+    focused: bool,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut info = div()
+        .flex_1()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(format!("{} · {}", sent.recipient, sent.delivery_status)),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(sent.summary),
+        );
+    if let Some(reason) = blocked_reason.filter(|s| !s.trim().is_empty()) {
+        info = info.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(reason),
+        );
+    }
+    let mut row = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U))
+        .child(info);
+    if let Some(slot) = actions_slot {
+        row = row.child(div().flex_shrink_0().child(slot));
+    }
+    render_card_shell(palette, focused).child(row)
+}
+
+pub struct NaraHistRow {
+    pub timestamp: String,
+    pub summary: String,
+    pub actor: String,
+    pub revertable: bool,
+    pub non_revert_reason: Option<String>,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+}
+
+pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
+    if hist.state == PartState::Loading {
+        return div()
+            .w_full()
+            .px(px(space::S2_5U))
+            .py(px(space::S2U))
+            .child(render_skeleton_bar(palette));
+    }
+    let trailing = if hist.revertable {
+        render_action_button(
+            hist.lang.text("되돌리기", "Undo"),
+            false,
+            hist.state == PartState::Offline,
+            palette,
+        )
+    } else {
+        render_part_label(
+            hist.non_revert_reason
+                .as_deref()
+                .unwrap_or(hist.lang.text("되돌릴 수 없음", "Cannot undo")),
+            palette,
+        )
+    };
+    div()
+        .w_full()
+        .px(px(space::S2_5U))
+        .py(px(space::S2U))
+        .rounded(px(radius::SM))
+        .bg(rgba(palette.hov))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(hist.summary),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("{} · {}", hist.timestamp, hist.actor)),
+                ),
+        )
+        .child(trailing)
+}
+
+pub struct NaraNumCard {
+    pub label: String,
+    pub value: Option<String>,
+    pub unit: String,
+    pub comparison: String,
+    pub limit_ratio: Option<f32>,
+    pub measured_at: Option<String>,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+}
+
+pub fn nara_num(num: NaraNumCard, palette: &ThemePalette) -> Div {
+    if num.state == PartState::Loading {
+        return render_card_shell(palette, false)
+            .child(render_part_label(&num.label, palette))
+            .child(render_skeleton_bar(palette));
+    }
+    let value_text = match (num.state, num.value) {
+        (PartState::Failed, _) => num.lang.text("불러오지 못함", "Failed to load").to_string(),
+        (_, Some(v)) => format!("{v} {}", num.unit),
+        (_, None) => num.lang.text("값 없음", "No value").to_string(),
+    };
+    let mut card = render_card_shell(palette, false)
+        .child(render_part_label(&num.label, palette))
+        .child(
+            div()
+                .text_size(px(type_scale::H2))
+                .line_height(px(type_scale::LH_H2))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child(value_text),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(num.comparison),
+        );
+    if let Some(ratio) = num.limit_ratio {
+        let fill_pct = ratio.clamp(0.0, 1.0);
+        card = card.child(
+            div()
+                .w_full()
+                .h(px(nara_layout::PROGRESS_BAR_HEIGHT_PX))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.s2))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fill_pct))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.fg)),
+                ),
+        );
+    }
+    if let Some(measured) = num.measured_at {
+        card = card.child(render_part_label(&measured, palette));
+    }
+    card
+}
+
+pub struct NaraCalItem {
+    pub day_label: String,
+    pub time_label: String,
+    pub summary: String,
+    pub state: PartState,
+}
+
+pub fn nara_cal(item: NaraCalItem, palette: &ThemePalette) -> Div {
+    let dot_color = match item.state {
+        PartState::Waiting => rgb(palette.needs),
+        PartState::Failed => rgb(palette.failed),
+        PartState::Done => rgb(palette.fg4),
+        _ => rgb(palette.fg),
+    };
+    div()
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .w(px(nara_layout::MEDIA_THUMB_PX))
+                .flex_shrink_0()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child(item.day_label),
+        )
+        .child(
+            div()
+                .size(px(nara_layout::STATUS_DOT_PX))
+                .flex_shrink_0()
+                .rounded(px(radius::PILL))
+                .bg(dot_color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(if item.state == PartState::Done {
+                    rgb(palette.fg3)
+                } else {
+                    rgb(palette.fg)
+                })
+                .child(item.summary),
+        )
+        .child(render_part_label(&item.time_label, palette))
+}
+
+pub struct NaraPickMenu {
+    pub search_placeholder: String,
+    pub options: Vec<(String, bool)>,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+}
+
+pub fn nara_pick(pick: NaraPickMenu, palette: &ThemePalette) -> Div {
+    let mut box_div = render_card_shell(palette, false).child(
+        div()
+            .w_full()
+            .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(icon_svg(
+                IconName::Search,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .text_color(rgb(palette.fg3))
+                    .child(pick.search_placeholder),
+            ),
+    );
+    if pick.state == PartState::Loading {
+        return box_div.child(render_skeleton_bar(palette));
+    }
+    if pick.state == PartState::Failed {
+        return box_div
+            .child(render_part_label(
+                pick.lang
+                    .text("목록을 불러오지 못했어요.", "Failed to load list."),
+                palette,
+            ))
+            .child(render_action_button(
+                pick.lang.text("다시 시도", "Retry"),
+                false,
+                false,
+                palette,
+            ));
+    }
+    if pick.options.is_empty() || pick.state == PartState::Empty {
+        return box_div.child(render_part_label(
+            pick.lang.text("찾는 것이 없어요.", "No matches."),
+            palette,
+        ));
+    }
+    for (label, selected) in pick.options {
+        let row = div()
+            .w_full()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .child(label),
+            )
+            .children(selected.then(|| {
+                icon_svg(
+                    IconName::Check,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg)),
+                )
+            }));
+        box_div = box_div.child(apply_nara_row_style(
+            row,
+            if selected {
+                RowState::Selected
+            } else {
+                RowState::Normal
+            },
+            palette,
+        ));
+    }
+    box_div
+}
+
+pub struct NaraFormRow {
+    pub label: String,
+    pub value: String,
+    pub error: Option<String>,
+    pub summary_sentence: Option<String>,
+    pub state: PartState,
+}
+
+pub fn nara_form(form: NaraFormRow, palette: &ThemePalette) -> Div {
+    let mut wrap = div().w_full().flex().flex_col().gap(px(space::S1U));
+    if let Some(summary) = form.summary_sentence {
+        wrap = wrap.child(render_part_label(&summary, palette));
+    }
+    wrap = wrap.child(
+        div()
+            .w_full()
+            .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S3U))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .child(form.label),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .text_color(if form.state == PartState::Offline {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .child(form.value),
+            ),
+    );
+    if let Some(err) = form.error {
+        wrap = wrap.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.failed))
+                .child(err),
+        );
+    }
+    wrap
+}
+
+pub struct NaraStopControl {
+    pub scope_label: String,
+    pub stop_all: bool,
+    pub outcome_summary: Option<String>,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+    pub actions_slot: Option<AnyElement>,
+}
+
+pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
+    let label = if stop.stop_all {
+        format!(
+            "{} ({})",
+            stop.scope_label,
+            stop.lang.text("한 번 더 확인", "Confirm once more")
+        )
+    } else {
+        stop.scope_label
+    };
+    let action_el = match stop.actions_slot {
+        Some(slot) => div().flex_shrink_0().child(slot),
+        None => div().child(render_action_button(
+            if stop.state == PartState::Done {
+                stop.lang.text("다시 켜기", "Resume")
+            } else {
+                stop.lang.text("멈추기", "Stop")
+            },
+            stop.stop_all,
+            stop.state == PartState::Offline,
+            palette,
+        )),
+    };
+    let mut wrap = render_card_shell(palette, false).child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(label),
+            )
+            .child(action_el),
+    );
+    if let Some(summary) = stop.outcome_summary {
+        wrap = wrap.child(render_part_label(&summary, palette));
+    }
+    wrap
+}

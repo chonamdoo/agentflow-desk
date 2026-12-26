@@ -12,7 +12,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
         return url
     }
 
-    private static func postJSON(
+    static func postJSON(
         url: URL,
         token: String,
         body: [String: Any]
@@ -35,7 +35,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    private static func startIsolatedServer(
+    static func startIsolatedServer(
         serverBinPath: String,
         migrationsDir: URL,
         logFile: URL
@@ -168,7 +168,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
     }
 
     @MainActor
-    private static func waitUntil(
+    static func waitUntil(
         timeout: TimeInterval = 20,
         description: String,
         condition: () async throws -> Bool
@@ -292,10 +292,19 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             state = reducer.reduce(state: state, intent: .selectModel(chosenModel)).state
             state = reducer.reduce(state: state, intent: .updateComposer("first turn explicit model")).state
             let turn1 = reducer.reduce(state: state, intent: .sendMessage)
-            guard case let .postMessage(_, text1, token1, model1, _)? = turn1.effects.first else {
+            guard case let .postMessage(_, text1, token1, model1, _, cmid1)? = turn1.effects.first else {
                 throw NSError(domain: "SessionDefaultModelRealServerTests", code: 10, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for turn 1, got \(turn1.effects)"])
             }
-            _ = try await repo.sendSessionMessage(sessionId: sessionId, text: text1, model: model1)
+            _ = try await repo.sendSessionMessage(
+                sessionId: sessionId,
+                text: text1,
+                model: model1,
+                attachments: [],
+                materialRef: nil,
+                quoteRefs: [],
+                excludeMemoryIds: [],
+                clientMessageId: cmid1
+            )
             state = reducer.reduce(
                 state: turn1.state,
                 intent: .messageSent(sessionId: sessionId, sentText: text1, sendToken: token1)
@@ -330,11 +339,20 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             ).state
             let untouchedDrafted = reducer.reduce(state: untouchedLoaded, intent: .updateComposer("untouched keeps previous")).state
             let untouchedTurn = reducer.reduce(state: untouchedDrafted, intent: .sendMessage)
-            guard case let .postMessage(_, untouchedText, _, untouchedModel, _)? = untouchedTurn.effects.first else {
+            guard case let .postMessage(_, untouchedText, _, untouchedModel, _, untouchedCmid)? = untouchedTurn.effects.first else {
                 throw NSError(domain: "SessionDefaultModelRealServerTests", code: 11, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for untouched turn"])
             }
             XCTAssertNil(untouchedModel)
-            _ = try await repo.sendSessionMessage(sessionId: sessionId, text: untouchedText, model: untouchedModel)
+            _ = try await repo.sendSessionMessage(
+                sessionId: sessionId,
+                text: untouchedText,
+                model: untouchedModel,
+                attachments: [],
+                materialRef: nil,
+                quoteRefs: [],
+                excludeMemoryIds: [],
+                clientMessageId: untouchedCmid
+            )
             try await Self.waitUntil(description: "untouched turn preserves previous model") {
                 let detail = try await repo.fetchSessionDetail(sessionId: sessionId)
                 return !detail.session.isActiveTurn && Self.readLogLines(at: logFile).count >= 2
@@ -359,11 +377,20 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             state = reducer.reduce(state: state, intent: .selectModel(defaultReset)).state
             state = reducer.reduce(state: state, intent: .updateComposer("second turn default reset")).state
             let turn2 = reducer.reduce(state: state, intent: .sendMessage)
-            guard case let .postMessage(_, text2, token2, model2, _)? = turn2.effects.first else {
+            guard case let .postMessage(_, text2, token2, model2, _, cmid2)? = turn2.effects.first else {
                 throw NSError(domain: "SessionDefaultModelRealServerTests", code: 12, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for turn 2"])
             }
             XCTAssertEqual(model2, defaultReset)
-            _ = try await repo.sendSessionMessage(sessionId: sessionId, text: text2, model: model2)
+            _ = try await repo.sendSessionMessage(
+                sessionId: sessionId,
+                text: text2,
+                model: model2,
+                attachments: [],
+                materialRef: nil,
+                quoteRefs: [],
+                excludeMemoryIds: [],
+                clientMessageId: cmid2
+            )
             state = reducer.reduce(
                 state: turn2.state,
                 intent: .messageSent(sessionId: sessionId, sentText: text2, sendToken: token2)
@@ -391,11 +418,20 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             ).state
             state = reducer.reduce(state: state, intent: .updateComposer("third turn untouched after reset")).state
             let turn3 = reducer.reduce(state: state, intent: .sendMessage)
-            guard case let .postMessage(_, text3, _, model3, _)? = turn3.effects.first else {
+            guard case let .postMessage(_, text3, _, model3, _, cmid3)? = turn3.effects.first else {
                 throw NSError(domain: "SessionDefaultModelRealServerTests", code: 13, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for turn 3"])
             }
             XCTAssertNil(model3)
-            _ = try await repo.sendSessionMessage(sessionId: sessionId, text: text3, model: model3)
+            _ = try await repo.sendSessionMessage(
+                sessionId: sessionId,
+                text: text3,
+                model: model3,
+                attachments: [],
+                materialRef: nil,
+                quoteRefs: [],
+                excludeMemoryIds: [],
+                clientMessageId: cmid3
+            )
             try await Self.waitUntil(description: "follow-up turn stays on default model") {
                 let detail = try await repo.fetchSessionDetail(sessionId: sessionId)
                 return !detail.session.isActiveTurn && Self.readLogLines(at: logFile).count >= 4

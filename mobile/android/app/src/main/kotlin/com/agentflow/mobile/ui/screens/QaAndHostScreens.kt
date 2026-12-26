@@ -39,11 +39,11 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -64,6 +64,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
@@ -86,7 +87,6 @@ import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.QaVerdict
-import com.agentflow.mobile.core.model.RemoteAbortCopy
 import com.agentflow.mobile.core.model.RemoteAlivePolicy
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -102,7 +102,7 @@ private fun Modifier.dashedBorder(color: Color, radius: Dp): Modifier = drawBehi
         color = color,
         cornerRadius = CornerRadius(px, px),
         style = Stroke(
-            width = 1.dp.toPx(),
+            width = AgentFlowBorder.hairline.toPx(),
             pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
         ),
     )
@@ -112,7 +112,7 @@ private fun Modifier.lift1Shadow(
     shape: Shape,
     isDark: Boolean,
     scale: Float = 1f,
-    elevation: Dp = 2.dp,
+    elevation: Dp = AgentFlowSpacing.s0_5u,
 ): Modifier {
     val shadowColor = if (isDark) Color.Black.copy(alpha = 0.55f) else AgentFlowLightColors.fg.copy(alpha = 0.14f)
     return graphicsLayer {
@@ -155,7 +155,7 @@ fun HostModeBanner(
                         shape = shape,
                         isDark = tokens.isDark,
                         scale = scale,
-                        elevation = if (pressed) 1.dp else 2.dp,
+                        elevation = if (pressed) AgentFlowBorder.hairline else AgentFlowSpacing.s0_5u,
                     )
                     .clip(shape)
                     .background(tokens.s1, shape)
@@ -187,7 +187,7 @@ fun HostModeBanner(
                             DsIcons.GlyphPaused,
                             contentDescription = null,
                             tint = tokens.accessibleToneTextColor(StatusTone.NEEDS),
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                         )
                         Text(
                             "재개 대기",
@@ -316,7 +316,7 @@ fun HostModeDetailScreen(
                                 DsIcons.GlyphPaused,
                                 contentDescription = null,
                                 tint = tokens.accessibleToneTextColor(StatusTone.NEEDS),
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(AgentFlowSpacing.s4u),
                             )
                             Text(
                                 "재개 대기",
@@ -351,7 +351,7 @@ fun HostModeDetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(DsIcons.GlyphPaused, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(16.dp))
+                                Icon(DsIcons.GlyphPaused, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(AgentFlowSpacing.s4u))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(title, style = MaterialTheme.typography.labelLarge, color = tokens.fg)
                                     Text(sub, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
@@ -391,7 +391,7 @@ fun HostModeDetailScreen(
                 item {
                     DsCard {
                         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u), verticalAlignment = Alignment.Top) {
-                            Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(18.dp))
+                            Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
                             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                                 Text("오류가 아닙니다", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                                 Text(
@@ -485,7 +485,7 @@ fun RemoteAlivePanel(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(16.dp))
+                Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(AgentFlowSpacing.s4u))
                 Text(summary.titleKo, style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
             }
             Text(summary.bodyKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
@@ -498,7 +498,7 @@ fun RemoteAlivePanel(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(AgentFlowSpacing.s2u)
                             .clip(CircleShape)
                             .background(if (row.alive) tokens.done else tokens.fg4),
                     )
@@ -524,14 +524,14 @@ fun RemoteAlivePanel(
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(DsIcons.Warning, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(18.dp))
+                            Icon(DsIcons.Warning, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
                             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                                 Text("승인 대기 확인", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                                 Text("${pendingApprovalCount}건이 결정을 기다리고 있습니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
                             }
                         }
                         if (onOpenApprovals != null) {
-                            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+                            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
                         }
                     }
                 }
@@ -547,14 +547,14 @@ fun RemoteAlivePanel(
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(DsIcons.Shield, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(18.dp))
+                            Icon(DsIcons.Shield, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
                             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                                 Text("모바일 QA 승인 대기", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                                 Text("${pendingQaCount}건이 승인을 기다리고 있습니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
                             }
                         }
                         if (onOpenQaList != null) {
-                            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+                            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
                         }
                     }
                 }
@@ -593,7 +593,7 @@ fun QaEntryCard(
             if (pendingApprovalCount > 0) {
                 StatusPill("승인 대기 $pendingApprovalCount", StatusTone.NEEDS)
             } else {
-                Icon(DsIcons.Chevron, contentDescription = "모바일 QA 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                Icon(DsIcons.Chevron, contentDescription = "모바일 QA 열기", tint = tokens.fg3, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
             }
         }
     }
@@ -644,7 +644,7 @@ fun QaListScreen(
         if (!connected) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "호스트에 연결하면 모바일 QA 요청과 결과를 볼 수 있습니다.",
                 )
             }
@@ -877,7 +877,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = summaryEntries,
                         )
@@ -946,7 +946,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = listOf(
                                 AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"),
@@ -1045,6 +1045,9 @@ fun QaDetailScreen(
                                 QaArtifactCard(
                                     artifact = artifact,
                                     imageState = state.artifactImages[key],
+                                    onRetry = {
+                                        onLoadArtifact(req.requestId, platform, effectiveAttempt, artifact)
+                                    },
                                 )
                             }
                         }
@@ -1135,7 +1138,7 @@ private fun QaPlatformCard(
                 QaOverallBadge(QaOverallStatus.QUEUED)
             }
         }
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1309,6 +1312,7 @@ private fun QaBindingChainCard(chain: QaBindingChain) {
 private fun QaArtifactCard(
     artifact: QaArtifact,
     imageState: EvidenceViewModel.ImageState?,
+    onRetry: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard {
@@ -1324,6 +1328,13 @@ private fun QaArtifactCard(
             }
             is EvidenceViewModel.ImageState.Failed -> {
                 NoticeBox("캡처를 표시하지 못했습니다", imageState.message, tone = NoticeTone.DANGER)
+                SecondaryActionButton(
+                    label = "다시 불러오기",
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("qa-artifact-retry-${artifact.artifactId}"),
+                )
             }
             else -> {
                 Text("인증 세션으로 캡처를 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -1353,7 +1364,7 @@ internal fun QaOverallBadge(status: QaOverallStatus, modifier: Modifier = Modifi
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(icon, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(13.dp))
+            Icon(icon, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowLegacySpacing.dp13))
             Text(status.labelKo, style = MaterialTheme.typography.labelSmall, color = tokens.fg3)
         }
         return
@@ -1368,91 +1379,7 @@ internal fun QaOverallBadge(status: QaOverallStatus, modifier: Modifier = Modifi
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = textColor, modifier = Modifier.size(13.dp))
+        Icon(icon, contentDescription = null, tint = textColor, modifier = Modifier.size(AgentFlowLegacySpacing.dp13))
         Text(status.labelKo, style = MaterialTheme.typography.labelSmall, color = textColor)
-    }
-}
-
-@Composable
-fun StopHandoffScreen(
-    runId: String,
-    exitCode: Int?,
-    onBack: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = AgentFlowTokens.colors
-    val resolvedCode = exitCode ?: 75
-    val copy = RemoteAbortCopy.forExitCode(resolvedCode)
-    val warnShape = RoundedCornerShape(AgentFlowRadius.lg)
-    val cmdShape = RoundedCornerShape(AgentFlowRadius.md)
-    ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "뒤로") }
-        item { ScreenTitle("데스크톱으로 넘겼습니다", subtitle = runId) }
-        item {
-            if (resolvedCode == 75) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .dashedBorder(tokens.fg.copy(alpha = 0.30f), AgentFlowRadius.lg)
-                        .padding(AgentFlowSpacing.s4u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                ) {
-                    Text(copy.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg2)
-                    Text(copy.body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                    Text(copy.retryGuidance, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .lift1Shadow(shape = warnShape, isDark = tokens.isDark)
-                        .clip(warnShape)
-                        .background(tokens.s1, warnShape)
-                        .background(tokens.needs.copy(alpha = 0.10f), warnShape)
-                        .innerTopHighlight(
-                            highlightColor = tokens.hl,
-                            shape = warnShape,
-                            borderColor = tokens.needs.copy(alpha = 0.46f),
-                        )
-                        .padding(AgentFlowLegacySpacing.dp15),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    Text(
-                        copy.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = tokens.accessibleToneTextColor(StatusTone.NEEDS),
-                    )
-                    Text(copy.body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
-                    Text(copy.retryGuidance, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                }
-            }
-        }
-        item { SectionLabel("터미널에 붙여넣기") }
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(cmdShape)
-                    .background(tokens.sunk, cmdShape)
-                    .border(AgentFlowBorder.hairline, tokens.line2, cmdShape)
-                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowLegacySpacing.dp13),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("$", style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg4)
-                Text(
-                    "af abort --run $runId",
-                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg,
-                )
-            }
-        }
-        item {
-            NoticeBox(
-                title = "아직 멈추지 않았을 수 있습니다",
-                body = "응답이 끊겨도 미접수로 단정하지 않습니다. 다시 연결된 뒤 보드 상태를 확인하세요.",
-                tone = NoticeTone.DANGER,
-            )
-        }
     }
 }

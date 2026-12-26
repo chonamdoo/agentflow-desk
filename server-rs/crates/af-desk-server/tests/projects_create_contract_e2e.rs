@@ -389,3 +389,182 @@ async fn post_projects_supports_create_project_request_source_and_legacy_path_co
 
     server.shutdown().await;
 }
+
+fn bare_repo_url(root: &Path, marker: &str, folder: &str) -> String {
+    let seed = root.join(format!("seed-{marker}"));
+    fs::create_dir_all(&seed).expect("mkdir seed");
+    fs::write(seed.join("marker.txt"), marker).expect("write marker");
+    init_git_repo(&seed, None);
+    let bare = root.join(marker).join(format!("{folder}.git"));
+    fs::create_dir_all(bare.parent().expect("bare parent")).expect("mkdir bare parent");
+    let cloned = af_desk_server::git_env::git_std_command()
+        .args(["clone", "-q", "--bare"])
+        .arg(&seed)
+        .arg(&bare)
+        .status()
+        .expect("git clone --bare")
+        .success();
+    assert!(cloned, "bare clone setup");
+    format!("file://{}", bare.display())
+}
+
+fn marker_of(dir: &Path) -> String {
+    fs::read_to_string(dir.join("marker.txt")).expect("read marker")
+}
+
+#[tokio::test]
+async fn git_import_without_a_path_is_named_after_the_repository() {
+    let root = temp_dir("clone-name");
+    let _guard = TempDirGuard(root.clone());
+    let server = start_test_server(&root).await;
+    let port = server.port();
+    let clones = root.join("data").join("clones");
+    let first_url = bare_repo_url(&root, "first", "sample-repo");
+    let second_url = bare_repo_url(&root, "second", "sample-repo");
+
+    let mut imported = Vec::new();
+    for (url, marker) in [(&first_url, "first"), (&second_url, "second")] {
+        let (status, body) = send_post_json(
+            port,
+            "/api/projects",
+            &json!({ "source": { "type": "clone", "url": url } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{marker}={body}");
+        assert_eq!(body["created"], json!(true), "{marker}={body}");
+        assert_eq!(body["project"]["name"], json!("sample-repo"), "{body}");
+        let id = body["project"]["id"].as_str().expect("id").to_string();
+        let path = PathBuf::from(body["project"]["path"].as_str().expect("path"));
+        assert!(path.starts_with(&clones), "{}", path.display());
+        assert_eq!(marker_of(&path), marker);
+        imported.push((id, path));
+    }
+    assert_ne!(imported[0].0, imported[1].0);
+    assert_ne!(imported[0].1, imported[1].1);
+    assert_eq!(marker_of(&imported[0].1), "first");
+
+    let (status, body) =
+        send_post_json(port, "/api/projects/clone", &json!({ "url": first_url })).await;
+    assert_eq!(status, StatusCode::CREATED, "app flow={body}");
+    let app_path = PathBuf::from(body["path"].as_str().expect("app flow path"));
+    assert_eq!(
+        app_path.file_name().and_then(|name| name.to_str()),
+        Some("sample-repo")
+    );
+    assert_eq!(
+        app_path.parent().and_then(Path::parent),
+        Some(clones.as_path())
+    );
+    assert!(imported.iter().all(|(_, path)| path != &app_path));
+
+    let (status, body) = send_post_json(
+        port,
+        "/api/projects",
+        &json!({
+            "source": { "type": "clone", "url": first_url },
+            "name": "Chosen Name",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "explicit name={body}");
+    assert_eq!(body["project"]["name"], json!("Chosen Name"));
+
+    let chosen = root.join("chosen-target");
+    let (status, body) = send_post_json(
+        port,
+        "/api/projects/clone",
+        &json!({ "url": first_url, "targetDir": chosen.display().to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "explicit target={body}");
+    assert_eq!(body["path"], json!(chosen.display().to_string()));
+
+    let before = fs::read_dir(&clones).expect("read clones").count();
+    for tail in ["..", ".", ".git"] {
+        let (status, body) = send_post_json(
+            port,
+            "/api/projects/clone",
+            &json!({ "url": format!("{first_url}/{tail}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tail}={body}");
+    }
+    assert_eq!(fs::read_dir(&clones).expect("read clones").count(), before);
+
+    server.shutdown().await;
+    let restarted = start_test_server(&root).await;
+    for (id, _) in &imported {
+        let (status, body) = send_get_json(restarted.port(), &format!("/api/projects/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "after restart={body}");
+        assert_eq!(body["name"], json!("sample-repo"), "{body}");
+    }
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_projects_rejects_incomplete_github_and_stores_complete_github() {
+    let root = temp_dir("github-validation");
+    let _guard = TempDirGuard(root.clone());
+    let server = start_test_server(&root).await;
+    let port = server.port();
+
+    let repo_dir = root.join("gh-validation-repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    for invalid_github in [
+        json!({ "owner": "acme", "repo": "demo" }),
+        json!({
+            "owner": "acme",
+            "repo": "demo",
+            "remoteUrl": "https://github.com/acme/demo.git",
+            "defaultBranch": "   ",
+        }),
+        json!("acme/demo"),
+    ] {
+        let (st, body) = send_post_json(
+            port,
+            "/api/projects",
+            &json!({
+                "name": "Invalid GitHub",
+                "path": repo_dir.display().to_string(),
+                "kind": "github",
+                "github": invalid_github,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        assert_eq!(body["error"]["code"], json!("invalid_request"));
+    }
+
+    let (st_list, list) = send_get_json(port, "/api/projects").await;
+    assert_eq!(st_list, StatusCode::OK, "list={list}");
+    assert_eq!(list, json!([]));
+
+    let complete_github = json!({
+        "owner": "acme",
+        "repo": "complete",
+        "remoteUrl": "https://github.com/acme/complete.git",
+        "defaultBranch": "main",
+    });
+    let (st_ok, body_ok) = send_post_json(
+        port,
+        "/api/projects",
+        &json!({
+            "name": "Complete GitHub",
+            "path": repo_dir.display().to_string(),
+            "kind": "github",
+            "github": complete_github,
+        }),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "ok={body_ok}");
+    assert_eq!(body_ok["created"], json!(true));
+    assert_eq!(body_ok["project"]["github"], complete_github);
+
+    let project_id = body_ok["project"]["id"].as_str().expect("project id");
+    let (st_get, body_get) = send_get_json(port, &format!("/api/projects/{project_id}")).await;
+    assert_eq!(st_get, StatusCode::OK, "get={body_get}");
+    assert_eq!(body_get["github"], complete_github);
+
+    server.shutdown().await;
+}

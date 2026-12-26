@@ -4,6 +4,8 @@ import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetric
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -13,6 +15,7 @@ import com.agentflow.mobile.core.model.BotMemoryReceipt
 import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.ProjectAddReceipt
@@ -20,19 +23,23 @@ import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.core.model.knownServerErrorMessageKo
 import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.dto.ChecklistPatchRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionInputDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardEvidenceInputDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneInputDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.EmptyProjectRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryApproveRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryCreateRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryUpdateRequestDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
+import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionAnswerDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
@@ -54,10 +61,13 @@ import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import retrofit2.Response
 
 private class ParityRequestGuard(
@@ -153,6 +163,14 @@ private class ParityRequestGuard(
     }
 }
 
+private const val HTTP_DATE_PRECISION_MS = 1_000L
+
+private fun serverLifetimeMs(expiresAt: Long?, response: Response<*>): Long? {
+    val endsAt = expiresAt ?: return null
+    val servedAt = response.headers().getDate("Date")?.time ?: return null
+    return endsAt - servedAt - HTTP_DATE_PRECISION_MS
+}
+
 private fun requireCleanId(raw: String, label: String): String {
     val clean = raw.trim()
     if (clean.isEmpty() || clean == "." || clean == ".." || clean.contains('/') || clean.contains('\\')) {
@@ -222,8 +240,10 @@ class BotParityRepositoryImpl @Inject constructor(
     ): Result<BotPageBundle> = guard.execute(host) { binding ->
         val cleanBot = requireCleanId(botId, "봇")
         val cleanPage = requireCleanId(pageId, "페이지")
-        val body = guard.unwrap(api.bundle(binding, cleanBot, cleanPage), "봇 자료를 불러오지 못했습니다")
-        AndroidParityMappers.mapPageBundle(body, cleanBot, cleanPage)
+        val response = api.bundle(binding, cleanBot, cleanPage)
+        val body = guard.unwrap(response, "봇 자료를 불러오지 못했습니다")
+        val bundle = AndroidParityMappers.mapPageBundle(body, cleanBot, cleanPage)
+        bundle.copy(serverLifetimeMs = serverLifetimeMs(bundle.page.expiresAt, response))
     }
 
     override suspend fun revokePage(
@@ -340,6 +360,9 @@ class BotParityRepositoryImpl @Inject constructor(
                                 milestoneId = it.milestoneId.trim(),
                                 title = it.title.trim(),
                                 status = it.status.trim(),
+                                evidenceLinks = it.evidenceLinks
+                                    .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                    .takeIf { links -> links.isNotEmpty() },
                             )
                         },
                         widgets = widgets,
@@ -385,6 +408,9 @@ class BotParityRepositoryImpl @Inject constructor(
                             milestoneId = it.milestoneId.trim(),
                             title = it.title.trim(),
                             status = it.status.trim(),
+                            evidenceLinks = it.evidenceLinks
+                                .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                .takeIf { links -> links.isNotEmpty() },
                         )
                     },
                 ),
@@ -398,6 +424,7 @@ class BotParityRepositoryImpl @Inject constructor(
         host: HostProfile,
         botId: String,
         items: List<BotDashboardDecisionDraft>,
+        expectedDecisionsVersion: String?,
     ): Result<List<BotDashboardDecisionItem>> = guard.execute(host, write = true) { binding ->
         val cleanBot = requireCleanId(botId, "봇")
         val body = guard.unwrap(
@@ -411,8 +438,12 @@ class BotParityRepositoryImpl @Inject constructor(
                             title = it.title.trim(),
                             reason = it.reason.trim().takeIf { r -> r.isNotEmpty() },
                             status = it.status.trim().takeIf { s -> s.isNotEmpty() },
+                            evidenceLinks = it.evidenceLinks
+                                .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                .takeIf { links -> links.isNotEmpty() },
                         )
                     },
+                    expectedDecisionsVersion = expectedDecisionsVersion?.trim()?.takeIf { it.isNotEmpty() },
                 ),
             ),
             "결정 항목을 저장하지 못했습니다",
@@ -424,6 +455,78 @@ class BotParityRepositoryImpl @Inject constructor(
         val rawItems = body.decisionItems
             ?: throw ParityFailureException("invalid_response", "응답에 decisionItems가 없습니다.")
         rawItems.map(AndroidParityMappers::mapDecision)
+    }
+
+    override suspend fun recordDashboardMetrics(
+        host: HostProfile,
+        botId: String,
+        metrics: List<BotDashboardMetricDraft>,
+    ): Result<List<BotDashboardMetric>> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        if (metrics.isEmpty()) {
+            throw ParityFailureException("invalid_metrics_payload", "저장할 지표를 하나 이상 입력하세요.")
+        }
+        val payload = buildJsonObject {
+            putJsonArray("metrics") {
+                metrics.forEach { draft ->
+                    val metricId = draft.metricId.trim()
+                    if (metricId.isEmpty()) {
+                        throw ParityFailureException("invalid_metric_id", "지표 ID를 입력하세요.")
+                    }
+                    val value = draft.value
+                    if (value != null && !value.isFinite()) {
+                        throw ParityFailureException("invalid_metric_value", "지표 값은 유한한 숫자여야 합니다.")
+                    }
+                    add(
+                        buildJsonObject {
+                            put("metricId", metricId)
+                            put("label", draft.label.trim().ifBlank { metricId })
+                            put("value", value?.let(::JsonPrimitive) ?: JsonNull)
+                            put("unit", draft.unit.trim())
+                        },
+                    )
+                }
+            }
+        }
+        val body = guard.unwrap(
+            api.recordMetrics(binding, cleanBot, payload),
+            "지표를 저장하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardMetrics(body, cleanBot)
+    }
+
+    override suspend fun deleteDashboard(
+        host: HostProfile,
+        botId: String,
+    ): Result<BotDashboardSnapshot> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val receipt = guard.unwrap(
+            api.deleteDashboard(binding, cleanBot),
+            "대시보드를 삭제하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardDeleteReceipt(receipt, cleanBot)
+        val refreshed = guard.unwrap(
+            api.dashboard(binding, cleanBot),
+            "삭제 후 대시보드를 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboard(refreshed, cleanBot)
+    }
+
+    override suspend fun restoreDashboard(
+        host: HostProfile,
+        botId: String,
+    ): Result<BotDashboardSnapshot> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val receipt = guard.unwrap(
+            api.restoreDashboard(binding, cleanBot),
+            "대시보드를 복구하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardRestoreReceipt(receipt, cleanBot)
+        val refreshed = guard.unwrap(
+            api.dashboard(binding, cleanBot),
+            "복구 후 대시보드를 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboard(refreshed, cleanBot)
     }
 
     override suspend fun loadMemory(
@@ -734,13 +837,60 @@ class AfParityRepositoryImpl @Inject constructor(
             "프로젝트를 추가하지 못했습니다",
         )
         val receipt = AndroidParityMappers.mapProjectAddReceipt(body, cleanPath)
+        verifyProjectInSnapshot(binding, receipt)
+    }
+
+    override suspend fun createEmptyProject(
+        host: HostProfile,
+        name: String,
+        parentDir: String?,
+    ): Result<EmptyProjectOutcome> = guard.execute(host, write = true) { binding ->
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            throw ParityFailureException(
+                "invalid_project_name",
+                knownServerErrorMessageKo("invalid_project_name") ?: "프로젝트 이름을 입력해 주세요.",
+                httpStatus = 400,
+            )
+        }
+        val cleanParent = parentDir?.trim()?.takeIf { it.isNotEmpty() }
+        val response = api.createEmptyProject(
+            binding,
+            EmptyProjectRequestDto(name = cleanName, parentDir = cleanParent),
+        )
+        when {
+            response.isSuccessful -> {
+                val body = response.body() ?: throw ParityFailureException(
+                    "empty_response",
+                    "서버에서 결과를 받지 못했습니다.",
+                    httpStatus = response.code(),
+                )
+                val receipt = AndroidParityMappers.mapProjectAddReceipt(body, requestedPath = null)
+                EmptyProjectOutcome.Created(verifyProjectInSnapshot(binding, receipt))
+            }
+            response.code() == 401 -> throw UnauthorizedSessionException()
+            else -> {
+                val err = parseEmptyProjectError(response.code(), response.errorBody()?.string())
+                if (err.code == "project_folder_exists") {
+                    checkExistingProjectAfterConflict(binding, err.message, cleanName, cleanParent)
+                } else {
+                    throw err
+                }
+            }
+        }
+    }
+
+    private suspend fun verifyProjectInSnapshot(
+        binding: HostBinding,
+        receipt: ProjectAddReceipt,
+    ): ProjectAddReceipt {
         val snapshot = guard.unwrap(
             api.snapshot(binding),
             "등록 후 프로젝트 목록을 확인하지 못했습니다",
         )
         val verified = snapshot.projects.any { project ->
             project.id == receipt.projectId &&
-                project.path.trimEnd('/').ifEmpty { "/" } == receipt.projectPath.trimEnd('/').ifEmpty { "/" }
+                normalizeProjectPath(project.path) == normalizeProjectPath(receipt.projectPath)
         }
         if (!verified) {
             throw ParityFailureException(
@@ -748,6 +898,106 @@ class AfParityRepositoryImpl @Inject constructor(
                 "등록 응답은 받았지만 목록에서 새 프로젝트를 확인하지 못했습니다.",
             )
         }
-        receipt.copy(verifiedInSnapshot = true)
+        return receipt.copy(verifiedInSnapshot = true)
+    }
+
+    private fun parseEmptyProjectError(httpStatus: Int, rawBody: String?): ParityFailureException {
+        val fallback = "빈 프로젝트를 만들지 못했습니다"
+        val err = guard.parseError(httpStatus, rawBody, fallback)
+        val known = knownServerErrorMessageKo(err.code)
+        return if (known != null && err.message.startsWith("$fallback (HTTP ")) {
+            ParityFailureException(
+                code = err.code,
+                message = known,
+                httpStatus = err.httpStatus,
+                isConflict = err.isConflict,
+                isGone = err.isGone,
+                isCapabilityUnavailable = err.isCapabilityUnavailable,
+            )
+        } else {
+            err
+        }
+    }
+
+    private suspend fun checkExistingProjectAfterConflict(
+        binding: HostBinding,
+        conflictMessage: String,
+        cleanName: String,
+        cleanParent: String?,
+    ): EmptyProjectOutcome.AlreadyExists {
+        val snapshot = try {
+            guard.unwrap(api.snapshot(binding), "프로젝트 목록을 다시 확인하지 못했습니다")
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: UnauthorizedSessionException) {
+            throw err
+        } catch (_: ParityFailureException) {
+            return EmptyProjectOutcome.AlreadyExists(
+                message = "$conflictMessage 목록을 다시 확인하지 못했어요.",
+                snapshotChecked = false,
+            )
+        } catch (_: SerializationException) {
+            return EmptyProjectOutcome.AlreadyExists(
+                message = "$conflictMessage 목록을 다시 확인하지 못했어요.",
+                snapshotChecked = false,
+            )
+        } catch (_: IOException) {
+            return EmptyProjectOutcome.AlreadyExists(
+                message = "$conflictMessage 목록을 다시 확인하지 못했어요.",
+                snapshotChecked = false,
+            )
+        }
+        val matches = matchingExistingProjects(snapshot.projects, cleanName, cleanParent, conflictMessage)
+        val match = matches.singleOrNull()
+        val message = when {
+            match != null -> {
+                val label = match.name?.trim()?.takeIf { it.isNotEmpty() } ?: cleanName
+                "같은 이름의 폴더가 이미 있어 새로 만들지 않았어요. 목록에 \"$label\" (${match.path}) 프로젝트가 있어요."
+            }
+            matches.size > 1 ->
+                "같은 이름의 폴더가 이미 있어요. 목록을 다시 불러왔으니 같은 이름의 프로젝트가 있는지 확인해 주세요."
+            else ->
+                "$conflictMessage\n등록된 프로젝트 목록에는 아직 없어요."
+        }
+        return EmptyProjectOutcome.AlreadyExists(
+            message = message,
+            existingProjectId = match?.id?.takeIf { it.isNotBlank() },
+            existingProjectName = match?.name?.trim()?.takeIf { it.isNotEmpty() },
+            existingProjectPath = match?.path?.trim()?.takeIf { it.isNotEmpty() },
+            snapshotChecked = true,
+        )
+    }
+
+    private fun matchingExistingProjects(
+        projects: List<ProjectDto>,
+        cleanName: String,
+        cleanParent: String?,
+        conflictMessage: String,
+    ): List<ProjectDto> {
+        val reportedPath = extractConflictPath(conflictMessage)
+        if (reportedPath == null && cleanParent == null) {
+            return emptyList()
+        }
+        val expected = if (cleanParent != null) {
+            if (cleanParent == "/") "/$cleanName" else "${cleanParent.trimEnd('/')}/$cleanName"
+        } else {
+            checkNotNull(reportedPath)
+        }
+        val normalizedExpected = normalizeProjectPath(expected)
+        return projects.filter { project ->
+            project.archivedAt.isNullOrBlank() && normalizeProjectPath(project.path) == normalizedExpected
+        }
+    }
+
+    private fun extractConflictPath(message: String): String? {
+        val match = EXISTING_FOLDER_PATH_REGEX.find(message) ?: return null
+        return match.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun normalizeProjectPath(raw: String): String =
+        raw.trim().trimEnd('/').ifEmpty { "/" }
+
+    companion object {
+        private val EXISTING_FOLDER_PATH_REGEX = Regex(""": ((?:/|[A-Za-z]:[\\/]).*)$""", setOf(RegexOption.DOT_MATCHES_ALL))
     }
 }

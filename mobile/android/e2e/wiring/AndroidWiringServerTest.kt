@@ -1,10 +1,12 @@
 package com.agentflow.mobile.e2e
 
 import android.net.Uri
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
@@ -13,14 +15,18 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
 import com.agentflow.mobile.core.model.DevicePermissionStatus
@@ -34,17 +40,23 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
+import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
@@ -58,16 +70,24 @@ import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.File
 import java.security.Security
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -276,6 +296,15 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         compose.runOnIdle { vm.refreshAll() }
         await { vm.state.value.actions.any { it.actionId == actionId } }
+        compose.waitForIdle()
+        assertTrue(vm.state.value.capabilities.verified)
+        assertFalse(vm.state.value.capabilities.webHandoff)
+        compose.onAllNodesWithTag("personal_web_handoff_card").assertCountEquals(0)
+        compose.onAllNodesWithText("웹 로그인 인계 상태").assertCountEquals(0)
+        compose.onAllNodesWithText("소유자 컴퓨터 화면에서 계속").assertCountEquals(0)
+        compose.runOnIdle { vm.refreshWebHandoffStatus("ws-e2e-check") }
+        compose.waitForIdle()
+        assertEquals(PersonalWebHandoffState.UNAVAILABLE, vm.state.value.webHandoffStatus.state)
         compose.runOnIdle { vm.approveActionAfterBiometric(vm.state.value.actions.single()) }
         await { vm.state.value.actions.single().effectiveState == PersonalActionState.APPROVED_AWAITING_EXECUTE }
         val approved = stored()
@@ -406,9 +435,200 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         compose.onNodeWithTag("settings-host-remove-${firstHost.id}").performClick()
         compose.onNodeWithText("지우기").performClick()
-        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null }
+        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null && !vm.state.value.isBusy }
         assertEquals(null, runBlocking { store.readToken(firstHost.id) })
         assertEquals(null, title(firstSession))
+    }
+
+    @Test
+    fun remoteSessionChangesAndArchiveUpdateWithoutRefreshAndInboxResolvePersistsOnServer() {
+        val sessionId = createSession("처음 제목")
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"providers":{"allowlist":[{"provider":"claude","account":"default","model":"claude-remote-model"}]}}""",
+        )
+        sqlite(
+            "INSERT INTO inbox_items(id,kind,status,title,created_at,updated_at,notify) VALUES " +
+                "('ib-3375','info','open','원격 확인 알림','2026-12-25T00:00:00Z','2026-12-25T00:00:00Z','inbox')," +
+                "('ib-3375-q','question','open','질문 알림','2026-12-25T00:01:00Z','2026-12-25T00:01:00Z','needs_you')," +
+                "('ib-3375-a','approval','open','승인 알림','2026-12-25T00:02:00Z','2026-12-25T00:02:00Z','needs_you')," +
+                "('ib-3375-c','conflict','open','충돌 알림','2026-12-25T00:03:00Z','2026-12-25T00:03:00Z','needs_you');",
+        )
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val owner = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val registry = ActiveHostRegistry().apply {
+            update(owner.host.baseUrl, token, owner.host.id, owner.host.pairedAtEpochMs)
+        }
+        val baseRealtime = DeskRealtimeRepositoryImpl(
+            InMemoryHostRepository(listOf(owner.host), token),
+            DeskRealtimeClient(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))),
+            registry,
+            SessionExpiry(),
+        )
+        val wsConnected = AtomicBoolean(false)
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = baseRealtime.observeEvents()
+            override fun observeSessionEvents(): Flow<DeskRealtimeEvent> =
+                baseRealtime.observeSessionEvents().onEach { event ->
+                    if (event is DeskRealtimeEvent.Reconnected) wsConnected.set(true)
+                }
+        }
+        val conversation = ProjectSessionViewModel(
+            repository = owner.sessions,
+            realtimeRepository = realtime,
+            activePollIntervalMs = 600_000L,
+            idlePollIntervalMs = 600_000L,
+        )
+        val readStore = object : NotificationReadStore {
+            private val cursor = MutableStateFlow(0L)
+            override val lastReadEpochMs: StateFlow<Long> = cursor
+            override fun markAllRead(nowEpochMs: Long) {
+                cursor.value = nowEpochMs
+            }
+        }
+        val notificationsVm = NotificationsViewModel(readStore, owner.snapshots)
+        val snapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshot.notifications.any { it.id == "ib-3375" && it.isOpen })
+        var showInbox by mutableStateOf(false)
+        var inboxResolved by mutableStateOf(false)
+
+        try {
+            compose.setContent {
+                AgentFlowTheme {
+                    CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                        if (showInbox) {
+                            val notifState by notificationsVm.state.collectAsState()
+                            val lastRead by notificationsVm.lastReadEpochMs.collectAsState()
+                            NotificationsScreen(
+                                entries = snapshot.notifications,
+                                connected = true,
+                                filter = notifState.filter,
+                                lastReadEpochMs = lastRead,
+                                nowMs = System.currentTimeMillis(),
+                                onSelectFilter = notificationsVm::selectFilter,
+                                onMarkAllRead = notificationsVm::markAllRead,
+                                routeFor = { null },
+                                onOpenRoute = {},
+                                onBack = {},
+                                writable = true,
+                                busyIds = notifState.busyIds,
+                                actionError = notifState.actionError,
+                                onResolve = { id, status ->
+                                    notificationsVm.resolveItem(id, status) { inboxResolved = true }
+                                },
+                            )
+                        } else {
+                            val sessionState by conversation.state.collectAsState()
+                            ProjectSessionScreen(
+                                state = sessionState,
+                                scope = owner.host.scope,
+                                estopActive = false,
+                                hostMode = HostMode.NORMAL,
+                                onEditInput = conversation::editInput,
+                                onSendMessage = conversation::sendMessage,
+                                onLoadModels = { Result.success(emptyList()) },
+                                onSelectModel = conversation::selectModel,
+                                onRetry = {},
+                                onBack = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            compose.runOnIdle { conversation.openSession(sessionId) }
+            await {
+                wsConnected.get() &&
+                    conversation.state.value.session?.title == "처음 제목" &&
+                    !conversation.state.value.isLoading
+            }
+            compose.runOnIdle {
+                conversation.selectModel(
+                    ChatModelOption(
+                        accountId = "default",
+                        provider = "claude",
+                        model = "claude-local-pick",
+                        label = "local",
+                    ),
+                )
+                conversation.editInput("보낼 초안")
+            }
+
+            call("PATCH", "/api/sessions/$sessionId", """{"title":"원격에서 바꾼 제목","model":"claude-remote-model"}""")
+            await {
+                conversation.state.value.session?.title == "원격에서 바꾼 제목" &&
+                    conversation.state.value.session?.model == "claude-remote-model" &&
+                    conversation.state.value.selectedModel == null
+            }
+            compose.onAllNodesWithText("원격에서 바꾼 제목")[0].assertIsDisplayed()
+            compose.onAllNodesWithText("claude-remote-model")[0].assertIsDisplayed()
+            assertEquals("보낼 초안", conversation.state.value.inputText)
+
+            call("POST", "/api/sessions/$sessionId/archive", "{}")
+            await { conversation.state.value.session?.isArchived == true }
+            compose.onNodeWithText("보관된 대화입니다").performScrollTo().assertIsDisplayed()
+            val archivedSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+            assertTrue(archivedSnapshot.knownSessionIds?.contains(sessionId) == true)
+            assertTrue(archivedSnapshot.projects.flatMap { it.sessions }.none { it.sessionId == sessionId })
+
+            compose.onNodeWithContentDescription("보내기").assertDoesNotExist()
+            compose.runOnIdle { conversation.sendMessage() }
+            compose.waitForIdle()
+            assertFalse(conversation.state.value.isSending)
+            assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$sessionId';"))
+            assertEquals("보낼 초안", conversation.state.value.inputText)
+            val archivedSend = runBlocking { owner.sessions.sendMessage(sessionId, "보낼 초안") }
+            assertTrue(archivedSend.isFailure)
+
+            compose.runOnIdle {
+                conversation.closeSession(sessionId)
+                showInbox = true
+            }
+            compose.onNodeWithText("질문 알림").performScrollTo().assertIsDisplayed()
+            compose.onAllNodesWithTag("inbox-resolve-ib-3375-q").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-dismiss-ib-3375-q").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-resolve-ib-3375-a").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-resolve-ib-3375-c").assertCountEquals(0)
+            compose.onNodeWithText("원격 확인 알림").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("inbox-resolve-ib-3375").performScrollTo().performClick()
+            await { inboxResolved && notificationsVm.state.value.busyIds.isEmpty() }
+            assertEquals("resolved", call("GET", "/api/inbox/ib-3375").text("status"))
+            assertEquals(null, notificationsVm.state.value.actionError)
+        } finally {
+            conversation.closeSession(sessionId)
+        }
+    }
+
+    @Test
+    fun sideChatCreatesReadOnlyChildWithoutParentTurnAndBlocksNested() {
+        val workDir = File(root, "side-chat-work").apply { mkdirs() }
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"side-chat-proj","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val parentId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Parent Session"}""",
+        ).text("sessionId")
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val child = runBlocking {
+            device.sessions.createSideChat(parentId, "잠깐 질문").getOrThrow()
+        }
+        assertEquals(parentId, child.parentSessionId)
+        assertEquals("side_chat", child.forkKind)
+        assertTrue(child.isSideChat)
+        assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$parentId';"))
+        assertEquals("1", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='${child.sessionId}';"))
+
+        val nested = runBlocking { device.sessions.createSideChat(child.sessionId, "중첩 질문") }
+        assertTrue(nested.isFailure)
+        assertEquals(
+            "따로 물어본 대화 안에서는 다시 따로 물어볼 수 없어요.",
+            nested.exceptionOrNull()?.message,
+        )
     }
 }
 

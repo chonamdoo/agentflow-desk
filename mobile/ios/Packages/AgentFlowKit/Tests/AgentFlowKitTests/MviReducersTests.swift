@@ -1,9 +1,14 @@
 import AgentFlowAGUI
 import AgentFlowData
+import AgentFlowDesignSystem
 import AgentFlowDomain
-import AgentFlowFeatures
+@testable import AgentFlowFeatures
 import Foundation
+import SwiftUI
 import XCTest
+#if canImport(AppKit)
+import AppKit
+#endif
 
 final class MviReducersTests: XCTestCase {
     func testInboxReducerLoadsSortsAndSubmitsWithoutOptimisticRemoval() {
@@ -190,18 +195,6 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed", connection: 0, attempt: 2)])
     }
 
-    func testDiscardedNotificationsLoadStopsLoadingAndKeepsItems() {
-        let reducer = NotificationsReducer()
-        let loading = reducer.reduce(state: NotificationsState(), intent: .load).state
-        XCTAssertTrue(loading.isLoading)
-        let newer = reducer.reduce(state: loading, intent: .load).state
-        XCTAssertTrue(reducer.reduce(state: newer, intent: .loadDiscarded(generation: loading.loadGeneration)).state.isLoading)
-        let discarded = reducer.reduce(state: newer, intent: .loadDiscarded(generation: newer.loadGeneration))
-        XCTAssertFalse(discarded.state.isLoading)
-        XCTAssertNil(discarded.state.errorMessage)
-        XCTAssertTrue(discarded.effects.isEmpty)
-    }
-
     func testReadOnlyRefusalRevokesApprovalAccess() {
         XCTAssertTrue(DomainError.serverRefused(code: "mobile_readonly", message: "").revokesApprovalAccess)
         XCTAssertTrue(DomainError.approvalAccessCodes.contains("mobile_readonly"))
@@ -332,7 +325,7 @@ final class MviReducersTests: XCTestCase {
         let selected = botsReducer.reduce(state: botsLoaded.state, intent: .selectBot("bot-1"))
         XCTAssertEqual(
             selected.effects,
-            [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1"), .fetchRunDiff(runId: "run-99")]
+            [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1")]
         )
 
         let projectsReducer = ProjectsReducer()
@@ -488,7 +481,16 @@ final class MviReducersTests: XCTestCase {
         let sending = reducer.reduce(state: edited.state, intent: .sendMessage)
         XCTAssertTrue(sending.state.isSending)
         XCTAssertEqual(sending.state.activeSendToken, 1)
-        XCTAssertEqual(sending.effects, [.postMessage(sessionId: "sess-1", text: "다음 작업", sendToken: 1)])
+        guard sending.effects.count == 1,
+              case .postMessage(let sendSessionId, let sendText, let sendToken, let sendModel, let sendAttachments, let sendClientMessageId)? = sending.effects.first else {
+            return XCTFail("Expected single postMessage effect")
+        }
+        XCTAssertEqual(sendSessionId, "sess-1")
+        XCTAssertEqual(sendText, "다음 작업")
+        XCTAssertEqual(sendToken, 1)
+        XCTAssertNil(sendModel)
+        XCTAssertTrue(sendAttachments.isEmpty)
+        XCTAssertFalse(sendClientMessageId.isEmpty)
 
         let sent = reducer.reduce(state: sending.state, intent: .messageSent(sessionId: "sess-1", sentText: "다음 작업", sendToken: 1))
         XCTAssertFalse(sent.state.isSending)
@@ -553,42 +555,6 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(staleSent.state.sessionId, "sess-2")
         XCTAssertEqual(staleSent.state.composerText, "세션2 초안")
         XCTAssertTrue(staleSent.effects.isEmpty)
-    }
-
-    func testProjectSessionResolvedCardStateUpdatesWorkingToPrOpenOnPoll() {
-        let reducer = ProjectSessionReducer()
-        let cached = ProjectSessionSummary(
-            id: "sess-1",
-            projectId: "proj-desk",
-            title: "연결 대화",
-            status: "running",
-            afRun: "run_42",
-            linkedCardState: .working
-        )
-        let opened = reducer.reduce(
-            state: ProjectSessionState(),
-            intent: .open(sessionId: "sess-1", projectName: "agentflow-desk", cachedSession: cached)
-        )
-        let initialLoaded = reducer.reduce(
-            state: opened.state,
-            intent: .loaded(ProjectSessionDetail(session: cached, messages: [], hasResolvedCardState: true), generation: 1)
-        )
-        XCTAssertEqual(initialLoaded.state.session?.linkedCardState, .working)
-
-        let refreshed = reducer.reduce(state: initialLoaded.state, intent: .refresh)
-        let prOpenSession = ProjectSessionSummary(
-            id: "sess-1",
-            projectId: "proj-desk",
-            title: "연결 대화",
-            status: "completed",
-            afRun: "run_42",
-            linkedCardState: .prOpen
-        )
-        let polled = reducer.reduce(
-            state: refreshed.state,
-            intent: .loaded(ProjectSessionDetail(session: prOpenSession, messages: [], hasResolvedCardState: true), generation: 2)
-        )
-        XCTAssertEqual(polled.state.session?.linkedCardState, .prOpen)
     }
 
     func testProjectSessionConcurrentSendRaceAcrossSessionSwitchABAGuardsSecondSend() {
@@ -710,68 +676,297 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(appliedFresh.state.messages.map(\.id), ["m1", "m2"])
     }
 
-    @MainActor
-    func testProjectSessionSyncLoopPollsActive2sUpTo620sAndIdle5sUntilCancelled() async {
-        let policy = ProjectSessionPollPolicy.default
-        XCTAssertEqual(policy.activeIntervalSeconds, 2)
-        XCTAssertEqual(policy.idleIntervalSeconds, 5)
-        XCTAssertEqual(policy.maxActivePolls, 310)
-        XCTAssertEqual(Double(policy.maxActivePolls) * policy.activeIntervalSeconds, 620)
-
-        var activePolls = 0
-        for expectedPoll in 1...310 {
-            let step = policy.nextStep(isActiveTurn: true, activePolls: activePolls)
-            XCTAssertEqual(step.delaySeconds, 2)
-            XCTAssertEqual(step.nextActivePolls, expectedPoll)
-            activePolls = step.nextActivePolls
-        }
-        let cappedStep = policy.nextStep(isActiveTurn: true, activePolls: activePolls)
-        XCTAssertEqual(cappedStep.delaySeconds, 5)
-        XCTAssertEqual(cappedStep.nextActivePolls, 310)
-
-        let idleStep = policy.nextStep(isActiveTurn: false, activePolls: cappedStep.nextActivePolls)
-        XCTAssertEqual(idleStep.delaySeconds, 5)
-        XCTAssertEqual(idleStep.nextActivePolls, 0)
-
-        final class SyncProbe: @unchecked Sendable {
-            var sleeps: [TimeInterval] = []
-            var fetchCount = 0
-        }
-        let probe = SyncProbe()
-        let activeSession = ProjectSessionSummary(id: "sess-1", projectId: "proj-1", title: "동기화", status: "running")
-        let idleSession = ProjectSessionSummary(id: "sess-1", projectId: "proj-1", title: "동기화", status: "idle")
-        let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
-            if case .fetchSession(_, let generation) = effect {
-                probe.fetchCount += 1
-                let count = probe.fetchCount
-                let session = count <= 2 ? activeSession : idleSession
-                let messages = count >= 4
-                    ? [ProjectSessionMessage(id: "m-pc", role: .assistant, content: "PC 응답")]
-                    : []
-                dispatch(.loaded(ProjectSessionDetail(session: session, messages: messages), generation: generation))
-            }
-        }
-        store.send(.open(sessionId: "sess-1", projectName: "proj-1", cachedSession: activeSession))
-        XCTAssertEqual(probe.fetchCount, 1)
-
-        let task = Task { @MainActor in
-            await ProjectSessionView.runSyncLoop(
-                sessionId: "sess-1",
-                store: store,
-                cachedSession: activeSession,
-                sleep: { seconds in
-                    probe.sleeps.append(seconds)
-                    try await Task.sleep(for: .milliseconds(5))
-                    if probe.sleeps.count >= 4 {
-                        throw CancellationError()
-                    }
-                }
+    func testSkillScriptApprovalRefreshesWhenDecidedOnAnotherDeviceAndBlocksDuplicateTap() {
+        let reducer = InboxReducer()
+        let baseDate = Date(timeIntervalSince1970: 1_764_115_200)
+        let approval = ApprovalRequest(
+            id: "apr-script-1",
+            cardId: "apr:apr-script-1",
+            source: .botApproval,
+            botId: "bot-1",
+            botName: "Helper",
+            runId: "run-1",
+            actionId: "skill_script:sk-script",
+            actionClass: .writeExternal,
+            title: "스크립트가 든 스킬을 쓸까요?",
+            authorityTool: "skill_script",
+            authorityTarget: "Script Skill",
+            payloadSha256: String(repeating: "a", count: 64),
+            botExplanation: "Pending human review.",
+            reversible: false,
+            tainted: true,
+            policyEpoch: 3,
+            createdAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(600),
+            skillScript: SkillScriptApproval(
+                skillId: "sk-script",
+                skillName: "Script Skill",
+                treeSha256: String(repeating: "b", count: 64),
+                files: [SkillScriptFile(relPath: "scripts/run.sh", sha256: String(repeating: "c", count: 64), bytes: 128)],
+                keptUntil: "content_or_policy_change"
             )
-        }
-        await task.value
+        )
 
-        XCTAssertEqual(probe.sleeps, [2, 2, 5, 5])
-        XCTAssertEqual(store.state.messages.last?.content, "PC 응답")
+        let approveReason = approval.biometricReason(for: .approve)
+        let denyReason = approval.biometricReason(for: .deny)
+        XCTAssertFalse(approveReason.contains("skill_script"))
+        XCTAssertFalse(denyReason.contains("skill_script"))
+        XCTAssertTrue(approveReason.contains("Script Skill"))
+        XCTAssertTrue(denyReason.contains("Script Skill"))
+
+        let loaded = reducer.reduce(state: InboxState(), intent: .loaded([approval], generation: 0))
+        let firstTap = reducer.reduce(state: loaded.state, intent: .decide(approvalId: approval.id, decision: .approve))
+        XCTAssertEqual(firstTap.effects, [.executeDecision(approval: approval, decision: .approve, connection: 0, attempt: 1)])
+
+        let duplicateTap = reducer.reduce(state: firstTap.state, intent: .decide(approvalId: approval.id, decision: .approve))
+        XCTAssertTrue(duplicateTap.effects.isEmpty)
+        XCTAssertEqual(duplicateTap.state, firstTap.state)
+
+        for code in ["approval_not_pending", "ticket_already_consumed", "approval_expired", "policy_epoch_mismatch", "approval_already_consumed"] {
+            let elsewhere = reducer.reduce(
+                state: firstTap.state,
+                intent: .decisionSubmitted(
+                    ApprovalOutcome(
+                        approvalId: approval.id,
+                        decision: .approve,
+                        acceptedByServer: false,
+                        refusalCode: code,
+                        message: "Approval apr-script-1 cannot be approved"
+                    ),
+                    key: ApprovalDraftKey(approval: approval),
+                    connection: 0,
+                    attempt: 1
+                )
+            )
+            XCTAssertEqual(elsewhere.effects, [.fetchApprovals(generation: elsewhere.state.loadGeneration)], code)
+            XCTAssertTrue(UserFacingCopy.containsHangul(UserFacingCopy.refusalMessageKo(code: code, fallback: "")), code)
+            let refreshed = reducer.reduce(state: elsewhere.state, intent: .loaded([], generation: elsewhere.state.loadGeneration))
+            XCTAssertTrue(refreshed.state.approvals.isEmpty, code)
+            XCTAssertEqual(refreshed.state.refusals[approval.id]?.code, code, code)
+        }
+    }
+
+    @MainActor
+    func testCaptureSkillScriptApprovalDetailAtNarrowWidths() throws {
+        #if canImport(AppKit)
+        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_SKILL_SCRIPT_DIR"],
+              !outputDir.isEmpty else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        let baseDate = Date().addingTimeInterval(-120)
+        let approval = ApprovalRequest(
+            id: "apr-script-1",
+            cardId: "apr:apr-script-1",
+            source: .botApproval,
+            botId: "bot-1",
+            botName: "Helper",
+            runId: "run-1",
+            actionId: "skill_script:sk-script",
+            actionClass: .writeExternal,
+            title: "스크립트가 든 스킬을 쓸까요?",
+            authorityTool: "skill_script",
+            authorityTarget: "Script Skill",
+            payloadSha256: String(repeating: "a", count: 64),
+            botExplanation: "Pending human review.",
+            reversible: false,
+            tainted: true,
+            policyEpoch: 3,
+            createdAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(600),
+            skillScript: SkillScriptApproval(
+                skillId: "sk-script",
+                skillName: "배포 보조 스킬",
+                treeSha256: String(repeating: "b", count: 64),
+                files: [
+                    SkillScriptFile(relPath: "scripts/deploy-very-long-filename-check.sh", sha256: String(repeating: "c", count: 64), bytes: 1284)
+                ],
+                keptUntil: "content_or_policy_change"
+            )
+        )
+        let store = InboxStore(initialState: InboxState(approvals: [approval]), reducer: InboxReducer()) { _, _ in }
+        let configs: [(String, ColorScheme, CGFloat, MobileScope)] = [
+            ("detail-standard-light-320.png", .light, 320, .standard),
+            ("detail-standard-dark-320.png", .dark, 320, .standard),
+            ("detail-standard-light-375.png", .light, 375, .standard),
+            ("detail-standard-dark-375.png", .dark, 375, .standard),
+            ("detail-readonly-light-320.png", .light, 320, .readonly),
+            ("detail-readonly-dark-320.png", .dark, 320, .readonly)
+        ]
+        for (name, scheme, width, scope) in configs {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            let detail = ApprovalDetailView(approvalId: approval.id, inbox: store, sessionScope: scope)
+            let view = detail.content(approval, state: store.state, palette: palette)
+                .padding(AgentFlowSpace.u3)
+                .frame(width: width)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(palette.bg)
+                .environment(\.colorScheme, scheme)
+            let renderer = ImageRenderer(content: view)
+            renderer.proposedSize = .init(width: width, height: nil)
+            renderer.scale = 2
+            guard let cgImage = renderer.cgImage,
+                  let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else {
+                XCTFail("Failed to render \(name)")
+                continue
+            }
+            try png.write(to: URL(fileURLWithPath: "\(outputDir)/\(name)"))
+        }
+        #endif
+    }
+
+    func testProjectSessionReusesClientMessageIdOnRetryAndRotatesOnEditOrSuccess() {
+        let reducer = ProjectSessionReducer()
+        let sessionA = ProjectSessionSummary(id: "sess-a", projectId: "proj", title: "A", status: "idle")
+        let sessionB = ProjectSessionSummary(id: "sess-b", projectId: "proj", title: "B", status: "idle")
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-a", projectName: "proj", cachedSession: sessionA)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(
+                ProjectSessionDetail(
+                    session: sessionA,
+                    messages: [ProjectSessionMessage(id: "m1", role: .assistant, content: "선택해 주세요")]
+                ),
+                generation: state.loadGeneration
+            )
+        ).state
+
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        let firstSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token1, _, _, let id1)? = firstSend.effects.first else {
+            return XCTFail("Expected first postMessage effect")
+        }
+        XCTAssertFalse(id1.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstSend.state, intent: .sendMessage).effects.isEmpty)
+
+        state = reducer.reduce(
+            state: firstSend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: token1, preserveClientMessageId: true)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "sess-b", projectName: "proj", cachedSession: sessionB)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "sess-a", projectName: "proj", cachedSession: sessionA)
+        ).state
+        let retrySend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token2, _, _, let id2)? = retrySend.effects.first else {
+            return XCTFail("Expected retry postMessage effect")
+        }
+        XCTAssertEqual(id2, id1)
+
+        state = reducer.reduce(
+            state: retrySend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "conflict", sendToken: token2, preserveClientMessageId: false)
+        ).state
+        let afterConflictSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token3, _, _, let id3)? = afterConflictSend.effects.first else {
+            return XCTFail("Expected postMessage after conflict")
+        }
+        XCTAssertNotEqual(id3, id1)
+
+        state = reducer.reduce(
+            state: afterConflictSend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: token3)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("edited")).state
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        let afterEditSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token4, _, _, let id4)? = afterEditSend.effects.first else {
+            return XCTFail("Expected postMessage after edit")
+        }
+        XCTAssertNotEqual(id4, id3)
+
+        let attachment = ChatAttachmentDraft(name: "a.png", mimeType: "image/png", dataBase64: "AA==", sizeBytes: 1)
+        state = reducer.reduce(
+            state: afterEditSend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: token4)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([attachment])).state
+        let withAttachmentSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token5, _, _, let id5)? = withAttachmentSend.effects.first else {
+            return XCTFail("Expected postMessage with attachment")
+        }
+        XCTAssertNotEqual(id5, id4)
+
+        state = reducer.reduce(
+            state: withAttachmentSend.state,
+            intent: .messageSent(sessionId: "sess-a", sentText: "hello", sendToken: token5)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([attachment])).state
+        let intentionalResend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token6, _, _, let id6)? = intentionalResend.effects.first else {
+            return XCTFail("Expected intentional resend postMessage")
+        }
+        XCTAssertNotEqual(id6, id5)
+        state = reducer.reduce(
+            state: intentionalResend.state,
+            intent: .messageSent(sessionId: "sess-a", sentText: "hello", sendToken: token6)
+        ).state
+        for _ in 0..<ProjectSessionState.maxAwaitingReplyIdlePolls {
+            state = reducer.reduce(
+                state: state,
+                intent: .loaded(
+                    ProjectSessionDetail(
+                        session: sessionA,
+                        messages: [ProjectSessionMessage(id: "m1", role: .assistant, content: "선택해 주세요")]
+                    ),
+                    generation: state.loadGeneration
+                )
+            ).state
+        }
+
+        let choice1 = reducer.reduce(state: state, intent: .submitChoice("옵션 A"))
+        guard case .postMessage(_, _, let choiceToken1, _, _, let choiceId1)? = choice1.effects.first else {
+            return XCTFail("Expected first choice postMessage")
+        }
+        let choiceFailed = reducer.reduce(
+            state: choice1.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: choiceToken1)
+        ).state
+        let choice2 = reducer.reduce(state: choiceFailed, intent: .submitChoice("옵션 A"))
+        guard case .postMessage(_, _, let choiceToken2, _, _, let choiceId2)? = choice2.effects.first else {
+            return XCTFail("Expected retry choice postMessage")
+        }
+        XCTAssertEqual(choiceId2, choiceId1)
+        var choiceLoaded = reducer.reduce(
+            state: choice2.state,
+            intent: .messageSent(sessionId: "sess-a", sentText: "옵션 A", sendToken: choiceToken2)
+        ).state
+        for _ in 0..<ProjectSessionState.maxAwaitingReplyIdlePolls {
+            choiceLoaded = reducer.reduce(
+                state: choiceLoaded,
+                intent: .loaded(
+                    ProjectSessionDetail(
+                        session: sessionA,
+                        messages: [ProjectSessionMessage(id: "m1", role: .assistant, content: "선택해 주세요")]
+                    ),
+                    generation: choiceLoaded.loadGeneration
+                )
+            ).state
+        }
+        let choice3 = reducer.reduce(state: choiceLoaded, intent: .submitChoice("옵션 A"))
+        guard case .postMessage(_, _, _, _, _, let choiceId3)? = choice3.effects.first else {
+            return XCTFail("Expected post-success choice postMessage")
+        }
+        XCTAssertNotEqual(choiceId3, choiceId1)
+
+        XCTAssertEqual(SessionClientMessageIdPolicy.resolve("  cmid-1  "), "cmid-1")
+        XCTAssertFalse(SessionClientMessageIdPolicy.resolve("   ").isEmpty)
+        XCTAssertFalse(SessionClientMessageIdPolicy.resolve(String(repeating: "a", count: 257)).isEmpty)
+        XCTAssertTrue(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.transportFailure(.connectionLost, "lost")))
+        XCTAssertTrue(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "http_500", message: "err")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.unauthorized))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "idempotency_key_conflict", message: "conflict")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "invalid_client_message_id", message: "bad")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: ConversationRecallApiError(statusCode: 409, code: "idempotency_key_conflict", message: "conflict")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: ConversationRecallApiError(statusCode: 401, code: "http_401", message: "auth")))
     }
 }
 

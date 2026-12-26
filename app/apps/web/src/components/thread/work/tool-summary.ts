@@ -20,6 +20,16 @@ const SUMMARY_KEYS = [
 /** The unmistakable start of a JSON document (`{"`, `[{`, `["`), even when it is cut short. */
 const JSON_START = /^[[{]\s*[[{"]/;
 
+const HIDDEN_OUTPUT = /^\[REDACTED sha256:[0-9a-fA-F]{12}\]$/;
+
+export function isHiddenMarker(text: string | undefined): boolean {
+  return text !== undefined && HIDDEN_OUTPUT.test(text.trim());
+}
+
+export function hidesWholeOutput(output: string | undefined, error: string | undefined): boolean {
+  return isHiddenMarker(output?.trim() || error);
+}
+
 /**
  * A short, readable one-line summary of a tool's text output for its collapsed row: a JSON
  * result gives its first descriptive field (or its item count), plain text its first non-empty
@@ -147,12 +157,7 @@ export function errorSummaryFromOutput(
 }
 
 /** Cut to `max` characters (by code point), ending with an ellipsis when cut. */
-export function clipText(text: string, max: number): string {
-  return clip(text, max);
-}
-
-/** Cut to `max` characters (by code point), ending with an ellipsis when cut. */
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   const chars = Array.from(text);
   if (chars.length <= max) return text;
   return `${chars

@@ -7,10 +7,13 @@ import {
   type BotTemplateListingV1,
   type BringItOverSource,
   type FromALinkPreviewResult,
+  type ParsedSchedule,
+  ParsedScheduleSchema,
   type RoutineSafeDryRunResult,
   RoutineSafeDryRunResultSchema,
   type WorkBoardBucket,
   type WorkBoardSnapshot,
+  WorkBoardSnapshotSchema,
 } from "@codeden/contracts";
 
 export type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
@@ -397,18 +400,26 @@ export async function fetchWorkBoardSnapshot(params?: {
   readonly search?: string;
   readonly cursor?: string;
   readonly limit?: number;
+  readonly signal?: AbortSignal;
 }): Promise<WorkBoardSnapshot> {
   const qs = new URLSearchParams();
+  qs.set("view", "snapshot");
   if (params?.botId) qs.set("botId", params.botId);
   if (params?.bucket) qs.set("bucket", params.bucket);
   if (params?.search) qs.set("search", params.search);
   if (params?.cursor) qs.set("cursor", params.cursor);
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
-  const suffix = qs.toString();
-  const res = await fetch(`${serverOrigin}/api/bots/board${suffix ? `?${suffix}` : ""}`, {
+  const res = await fetch(`${serverOrigin}/api/bots/board?${qs.toString()}`, {
     credentials: "include",
+    ...(params?.signal ? { signal: params.signal } : {}),
   });
-  return readJsonPayload<WorkBoardSnapshot>(res);
+  const payload = await readJsonPayload<unknown>(res);
+  try {
+    return WorkBoardSnapshotSchema.parse(payload);
+  } catch (err) {
+    console.error("[bot-templates-api] work board snapshot schema mismatch", err);
+    throw new BotApiError("invalid_response", { status: res.status, code: "invalid_response" });
+  }
 }
 
 export async function runBotRoutineSafeDryRun(
@@ -431,6 +442,32 @@ export async function runBotRoutineSafeDryRun(
     console.error("[bot-templates-api] routine dry-run schema mismatch", err);
     throw new Error("안전 테스트 응답 형식이 올바르지 않습니다.");
   }
+}
+
+export async function runBotRoutineNow(botId: string, routineId: string): Promise<void> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    },
+  );
+  await readJsonPayload<unknown>(res);
+}
+
+export async function parseScheduleText(
+  text: string,
+  tzOffsetMinutes: number,
+): Promise<ParsedSchedule | null> {
+  const res = await fetch(`${serverOrigin}/api/schedules/parse`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, tzOffsetMinutes }),
+  });
+  return ParsedScheduleSchema.safeParse(await readJsonPayload<unknown>(res)).data ?? null;
 }
 
 export type RoutineScheduleMode =
@@ -465,6 +502,7 @@ export interface BotRoutineMutationInput {
     readonly timezone?: string;
   } | null;
   readonly critical?: boolean;
+  readonly deepDrill?: boolean;
   readonly skillIds?: readonly string[];
   readonly workflowId?: string | null;
 }

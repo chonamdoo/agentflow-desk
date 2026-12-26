@@ -2,12 +2,9 @@ import { z } from "zod";
 import { Id } from "./common";
 import { Artifact } from "./entities/artifact";
 
-/**
- * Image generation settings screen and test button (§12.5). The `generate_image` MCP tool
- * itself is described in the server's tool registry.
- */
+/** Image generation settings screen and test button (§12.5). */
 
-export const ImageEngineId = z.enum(["codex", "gemini", "openai"]);
+export const ImageEngineId = z.string().min(1);
 export type ImageEngineId = z.infer<typeof ImageEngineId>;
 
 /** One engine as the Settings screen shows it. */
@@ -33,7 +30,7 @@ export const ImageUsage = z.object({
 });
 export type ImageUsage = z.infer<typeof ImageUsage>;
 
-/** `GET /api/images/engines?projectId=`: engines, the one `generate_image` would use, usage. */
+/** `GET /api/images/engines?projectId=`: engines, the active one, usage. */
 export const ImageEnginesResponse = z.object({
   engines: z.array(ImageEngineStatus),
   /** The engine chosen for these settings (with the project's override applied), or why none. */
@@ -50,7 +47,7 @@ export type ImageEnginesResponse = z.infer<typeof ImageEnginesResponse>;
  * the daily cap.
  */
 export const ImageTestRequest = z.object({
-  engine: z.enum(["auto", "codex", "gemini", "openai"]).optional(),
+  engine: ImageEngineId.optional(),
   projectId: Id.optional(),
   generate: z.boolean().optional(),
   prompt: z.string().min(1).max(2_000).optional(),

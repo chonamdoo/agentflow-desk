@@ -524,9 +524,10 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         sState = sessionReducer.reduce(state: sState, intent: .attachMaterial(material)).state
 
         let sSend = sessionReducer.reduce(state: sState, intent: .sendMessage)
-        guard case .postMessageWithMaterial(_, let sentSessionText, let sToken, _, let sentAtts, let sentRef)? = sSend.effects.first else {
+        guard case .postMessageWithMaterial(_, let sentSessionText, let sToken, _, let sentAtts, let sentRef, let sClientId1)? = sSend.effects.first else {
             return XCTFail("Expected postMessageWithMaterial effect")
         }
+        XCTAssertFalse(sClientId1.isEmpty)
         XCTAssertEqual(sentSessionText, exactDraft)
         XCTAssertEqual(sentAtts, [attachment])
         XCTAssertEqual(sentRef, material.ref)
@@ -546,9 +547,10 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertEqual(sFailed.materialSendRefusal, .requestMismatch)
 
         let sRetry = sessionReducer.reduce(state: sFailed, intent: .sendMessage)
-        guard case .postMessageWithMaterial(_, _, let sToken2, _, _, _)? = sRetry.effects.first else {
+        guard case .postMessageWithMaterial(_, _, let sToken2, _, _, _, let sClientId2)? = sRetry.effects.first else {
             return XCTFail("Expected retry postMessageWithMaterial effect")
         }
+        XCTAssertEqual(sClientId2, sClientId1)
         let sSucceeded = sessionReducer.reduce(
             state: sRetry.state,
             intent: .messageSent(sessionId: "s-1", sentText: exactDraft, sendToken: sToken2)
@@ -980,45 +982,6 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertTrue(projects.state.materialsByProjectId.isEmpty)
         XCTAssertNil(projectSession.state.attachedMaterial)
         XCTAssertNil(roomDetail.state.attachedMaterial)
-    }
-
-    @MainActor
-    func testPhaseBHomeAndMaterialViewsConstructCleanly() {
-        let material = sampleMaterialDraft(projectId: "proj-1", kind: .document)
-        let bar = AttachedMaterialBar(
-            material: material,
-            refusal: .versionMismatch,
-            onRefreshMaterial: {},
-            onSwitchTarget: {},
-            onUnlink: {}
-        )
-        let topChrome = HomeTopChrome(
-            title: "AgentFlow",
-            pillState: .resolve(isConnected: true, pendingConfirmations: 0),
-            hasAttentionDot: false,
-            estopActive: false,
-            onOpenDrawer: {},
-            onTapPill: {}
-        )
-        let checklistBlock = GenUiBlock(
-            id: "chk-1",
-            rawKind: GenUiAllowedKind.toggleGroup.rawValue,
-            agentName: "EventBot",
-            title: "행사 체크리스트",
-            options: [GenUiOption(id: "i-1", title: "장소 예약", subtitle: "", selected: false)],
-            plainTextFallback: "행사 체크리스트"
-        )
-        let checklistFrame = GenUiFrameView(
-            block: checklistBlock,
-            checklistCheckedOverrides: ["i-1": true],
-            checklistSupported: true,
-            checklistReadonly: false,
-            onToggleChecklistItem: { _, _ in }
-        )
-
-        XCTAssertNotNil(bar.body)
-        XCTAssertNotNil(topChrome.body)
-        XCTAssertNotNil(checklistFrame.body)
     }
 
     func testB3HomeGeneralSendForwardsMaterialRefAndPreservesExactWhitespaceOnFailure() async throws {

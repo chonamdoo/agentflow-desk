@@ -7,7 +7,6 @@ export const QA_EVIDENCE_SCHEMA_VERSION = "mobile-qa-evidence/1" as const;
 export const MAX_HARNESS_PLAN_PHASES = 32;
 export const MAX_HARNESS_PLAN_ITEMS_PER_PHASE = 128;
 export const MAX_HARNESS_CHILDREN_PER_RUN = 128;
-export const DEFAULT_VISIBLE_SUBAGENTS = 3;
 export const MAX_QA_ARTIFACTS_PER_RECORD = 32;
 export const MAX_QA_TRANSITIONS_PER_RECORD = 64;
 export const MAX_MORU_FRAME_STRIP_FRAMES = 16;
@@ -551,12 +550,14 @@ export const QaComputedVerdict = z
   .strict();
 export type QaComputedVerdict = z.infer<typeof QaComputedVerdict>;
 
+const QaHostCli = z.enum(["codex", "claude", "manual_external", "agy_standalone_manual"]);
+
 export const QaEvidenceSubmitRequest = z
   .object({
     projectId: z.string().regex(SAFE_SEGMENT_ID_RE),
     runId: z.string().regex(SAFE_SEGMENT_ID_RE).nullable().default(null),
     layer: QaEvidenceLayer,
-    hostCli: z.enum(["codex", "claude", "manual_external", "agy_standalone_manual"]),
+    hostCli: QaHostCli,
     externalManualHandoff: z.boolean().default(true),
     build: QaBuildIdentity,
     device: QaDeviceContext.nullable().default(null),
@@ -579,7 +580,7 @@ export const QaEvidenceRecord = z
     projectId: z.string().regex(SAFE_SEGMENT_ID_RE),
     runId: z.string().regex(SAFE_SEGMENT_ID_RE).nullable(),
     layer: QaEvidenceLayer,
-    hostCli: z.enum(["codex", "claude", "manual_external", "agy_standalone_manual"]),
+    hostCli: QaHostCli,
     externalManualHandoff: z.boolean(),
     submittedBy: safeTrimmedText(96),
     submittedAt: SafeIsoUtcTimestamp,

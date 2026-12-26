@@ -1,8 +1,10 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
-import { expect, type Page, type Route, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+import { requestedAfWrites } from "./support/af-calls";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { type PageTraffic, proxyPageTraffic } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface ExternalAfStubCallRecord {
@@ -27,7 +29,7 @@ function readExternalAfStubCalls(server: E2eServer): ExternalAfStubCallRecord[] 
 }
 
 function readExternalAfStubWriteCalls(server: E2eServer): ExternalAfStubCallRecord[] {
-  return readExternalAfStubCalls(server).filter((call) => call.kind === "write");
+  return requestedAfWrites(readExternalAfStubCalls(server));
 }
 
 function seedBoard(server: E2eServer, snapshot: Record<string, unknown>) {
@@ -66,6 +68,8 @@ function parseStartReceipt(rawReceipt: { origin?: string; run?: string; stdout?:
 
 test.describe("C23 web board against real af-desk-server with external af-stub executor (#834)", () => {
   let server: E2eServer;
+  let traffic: PageTraffic;
+  const proxied = () => ({ ...server, launchUrl: traffic.proxy.rewriteUrl(server.launchUrl) });
 
   test.beforeAll(async () => {
     test.setTimeout(120_000);
@@ -73,6 +77,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       useAfStub: true,
       env: withClaudeDiscovery,
     });
+    traffic = await proxyPageTraffic(() => server.url);
     const headers = {
       authorization: `Bearer ${server.token}`,
       "content-type": "application/json",
@@ -92,6 +97,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
   });
 
   test.afterAll(async () => {
+    await traffic?.proxy.close();
     await server?.stop();
   });
 
@@ -183,7 +189,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     expect(liveCodexDescriptor?.enabled).toBe(false);
     expect(liveCodexDescriptor?.capabilities?.afCodingDelegation).toBe(true);
 
-    await openProjectWorkTab(page, server, afProjectId);
+    await openProjectWorkTab(page, proxied(), afProjectId);
 
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-start-dialog")).toBeVisible();
@@ -235,7 +241,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       data: { providers: { disabled: ["claude", "codex", "agy"] } },
     });
     expect(disableAllPatch.ok(), await disableAllPatch.text()).toBe(true);
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("");
     await expect(page.getByTestId("af-start-provider-blocked")).toHaveAttribute(
@@ -251,7 +257,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(enablePatch.ok(), await enablePatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-start-dialog")).toBeVisible();
     await expect(page.getByTestId("af-start-flow-chip-bugfix")).toBeVisible();
@@ -360,7 +366,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(claudeProjPatch.ok(), await claudeProjPatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("claude");
     await page.getByTestId("af-start-flow-chip-bugfix").click();
@@ -406,7 +412,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(codexProjPatch.ok(), await codexProjPatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("codex");
     await expect(page.getByTestId("af-start-codex-model-hidden")).toBeVisible();
@@ -544,7 +550,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     ).toBeVisible();
     expect(readExternalAfStubWriteCalls(server)).toHaveLength(writesBeforeRevokedUi);
 
-    await openProjectWorkTab(page, server, afProjectId);
+    await openProjectWorkTab(page, proxied(), afProjectId);
     await expect(createdCard.getByTestId("af-card-state")).toHaveText("PAUSED");
     await Promise.all([
       page.waitForResponse((res) => res.url().endsWith("/api/af/resume") && res.status() === 200),
@@ -682,6 +688,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(truthCard.getByTestId("af-card-state")).toHaveText("WORKING");
     await expect(truthCard.getByTestId("af-card-run-done-missing")).toBeVisible();
     await expect(truthCard.getByTestId("af-action-publish")).toHaveCount(0);
+    await expect(truthCard.getByTestId("af-action-gc")).toHaveCount(0);
 
     const missingRunCard = page.getByTestId("af-card-card:c23-ready-no-run");
     await expect(missingRunCard).toHaveAttribute("data-run-done", "false");
@@ -739,7 +746,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
                 key: "card:c23-pr-open-live",
                 origin: "card:c23-pr-open-live",
                 title: "PR_OPEN while desired=live",
-                provider: "claude",
+                provider: "local-llm",
                 host: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
                 request_id: "req-c23-3",
                 run: "run-c23-pr-open",
@@ -795,7 +802,41 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(prOpenCard).toHaveAttribute("data-run-done", "true");
     await expect(prOpenCard.getByTestId("af-card-state")).toHaveText("PR_OPEN");
     await expect(prOpenCard.getByTestId("af-card-pr-link")).toBeVisible();
-    await expect(prOpenCard.getByTestId("af-action-merge")).toBeVisible();
+    const mergeButton = prOpenCard.getByTestId("af-action-merge");
+    await expect(mergeButton).toBeVisible();
+    await expect(prOpenCard).toContainText("local-llm");
+
+    const mergeCalls = () =>
+      readExternalAfStubWriteCalls(server).filter((call) => call.argv[0] === "merge");
+    const movedSha = "89abcdef0123456789abcdef0123456789abcdef";
+    for (const [index, [github, code, reason]] of (
+      [
+        [{ head: movedSha, confirmed: false }, 2, "sha_mismatch"],
+        [{ head: prSha, confirmed: false }, 4, "병합됐는지 확인하지 못했어요"],
+      ] as const
+    ).entries()) {
+      writeFileSync(join(server.afStateDir, "github-pr.json"), JSON.stringify(github));
+      const [mergeResponse] = await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/af/merge")),
+        mergeButton.click(),
+      ]);
+      expect(mergeResponse.request().postDataJSON()).toEqual({
+        project: afProjectId,
+        run: "run-c23-pr-open",
+        expect: prSha,
+      });
+      expect(mergeResponse.status(), await mergeResponse.text()).toBe(200);
+      expect((await mergeResponse.json()).code).toBe(code);
+      await expect(page.getByText(new RegExp(reason))).toBeVisible();
+      await expect(page.getByText("머지를 요청했습니다.")).toHaveCount(0);
+      expect(mergeCalls()).toHaveLength(index + 1);
+      expect(mergeCalls().at(-1)).toMatchObject({
+        argv: ["merge", "--run", "run-c23-pr-open", "--expect", prSha],
+        code,
+        human: true,
+      });
+      await expect(mergeButton).toBeEnabled();
+    }
 
     await prOpenCard.getByTestId("af-card-select-run-run-c23-pr-open").click();
     const [initialNodesRes] = await Promise.all([
@@ -870,29 +911,25 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     const heldNodesReleased = new Promise<void>((resolve) => {
       releaseHeldNodes = resolve;
     });
-    let markNodesHeld!: (request: ReturnType<Route["request"]>) => void;
-    const nodesHeld = new Promise<ReturnType<Route["request"]>>((resolve) => {
+    let markNodesHeld!: () => void;
+    const nodesHeld = new Promise<void>((resolve) => {
       markNodesHeld = resolve;
     });
     let holdPending = true;
-    const isQaNodesUrl = (url: URL) => url.pathname === "/api/qa/nodes";
-    const holdNextQaNodesGet = async (route: Route) => {
-      if (!holdPending || route.request().method() !== "GET") {
-        await route.fallback();
-        return;
-      }
+    const releaseNodesRule = traffic.onPageRequest("/api/qa/nodes", async (ctx) => {
+      if (!holdPending || ctx.method !== "GET") return undefined;
       holdPending = false;
-      markNodesHeld(route.request());
-      try {
-        await heldNodesReleased;
-      } finally {
-        await route.continue();
-      }
-    };
-    await page.route(isQaNodesUrl, holdNextQaNodesGet);
+      markNodesHeld();
+      await heldNodesReleased;
+      return undefined;
+    });
     try {
+      const heldRequest = page.waitForRequest(
+        (req) => req.method() === "GET" && new URL(req.url()).pathname === "/api/qa/nodes",
+      );
       await runPanel.getByTestId("af-run-tab-qa").click();
-      const heldNodesRequest = await nodesHeld;
+      const heldNodesRequest = await heldRequest;
+      await nodesHeld;
       await expect(runPanel.getByTestId("qa-create-btn")).toBeDisabled();
       await expect(
         runPanel.locator('[data-testid="qa-node-status-bar"][data-node-status="online"]'),
@@ -905,7 +942,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       expect((await freshNodesRes.json()).anyOnline).toBe(true);
     } finally {
       releaseHeldNodes();
-      await page.unroute(isQaNodesUrl, holdNextQaNodesGet);
+      releaseNodesRule();
     }
     await expect(nodeStatusBar).toHaveAttribute("data-node-status", "online");
     await expect(nodeStatusBar).toContainText("E2E QA Runner");

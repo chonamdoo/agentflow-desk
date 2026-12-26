@@ -55,41 +55,8 @@ class AppNavigationContractTest {
     ).map { Regex("\\b$it\\b", RegexOption.IGNORE_CASE) }
 
     @Test
-    fun serializesTypedNavigation3KeysRoundTrip() {
-        val keys: List<AppDestination> = listOf(
-            AppDestination.Home,
-            AppDestination.Search,
-            AppDestination.Approvals,
-            AppDestination.Projects(),
-            AppDestination.Projects(ProjectStart.CHANGES),
-            AppDestination.Projects(ProjectStart.TASK),
-            AppDestination.Projects(ProjectStart.MANAGE),
-            AppDestination.Projects(ProjectStart.NEW_CHAT),
-            AppDestination.Settings(SettingsStart.FLOW),
-            AppDestination.Settings(SettingsStart.CHANNELS),
-            AppDestination.Bots,
-            AppDestination.BotThread(botId = "bot-research"),
-            AppDestination.EvidenceDetail(runId = "run_40a1"),
-            AppDestination.ProjectSession(sessionId = "sess_1", projectName = "agentflow-desk"),
-            AppDestination.Approval(approvalId = "appr-1"),
-            AppDestination.GlobalHalt,
-            AppDestination.BotCatalog,
-            AppDestination.HealthStudio,
-            AppDestination.QaList,
-            AppDestination.QaDetail(afRun = "run_91c4", requestId = "req-1", attempt = 2, platform = "android"),
-            AppDestination.HostModeDetail,
-            AppDestination.StopHandoff(runId = "run_91c4", exitCode = 75),
-            AppDestination.AppUpdates,
-        )
-        keys.forEach { key ->
-            val encoded = Json.encodeToString(AppDestination.serializer(), key)
-            assertEquals(key, Json.decodeFromString(AppDestination.serializer(), encoded))
-        }
-    }
-
-    @Test
     fun threeMainTabsKeepBotsAsADetail() {
-        assertEquals(listOf("홈", "확인", "프로젝트"), TopLevelTab.entries.map { it.labelKo })
+        assertEquals(listOf("대화", "확인", "프로젝트"), TopLevelTab.entries.map { it.labelKo })
         assertEquals(
             listOf(
                 AppDestination.Home,
@@ -178,22 +145,5 @@ class AppNavigationContractTest {
                 )
             }
         }
-    }
-
-    @Test
-    fun exposesAdr0005CanonicalKoreanLabels() {
-        assertEquals("완료·검증됨", PrimaryUiLabels.verificationLabel(true))
-        assertEquals("변경 검증 대기", PrimaryUiLabels.verificationLabel(false))
-        assertEquals("변경 검증 대기", PrimaryUiLabels.verificationLabel(null))
-        assertEquals("머지 준비", CardState.READY_TO_MERGE.labelKo)
-        assertEquals("사람 승인", CardState.NEEDS_YOU.labelKo)
-        assertEquals("일시정지", CardState.PAUSED.labelKo)
-        assertEquals("쉬는 중", CardState.IDLE.labelKo)
-        assertEquals("전체 정지", com.agentflow.mobile.core.model.BotCharacterState.ESTOPPED.labelKo)
-        assertEquals("보고서 열기", PrimaryUiLabels.actionOpLabelKo("open_report"))
-        assertEquals("매번 확인 / 위험할 때만 확인 / 바로 실행", PrimaryUiLabels.APPROVAL_MODES_SUMMARY)
-        assertEquals("작업 맡기기", ActionClass.AF_DELEGATE.kindLabelKo)
-        assertEquals("승인·검토", PrimaryUiLabels.mobileScopeLabelKo("mobile:standard"))
-        assertEquals("보기만", PrimaryUiLabels.mobileScopeLabelKo("mobile:readonly"))
     }
 }

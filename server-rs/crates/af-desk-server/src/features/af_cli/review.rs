@@ -19,10 +19,13 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
 
-use crate::capability::FeatureSupport;
+use crate::batch1_context::db_error_response;
+pub use crate::capability::FeatureSupport;
+use crate::features::af_cli::context::AfHttpContext;
+use crate::features::read_api::registry::Registry;
+use crate::http_primitives::parse_json_body_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::{
@@ -107,7 +110,7 @@ pub fn evaluate_provider_usability(
 pub async fn handle(
     method: &Method,
     path: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     match (method, path) {
         (&Method::GET, "/af/review/status") => Some(handle_status(ctx).await),
@@ -117,7 +120,7 @@ pub async fn handle(
     }
 }
 
-pub async fn collect_start_preflight_for_ctx(ctx: &Batch2Context<'_>) -> Option<Value> {
+pub async fn collect_start_preflight_for_ctx(ctx: &AfHttpContext<'_>) -> Option<Value> {
     let body = serde_json::from_slice::<Value>(ctx.body).ok()?;
     let project_arg = body
         .get("project")
@@ -133,7 +136,7 @@ pub async fn collect_start_preflight_for_ctx(ctx: &Batch2Context<'_>) -> Option<
 
 pub(super) async fn resolve_start_project(
     project: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
     match resolve_project_root(project, ctx).await {
         Err(resp)
@@ -175,7 +178,7 @@ pub async fn attach_start_preflight_value(preflight: Value, resp: &mut Response<
 pub async fn collect_start_preflight(
     project_root: &Path,
     project_arg: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Value> {
     let disk_kit = read_kit_from_disk(project_root);
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
@@ -210,7 +213,7 @@ pub async fn collect_start_preflight(
     }))
 }
 
-async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_status(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let q = parse_query_map(ctx.raw_query);
     let raw_project_id = q
         .get("projectId")
@@ -218,6 +221,23 @@ async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(String::as_str)
         .unwrap_or("");
     let refresh = matches!(q.get("refresh").map(String::as_str), Some("1" | "true"));
+    let b1 = ctx.as_batch1();
+    let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+    if scope.is_restricted() {
+        let aliases = match run_db(ctx.db, Registry::aliases).await {
+            Ok(aliases) => aliases,
+            Err(err) => return db_error_response(err, &b1),
+        };
+        if !scope.allows(Some(raw_project_id), &aliases) {
+            return json_error_opts(
+                StatusCode::NOT_FOUND,
+                "project_not_found",
+                &format!("No project {raw_project_id}"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    }
     let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
@@ -227,8 +247,8 @@ async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
 }
 
-async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let body = match parse_json_body(ctx.body, ctx) {
+async fn handle_update_config(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
+    let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -280,10 +300,9 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 );
             }
         };
-        let parallel_support = match ctx.server_state.as_deref() {
-            Some(state) => {
-                let caps = state
-                    .af_cli_probe
+        let parallel_support = match ctx.af_cli_probe.as_deref() {
+            Some(probe) => {
+                let caps = probe
                     .probe_or_cached_with_launch(
                         ctx.data_dir,
                         &project_root,
@@ -497,8 +516,8 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
     )
 }
 
-async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let body = match parse_json_body(ctx.body, ctx) {
+async fn handle_set_floor(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
+    let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -570,7 +589,7 @@ async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 async fn invoke_af_write(
     argv: &[String],
     project_root: &Path,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<AfInvokeResult, Response<Full<Bytes>>> {
     invoke_af_write_with_stdin(argv, None, project_root, ctx).await
 }
@@ -579,7 +598,7 @@ async fn invoke_af_write_with_stdin(
     argv: &[String],
     stdin_bytes: Option<&[u8]>,
     project_root: &Path,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<AfInvokeResult, Response<Full<Bytes>>> {
     invoke_af_with_options_and_stdin(
         AfInvokeOptions {
@@ -604,7 +623,7 @@ async fn build_review_status(
     project_root: &Path,
     disk_kit: Option<Value>,
     refresh: bool,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Value {
     build_review_status_bundle(project_id, project_root, disk_kit, refresh, ctx)
         .await
@@ -616,7 +635,7 @@ async fn build_review_status_bundle(
     project_root: &Path,
     disk_kit: Option<Value>,
     refresh: bool,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> ReviewStatusBundle {
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
     let has_afdesk6 = capabilities.iter().any(|c| c == AFDESK_REVIEW_CAPABILITY);
@@ -632,7 +651,6 @@ async fn build_review_status_bundle(
     let setup_completed = is_setup_completed(&settings);
     let disabled = read_disabled_providers(ctx.data_dir);
     let setup_status = ctx
-        .state
         .setup_status_cache
         .get_status(ctx.data_dir, setup_completed, refresh)
         .await;
@@ -875,7 +893,7 @@ async fn build_review_status_bundle(
 async fn invoke_review_show(
     project_id: &str,
     project_root: &Path,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Value> {
     let argv = vec![
         "review".to_string(),
@@ -1082,7 +1100,7 @@ fn parse_launcher_field(unit: Option<&Value>) -> Option<String> {
 }
 
 fn build_provider_model_metadata(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     accounts: &[Value],
 ) -> (Map<String, Value>, Map<String, Value>) {
     let snapshot_entries = ctx
@@ -1131,7 +1149,7 @@ fn review_error(
     status: StatusCode,
     code: &str,
     message: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     json_error_opts(status, code, message, ctx.csp_host, ctx.skip_csp)
 }
@@ -1143,12 +1161,18 @@ pub fn merge_start_preflight_into_payload(payload: &mut Value, preflight: Option
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
-    let kit_path = project_root
-        .join(".git")
-        .join("agent-flow")
-        .join("kit")
-        .join("kit.json");
+    read_kit_from_git_dir(&project_root.join(".git"))
+}
+
+fn read_kit_from_git_dir(git_dir: &Path) -> Option<Value> {
+    let kit_path = git_dir.join("agent-flow").join("kit").join("kit.json");
     let raw = fs::read_to_string(kit_path).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
     val.is_object().then_some(val)
+}
+
+pub(super) fn kit_has_capability(git_dir: &Path, capability: &str) -> bool {
+    extract_kit_capabilities(read_kit_from_git_dir(git_dir).as_ref())
+        .iter()
+        .any(|item| item == capability)
 }

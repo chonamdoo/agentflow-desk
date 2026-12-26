@@ -31,12 +31,6 @@ pub mod chat_scroll_reachability;
 pub mod code_review_settings_real_server_journey;
 #[path = "../composer_real_server_journey.rs"]
 pub mod composer_real_server_journey;
-#[cfg(unix)]
-#[path = "../ds3_spacing_real_server_journey.rs"]
-pub mod ds3_spacing_real_server_journey;
-#[cfg(unix)]
-#[path = "../ds6_common_tokens_real_server_journey.rs"]
-pub mod ds6_common_tokens_real_server_journey;
 #[path = "../evidence_decision_card_layout.rs"]
 pub mod evidence_decision_card_layout;
 #[cfg(unix)]
@@ -51,6 +45,9 @@ pub mod genui_thread_g57_real_server;
 #[path = "../global_search_real_server_journey.rs"]
 pub mod global_search_real_server_journey;
 #[cfg(unix)]
+#[path = "../inline_report_real_server_journey.rs"]
+pub mod inline_report_real_server_journey;
+#[cfg(unix)]
 #[path = "../mac_app_update_real_server_journey.rs"]
 pub mod mac_app_update_real_server_journey;
 #[path = "../media_preview_layout.rs"]
@@ -63,8 +60,6 @@ pub mod mobile_pairing_layout;
 #[cfg(unix)]
 #[path = "../model_defaults_source_real_server_journey.rs"]
 pub mod model_defaults_source_real_server_journey;
-#[path = "../ops_workbench_layout.rs"]
-pub mod ops_workbench_layout;
 #[path = "../pane_layout_audit.rs"]
 pub mod pane_layout_audit;
 #[cfg(unix)]

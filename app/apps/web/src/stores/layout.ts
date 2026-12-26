@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { type LastConversation, parseLastConversation } from "@/lib/last-conversation";
 import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
@@ -93,17 +94,24 @@ interface LayoutState {
    * it at that item instead of the end.
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
+  selectedFile: { sessionId: string; path: string; seq: number } | null;
   sideChat: { parentSessionId: string; sessionId: string } | null;
+  sideChatOnScreen: boolean;
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
+  shellSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
+  lastConversation: LastConversation | null;
+  rememberConversation: (next: (last: LastConversation | null) => LastConversation | null) => void;
   setSidebarWidth: (w: number | null) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number | null) => void;
   setActiveRightSessionId: (sessionId: string | null) => void;
+  setShellSessionId: (sessionId: string | null) => void;
   toggleRight: (open?: boolean, sessionId?: string) => void;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
+  openFileInPanel: (sessionId: string, path: string) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
   closeSideChat: () => void;
@@ -121,10 +129,22 @@ export const useLayoutStore = create<LayoutState>()(
       rightWidth: null,
       rightTab: "diff",
       childThread: null,
+      selectedFile: null,
       sideChat: null,
+      sideChatOnScreen: false,
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
+      shellSessionId: null,
       dismissedRightForSession: {},
+      lastConversation: null,
+      rememberConversation: (next) =>
+        set((s) => {
+          const last = s.lastConversation;
+          const visited = next(last);
+          return visited?.projectId === last?.projectId && visited?.sessionId === last?.sessionId
+            ? s
+            : { lastConversation: visited };
+        }),
       setSidebarWidth: (w) =>
         set({ sidebarWidth: w === null ? null : clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
@@ -135,6 +155,7 @@ export const useLayoutStore = create<LayoutState>()(
           if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
           return { activeRightSessionId: sessionId, rightSheetOpen: false };
         }),
+      setShellSessionId: (shellSessionId) => set({ shellSessionId }),
       toggleRight: (open, sessionId) =>
         set((s) => {
           const next = open ?? !s.rightOpen;
@@ -155,6 +176,14 @@ export const useLayoutStore = create<LayoutState>()(
           return { rightOpen: true };
         }),
       openRightTab: (tab) => set({ rightTab: tab, rightOpen: true, rightSheetOpen: true }),
+      openFileInPanel: (sessionId, path) =>
+        set((s) => ({
+          selectedFile: { sessionId, path, seq: (s.selectedFile?.seq ?? 0) + 1 },
+          activeRightSessionId: sessionId,
+          rightTab: "files",
+          rightOpen: true,
+          rightSheetOpen: true,
+        })),
       openChildThread: (sessionId, threadId, focusItemId) =>
         set({
           childThread: { sessionId, threadId, ...(focusItemId ? { focusItemId } : {}) },
@@ -192,9 +221,12 @@ export const useLayoutStore = create<LayoutState>()(
       },
       partialize: ({
         childThread: _c,
+        selectedFile: _sf,
         sideChat: _sc,
+        sideChatOnScreen: _so,
         rightSheetOpen: _s,
         activeRightSessionId: _ar,
+        shellSessionId: _ss,
         ...rest
       }) => rest,
       merge: (persistedState, currentState) => {
@@ -224,6 +256,7 @@ export const useLayoutStore = create<LayoutState>()(
           sidebarWidth,
           rightWidth,
           rightTab,
+          lastConversation: parseLastConversation(rest.lastConversation),
         };
       },
     },

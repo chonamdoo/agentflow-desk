@@ -1,21 +1,16 @@
-import type {
-  ApprovalDecision,
-  InboxItem,
-  InboxItemKind,
-  SessionToolApprovalRecord,
-} from "@codeden/contracts";
+import type { ApprovalDecision, InboxItem, InboxItemKind } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { AlertTriangle, ArrowDown, ArrowLeft, Inbox } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import {
   ApprovalReviewDetail,
-  dedupeApprovalInboxItems,
   resolveSafeApprovalTarget,
 } from "@/components/inbox/approval-review-detail";
+import { type DecisionFailures, InboxBotApprovals } from "@/components/inbox/bot-approvals";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import { InboxEmptyState } from "@/components/inbox/inbox-empty-state";
 import {
@@ -23,15 +18,25 @@ import {
   INBOX_KIND_SPEC,
   InboxEntry,
   inboxEntryId,
+  inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
+import { NaraNote } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
+import {
+  countWaiting,
+  LIVE_BOTS,
+  useBotApprovals,
+  useOpenConflicts,
+  usePendingToolApprovals,
+  withToolApprovals,
+} from "@/components/shell/sidebar/sidebar-bots";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
 import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isMockMode, useClient } from "@/lib/api";
+import { isMockMode } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
@@ -42,15 +47,11 @@ import {
   recentInboxItems,
   splitForDismiss,
 } from "@/lib/inbox";
-import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
+import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
-  decideSessionToolApproval,
-  fetchPendingToolApprovals,
   fetchSessionToolApprovals,
-  invalidatePendingToolApprovals,
-  pendingToolApprovalsKey,
   sessionToolApprovalsKey,
-  sessionToolApprovalToInboxItem,
+  submitSessionToolApprovalDecision,
   toApprovalRequestItem,
 } from "@/lib/tool-approvals";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -164,33 +165,8 @@ function InboxApprovalInspectorDetail({
 
   const handleDecide =
     matchedToolApproval && targetSessionId
-      ? async (decision: ApprovalDecision) => {
-          const mapped = decision === "deny" ? "deny" : "approve";
-          try {
-            const updated = await decideSessionToolApproval(
-              targetSessionId,
-              matchedToolApproval.approvalId,
-              {
-                decision: mapped,
-                actionHash: matchedToolApproval.actionHash,
-              },
-            );
-            queryClient.setQueryData<SessionToolApprovalRecord[]>(
-              sessionToolApprovalsKey(targetSessionId),
-              (prev) =>
-                prev
-                  ? prev.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry))
-                  : [updated],
-            );
-            return updated;
-          } finally {
-            void queryClient.invalidateQueries({
-              queryKey: sessionToolApprovalsKey(targetSessionId),
-            });
-            invalidatePendingToolApprovals(queryClient);
-            void queryClient.invalidateQueries({ queryKey: snapshotKey });
-          }
-        }
+      ? (decision: ApprovalDecision) =>
+          submitSessionToolApprovalDecision(queryClient, matchedToolApproval, decision)
       : undefined;
 
   return (
@@ -231,13 +207,13 @@ function InboxInspector({
   onSelectNext: () => void;
 }) {
   const project = useProject(item?.projectId);
-  const { t } = useI18n();
-  const kindCounts = new Map<InboxItemKind, number>();
+  const { lang, t } = useI18n();
+  const kindCounts = new Map<InboxItem["kind"], number>();
   for (const entry of openItems) {
     kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
   }
 
-  const spec = item ? INBOX_KIND_SPEC[item.kind] : null;
+  const spec = item ? inboxKindMeta(item.kind) : null;
   const isAf = item ? isAfInboxItem(item) : false;
   const afPayload = item
     ? (item.resolution as unknown as { af?: Record<string, unknown> })?.af
@@ -250,7 +226,7 @@ function InboxInspector({
           {
             key: "kind",
             label: t("inbox.kvKind"),
-            value: <span className="mono">{spec.label}</span>,
+            value: spec.known ? <span className="mono">{spec.label}</span> : t("inbox.badgeNotice"),
           },
           {
             key: "source",
@@ -264,9 +240,13 @@ function InboxInspector({
           },
           { key: "status", label: t("inbox.kvStatus"), value: item.status },
           { key: "priority", label: t("inbox.kvPriority"), value: item.priority },
-          { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt) },
-          { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
-          { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+          { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt, lang) },
+          ...(spec.known
+            ? [
+                { key: "opens", label: t("inbox.kvOpensOn"), value: t(spec.opensOn) },
+                { key: "resolves", label: t("inbox.kvResolvesVia"), value: t(spec.resolvesVia) },
+              ]
+            : []),
           ...(op
             ? [
                 {
@@ -304,13 +284,14 @@ function InboxInspector({
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === "Escape" && mobileDetailOpen && e.target === e.currentTarget) {
           onCloseMobileDetail();
         }
       }}
       className={cn(
-        "ds-drawer-enter space-y-4 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] p-4 xl:sticky xl:top-5",
-        isNeedsAttention ? "ds-amber-rim" : "ds-lift-2",
+        "ds-drawer-enter space-y-4 rounded-[var(--r-xl)] bg-[var(--card)] p-4 xl:sticky xl:top-5",
+        isNeedsAttention ? "shadow-[var(--lift-2)]" : "shadow-[var(--lift-1)]",
         mobileDetailOpen ? "block" : "hidden xl:block",
       )}
     >
@@ -323,10 +304,10 @@ function InboxInspector({
               variant="outline"
               data-testid="inbox-detail-back-btn"
               onClick={onCloseMobileDetail}
-              className="min-h-11 min-w-11 shrink-0 xl:hidden"
+              className="nara-focus-inset min-h-11 min-w-11 shrink-0 xl:hidden"
             >
               <ArrowLeft className="size-4" />
-              <span>목록으로</span>
+              <span>{lang === "ko" ? "목록으로" : "Back to list"}</span>
             </Button>
           )}
           <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
@@ -358,9 +339,11 @@ function InboxInspector({
               ground="s1"
             />
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              <Badge tone={spec.tone} icon={spec.icon}>
-                {spec.label}
-              </Badge>
+              {spec.known && (
+                <Badge tone={spec.tone} icon={spec.icon}>
+                  {spec.label}
+                </Badge>
+              )}
               <span
                 className="badge plain"
                 style={{ "--tone": "var(--idle)" } as React.CSSProperties}
@@ -433,36 +416,31 @@ function InboxInspector({
 }
 
 export function InboxPage({ focusItemId }: { focusItemId?: string }) {
-  const client = useClient();
   const { data: snapshot } = useSnapshot();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const disconnected = useConnectionStore((s) => s.disconnected);
   const loaded = snapshot !== undefined;
   const sessions = snapshot?.sessions ?? [];
-  const approvalsQuery = useQuery({
-    queryKey: pendingToolApprovalsKey(),
-    queryFn: fetchPendingToolApprovals,
-    enabled: !isMockMode,
-    retry: false,
-    refetchOnWindowFocus: true,
-  });
+  const approvalsQuery = usePendingToolApprovals();
   const pendingToolApprovals = approvalsQuery.data ?? [];
-  const approvalsFailed = listQueryFailed(approvalsQuery);
-  const approvalsLoading = !isMockMode && approvalsQuery.isPending && !approvalsFailed;
-  const sessionProjectById = new Map(sessions.map((s) => [s.id, s.projectId]));
-  const items = dedupeApprovalInboxItems([
-    ...(snapshot?.inbox ?? NO_ITEMS),
-    ...pendingToolApprovals.map((rec) =>
-      sessionToolApprovalToInboxItem(rec, sessionProjectById.get(rec.sessionId) ?? null),
-    ),
-  ]);
+  const botApprovalsQuery = useBotApprovals();
+  const botCards = botApprovalsQuery.data ?? [];
+  const [decisionFailures, setDecisionFailures] = useState<DecisionFailures>({});
+  const toolApprovalsFailed = listQueryFailed(approvalsQuery);
+  const botApprovalsFailed = listQueryFailed(botApprovalsQuery);
+  const approvalsFailed = toolApprovalsFailed || botApprovalsFailed;
+  const approvalsLoading =
+    (!isMockMode && approvalsQuery.isPending && !toolApprovalsFailed) ||
+    (LIVE_BOTS && botApprovalsQuery.isPending && !botApprovalsFailed);
+  const items = withToolApprovals(snapshot?.inbox ?? NO_ITEMS, pendingToolApprovals, sessions);
   const [filter, setFilter] = useState<InboxFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(focusItemId ?? null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const lastSelectTriggerRef = useRef<HTMLElement | null>(null);
-  const conflicts = useQuery({ queryKey: ["conflicts"], queryFn: () => client.listConflicts() });
+  const conflicts = useOpenConflicts();
   const conflictList = conflicts.data ?? [];
   const groups = groupInbox(items, filter);
-  const counts = inboxCounts(items, conflictList.length);
+  const counts = inboxCounts(items, conflictList.length + botCards.length);
   const resolved = recentInboxItems(items, filter);
   const countKnown = (f: InboxFilter) =>
     loaded &&
@@ -470,7 +448,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
-  const nothingListed = groups.length === 0 && !showConflicts;
+  const showBotApprovals =
+    conflictsShown &&
+    (botCards.length > 0 || Object.values(decisionFailures).some((failure) => !failure.cardOnly));
+  const nothingListed = groups.length === 0 && !showConflicts && !showBotApprovals;
   const body =
     !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))
       ? "loading"
@@ -499,7 +480,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { drawerNav } = useViewport();
   const empty = body === "empty" && !selectedItem && !drawerNav;
   const meta = countKnown("all")
-    ? t("inbox.waitingMeta", { count: counts.all })
+    ? t("inbox.waitingMeta", { count: countWaiting(items, conflictList, botCards.length) })
     : approvalsFailed
       ? t("inbox.countUnavailable")
       : t("inbox.loading");
@@ -522,10 +503,19 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     return () => cancelAnimationFrame(frame);
   }, [focusItemId, focusRendered]);
 
-  const viewConflicts =
-    body === "list" && showConflicts
+  const alsoStaying = [
+    ...(showBotApprovals
+      ? botCards.map((c) => ({ id: c.cardId, title: `${c.botName}: ${c.descriptor.tool}` }))
+      : []),
+    ...(body === "list" && showConflicts
       ? conflictList.map((c) => ({ id: c.id, title: `Already running: ${c.request.purpose}` }))
-      : [];
+      : []),
+  ];
+
+  const retryApprovals = () => {
+    if (toolApprovalsFailed) void approvalsQuery.refetch();
+    if (botApprovalsFailed) void botApprovalsQuery.refetch();
+  };
 
   const handleOpenDetail = (itemId: string) => {
     lastSelectTriggerRef.current =
@@ -567,14 +557,29 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     <>
       {!empty && (
         <PageHeader
-          icon={<Inbox />}
+          icon={<ShieldCheck />}
           title={t("inbox.title")}
           meta={meta}
-          actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
+          actions={<DismissView items={viewItems} alsoStaying={alsoStaying} />}
         />
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+      <div
+        data-testid="inbox-scroll"
+        className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
+      >
         <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-5 pb-8 sm:px-[calc(var(--s6u)+2*var(--border-hairline))] sm:pt-[calc(var(--s5u)-var(--border-hairline))]">
+          {disconnected && (
+            <NaraNote
+              tone="offline"
+              title={lang === "ko" ? "오프라인 상태예요" : "You're offline"}
+              reason={
+                lang === "ko"
+                  ? "연결이 복구될 때까지 결정을 보낼 수 없어요."
+                  : "Decisions are locked until the connection returns."
+              }
+              className="mb-4"
+            />
+          )}
           <div
             className={cn(
               "grid flex-1 gap-6",
@@ -583,7 +588,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           >
             <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
               <div
-                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-line sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
+                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-[var(--line)] sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
                 data-testid="inbox-filter-bar"
               >
                 {FILTERS.map((f) => {
@@ -598,10 +603,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                         setMobileDetailOpen(false);
                       }}
                       className={cn(
-                        "ds-press min-h-[calc(var(--sz-control-lg)-2*var(--border-hairline))] min-w-[var(--sz-control-md)] px-[calc(var(--s1u)-var(--border-hairline))] text-[length:var(--t-body)] whitespace-nowrap pointer-coarse:min-h-11 pointer-coarse:min-w-11",
+                        "nara-focus-inset ds-press min-h-[calc(var(--sz-control-lg)-2*var(--border-hairline))] min-w-[var(--sz-control-md)] rounded-[var(--r-sm)] px-[calc(var(--s1u)-var(--border-hairline))] text-[length:var(--t-body)] whitespace-nowrap pointer-coarse:min-h-11 pointer-coarse:min-w-11",
                         active
-                          ? "font-[number:var(--interface-active-weight)] text-[var(--tile-fg)] shadow-[inset_0_-2px_0_var(--action)]"
-                          : "font-[number:var(--interface-action-weight)] text-fg3 hover:text-fg",
+                          ? "bg-[var(--sel)] font-[number:var(--interface-active-weight)] text-[var(--fg)]"
+                          : "font-[number:var(--interface-action-weight)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
                       )}
                     >
                       <span>{t(f.labelKey)}</span>
@@ -633,8 +638,11 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   title={t("inbox.approvalsError")}
                   hint={t("inbox.approvalsErrorHint")}
                   retryLabel={t("inbox.retryApprovals")}
-                  retrying={approvalsQuery.isFetching}
-                  onRetry={() => void approvalsQuery.refetch()}
+                  retrying={
+                    (toolApprovalsFailed && approvalsQuery.isFetching) ||
+                    (botApprovalsFailed && botApprovalsQuery.isFetching)
+                  }
+                  onRetry={retryApprovals}
                 />
               )}
               {body === "list" && (
@@ -649,7 +657,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 <EmptyState
                   icon={<AlertTriangle />}
                   title={t("inbox.conflictsError")}
-                  className="py-24"
+                  className="py-[var(--s9u)]"
                   action={
                     <Button
                       size="sm"
@@ -666,7 +674,14 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               ) : body === "approvals-error" ? null : body === "empty" ? (
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
-                <div className="space-y-9">
+                <div className="space-y-[var(--s7u)]">
+                  {showBotApprovals && (
+                    <InboxBotApprovals
+                      cards={botCards}
+                      failures={decisionFailures}
+                      onFailures={setDecisionFailures}
+                    />
+                  )}
                   {showConflicts && (
                     <section>
                       <SectionLabel className="mb-3">

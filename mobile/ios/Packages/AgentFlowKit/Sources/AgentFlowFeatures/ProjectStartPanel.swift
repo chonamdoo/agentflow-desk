@@ -63,7 +63,6 @@ struct ProjectStartPanel: View {
     let onBrowseMaterials: () -> Void
     let onSuggest: (String) -> Void
     var isProjectPM = true
-    @State private var opened = Date()
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -72,7 +71,7 @@ struct ProjectStartPanel: View {
         let canBrowse = state.serverCapabilities.supportsProjectsMaterials && state.projects.contains { $0.id == projectId }
         let separator = widthClass == .compact ? "\n" : " "
         VStack(alignment: .leading, spacing: isProjectPM ? AgentFlowSpace.u4 : AgentFlowSpace.u3) {
-            Text(isProjectPM ? "안녕하세요! \(projectName) 프로젝트의\(separator)AgentFlow PM이에요." : "\(projectName) 프로젝트에서 새 대화 시작")
+            Text(isProjectPM ? "안녕하세요! \(projectName) 프로젝트의\(separator)Nara PM이에요." : "\(projectName) 프로젝트에서 새 대화 시작")
                 .font(AgentFlowFont.title.weight(.bold))
                 .foregroundStyle(palette.fg)
                 .accessibilityAddTraits(.isHeader)
@@ -92,13 +91,6 @@ struct ProjectStartPanel: View {
                     }
                     .frame(minHeight: AgentFlowSpace.u6 + AgentFlowSpace.u0_5, alignment: .leading)
                 }
-            }
-            if isProjectPM {
-                Text(opened, format: .verbatim("\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)", timeZone: .current, calendar: .current))
-                    .font(AgentFlowFont.monoSmall)
-                    .frame(minHeight: AgentFlowSpace.u4 + AgentFlowSpace.u0_5)
-                    .foregroundStyle(palette.fg3)
-                    .padding(.bottom, AgentFlowSpace.u1_5)
             }
             if canBrowse {
                 if let item = content.material {
@@ -121,16 +113,19 @@ struct ProjectStartPanel: View {
                 } else if state.materialsLoadingProjectIds.contains(projectId) {
                     ProgressView("최근 자료 불러오는 중")
                 } else if state.materialsErrorByProjectId[projectId] != nil {
-                    Button(action: reload) {
-                        Text("최근 자료 다시 불러오기")
-                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
+                    NaraNote(
+                        message: "최근 자료를 불러오지 못했어요",
+                        tone: .failed,
+                        actionTitle: "다시 불러오기",
+                        onAction: reload
+                    )
                 } else {
-                    Button(action: onBrowseMaterials) {
-                        Text("자료 찾아보기")
-                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                            .contentShape(Rectangle())
+                    NaraRow(
+                        title: "자료 찾아보기",
+                        action: onBrowseMaterials
+                    ) {
+                        Image(systemName: "folder")
+                            .foregroundStyle(palette.fg3)
                     }
                 }
             }

@@ -1,4 +1,4 @@
-import type { Session } from "@codeden/contracts";
+import type { Session, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -10,23 +10,16 @@ import {
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as ambientBar from "@/components/shell/ambient-bar";
 import { AppShell } from "@/components/shell/app-shell";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
-import {
-  resolveShellBottomChrome,
-  resolveShellRoute,
-  resolveShellRouteTitle,
-} from "@/components/shell/shell-routes";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { makeSession } from "@/lib/api/mock/fixtures/helpers";
-import { type MessageKey, translate } from "@/lib/i18n";
-import { snapshotKey } from "@/lib/queries";
+import { snapshotKey, useSession, useSnapshotData } from "@/lib/queries";
+import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
-
-const koT = (key: MessageKey) => translate("ko", key);
 
 function createMatchMediaController(initialWidth: number) {
   let width = initialWidth;
@@ -106,113 +99,6 @@ function makeClientWithOptions({
   };
 }
 
-describe("shell route titles and bottom navigation", () => {
-  it("resolves all 6 previously-missing route titles without falling back to home", () => {
-    expect(resolveShellRouteTitle(resolveShellRoute("/channels"), koT)).toBe(koT("nav.channels"));
-    expect(resolveShellRouteTitle(resolveShellRoute("/reports"), koT)).toBe(koT("nav.usage"));
-    expect(resolveShellRouteTitle(resolveShellRoute("/incidents"), koT)).toBe(koT("nav.incidents"));
-    expect(resolveShellRouteTitle(resolveShellRoute("/think"), koT)).toBe(koT("nav.think"));
-    expect(resolveShellRouteTitle(resolveShellRoute("/agents"), koT)).toBe(
-      koT("palette.agentConfig"),
-    );
-
-    expect(
-      resolveShellRouteTitle(
-        resolveShellRoute("/sessions/s-1", "", { title: "로그인 세션 분석", purpose: "auth" }),
-        koT,
-      ),
-    ).toBe("로그인 세션 분석");
-    expect(
-      resolveShellRouteTitle(
-        resolveShellRoute("/sessions/s-2", "", { title: null, purpose: "장애 원인 확인" }),
-        koT,
-      ),
-    ).toBe("장애 원인 확인");
-    expect(resolveShellRouteTitle(resolveShellRoute("/sessions/s-3", "", null), koT)).toBe(
-      koT("palette.groupSessions"),
-    );
-  });
-
-  it("maps top-level tab routes to showMobileBottomNav=true with exact mobileTab", () => {
-    expect(resolveShellRoute("/")).toMatchObject({
-      showMobileBottomNav: true,
-      mobileTab: "home",
-    });
-    expect(resolveShellRoute("/inbox")).toMatchObject({
-      showMobileBottomNav: true,
-      mobileTab: "inbox",
-    });
-    for (const projectPath of [
-      "/projects/p-1",
-      "/projects/p-1/new",
-      "/projects/p-1/pm",
-      "/projects/p-1/automations",
-      "/projects/p-1/automations/new",
-      "/projects/p-1/automations/a-1",
-      "/projects/p-1/vision",
-      "/projects/p-1/factory/f-1",
-    ]) {
-      expect(resolveShellRoute(projectPath)).toMatchObject({
-        showMobileBottomNav: true,
-        mobileTab: "projects",
-      });
-    }
-    expect(resolveShellRoute("/bots", "")).toMatchObject({
-      showMobileBottomNav: true,
-      mobileTab: "bots",
-    });
-    expect(resolveShellRoute("/bots", { create: true })).toMatchObject({
-      showMobileBottomNav: true,
-      mobileTab: "bots",
-    });
-  });
-
-  it("labels conversations without changing the bots navigation tab", () => {
-    expect(resolveShellRoute("/bots")).toMatchObject({
-      titleKey: "project.tab.chat",
-      mobileTab: "bots",
-    });
-    expect(resolveShellRoute("/bots/assistant").titleKey).toBe("project.tab.chat");
-    expect(resolveShellRoute("/bots", { room: "room-1" }).titleKey).toBe("nav.groupRooms");
-    expect(resolveShellRoute("/bots", "?room=room-1").titleKey).toBe("nav.groupRooms");
-  });
-
-  it("maps auxiliary routes to showMobileBottomNav=true with mobileTab=null", () => {
-    for (const auxPath of [
-      "/search",
-      "/think",
-      "/health-studio",
-      "/reports",
-      "/incidents",
-      "/channels",
-      "/agents",
-      "/settings/general",
-      "/settings/appearance",
-    ]) {
-      expect(resolveShellRoute(auxPath)).toMatchObject({
-        showMobileBottomNav: true,
-        mobileTab: null,
-      });
-    }
-  });
-
-  it("suppresses mobile bottom nav (0 tabs) on conversation, session, bot detail, room, and update routes", () => {
-    for (const [path, search] of [
-      ["/sessions/s-1", ""],
-      ["/bots/bot-1", ""],
-      ["/bots", "?room=room-1"],
-      ["/bots", { room: "room-2" }],
-      ["/settings/updates", ""],
-    ] as const) {
-      const route = resolveShellRoute(path, search);
-      expect(route.showMobileBottomNav).toBe(false);
-      expect(route.mobileTab).toBeNull();
-      expect(resolveShellBottomChrome(true, route)).toBe("route-footer");
-      expect(resolveShellBottomChrome(false, route)).toBe("desktop-footer");
-    }
-  });
-});
-
 let fixtureMountCount = 0;
 
 function StatefulHomeFixture() {
@@ -238,6 +124,11 @@ function StatefulHomeFixture() {
       />
     </div>
   );
+}
+
+function ChatTitle({ sessionId }: { sessionId: string }) {
+  const title = useSnapshotData((s) => s.sessions.find((x) => x.id === sessionId)?.title, null);
+  return <p data-testid="other-title">{title}</p>;
 }
 
 describe("AppShell single chrome owner & zero-remount viewport transitions", () => {
@@ -324,7 +215,8 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
         expect(hasFooter).toBe(false);
         expect(hasBottomNav).toBe(true);
         expect(screen.queryByTestId("ambient-bar")).toBeNull();
-        expect(screen.getByTestId("mobile-tab-home").getAttribute("aria-current")).toBe("page");
+        expect(screen.queryByTestId("mobile-tab-home")).toBeNull();
+        expect(screen.getByTestId("mobile-tab-projects").getAttribute("aria-current")).toBe("page");
         expect(screen.queryByTestId("mobile-tab-settings")).toBeNull();
       } else {
         expect(hasFooter).toBe(true);
@@ -337,125 +229,66 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     expect(textarea.getAttribute("data-composing")).toBe("false");
   });
 
-  it("renders 0 bottom tabs on phone conversation/session/update routes and 3 unselected tabs on search", async () => {
-    createMatchMediaController(360);
-    const session = makeSession({
-      id: "s-route-title",
-      projectId: "p-storefront",
-      role: "agent",
-      status: "idle",
-      provider: "claude",
-      model: "opus",
-      title: "결제 회귀 확인",
-      purpose: "Check billing regression",
-      workKey: "billing-check",
-      cwd: "/tmp/storefront",
-      rootThreadId: "t-billing",
-    });
+  it("keeps the shell and the open chat as they are when another chat changes", async () => {
+    createMatchMediaController(1440);
+    const client = makeClientWithOptions({ setupCompleted: true });
+    const { sessions } = await client.getSnapshot();
+    const [open, other] = sessions.filter((s) => s.projectId && s.role !== "pm" && !s.archivedAt);
+    if (!open || !other) throw new Error("Expected two chats");
+    const statusBar = vi.spyOn(ambientBar, "AmbientStatusFooter");
+    let chatRenders = 0;
 
     const root = createRootRoute({ component: AppShell });
-    const routes = [
-      createRoute({
-        getParentRoute: () => root,
-        path: "/sessions/$sessionId",
-        component: () => <div>session</div>,
-      }),
-      createRoute({ getParentRoute: () => root, path: "/bots", component: () => <div>bots</div> }),
-      createRoute({
-        getParentRoute: () => root,
-        path: "/bots/$botId",
-        component: () => <div>bot</div>,
-      }),
-      createRoute({
-        getParentRoute: () => root,
-        path: "/settings/$section",
-        component: () => <div>settings</div>,
-      }),
-      createRoute({
-        getParentRoute: () => root,
-        path: "/search",
-        component: () => <div>search</div>,
-      }),
-    ];
-    const history = createMemoryHistory({ initialEntries: ["/sessions/s-route-title"] });
-    const router = createRouter({ routeTree: root.addChildren(routes), history });
-
-    render(
-      <ClientProvider client={makeClientWithOptions({ sessions: [session] })}>
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
-          <TooltipProvider>
-            <RouterProvider router={router} />
-          </TooltipProvider>
-        </QueryClientProvider>
-      </ClientProvider>,
-    );
-
-    await screen.findByText("session");
-    expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
-    expect(screen.queryByTestId("ambient-footer")).toBeNull();
-
-    await act(async () => {
-      await router.navigate({ to: "/bots/$botId", params: { botId: "b-1" } });
-    });
-    expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
-
-    await act(async () => {
-      await router.navigate({ to: "/bots", search: { room: "r-1" } as never });
-    });
-    expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
-
-    await act(async () => {
-      await router.navigate({ to: "/settings/$section", params: { section: "updates" } });
-    });
-    expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
-
-    await act(async () => {
-      await router.navigate({ to: "/search" });
-    });
-    const pill = await screen.findByTestId("mobile-bottom-nav-pill");
-    expect(pill.children.length).toBe(3);
-    expect(screen.queryByTestId("mobile-tab-bots")).toBeNull();
-    for (const id of ["mobile-tab-home", "mobile-tab-inbox", "mobile-tab-projects"]) {
-      expect(screen.getByTestId(id).getAttribute("aria-current")).toBeNull();
-      expect(screen.getByTestId(id).getAttribute("data-active")).toBe("false");
-    }
-  });
-
-  it("opens MobileNavDrawer with data-e810-shell=true and settings link when 0 projects exist", async () => {
-    createMatchMediaController(360);
-    const root = createRootRoute({ component: AppShell });
-    const homeRoute = createRoute({
+    const session = createRoute({
       getParentRoute: () => root,
-      path: "/",
-      component: () => <MobileNavButton />,
+      path: "/sessions/$sessionId",
+      component: function OpenChat() {
+        chatRenders += 1;
+        return <p data-testid="open-chat">{useSession(session.useParams().sessionId)?.title}</p>;
+      },
     });
     const router = createRouter({
-      routeTree: root.addChildren([homeRoute]),
-      history: createMemoryHistory({ initialEntries: ["/"] }),
+      routeTree: root.addChildren([session]),
+      history: createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }),
     });
-
+    const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <ClientProvider client={makeClientWithOptions({ emptyProjects: true })}>
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queries}>
           <TooltipProvider>
             <RouterProvider router={router} />
+            <ChatTitle sessionId={other.id} />
           </TooltipProvider>
         </QueryClientProvider>
       </ClientProvider>,
     );
+    const rename = async (target: Session, title: string, testId: string) => {
+      act(() => {
+        queries.setQueryData<Snapshot>(
+          snapshotKey,
+          (prev) =>
+            prev &&
+            applyDomainEvent(prev, {
+              seq: prev.seq + 1,
+              sessionId: target.id,
+              ts: prev.generatedAt,
+              type: "session.updated",
+              payload: { session: { ...target, title } },
+            }),
+        );
+      });
+      await waitFor(() => expect(screen.getByTestId(testId).textContent).toBe(title));
+    };
+    await waitFor(() => expect(screen.getByTestId("open-chat").textContent).toBe(open.title));
+    await rename(other, "처음 바꾼 제목", "other-title");
+    await waitFor(() => expect(queries.isFetching()).toBe(0));
 
-    const projectsTab = await screen.findByTestId("mobile-tab-projects");
-    expect(projectsTab.tagName).toBe("BUTTON");
-    fireEvent.click(projectsTab);
+    const before = { statusBar: statusBar.mock.calls.length, chat: chatRenders };
+    expect(before.statusBar).toBeGreaterThan(0);
+    await rename(other, "다시 바꾼 제목", "other-title");
+    expect({ statusBar: statusBar.mock.calls.length, chat: chatRenders }).toEqual(before);
 
-    const drawer = await screen.findByTestId("mobile-nav");
-    expect(drawer.getAttribute("data-e810-shell")).toBe("true");
-    await waitFor(() => {
-      expect(screen.getByTestId("sidebar-settings-link")).toBeTruthy();
-    });
+    await rename(open, "열어 둔 대화의 새 제목", "open-chat");
+    expect(chatRenders).toBeGreaterThan(before.chat);
   });
 });

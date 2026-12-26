@@ -1276,9 +1276,10 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
 
     let fake_af = root.join("fake-af.sh");
     let script = format!(
-        "#!/bin/sh\nset -eu\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
-        calls_log.display(),
-        retro_json_path.display()
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\necho \"$*\" >> \"{log}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+        state_root = root.join("state-root").display(),
+        log = calls_log.display(),
+        retro = retro_json_path.display()
     );
     fs::write(&fake_af, script).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -1514,8 +1515,11 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     .expect("write settings");
 
     let failing_af = fail_af_root.join("failing-af.sh");
-    fs::write(&failing_af, "#!/bin/sh\necho 'retro broken' >&2\nexit 2\n")
-        .expect("write failing af");
+    fs::write(
+        &failing_af,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"state-root\" ]; then printf '{\"resolved\":\"%s/state-root\",\"source\":\"env\"}\\n' \"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"; exit 0; fi\necho 'retro broken' >&2\nexit 2\n",
+    )
+    .expect("write failing af");
     fs::set_permissions(&failing_af, fs::Permissions::from_mode(0o755)).expect("chmod failing af");
 
     let fail_af_srv = spawn_isolated_server(
@@ -1925,8 +1929,9 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -2927,8 +2932,9 @@ async fn r3_legacy_unknown_author_conflicting_pr_and_approval_refresh_e2e() {
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -3309,8 +3315,9 @@ async fn rd837_legacy_author_promotion_rollback_lower_bound_and_projection_parit
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -3646,8 +3653,9 @@ async fn r2_patch_invalidates_approval_non_approval_clears_approver_and_replay_c
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -3900,6 +3908,183 @@ async fn skill_evaluation_owner_plan_is_revocable_and_versioned() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
+    let root = unique_temp_dir("skill-eval-write-routes");
+    let project = root.join("project");
+    let codeden_dir = project.join(".codeden");
+    fs::create_dir_all(&codeden_dir).unwrap();
+    fs::write(
+        codeden_dir.join("project.json"),
+        json!({ "checks": ["echo ok"] }).to_string(),
+    )
+    .unwrap();
+    let handle = spawn_server(test_config(&root.join("data"), &root.join("locks")), None)
+        .await
+        .unwrap();
+    handle.set_test_completion_checks_enabled(true);
+    let port = handle.port();
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"WriteRoutes","path":project,"agentCiEnv":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"].as_str().unwrap();
+    let eval_url = format!("/api/projects/{pid}/skill-evaluation");
+    let project_url = format!("/api/projects/{pid}");
+    let checks_url = format!("/api/projects/{pid}/completion-checks");
+
+    let (_, initial) = http_req(port, Method::GET, &eval_url, None).await;
+    let mut config = initial["config"].clone();
+    config["enabled"] = json!(true);
+    let (status, saved) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":0,"action":"save","config":config})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rev = saved["revision"].as_u64().unwrap();
+
+    let (status, plan1) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":rev,"action":"approveprofile"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan1}");
+    let plan1_id = plan1["planId"].as_str().unwrap().to_owned();
+    let plan1_rev = plan1["revision"].as_u64().unwrap();
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &project_url,
+        Some(json!({"name":"WriteRoutesRenamed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_rename) = http_req(port, Method::GET, &eval_url, None).await;
+    assert_eq!(after_rename["planId"], plan1_id);
+    assert_eq!(after_rename["revision"], plan1_rev);
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &project_url,
+        Some(json!({"agentCiEnv":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &project_url,
+        Some(json!({"agentCiEnv":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_ci_revert) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_ci_revert["plan"].is_null());
+    assert!(after_ci_revert["planId"].is_null());
+    assert!(after_ci_revert["revision"].as_u64().unwrap() > plan1_rev);
+
+    let (status, checks_meta) = http_req(port, Method::GET, &checks_url, None).await;
+    assert_eq!(status, StatusCode::OK, "{checks_meta}");
+    let checks_hash = checks_meta["current"]["hash"].as_str().unwrap().to_owned();
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &checks_url,
+        Some(json!({"enabled":true,"approvedHash":checks_hash})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, before_plan2) = http_req(port, Method::GET, &eval_url, None).await;
+    let rev2 = before_plan2["revision"].as_u64().unwrap();
+    let (status, plan2) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":rev2,"action":"approveprofile"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan2}");
+    let plan2_rev = plan2["revision"].as_u64().unwrap();
+    assert!(!plan2["planId"].is_null());
+
+    let (status, _) = http_req(port, Method::DELETE, &checks_url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &checks_url,
+        Some(json!({"enabled":true,"approvedHash":checks_hash})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_cc_reapprove) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_cc_reapprove["plan"].is_null());
+    assert!(after_cc_reapprove["planId"].is_null());
+    assert!(after_cc_reapprove["revision"].as_u64().unwrap() > plan2_rev);
+
+    let rev3 = after_cc_reapprove["revision"].as_u64().unwrap();
+    let (status, plan3) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":rev3,"action":"approveprofile"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan3}");
+    let plan3_id = plan3["planId"].as_str().unwrap().to_owned();
+    let plan3_rev = plan3["revision"].as_u64().unwrap();
+
+    let vision_url = format!("/api/projects/{pid}/vision");
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &vision_url,
+        Some(json!({"vision":"# Goals\n- Keep plan"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_vision) = http_req(port, Method::GET, &eval_url, None).await;
+    assert_eq!(after_vision["planId"], plan3_id);
+    assert_eq!(after_vision["revision"], plan3_rev);
+
+    let autonomy_url = format!("/api/projects/{pid}/autonomy");
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &autonomy_url,
+        Some(json!({"mode":"assisted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &autonomy_url,
+        Some(json!({"mode":"manual"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_autonomy_revert) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_autonomy_revert["plan"].is_null());
+    assert!(after_autonomy_revert["planId"].is_null());
+    assert!(after_autonomy_revert["revision"].as_u64().unwrap() > plan3_rev);
+
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }

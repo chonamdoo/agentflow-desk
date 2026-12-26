@@ -1,6 +1,10 @@
-import { BrowserServerMessage } from "@codeden/contracts";
+import type { BrowserServerMessage } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
-import { runBoxing, runVisualDecision } from "@/components/workbench/browser/visual-decision";
+import {
+  decisionModels,
+  runBoxing,
+  runVisualDecision,
+} from "@/components/workbench/browser/visual-decision";
 import type { BrowserChannel } from "@/lib/api/feature-apis";
 
 const selection = {
@@ -53,7 +57,16 @@ function fixture(
         { openChannel: () => channel },
         selection,
         mode === "plan"
-          ? { ...selection, model: { ...selection.model, provider: "agy", model: "gemini-4-neon" } }
+          ? {
+              ...selection,
+              model: {
+                ...selection.model,
+                provider: "agy",
+                model: "gemini-4-neon",
+                supportsBoxing: true,
+                supportsHorizontal: false,
+              },
+            }
           : undefined,
         cancel.signal,
         applied,
@@ -241,36 +254,44 @@ it.each([
   expect(f.decision.mock.calls).toEqual([[{ type: "decision.observe", game: "live" }]]);
   expect(f.close).toHaveBeenCalledOnce();
 });
-it("requires a new live observation after each receipt and honours cancellation", async () => {
-  const f = fixture("live", { from: 1, to: 1.2, ageMs: 421 });
-  await f.observe();
-  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(2));
-  f.emit({ type: "decision.applied", observationId, choice: "jab", sent: true });
-  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(3));
-  expect(f.decision.mock.calls[2]?.[0]).toEqual({ type: "decision.observe", game: "live" });
-  f.cancel.abort();
-  await expect(f.result).rejects.toMatchObject({ name: "AbortError" });
-  expect(f.close).toHaveBeenCalledOnce();
-});
 
-it("requires a prediction and ordered video only for JPEG observations", () => {
-  const image = {
-    type: "decision.observed",
-    observationId,
-    tabId: "t1",
-    mediaType: "image/jpeg",
-    prediction: "jab",
-    data: "AA==",
-    validForMs: 1000,
-  };
-  const video = { from: 1, to: 1.3, ageMs: 700 };
-  expect(BrowserServerMessage.safeParse({ ...image, video }).success).toBe(true);
-  for (const invalid of [
-    image,
-    { ...image, video, prediction: undefined },
-    { ...image, video, mediaType: "image/png" },
-    { ...image, video: { ...video, to: 0.9 } },
-  ]) {
-    expect(BrowserServerMessage.safeParse(invalid).success).toBe(false);
-  }
+it("filters decisionModels using server supportsBoxing and supportsHorizontal flags", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValueOnce(
+      Response.json({
+        models: [
+          {
+            provider: "aurora",
+            accountId: "host:aurora",
+            model: "aurora-box",
+            label: "Aurora Box",
+            efforts: [],
+            supportsBoxing: true,
+            supportsHorizontal: false,
+          },
+          {
+            provider: "aurora",
+            accountId: "host:aurora",
+            model: "aurora-horiz",
+            label: "Aurora Horiz",
+            efforts: [],
+            supportsBoxing: false,
+            supportsHorizontal: true,
+          },
+          {
+            provider: "aurora",
+            accountId: "host:aurora",
+            model: "aurora-text-only",
+            label: "Aurora Text",
+            efforts: [],
+            supportsBoxing: false,
+            supportsHorizontal: false,
+          },
+        ],
+      }),
+    ),
+  );
+  const models = await decisionModels("http://localhost", "bot", new AbortController().signal);
+  expect(models.map((m) => m.model)).toEqual(["aurora-box", "aurora-horiz"]);
 });

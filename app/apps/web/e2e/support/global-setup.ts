@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+import { ensureWebDistBuilt } from "./build-stamp";
 import { startE2eServer } from "./server";
 
 /**
@@ -5,6 +7,14 @@ import { startE2eServer } from "./server";
  * environment (workers inherit it). Returns the teardown.
  */
 export default async function globalSetup() {
+  const webRoot = resolve(import.meta.dirname, "../..");
+  const repoRoot = resolve(import.meta.dirname, "../../../../..");
+  const build = ensureWebDistBuilt({ repoRoot, webRoot });
+  console.error(
+    build.built
+      ? `[e2e] web build completed in ${build.durationMs}ms (${build.reason})`
+      : `[e2e] web build skipped in ${build.durationMs}ms (${build.reason})`,
+  );
   const server = await startE2eServer({ legacyFixture: true });
   process.env.CODEDEN_E2E_URL = server.url;
   process.env.CODEDEN_E2E_LAUNCH_URL = server.launchUrl;

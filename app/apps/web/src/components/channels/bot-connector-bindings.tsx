@@ -1,8 +1,10 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link2, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
   type BotChannelBinding,
   type BotChannelBindingMode,
@@ -18,56 +20,69 @@ export interface BotConnectorBindingsProps {
   readonly connectors: readonly ExternalConnectorStatus[];
 }
 
-const MODE_LABELS: Readonly<Record<BotChannelBindingMode, string>> = {
-  read_only: "읽기 전용",
-  draft_only: "초안 작성 전용",
-  owner_chat: "소유자 전용 대화",
-  send_with_approval: "승인 후 외부 전송",
+const MODE_LABELS: Readonly<Record<BotChannelBindingMode, MessageKey>> = {
+  read_only: "channels.binding.mode.readOnly",
+  draft_only: "channels.binding.mode.draftOnly",
+  owner_chat: "channels.binding.mode.ownerChat",
+  send_with_approval: "channels.binding.mode.sendWithApproval",
 };
 
+function talkerKey(ownerOnlyChat: unknown): MessageKey {
+  if (typeof ownerOnlyChat !== "boolean") return "channels.binding.unknown";
+  return ownerOnlyChat ? "channels.binding.onlyMe" : "channels.binding.others";
+}
+
 export function BotConnectorBindings({ botId, connectors }: BotConnectorBindingsProps) {
-  const [bindings, setBindings] = useState<BotChannelBinding[]>([]);
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const trimmedBotId = botId.trim();
   const [selectedConnectorId, setSelectedConnectorId] = useState("");
   const [mode, setMode] = useState<BotChannelBindingMode>("read_only");
   const [ownerOnlyChat, setOwnerOnlyChat] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ key: MessageKey } | { text: string } | null>(null);
 
-  const reload = useCallback(async () => {
-    if (!botId.trim()) return;
-    try {
-      const res = await fetchBotChannelBindings(botId.trim());
-      setBindings(Array.isArray(res?.bindings) ? res.bindings : []);
-    } catch (err) {
-      console.warn("Failed to load bot channel bindings", err);
-    }
-  }, [botId]);
+  const queryKey = ["bot-channel-bindings", trimmedBotId];
+  const bindingsQuery = useQuery({
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const res = await fetchBotChannelBindings(trimmedBotId, signal);
+      return Array.isArray(res?.bindings) ? res.bindings : [];
+    },
+    enabled: trimmedBotId.length > 0,
+    retry: false,
+  });
+  const bindings: readonly BotChannelBinding[] = bindingsQuery.data ?? [];
+  const reload = async () => {
+    await queryClient.cancelQueries({ queryKey });
+    await queryClient.invalidateQueries({ queryKey });
+  };
 
-  useEffect(() => {
-    void reload();
-  }, [reload]);
+  if (selectedConnectorId === "" && connectors[0]) setSelectedConnectorId(connectors[0].id);
+  const targetId = connectors.some((c) => c.id === selectedConnectorId) ? selectedConnectorId : "";
 
   const handleSave = async () => {
-    const targetId = selectedConnectorId.trim() || connectors[0]?.id || "";
     if (!targetId) return;
     setError(null);
     setBusy(true);
     try {
-      await upsertBotChannelBinding(botId.trim(), targetId, {
+      await upsertBotChannelBinding(trimmedBotId, targetId, {
         mode,
         ownerOnlyChat,
       });
       await reload();
     } catch (err) {
       if (err instanceof ConnectorApiError && err.code === "direct_api_owner_only_chat_required") {
-        setError("직접 API를 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
+        setError({ key: "channels.binding.error.directApi" });
       } else if (
         err instanceof ConnectorApiError &&
         err.code === "subscription_owner_only_required"
       ) {
-        setError("구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
+        setError({ key: "channels.binding.error.subscription" });
       } else {
-        setError(err instanceof Error ? err.message : "바인딩 저장에 실패했습니다.");
+        setError(
+          err instanceof Error ? { text: err.message } : { key: "channels.binding.error.save" },
+        );
       }
     } finally {
       setBusy(false);
@@ -75,9 +90,13 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   };
 
   const handleDelete = async (connectorId: string) => {
+    setError(null);
     setBusy(true);
     try {
-      await deleteBotChannelBinding(botId.trim(), connectorId);
+      await deleteBotChannelBinding(trimmedBotId, connectorId);
+      await reload();
+    } catch {
+      setError({ key: "channels.binding.error.delete" });
       await reload();
     } finally {
       setBusy(false);
@@ -91,25 +110,33 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
     >
       <div className="flex items-center gap-2">
         <Link2 className="size-4 text-muted-foreground" />
-        <h3 className="text-sm font-semibold text-foreground">봇별 채널 · 계정 연결</h3>
+        <h3 className="text-sm font-semibold text-foreground">{t("channels.binding.title")}</h3>
       </div>
 
       {error ? (
         <p data-testid="binding-error-banner" className="text-xs text-[var(--failed)]">
-          {error}
+          {"key" in error ? t(error.key) : error.text}
         </p>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <div className="flex flex-col gap-1">
-          <Label className="text-xs">커넥터</Label>
+          <Label className="text-xs">{t("channels.binding.connector")}</Label>
           <select
             data-testid="binding-connector-select"
-            value={selectedConnectorId || connectors[0]?.id || ""}
+            value={targetId}
             onChange={(e) => setSelectedConnectorId(e.target.value)}
             className="h-8 rounded-md border border-[var(--line)] bg-[var(--sunk)] px-2 text-xs text-foreground"
           >
-            {connectors.length === 0 ? <option value="">연결된 커넥터 없음</option> : null}
+            {targetId === "" ? (
+              <option value="">
+                {t(
+                  connectors.length === 0
+                    ? "channels.binding.noConnector"
+                    : "channels.binding.chooseConnector",
+                )}
+              </option>
+            ) : null}
             {connectors.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.label} ({c.kind})
@@ -118,21 +145,21 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
           </select>
         </div>
         <div className="flex flex-col gap-1">
-          <Label className="text-xs">허용 범위</Label>
+          <Label className="text-xs">{t("channels.binding.scope")}</Label>
           <select
             data-testid="binding-mode-select"
             value={mode}
             onChange={(e) => setMode(e.target.value as BotChannelBindingMode)}
             className="h-8 rounded-md border border-[var(--line)] bg-[var(--sunk)] px-2 text-xs text-foreground"
           >
-            {Object.entries(MODE_LABELS).map(([val, label]) => (
+            {Object.entries(MODE_LABELS).map(([val, key]) => (
               <option key={val} value={val}>
-                {label}
+                {t(key)}
               </option>
             ))}
           </select>
         </div>
-        <div className="flex items-end gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2">
           <label className="flex cursor-pointer items-center gap-1.5 text-xs text-foreground">
             <input
               type="checkbox"
@@ -140,16 +167,16 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
               checked={ownerOnlyChat}
               onChange={(e) => setOwnerOnlyChat(e.target.checked)}
             />
-            <span>소유자 전용 대화 채널</span>
+            <span>{t("channels.binding.ownerOnly")}</span>
           </label>
           <Button
             type="button"
             size="sm"
             data-testid="binding-save-btn"
-            disabled={busy || connectors.length === 0}
+            disabled={busy || targetId === ""}
             onClick={() => void handleSave()}
           >
-            연결
+            {t("channels.binding.connect")}
           </Button>
         </div>
       </div>
@@ -163,7 +190,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
             >
               <span>
                 <strong className="font-mono text-foreground">{b.connectorId}</strong> ·{" "}
-                {MODE_LABELS[b.mode]} {b.ownerOnlyChat ? "· 소유자 전용" : ""}
+                {t(MODE_LABELS[b.mode])} · {t(talkerKey(b.ownerOnlyChat))}
               </span>
               <Button
                 type="button"
@@ -180,7 +207,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
       ) : (
         <Input
           readOnly
-          value="이 봇에 연결된 채널이 없습니다."
+          value={t("channels.binding.empty")}
           className="border-dashed text-xs text-muted-foreground"
         />
       )}

@@ -17,20 +17,30 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useContext, useEffect, useMemo } from "react";
+import { useCallback, useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
-import { snapshotQueryOptions } from "./snapshot-inbox";
+import { snapshotKey, snapshotQueryOptions } from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
   transcriptFromSnapshot,
 } from "./transcript/reducer";
 
-export { snapshotKey } from "./snapshot-inbox";
+export { snapshotKey };
+
+export function useCachedProviders() {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  return useQuery({
+    ...snapshotQueryOptions(client, queryClient),
+    enabled: false,
+    select: (s: Snapshot) => s.providers,
+  }).data;
+}
 
 /** The app snapshot (projects, sessions, inbox, automations, settings), kept live by realtime. */
 export function useSnapshot() {
@@ -54,9 +64,21 @@ const fallbackSnapshotQueryClient = new QueryClient({
   defaultOptions: { queries: { retry: false } },
 });
 
+type SelectedSnapshotValue<T> = { readonly value: T };
+
 export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
-  const { data } = useSnapshot();
-  return data ? select(data) : fallback;
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const selectValue = useCallback(
+    (snapshot: Snapshot): SelectedSnapshotValue<T> => ({ value: select(snapshot) }),
+    [select],
+  );
+  const { data } = useQuery({
+    ...snapshotQueryOptions(client, queryClient),
+    staleTime: Infinity,
+    select: selectValue,
+  });
+  return data === undefined ? fallback : data.value;
 }
 
 const DISABLED_OPTIONAL_SNAPSHOT_KEY = ["__optional_snapshot_disabled__"] as const;
@@ -66,7 +88,11 @@ export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback:
   const client = useOptionalClient();
   const activeClient = queryClient ?? fallbackSnapshotQueryClient;
   const liveOptions = client ? snapshotQueryOptions(client, activeClient) : null;
-  const { data } = useQuery<Snapshot>(
+  const selectValue = useCallback(
+    (snapshot: Snapshot): SelectedSnapshotValue<T> => ({ value: select(snapshot) }),
+    [select],
+  );
+  const { data } = useQuery<Snapshot, Error, SelectedSnapshotValue<T>>(
     {
       queryKey: liveOptions ? liveOptions.queryKey : DISABLED_OPTIONAL_SNAPSHOT_KEY,
       queryFn: liveOptions
@@ -79,10 +105,11 @@ export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback:
         : skipToken,
       enabled: Boolean(queryClient && liveOptions),
       staleTime: Infinity,
+      select: selectValue,
     },
     activeClient,
   );
-  return data ? select(data) : fallback;
+  return data === undefined ? fallback : data.value;
 }
 
 export function useEnabledProviders(keepId?: string): ProviderInfo[] {
@@ -141,6 +168,9 @@ function sessionRecordQuery(client: CodeDenClient, sessionId: string, enabled: b
   };
 }
 
+type ListedSession = { readonly ready: boolean; readonly listed: Session | undefined };
+const SNAPSHOT_NOT_READY: ListedSession = { ready: false, listed: undefined };
+
 /**
  * A session by id, from the snapshot, or fetched when the snapshot doesn't carry it: one
  * archived before its recent window, opened from a link, a search hit or a factory item (§6).
@@ -152,13 +182,15 @@ export function useSessionLookup(sessionId: string | undefined): {
   lookupFailed: boolean;
 } {
   const client = useClient();
-  const { data: snapshot } = useSnapshot();
-  const listed = sessionId ? snapshot?.sessions.find((x) => x.id === sessionId) : undefined;
-  const fetch = Boolean(sessionId && snapshot && !listed);
+  const { ready, listed } = useSnapshotData<ListedSession>(
+    (s) => ({ ready: true, listed: s.sessions.find((x) => x.id === sessionId) }),
+    SNAPSHOT_NOT_READY,
+  );
+  const fetch = Boolean(sessionId && ready && !listed);
   const record = useQuery(sessionRecordQuery(client, sessionId ?? "", fetch));
   return {
     session: listed ?? (fetch ? (record.data ?? undefined) : undefined),
-    loading: Boolean(sessionId) && (!snapshot || (fetch && record.isLoading)),
+    loading: Boolean(sessionId) && (!ready || (fetch && record.isLoading)),
     lookupFailed: fetch && record.isError,
   };
 }

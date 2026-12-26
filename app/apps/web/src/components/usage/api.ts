@@ -1,6 +1,7 @@
 import {
+  type BillingMode,
+  type BudgetStatus,
   BudgetsResponse,
-  ProjectSpend,
   RateLimitsResponse,
   SessionUsage,
   type SetupStatus,
@@ -10,12 +11,14 @@ import {
   UsageReport,
   type UsageSettings,
   UsageSettingsResponse,
+  type UsageTotals,
 } from "@codeden/contracts";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { setupKey } from "@/lib/queries";
+import { localToday, localTzOffsetMinutes, shiftDay } from "./format";
 import { mockUsageApi } from "./mock-data";
 
 /** The `/api/usage` endpoints (§12.6). */
@@ -23,7 +26,6 @@ export interface UsageApi {
   report(q: UsageQuery): Promise<UsageReport>;
   breakdown(q: UsageBreakdownQuery): Promise<UsageBreakdownResponse>;
   session(sessionId: string, conversationId?: string | null): Promise<SessionUsage>;
-  project(projectId: string): Promise<ProjectSpend>;
   limits(): Promise<RateLimitsResponse>;
   fetchNewTaskHeadroom(projectId: string): Promise<RateLimitsResponse>;
   budgets(): Promise<BudgetsResponse>;
@@ -108,7 +110,6 @@ export function createHttpUsageApi(origin: string): UsageApi {
         return usage;
       });
     },
-    project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
       http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),
     fetchNewTaskHeadroom: (projectId) => {
@@ -139,6 +140,7 @@ export const usageKeys = {
   all: ["usage"] as const,
   report: (q: UsageQuery) => ["usage", "report", q] as const,
   breakdown: (q: UsageBreakdownQuery) => ["usage", "breakdown", q] as const,
+  sessions: ["usage", "session"] as const,
   session: (id: string, conversationId?: string | null) => {
     const conv = conversationId?.trim();
     return conv ? (["usage", "session", id, conv] as const) : (["usage", "session", id] as const);
@@ -192,11 +194,52 @@ export function useSessionUsage(sessionId: string | undefined, conversationId?: 
   });
 }
 
+interface ProjectSpend {
+  readonly today: UsageTotals;
+  readonly week: UsageTotals;
+  readonly month: UsageTotals;
+  readonly days: readonly { readonly day: string; readonly costUsd: number }[];
+  readonly topModel: string | null;
+  readonly budgets: readonly BudgetStatus[];
+  readonly billing: Record<string, BillingMode>;
+}
+
+export async function loadProjectSpend(
+  api: Pick<UsageApi, "report" | "budgets">,
+  projectId: string,
+): Promise<ProjectSpend> {
+  const to = localToday();
+  const tzOffsetMinutes = localTzOffsetMinutes();
+  const since = (from: string) => api.report({ from, to, projectId, tzOffsetMinutes });
+  const [today, week, month, chart, { budgets }] = await Promise.all([
+    since(to),
+    since(shiftDay(to, -6)),
+    since(`${to.slice(0, 8)}01`),
+    since(shiftDay(to, -13)),
+    api.budgets(),
+  ]);
+  const [top] = (month.series.model ?? []).toSorted(
+    (a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens,
+  );
+  return {
+    today: today.totals,
+    week: week.totals,
+    month: month.totals,
+    days: chart.days.map((day, i) => ({
+      day,
+      costUsd: (chart.series.provider ?? []).reduce((sum, s) => sum + (s.dailyCostUsd[i] ?? 0), 0),
+    })),
+    topModel: top?.label ?? null,
+    budgets: budgets.filter((b) => b.budget.projectId === projectId && b.budget.enabled),
+    billing: month.billing,
+  };
+}
+
 export function useProjectSpend(projectId: string) {
   const api = useUsageApi();
   return useQuery({
     queryKey: usageKeys.project(projectId),
-    queryFn: () => api.project(projectId),
+    queryFn: () => loadProjectSpend(api, projectId),
     staleTime: 30_000,
   });
 }

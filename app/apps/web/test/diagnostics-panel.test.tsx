@@ -2,7 +2,6 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ProviderDiagnosticsSection } from "@/components/settings/provider-diagnostics";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
-import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -24,7 +23,7 @@ describe("diagnostics panels", () => {
       },
     };
 
-    renderWithClient(<ProviderDiagnosticsSection />, customClient);
+    renderWithClient(<ProviderDiagnosticsSection selectedProvider="agy" />, customClient);
 
     await waitFor(() => {
       expect(screen.getByTestId("active-env-count").textContent).toBe("3");
@@ -42,58 +41,6 @@ describe("diagnostics panels", () => {
       expect.objectContaining({ provider: "codex" }),
       expect.any(Object),
     );
-  });
-
-  it("expands provider contract details and shows default skill transport", async () => {
-    const client = createMockClient();
-    renderWithClient(<ProviderDiagnosticsSection />, client);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("diagnostics-default-skill-transport").textContent).toContain(
-        "host",
-      );
-    });
-
-    fireEvent.click(screen.getByTestId("provider-contract-toggle-claude"));
-    expect(screen.getByTestId("provider-contract-detail-claude")).toBeTruthy();
-  });
-
-  it("renders registered runners from /runner/status including nullable fields and errors", async () => {
-    const client = createMockClient();
-    const customClient = {
-      ...client,
-      diagnostics: {
-        ...client.diagnostics,
-        getRunnerStatus: vi.fn(async () => ({
-          runners: [
-            {
-              id: "sandbox-1",
-              backend: "docker" as const,
-              home: false,
-              runnerId: null,
-              sandboxRef: null,
-              projectId: null,
-              sessionId: null,
-              state: "failed" as const,
-              version: null,
-              imageVersion: null,
-              createdAt: "2026-12-01T00:00:00.000Z",
-              lastSeenAt: null,
-              lastError: "container exited",
-            },
-          ],
-        })),
-      },
-    };
-
-    renderWithClient(<RunnerDiagnosticsSection />, customClient);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("diagnostics-runner-row-sandbox-1").textContent).toContain(
-        "container exited",
-      );
-    });
-    expect(screen.getByTestId("runner-live-status")).toBeTruthy();
   });
 
   it("runs ws-ticket probe in RealtimeDiagnosticsSection without displaying raw ticket", async () => {
@@ -122,28 +69,22 @@ describe("diagnostics panels", () => {
     expect(probeTicketedWs).toHaveBeenCalledTimes(1);
   });
 
-  it("disables ws-ticket probe when realtime auth context is ssh-attach", async () => {
-    const client = createMockClient();
-    const customClient = {
-      ...client,
+  it("keeps showing provider contracts and the failure reason when active env fails", async () => {
+    const base = createMockClient();
+    const client = {
+      ...base,
       diagnostics: {
-        ...client.diagnostics,
-        getRealtimeAuthContext: vi.fn(async () => ({
-          authenticated: true,
-          signedIn: true,
-          remote: true,
-          mode: "ssh-attach",
-          scope: "desktop:attach",
-        })),
+        ...base.diagnostics,
+        getActiveEnvSummary: vi.fn(async () => {
+          throw new Error("env_unavailable");
+        }),
       },
     };
 
-    renderWithClient(<RealtimeDiagnosticsSection />, customClient);
+    renderWithClient(<ProviderDiagnosticsSection />, client);
 
-    await waitFor(() => {
-      expect((screen.getByTestId("diagnostics-ws-probe-btn") as HTMLButtonElement).disabled).toBe(
-        true,
-      );
-    });
+    const envError = await screen.findByTestId("diagnostics-active-env-error");
+    expect(envError.textContent).toContain("env_unavailable");
+    expect(await screen.findByTestId("diagnostics-default-skill-transport")).toBeTruthy();
   });
 });

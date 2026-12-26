@@ -10,9 +10,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
+import { RoutineRunActions } from "./routine-run-actions";
 
 /** Why Retry would only fail again, from the session's provider's setup check; null when it can run. */
 function retryBlocked(
@@ -21,7 +23,10 @@ function retryBlocked(
 ): { text: string; detail: string | null; command: string | null } | null {
   if (!availability || availability.ready) return null;
   return {
-    text: `${name} is ${lowerFirst(availability.reason ?? "Not ready")}`,
+    text: translateCurrent("inbox.runFailed.blocked", {
+      name,
+      reason: lowerFirst(availability.reason ?? translateCurrent("inbox.runFailed.notReady")),
+    }),
     detail: availability.detail,
     command: availability.command,
   };
@@ -42,6 +47,7 @@ export function RunFailedActions({
   busy: boolean;
   dismissButton: React.ReactNode;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   // By id: a run's session may be archived and out of the snapshot (§6).
   const session = useSession(item.sessionId ?? undefined) ?? null;
@@ -49,7 +55,7 @@ export function RunFailedActions({
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   const name = providers.find((p) => p.id === session?.provider)?.displayName ?? session?.provider;
   const blocked = retryBlocked(
-    name ?? "Its provider",
+    name ?? t("inbox.runFailed.itsProvider"),
     session ? providerAvailability(session.provider, checks) : null,
   );
   const handOff = () =>
@@ -59,16 +65,30 @@ export function RunFailedActions({
     // Refused because the provider can't run (e.g. its usage limit, which the setup checks don't
     // know): the work can still continue elsewhere.
     onError: (e: Error) =>
-      toast.error("Retry failed", {
+      toast.error(t("inbox.runFailed.retryFailed"), {
         description: e.message,
         ...(e instanceof ApiRequestError && e.code === "provider_unavailable" && session
-          ? { action: { label: "Continue on another provider", onClick: handOff } }
+          ? { action: { label: t("inbox.runFailed.continueOther"), onClick: handOff } }
           : {}),
       }),
-    onSuccess: () => toast.success("Retrying"),
+    onSuccess: () => toast.success(t("inbox.runFailed.retryingToast")),
   });
   if (isAfInboxItem(item) || isComputedPrOutageItem(item)) return null;
   const attempts = inboxAttempts(item);
+  const failedTimes = attempts > 1 && (
+    <span className="font-mono text-2xs text-muted-foreground tabular-nums">
+      {t("inbox.runFailed.failedTimes", { count: attempts })}
+    </span>
+  );
+  if (!item.sessionId) {
+    return (
+      <>
+        <RoutineRunActions item={item} busy={busy} />
+        {dismissButton}
+        {failedTimes}
+      </>
+    );
+  }
   return (
     <>
       <Button
@@ -78,30 +98,26 @@ export function RunFailedActions({
         disabled={busy || retry.isPending || blocked !== null}
         title={blocked?.text}
       >
-        <RotateCcw /> {retry.isPending ? "Retrying…" : "Retry"}
+        <RotateCcw /> {t(retry.isPending ? "inbox.runFailed.retrying" : "update.retry")}
       </Button>
       {blocked && session && (
         <Button size="sm" variant="outline" onClick={handOff}>
-          <ArrowRightLeft /> Continue on another provider
+          <ArrowRightLeft /> {t("inbox.runFailed.continueOther")}
         </Button>
       )}
       {dismissButton}
-      {attempts > 1 && (
-        <span className="font-mono text-2xs text-muted-foreground tabular-nums">
-          Failed {attempts} times
-        </span>
-      )}
+      {failedTimes}
       {blocked && (
         <p
           className="w-full rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_8%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
           data-testid="retry-blocked"
           title={blocked.detail ?? undefined}
         >
-          Retry is off: {blocked.text}.
+          {t("inbox.runFailed.retryOff", { reason: blocked.text })}
           {blocked.command && (
             <>
               {" "}
-              Fix it with{" "}
+              {t("inbox.runFailed.fixWith")}{" "}
               <code className="rounded bg-[var(--sunk,var(--muted))] px-1.5 py-0.5 font-mono text-foreground">
                 {blocked.command}
               </code>

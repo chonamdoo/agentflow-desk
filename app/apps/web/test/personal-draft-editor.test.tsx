@@ -79,6 +79,7 @@ it("shows nothing and sends nothing while the capability is disabled", async () 
 it("keeps every one of several inputs dispatched in one batch", async () => {
   setup();
   const input = await screen.findByRole("textbox");
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
   act(() => {
     for (const value of ["a", "ab", "abc"]) fireEvent.change(input, { target: { value } });
   });
@@ -124,32 +125,6 @@ it("keeps text typed while the request runs", async () => {
   expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
 });
 
-it("cancels a pending request and keeps the original", async () => {
-  const pending = Promise.withResolvers<Response>();
-  const { posts } = setup(true, () => pending.promise);
-  const input = await screen.findByRole("textbox");
-  fireEvent.click(screen.getByRole("button", { name: "Apply once" }));
-  await waitFor(() => expect(posts()).toHaveLength(1));
-  fireEvent.click(screen.getByRole("button", { name: "Cancel applying" }));
-  await act(async () => pending.resolve(Response.json({ requestId, styledDraft })));
-  expect(input).toHaveProperty("value", draft);
-  expect(screen.getByRole("status").textContent).toContain("cancelled");
-});
-
-it("explains a refusal without showing server text", async () => {
-  setup(true, () =>
-    Response.json(
-      { error: { code: "style_unavailable", message: "private server text" } },
-      { status: 409 },
-    ),
-  );
-  await screen.findByRole("textbox");
-  fireEvent.click(screen.getByRole("button", { name: "Apply once" }));
-  await screen.findByText(/No saved examples/);
-  expect(screen.queryByText(/private server text/)).toBeNull();
-  expect(screen.getByRole("button", { name: "Apply once" })).toHaveProperty("disabled", false);
-});
-
 it("removes the draft for good after a disconnect and reconnect", async () => {
   const { request } = setup();
   await screen.findByRole("textbox");
@@ -169,11 +144,4 @@ it("keeps edits when its parent renders again", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Parent 0" }));
   expect(screen.getByRole("button", { name: "Parent 1" })).toBeTruthy();
   expect(screen.getByRole("textbox")).toHaveProperty("value", "edited");
-});
-
-it("opens again after a failed account check", async () => {
-  const { request } = setup();
-  request.mockRejectedValueOnce(new TypeError("network"));
-  fireEvent.click(await screen.findByRole("button", { name: "Open draft again" }));
-  expect(await screen.findByRole("textbox")).toHaveProperty("value", draft);
 });

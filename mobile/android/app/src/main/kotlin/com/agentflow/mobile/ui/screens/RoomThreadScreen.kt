@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -66,9 +65,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
-import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
@@ -89,7 +92,6 @@ import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
@@ -107,6 +109,7 @@ import com.agentflow.mobile.core.designsystem.components.WorkingStepState
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -139,7 +142,6 @@ import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
-import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
@@ -331,19 +333,24 @@ fun RoomThreadScreen(
         stoppableProgress?.botId,
     ) { mutableStateOf<String?>(null) }
     stoppableProgress?.takeIf { it.botId == confirmingStopBotId }?.let { progress ->
-        AlertDialog(
-            onDismissRequest = { confirmingStopBotId = null },
-            title = { Text("${progress.displayName.ifBlank { progress.botId }} 봇을 멈출까요?") },
-            text = { Text("지금 응답 중인 이 봇의 실행을 멈춥니다. 다음 봇으로 넘어가지 않고 그룹 대화도 함께 멈추며, 나중에 다시 이어서 실행할 수 있습니다.") },
-            confirmButton = {
-                TextButton(onClick = {
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = "${progress.displayName.ifBlank { progress.botId }} 봇을 멈출까요?",
+                body = "지금 응답 중인 이 봇의 실행을 멈춥니다. 다음 봇으로 넘어가지 않고 그룹 대화도 함께 멈추며, 나중에 다시 이어서 실행할 수 있습니다.",
+                confirmLabel = "이 봇 멈추기",
+                cancelLabel = "취소",
+                destructive = true,
+                onConfirm = {
                     confirmingStopBotId = null
                     onStopBot?.invoke(progress.botId)
-                }) { Text("이 봇 멈추기", color = tokens.failed) }
+                },
+                onDismiss = { confirmingStopBotId = null },
+            ),
+            onConfirm = {
+                confirmingStopBotId = null
+                onStopBot?.invoke(progress.botId)
             },
-            dismissButton = {
-                TextButton(onClick = { confirmingStopBotId = null }) { Text("취소") }
-            },
+            onDismiss = { confirmingStopBotId = null },
         )
     }
 
@@ -355,23 +362,20 @@ fun RoomThreadScreen(
             bottomPadding = AgentFlowSpacing.s5u,
         ) {
             item(key = "back", contentType = "back") {
-                BackHeader(
+                NaraHead(
+                    title = room?.name ?: "그룹 대화",
+                    subtitle = room?.detailLine,
                     onBack = onBack,
-                    label = "봇",
-                    trailing = if (room != null && canMutate) {
-                        {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                TextAction(
-                                    label = "멤버 편집",
-                                    onClick = { showEditMembersSheet = true },
-                                )
-                            }
-                        }
+                    actions = if (room != null && canMutate) {
+                        listOf(
+                            NaraHeadAction(
+                                contentDescription = "멤버 편집",
+                                icon = DsIcons.EditNote,
+                                onClick = { showEditMembersSheet = true },
+                            ),
+                        )
                     } else {
-                        null
+                        emptyList()
                     },
                 )
             }
@@ -588,8 +592,8 @@ fun RoomThreadScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                strokeWidth = AgentFlowBorder.thick,
                                 color = tokens.running,
                             )
                             Text(
@@ -807,15 +811,9 @@ private fun RoomHeaderSection(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
-            ScreenTitle(room.name)
             room.replyProgress?.let { progress ->
                 Text(progress.label, style = MaterialTheme.typography.labelSmall, color = tokens.fg2)
             }
-            Text(
-                text = room.detailLine,
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg3,
-            )
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -858,10 +856,10 @@ private fun RoomHeaderSection(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        BotAvatar(
+                        NaraBotFace(
                             seed = member.avatarSeed,
                             state = if (isSpeaking) BotCharacterState.WORKING else member.characterState,
-                            size = 20.dp,
+                            size = AgentFlowComponentSize.avatarSm,
                             ground = tokens.s2,
                         )
                         Text(
@@ -1194,7 +1192,7 @@ private fun RoomMessageRow(
             ) {
                 Box(
                     modifier = Modifier
-                        .widthIn(max = 312.dp)
+                        .widthIn(max = AgentFlowComponentSize.composerPanel)
                         .clip(bubbleShape)
                         .background(tokens.s2, bubbleShape)
                         .innerTopHighlight(
@@ -1236,10 +1234,10 @@ private fun RoomMessageRow(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    BotAvatar(
+                    NaraBotFace(
                         seed = seed,
                         state = if (message.isFailed) BotCharacterState.BLOCKED else BotCharacterState.IDLE,
-                        size = 28.dp,
+                        size = AgentFlowComponentSize.avatarMd,
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -1326,7 +1324,7 @@ private fun RoomQuickReplyButton(
     val chipShape = RoundedCornerShape(AgentFlowRadius.sm)
     Box(
         modifier = Modifier
-            .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
+            .sizeIn(minWidth = NaraTouchMetrics.minTouchTarget, minHeight = NaraTouchMetrics.minTouchTarget)
             .clip(chipShape)
             .clickable(
                 role = Role.Button,
@@ -1398,7 +1396,7 @@ private fun RoomReplyTargetPicker(
                             imageVector = DsIcons.Check,
                             contentDescription = "선택됨",
                             tint = tokens.running,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         )
                     }
                 } else {
@@ -1425,7 +1423,7 @@ private fun RoomReplyTargetPicker(
                             imageVector = DsIcons.Check,
                             contentDescription = "선택됨",
                             tint = tokens.running,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         )
                     }
                 } else {
@@ -1454,7 +1452,7 @@ private fun RoomReplyTargetPicker(
                                 imageVector = DsIcons.Check,
                                 contentDescription = "선택됨",
                                 tint = tokens.running,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                             )
                         }
                     } else {
@@ -1533,7 +1531,7 @@ internal fun RoomWorkspaceFooter(
             imageVector = DsIcons.Folder,
             contentDescription = null,
             tint = tokens.fg3,
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(AgentFlowComponentSize.iconSm),
         )
         Text(
             text = workspaceLabel,
@@ -1709,6 +1707,8 @@ fun CreateRoomSheet(
     isCreating: Boolean,
     onDismiss: () -> Unit,
     onCreate: (name: String, botIds: List<String>, mode: String) -> Unit,
+    authExpired: Boolean = false,
+    onReconnect: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val eligibleBots = remember(installedBots) {
@@ -1716,14 +1716,44 @@ fun CreateRoomSheet(
     }
     var roomName by remember { mutableStateOf("") }
     var selectedMode by remember { mutableStateOf("coordinator") }
-    var selectedBotIds by remember(eligibleBots) {
+    var selectedBotIds by remember {
         mutableStateOf(eligibleBots.take(2).map { it.botId }.toSet())
     }
-    val canSubmit = selectedBotIds.size >= 2 && !isCreating
+    var botSelectionInitialized by remember {
+        mutableStateOf(eligibleBots.isNotEmpty())
+    }
+    LaunchedEffect(eligibleBots) {
+        if (!botSelectionInitialized && eligibleBots.isNotEmpty()) {
+            selectedBotIds = eligibleBots.take(2).map { it.botId }.toSet()
+            botSelectionInitialized = true
+        }
+    }
+    val canSubmit = !authExpired && !isCreating && eligibleBots.count { it.botId in selectedBotIds } >= 2
 
-    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
+    NaraSheet(
+        title = "새 그룹 대화",
+        sheetId = "create-room",
+        onDismiss = onDismiss,
+        primaryLabel = if (isCreating) "만드는 중…" else "그룹 대화 만들기",
+        primaryEnabled = canSubmit,
+        onPrimary = {
+            if (authExpired) return@NaraSheet
+            val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
+            val fallbackName = eligibleBots
+                .filter { it.botId in selectedBotIds }
+                .take(2)
+                .joinToString(" · ") { it.displayName }
+                .ifBlank { "새 그룹 대화" }
+            onCreate(roomName.trim().ifBlank { fallbackName }, ordered, selectedMode)
+        },
+    ) {
+        if (authExpired) {
+            NaraReconnectionNote(
+                draftCleared = false,
+                onReconnect = onReconnect ?: onDismiss,
+            )
+        }
         RoomEditorSheetBody(
-            title = "새 그룹 대화",
             subtitle = "설치된 봇 2명 이상을 골라 함께 대화할 그룹을 만듭니다.",
             roomName = roomName,
             onRoomNameChange = { roomName = it },
@@ -1746,17 +1776,7 @@ fun CreateRoomSheet(
                     selectedBotIds + botId
                 }
             },
-            submitLabel = if (isCreating) "만드는 중…" else "그룹 대화 만들기",
-            canSubmit = canSubmit,
-            onSubmit = {
-                val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
-                val fallbackName = eligibleBots
-                    .filter { it.botId in selectedBotIds }
-                    .take(2)
-                    .joinToString(" · ") { it.displayName }
-                    .ifBlank { "새 그룹 대화" }
-                onCreate(roomName.trim().ifBlank { fallbackName }, ordered, selectedMode)
-            },
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }
@@ -1786,9 +1806,21 @@ private fun RoomMembersEditSheet(
     val eligibleBots = remember(installedBots) {
         installedBots.filter(::isRoomEligibleBot)
     }
-    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
+    NaraSheet(
+        title = "그룹 멤버 편집",
+        sheetId = "room-members:${room.roomId}",
+        onDismiss = onDismiss,
+        primaryLabel = if (isSaving) "저장 중…" else "변경 사항 저장",
+        primaryEnabled = canSubmit,
+        onPrimary = {
+            val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
+            val modeToSend = selectedMode.takeIf { mode ->
+                CANONICAL_ROOM_MODE_OPTIONS.any { it.first == mode }
+            }
+            onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, modeToSend)
+        },
+    ) {
         RoomEditorSheetBody(
-            title = "그룹 멤버 편집",
             subtitle = "참여 봇은 최소 2명 이상 유지해야 합니다.",
             roomName = roomName,
             onRoomNameChange = { roomName = it },
@@ -1803,22 +1835,13 @@ private fun RoomMembersEditSheet(
                     selectedBotIds + botId
                 }
             },
-            submitLabel = if (isSaving) "저장 중…" else "변경 사항 저장",
-            canSubmit = canSubmit,
-            onSubmit = {
-                val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
-                val modeToSend = selectedMode.takeIf { mode ->
-                    CANONICAL_ROOM_MODE_OPTIONS.any { it.first == mode }
-                }
-                onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, modeToSend)
-            },
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }
 
 @Composable
 private fun RoomEditorSheetBody(
-    title: String,
     subtitle: String,
     roomName: String,
     onRoomNameChange: (String) -> Unit,
@@ -1829,25 +1852,21 @@ private fun RoomEditorSheetBody(
     showRecommendedPresets: Boolean = false,
     onApplyPreset: (RecommendedRoomPreset) -> Unit = {},
     onToggleBot: (String) -> Unit,
-    submitLabel: String,
-    canSubmit: Boolean,
-    onSubmit: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val inputShape = RoundedCornerShape(AgentFlowRadius.lg)
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .sheetScrollBarrier()
             .verticalScroll(rememberScrollState())
-            .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = AgentFlowSpacing.s5u)
-            .padding(bottom = AgentFlowSpacing.s7u),
+            .padding(bottom = AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
-        ScreenTitle(title, subtitle = subtitle)
+        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         if (showRecommendedPresets) {
             SectionLabel("추천 그룹")
             Row(
@@ -1869,7 +1888,7 @@ private fun RoomEditorSheetBody(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = NaraTouchMetrics.touchTarget)
                 .clip(inputShape)
                 .background(tokens.sunk, inputShape)
                 .border(AgentFlowBorder.hairline, tokens.line2, inputShape)
@@ -1907,7 +1926,12 @@ private fun RoomEditorSheetBody(
                 )
             }
         }
-        SectionLabel("참여 봇 선택 (${selectedBotIds.size}명 선택됨 · 최소 2명)")
+        val selectedDisplayCount = if (installedBots.isEmpty()) {
+            selectedBotIds.size
+        } else {
+            installedBots.count { it.botId in selectedBotIds }
+        }
+        SectionLabel("참여 봇 선택 (${selectedDisplayCount}명 선택됨 · 최소 2명)")
         if (installedBots.size < 2) {
             NoticeBox(
                 title = "설치된 봇이 2명 미만입니다",
@@ -1927,7 +1951,7 @@ private fun RoomEditorSheetBody(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 34.dp)
+                        NaraBotFace(seed = bot.identitySeed, state = bot.characterState, size = AgentFlowComponentSize.avatarMd)
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
@@ -1949,12 +1973,6 @@ private fun RoomEditorSheetBody(
                 }
             }
         }
-        PrimaryActionButton(
-            label = submitLabel,
-            onClick = onSubmit,
-            enabled = canSubmit,
-            modifier = Modifier.fillMaxWidth(),
-        )
     }
 }
 

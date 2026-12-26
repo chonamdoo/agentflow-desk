@@ -37,11 +37,13 @@ import { cn } from "@/lib/utils";
 import type { ExecuteAf } from "./af-card-actions";
 import { useAfKitUpgrade } from "./af-composition-helpers";
 import {
+  type AfProviderDescriptorCapability,
   type AfStartProviderBlock,
   collectAuthoritativeProviders,
   evaluateAfStartProviderBlock,
+  findDescriptor,
   formatAfProviderDisplayName,
-  isAfCodingProviderId,
+  isAfStartModelHidden,
   lookupProjectDefaultProvider,
   normalizeAfStartProvider,
   readSnapshotProviderDescriptors,
@@ -83,7 +85,9 @@ export const EFFORT_LABELS: Readonly<Record<string, string>> = {
   max: "최대",
 };
 
-const CODEX_MODEL_HIDDEN_REASON = "codex 관리 모드 비용 미관측";
+function startModelHiddenReason(providerId: string): string {
+  return `${providerId} 관리 모드 비용 미관측`;
+}
 
 const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
 
@@ -117,13 +121,16 @@ function resolveStartWorkflowModel(
   providerId: string,
   unverifiedStartModelsAvailable: boolean,
   runnerProviders: readonly ProviderInfo[],
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
 ): string {
-  if (!isAfCodingProviderId(providerId)) return "";
-  if (providerId === "codex" && !unverifiedStartModelsAvailable) return "";
+  if (!providerId) return "";
+  if (isAfStartModelHidden(providerId, unverifiedStartModelsAvailable, providerDescriptors)) {
+    return "";
+  }
   const id = normalizeAfModelId(model);
   if (!id) return "";
   return (
-    resolveAfProviderModels(runnerProviders, providerId).find(
+    resolveAfProviderModels(runnerProviders, providerId, providerDescriptors).find(
       (m) => m.id === id || m.resolvedId === id,
     )?.id ?? ""
   );
@@ -133,9 +140,10 @@ function workflowDefaultProvider(
   saved: AfWorkflowModelDefault | undefined,
   initialProvider: string,
   presets: readonly AfPresetSummary[] = [],
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
 ): string {
-  if (saved?.provider) return saved.provider;
-  return resolveAfStartProviderId(initialProvider, presets) || initialProvider;
+  if (saved?.provider) return normalizeAfStartProvider(saved.provider, providerDescriptors);
+  return resolveAfStartProviderId(initialProvider, presets, providerDescriptors) || initialProvider;
 }
 
 function resolveWorkflowDefaultSelection(
@@ -144,23 +152,27 @@ function resolveWorkflowDefaultSelection(
   presets: readonly AfPresetSummary[],
   runnerProviders: readonly ProviderInfo[],
   unverifiedStartModelsAvailable: boolean,
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
 ): { provider: string; model: string; effort: string; source: "none" | "workflow" } {
-  const providerId = workflowDefaultProvider(saved, initialProvider, presets);
+  const providerId = workflowDefaultProvider(saved, initialProvider, presets, providerDescriptors);
   const model = resolveStartWorkflowModel(
     saved?.model,
     providerId,
     unverifiedStartModelsAvailable,
     runnerProviders,
+    providerDescriptors,
   );
   if (!saved || (!saved.provider && !model)) {
     return { provider: initialProvider, model: "", effort: "", source: "none" };
   }
-  const models = isAfCodingProviderId(providerId)
-    ? resolveAfProviderModels(runnerProviders, providerId)
+  const models = providerId
+    ? resolveAfProviderModels(runnerProviders, providerId, providerDescriptors)
     : [];
   const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
   return {
-    provider: saved.provider ?? initialProvider,
+    provider: saved.provider
+      ? normalizeAfStartProvider(saved.provider, providerDescriptors)
+      : initialProvider,
     model,
     effort,
     source: "workflow",
@@ -174,14 +186,20 @@ export type AfModelListState =
 
 export function resolveAfModelListState(
   runnerProviders: readonly ProviderInfo[],
-  providerId: "claude" | "codex",
+  providerId: string,
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
 ): AfModelListState {
-  const provider = runnerProviders.find((p) => p.id === providerId);
+  const normalized = normalizeAfStartProvider(providerId, providerDescriptors);
+  const provider = runnerProviders.find(
+    (p) => normalizeAfStartProvider(p.id, providerDescriptors) === normalized,
+  );
   const status = provider?.capabilities.discoveryStatus;
   const detail = provider?.capabilities.discoveryError?.trim() || null;
   if (status === "failed") return { kind: "unavailable", detail };
   if (status === "pending") return { kind: "loading" };
-  if (resolveAfProviderModels(runnerProviders, providerId).length > 0) return { kind: "ready" };
+  if (resolveAfProviderModels(runnerProviders, providerId, providerDescriptors).length > 0) {
+    return { kind: "ready" };
+  }
   return { kind: "unavailable", detail: null };
 }
 
@@ -193,18 +211,47 @@ export function normalizeAfModelId(model: string | null | undefined): string {
 
 export function resolveAfProviderModels(
   runnerProviders: readonly ProviderInfo[],
-  providerId: "claude" | "codex",
+  providerId: string,
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
 ): readonly AfModelOption[] {
-  const fromRunner = (runnerProviders.find((p) => p.id === providerId)?.models ?? []).filter(
+  const normalized = normalizeAfStartProvider(providerId, providerDescriptors);
+  const fromRunner = (
+    runnerProviders.find((p) => normalizeAfStartProvider(p.id, providerDescriptors) === normalized)
+      ?.models ?? []
+  ).filter((m) => m.id.trim().toLowerCase() !== "default");
+  if (fromRunner.length > 0) {
+    return fromRunner.map((m) => ({
+      id: m.id,
+      label: m.label,
+      resolvedId: m.resolvedId,
+      defaultEffort: m.defaultEffort,
+      efforts: m.efforts,
+    }));
+  }
+  const descriptor = findDescriptor(providerDescriptors, normalized);
+  const descriptorEfforts = descriptor?.efforts ?? [];
+  const fromDescriptor = (descriptor?.models ?? []).filter(
     (m) => m.id.trim().toLowerCase() !== "default",
   );
-  return fromRunner.map((m) => ({
-    id: m.id,
-    label: m.label,
-    resolvedId: m.resolvedId,
-    defaultEffort: m.defaultEffort,
-    efforts: m.efforts,
-  }));
+  if (fromDescriptor.length > 0) {
+    return fromDescriptor.map((m) => ({
+      id: m.id,
+      label: m.label ?? m.id,
+      resolvedId: m.resolvedId,
+      defaultEffort: m.defaultEffort,
+      efforts: m.efforts ?? descriptorEfforts,
+    }));
+  }
+  if (descriptor?.defaultModel && descriptor.defaultModel.trim().toLowerCase() !== "default") {
+    return [
+      {
+        id: descriptor.defaultModel,
+        label: descriptor.defaultModel,
+        efforts: descriptorEfforts,
+      },
+    ];
+  }
+  return [];
 }
 
 export function clampAfEffortForModel(
@@ -243,12 +290,15 @@ export function lookupWorkflowDefault(
 
 export function formatWorkflowDefaultBadge(
   entry: AfWorkflowModelDefault | undefined,
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
+  runnerProviders?: readonly ProviderInfo[],
 ): string | null {
   if (!entry) return null;
   const rawModel = normalizeAfModelId(entry.model);
   if (!entry.provider && !rawModel) return null;
-  const providerLabel =
-    entry.provider === "codex" ? "Codex" : entry.provider === "claude" ? "Claude" : null;
+  const providerLabel = entry.provider
+    ? formatAfProviderDisplayName(entry.provider, providerDescriptors, runnerProviders)
+    : null;
   const modelLabel = rawModel
     ? rawModel === "opus"
       ? "Opus"
@@ -403,6 +453,7 @@ export function AfStartDialog({
       presets,
       runnerProviders,
       unverifiedStartModelsAvailable,
+      providerDescriptors,
     );
   }, [
     stageModelsAvailable,
@@ -410,6 +461,7 @@ export function AfStartDialog({
     workflowDefaults,
     presets,
     runnerProviders,
+    providerDescriptors,
     initialProvider,
   ]);
 
@@ -428,6 +480,7 @@ export function AfStartDialog({
           presets,
           runnerProviders,
           unverifiedStartModelsAvailable,
+          providerDescriptors,
         )
       : { provider: initialProvider, model: "", effort: "", source: "none" as const };
     setStartProvider(next.provider);
@@ -445,6 +498,7 @@ export function AfStartDialog({
           presets,
           runnerProviders,
           unverifiedStartModelsAvailable,
+          providerDescriptors,
         )
       : { provider: initialProvider, model: "", effort: "", source: "none" as const };
     setStartProvider(next.provider);
@@ -459,6 +513,7 @@ export function AfStartDialog({
     selectedComposition,
     presets,
     runnerProviders,
+    providerDescriptors,
     initialProvider,
   ]);
 
@@ -471,8 +526,8 @@ export function AfStartDialog({
   );
 
   const resolvedProviderId = useMemo(
-    () => resolveAfStartProviderId(startProvider, presets),
-    [startProvider, presets],
+    () => resolveAfStartProviderId(startProvider, presets, providerDescriptors),
+    [startProvider, presets, providerDescriptors],
   );
 
   const providerBlock = useMemo(
@@ -496,7 +551,7 @@ export function AfStartDialog({
       }).map((id) => ({
         id,
         label: providerOptionLabel(
-          formatAfProviderDisplayName(id),
+          formatAfProviderDisplayName(id, providerDescriptors, runnerProviders),
           evaluateAfStartProviderBlock({
             providerId: id,
             disabledProviders,
@@ -509,27 +564,34 @@ export function AfStartDialog({
     [disabledProviders, runnerProviders, executionMatrix, providerDescriptors],
   );
 
-  const supportsModelSelection = isAfCodingProviderId(resolvedProviderId);
-  const codexModelHidden = resolvedProviderId === "codex" && !unverifiedStartModelsAvailable;
+  const supportsModelSelection =
+    resolvedProviderId.length > 0 &&
+    providerBlock?.code !== "unsupported_af_coding_provider" &&
+    providerBlock?.code !== "unknown_provider";
+  const startModelHidden = isAfStartModelHidden(
+    resolvedProviderId,
+    unverifiedStartModelsAvailable,
+    providerDescriptors,
+  );
 
   const modelOptions = useMemo(
     () =>
-      isAfCodingProviderId(resolvedProviderId)
-        ? resolveAfProviderModels(runnerProviders, resolvedProviderId)
+      supportsModelSelection
+        ? resolveAfProviderModels(runnerProviders, resolvedProviderId, providerDescriptors)
         : [],
-    [runnerProviders, resolvedProviderId],
+    [supportsModelSelection, runnerProviders, resolvedProviderId, providerDescriptors],
   );
 
   const modelListState = useMemo(
     () =>
-      isAfCodingProviderId(resolvedProviderId)
-        ? resolveAfModelListState(runnerProviders, resolvedProviderId)
+      supportsModelSelection
+        ? resolveAfModelListState(runnerProviders, resolvedProviderId, providerDescriptors)
         : ({ kind: "unavailable", detail: null } as const),
-    [runnerProviders, resolvedProviderId],
+    [supportsModelSelection, runnerProviders, resolvedProviderId, providerDescriptors],
   );
 
   const listedModel =
-    !supportsModelSelection || codexModelHidden
+    !supportsModelSelection || startModelHidden
       ? undefined
       : modelOptions.find((m) => m.id === selectedModel);
   const effectiveSelectedModel = listedModel?.id ?? "";
@@ -552,7 +614,12 @@ export function AfStartDialog({
   const formattedRefusal = useMemo(
     () =>
       hasRefusal
-        ? formatStartRefusal(refusal?.diagnostic, refusal?.message ?? refusalMessage, refusal?.code)
+        ? formatStartRefusal(
+            refusal?.diagnostic,
+            refusal?.message ?? refusalMessage,
+            refusal?.code,
+            refusal?.stdout,
+          )
         : null,
     [hasRefusal, refusal, refusalMessage],
   );
@@ -585,7 +652,7 @@ export function AfStartDialog({
       card: cardKey,
       title: startTitle.trim(),
       task: startTask.trim(),
-      provider: codexModelHidden ? resolvedProviderId : startProvider,
+      provider: startModelHidden ? resolvedProviderId : startProvider,
       composition: activeCompositionItem.selector,
     };
 
@@ -623,7 +690,7 @@ export function AfStartDialog({
             {startTargetCard && (
               <span className="chip t-3xs py-0.5 font-mono">{startTargetCard.key}</span>
             )}
-            <span>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</span>
+            <span>{startTargetCard ? "작업 시작" : "새 Nara 작업 시작"}</span>
           </DialogTitle>
           <DialogDescription className="text-[var(--fg3)]">
             실행 위치·작업 흐름·모델·권한을 확인한 뒤 시작합니다. 보내는 순간 값이 고정됩니다.
@@ -887,12 +954,20 @@ export function AfStartDialog({
                   savedDefault &&
                     !resolveStartWorkflowModel(
                       savedDefault.model,
-                      workflowDefaultProvider(savedDefault, initialProvider, presets),
+                      workflowDefaultProvider(
+                        savedDefault,
+                        initialProvider,
+                        presets,
+                        providerDescriptors,
+                      ),
                       unverifiedStartModelsAvailable,
                       runnerProviders,
+                      providerDescriptors,
                     )
                     ? { ...savedDefault, model: null }
                     : savedDefault,
+                  providerDescriptors,
+                  runnerProviders,
                 );
                 return (
                   <button
@@ -987,25 +1062,32 @@ export function AfStartDialog({
                 !providerSelectOptions.some((opt) => opt.id === startProvider) &&
                 !presets.some((preset) => preset.name === startProvider) && (
                   <option value={startProvider}>
-                    {providerOptionLabel(formatAfProviderDisplayName(startProvider), providerBlock)}
+                    {providerOptionLabel(
+                      formatAfProviderDisplayName(
+                        startProvider,
+                        providerDescriptors,
+                        runnerProviders,
+                      ),
+                      providerBlock,
+                    )}
                   </option>
                 )}
               {presets.length > 0 && (
                 <optgroup label="프리셋">
-                  {presets.map((preset) => (
-                    <option key={preset.name} value={preset.name}>
-                      {preset.name} ({preset.provider}
-                      {(preset.provider !== "codex" || unverifiedStartModelsAvailable) &&
-                      preset.model
-                        ? ` · ${preset.model}`
-                        : ""}
-                      {(preset.provider !== "codex" || unverifiedStartModelsAvailable) &&
-                      preset.effort
-                        ? ` · ${preset.effort}`
-                        : ""}
-                      )
-                    </option>
-                  ))}
+                  {presets.map((preset) => {
+                    const hidePresetModel = isAfStartModelHidden(
+                      preset.provider,
+                      unverifiedStartModelsAvailable,
+                      providerDescriptors,
+                    );
+                    return (
+                      <option key={preset.name} value={preset.name}>
+                        {preset.name} ({preset.provider}
+                        {!hidePresetModel && preset.model ? ` · ${preset.model}` : ""}
+                        {!hidePresetModel && preset.effort ? ` · ${preset.effort}` : ""})
+                      </option>
+                    );
+                  })}
                 </optgroup>
               )}
             </select>
@@ -1044,7 +1126,7 @@ export function AfStartDialog({
               </div>
             </div>
           )}
-          {!supportsModelSelection ? null : codexModelHidden ? (
+          {!supportsModelSelection ? null : startModelHidden ? (
             <div
               role="note"
               data-testid="af-start-codex-model-hidden"
@@ -1053,7 +1135,9 @@ export function AfStartDialog({
               <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--fg3)]" />
               <div className="min-w-0 flex-1 space-y-0.5">
                 <p className="font-medium text-[var(--fg)]">모델 선택 숨김</p>
-                <p data-testid="af-start-codex-model-hidden-reason">{CODEX_MODEL_HIDDEN_REASON}</p>
+                <p data-testid="af-start-codex-model-hidden-reason">
+                  {startModelHiddenReason(resolvedProviderId)}
+                </p>
                 <p className="text-[var(--fg3)]">모델 없이 host 세션 워커로 시작합니다.</p>
               </div>
             </div>

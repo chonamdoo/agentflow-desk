@@ -41,15 +41,22 @@ import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.notification.ActiveDeviceIdentityStore
 import com.agentflow.mobile.notification.ApprovalNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.push.PushRegistrar
+import com.agentflow.mobile.push.PushTokenSource
 import com.agentflow.mobile.ui.components.NotificationDeepLinkGateOverlay
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationDeepLinkViewModel
+import java.io.IOException
+import java.time.LocalTime
+import java.time.ZoneId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -216,7 +223,7 @@ class NotificationDeepLinkFlowAndNotifierTest {
         assertEquals(NotificationCompat.VISIBILITY_PRIVATE, posted.visibility)
         assertNotNull(posted.publicVersion)
         assertEquals(
-            "AgentFlow · 확인 필요",
+            "Nara · 확인 필요",
             posted.publicVersion.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString(),
         )
         val pendingIntent = Shadows.shadowOf(posted.contentIntent).savedIntent
@@ -744,5 +751,136 @@ class NotificationDeepLinkFlowAndNotifierTest {
         assertTrue(notifier.deferredIds().isEmpty())
         vm.setForeground(false)
         runCurrent()
+    }
+
+    @Test
+    fun approvalNotifierCreatesSilentApprovalChannelWithoutSoundOrVibration() {
+        val app = RuntimeEnvironment.getApplication()
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        ApprovalNotifier(app).ensureChannels()
+
+        val loud = requireNotNull(nm.getNotificationChannel(ApprovalNotifier.CHANNEL_ID))
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, loud.importance)
+
+        val silent = requireNotNull(nm.getNotificationChannel(ApprovalNotifier.SILENT_CHANNEL_ID))
+        assertEquals("agentflow_approvals_silent", silent.id)
+        assertEquals(NotificationManager.IMPORTANCE_DEFAULT, silent.importance)
+        assertEquals(null, silent.sound)
+        assertFalse(silent.shouldVibrate())
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, silent.lockscreenVisibility)
+        assertTrue(silent.name.toString().isNotBlank())
+        assertTrue(silent.description.orEmpty().isNotBlank())
+    }
+
+    @Test
+    fun pushRegistrarSyncsQuietHoursDeduplicatesRetriesAfterFailureAndTracksTimezone() = runTest {
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("agentflow_device_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        val prefs = DevicePrefs(app)
+        val host = hostProfile(id = "host-push-1", envId = "env-1", scope = "mobile:standard", pairedAt = 100L)
+        val hostRepo = FakeHostRepo(host)
+        val sent = mutableListOf<Pair<String, PushQuietHours?>>()
+        var nextResult: Result<Boolean> = Result.success(true)
+        val currentToken = "fcm-token-1"
+        var zone = ZoneId.of("Asia/Seoul")
+        var pushEnabled = false
+
+        val repo = object : PushRegistrationRepository {
+            override suspend fun registerFcmToken(
+                token: String,
+                quietHours: PushQuietHours?,
+            ): Result<Boolean> {
+                sent += token to quietHours
+                return nextResult
+            }
+
+            override suspend fun remove(): Result<Unit> = Result.success(Unit)
+        }
+        val registrar = PushRegistrar(
+            repository = repo,
+            tokenSource = object : PushTokenSource {
+                override suspend fun currentToken(): String = currentToken
+            },
+            devicePrefs = prefs,
+            hostRepository = hostRepo,
+            isEnabled = { pushEnabled },
+            currentZoneId = { zone },
+        )
+
+        assertEquals(null, registrar.sync())
+        assertEquals(0, sent.size)
+
+        pushEnabled = true
+        assertEquals(Result.success(true), registrar.sync())
+        assertEquals(
+            listOf("fcm-token-1" to PushQuietHours(false, "22:00", "07:00", "Asia/Seoul")),
+            sent,
+        )
+
+        assertEquals(null, registrar.sync())
+        assertEquals(1, sent.size)
+
+        prefs.setQuietHours(true)
+        prefs.setQuietRange(LocalTime.of(23, 30), LocalTime.of(6, 5))
+        nextResult = Result.failure(IOException("offline"))
+        assertTrue(registrar.sync()?.isFailure == true)
+        assertTrue(prefs.state.value.quietHours)
+        assertEquals(LocalTime.of(23, 30), prefs.state.value.quietStart)
+        assertEquals(LocalTime.of(6, 5), prefs.state.value.quietEnd)
+        assertEquals(2, sent.size)
+
+        nextResult = Result.success(true)
+        assertEquals(Result.success(true), registrar.sync())
+        assertEquals(
+            "fcm-token-1" to PushQuietHours(true, "23:30", "06:05", "Asia/Seoul"),
+            sent.last(),
+        )
+        assertEquals(3, sent.size)
+
+        zone = ZoneId.of("America/New_York")
+        assertEquals(Result.success(true), registrar.sync())
+        assertEquals(
+            "fcm-token-1" to PushQuietHours(true, "23:30", "06:05", "America/New_York"),
+            sent.last(),
+        )
+        assertEquals(4, sent.size)
+
+        assertEquals(null, registrar.sync())
+        assertEquals(4, sent.size)
+
+        val restartedRegistrar = PushRegistrar(
+            repository = repo,
+            tokenSource = object : PushTokenSource {
+                override suspend fun currentToken(): String = currentToken
+            },
+            devicePrefs = prefs,
+            hostRepository = hostRepo,
+            isEnabled = { pushEnabled },
+            currentZoneId = { zone },
+        )
+        assertEquals(Result.success(true), restartedRegistrar.sync())
+        assertEquals(
+            "fcm-token-1" to PushQuietHours(true, "23:30", "06:05", "America/New_York"),
+            sent.last(),
+        )
+        assertEquals(5, sent.size)
+        assertEquals(null, restartedRegistrar.sync())
+        assertEquals(5, sent.size)
+
+        val otherHost = hostProfile(id = "host-push-2", envId = "env-2", scope = "mobile:standard", pairedAt = 200L)
+        hostRepo.activeProfile.value = otherHost
+        nextResult = Result.failure(IOException("offline"))
+        assertTrue(restartedRegistrar.sync()?.isFailure == true)
+        assertEquals(6, sent.size)
+
+        hostRepo.activeProfile.value = host
+        nextResult = Result.success(true)
+        assertEquals(Result.success(true), restartedRegistrar.sync())
+        assertEquals(7, sent.size)
+
+        assertEquals(Result.success(Unit), restartedRegistrar.unregister())
+        assertEquals(Result.success(true), restartedRegistrar.sync())
+        assertEquals(8, sent.size)
     }
 }

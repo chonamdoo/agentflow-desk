@@ -61,10 +61,12 @@ internal fun SessionWorkItemsSection(
     LaunchedEffect(sessionId, state.createSuccessSeq) {
         if (state.createSuccessSeq > handledCreateSeq) {
             handledCreateSeq = state.createSuccessSeq
-            draftTitle = ""
-            draftAssignee = ""
-            draftConstraint = ""
-            showComposer = false
+            if (!state.createSuccessFromTodoSheet) {
+                draftTitle = ""
+                draftAssignee = ""
+                draftConstraint = ""
+                showComposer = false
+            }
         }
     }
 
@@ -88,7 +90,7 @@ internal fun SessionWorkItemsSection(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Text(
-                    text = "세션 작업 체크리스트",
+                    text = "할 일",
                     style = MaterialTheme.typography.titleSmall,
                     color = tokens.fg,
                 )
@@ -137,23 +139,7 @@ internal fun SessionWorkItemsSection(
         }
 
         if (!canEdit) {
-            val readOnlyBody = when {
-                lockReason == ProjectSessionComposerLockReason.READ_ONLY ->
-                    "보기만 권한(mobile:readonly)에서는 작업 항목 조회와 이력 확인만 가능합니다."
-                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED ->
-                    "기기 인증이 해제되거나 만료되어 작업 항목을 변경할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.OFFLINE ->
-                    "오프라인 상태에서는 작업 항목을 수정할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.ESTOP ->
-                    "전체 정지 중에는 작업 항목을 수정할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.HOST_MAINTENANCE ->
-                    "호스트 점검 중에는 작업 항목을 수정할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.SYNCING ->
-                    "세션 상태를 동기화하고 있습니다…"
-                isArchived ->
-                    "보관된 세션에서는 작업 항목 조회와 이력 확인만 가능합니다."
-                else -> null
-            }
+            val readOnlyBody = workItemsReadOnlyBody(lockReason, isArchived)
             if (readOnlyBody != null) {
                 Text(
                     text = readOnlyBody,
@@ -284,6 +270,27 @@ internal fun SessionWorkItemsSection(
     }
 }
 
+internal fun workItemsReadOnlyBody(
+    lockReason: ProjectSessionComposerLockReason?,
+    isArchived: Boolean,
+): String? = when {
+    lockReason == ProjectSessionComposerLockReason.READ_ONLY ->
+        "보기만 권한(mobile:readonly)에서는 작업 항목 조회와 이력 확인만 가능합니다."
+    lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED ->
+        "기기 인증이 해제되거나 만료되어 작업 항목을 변경할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.OFFLINE ->
+        "오프라인 상태에서는 작업 항목을 수정할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.ESTOP ->
+        "전체 정지 중에는 작업 항목을 수정할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.HOST_MAINTENANCE ->
+        "호스트 점검 중에는 작업 항목을 수정할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.SYNCING ->
+        "세션 상태를 동기화하고 있습니다…"
+    isArchived ->
+        "보관된 세션에서는 작업 항목 조회와 이력 확인만 가능합니다."
+    else -> null
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SessionWorkItemRow(
@@ -334,6 +341,15 @@ private fun SessionWorkItemRow(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             MonoTag("r${item.revision}")
+            if (item.pinned) {
+                MonoTag("고정")
+            }
+            if (item.humanProtected) {
+                MonoTag("사용자 보호")
+            }
+            item.lastEditor?.let { actor ->
+                MonoTag("최근 편집:${actor.labelKo}")
+            }
             item.assignee?.takeIf { it.isNotBlank() }?.let { MonoTag("담당:$it") }
             if (item.dependsOn.isNotEmpty()) {
                 MonoTag("의존:${item.dependsOn.joinToString(",")}")
@@ -412,6 +428,13 @@ private fun SessionWorkItemRow(
                 }
             }
         } else {
+            if (canEdit) {
+                SecondaryActionButton(
+                    label = "다시 열기",
+                    onClick = { onTransition(SessionWorkItemStatus.OPEN, null) },
+                    modifier = Modifier.fillMaxWidth().testTag("work_item_reopen_${item.id}"),
+                )
+            }
             SecondaryActionButton(
                 label = "항목 이력",
                 onClick = onShowHistory,
@@ -422,7 +445,7 @@ private fun SessionWorkItemRow(
 }
 
 @Composable
-private fun SessionWorkItemsHistoryBlock(
+internal fun SessionWorkItemsHistoryBlock(
     entries: List<SessionWorkItemHistoryEntry>,
     isLoading: Boolean,
     filterItemId: String?,

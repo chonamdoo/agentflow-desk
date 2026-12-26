@@ -15,6 +15,7 @@ struct TranscriptSearch: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.searchHitHost) private var searchHitHost
     let store: ProjectsStore
     let connection: ConnectionStore
     let initialProjectId: String?
@@ -23,8 +24,10 @@ struct TranscriptSearch: View {
     let onQuoteOnce: ((OwnerItemSource) -> Void)?
     let onApprovedMemory: ((RecallMemory) -> Void)?
     let open: (ProjectSessionSummary, ProjectSummary) -> Void
+    private let workspaceOverride: WorkspaceClient?
 
-    @State private var text = ""
+    @State private var text: String
+    @State private var opened: SearchHitTarget?
     @State private var projectId: String?
     @State private var provider: String?
     @State private var ownerOnly: Bool
@@ -45,6 +48,8 @@ struct TranscriptSearch: View {
         recallClientOverride: (any ConversationRecallClientProtocol)? = nil,
         onQuoteOnce: ((OwnerItemSource) -> Void)? = nil,
         onApprovedMemory: ((RecallMemory) -> Void)? = nil,
+        initialQuery: String = "",
+        workspaceOverride: WorkspaceClient? = nil,
         open: @escaping (ProjectSessionSummary, ProjectSummary) -> Void
     ) {
         self.store = store
@@ -55,6 +60,8 @@ struct TranscriptSearch: View {
         self.onQuoteOnce = onQuoteOnce
         self.onApprovedMemory = onApprovedMemory
         self.open = open
+        self.workspaceOverride = workspaceOverride
+        self._text = State(initialValue: initialQuery)
         self._projectId = State(initialValue: initialProjectId)
         self._ownerOnly = State(initialValue: initialOwnerOnly)
         self._ownerViewModel = State(
@@ -79,8 +86,16 @@ struct TranscriptSearch: View {
         return "내가 직접 보낸 지시만 찾습니다."
     }
 
+    nonisolated static func canRunQuery(requiresRepair: Bool) -> Bool {
+        !requiresRepair
+    }
+
     private var activeRecallClient: (any ConversationRecallClientProtocol)? {
         recallClientOverride ?? connection.state.workspace?.conversationRecallClient()
+    }
+
+    private var workspace: WorkspaceClient? {
+        workspaceOverride ?? connection.state.workspace
     }
 
     private var isConnected: Bool {
@@ -121,6 +136,11 @@ struct TranscriptSearch: View {
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u2)
+                if connection.state.requiresRepair {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("transcript-search-expired-note")
+                }
                 filterBar(selectedProjectName: selectedProjectName, providers: providers, palette: palette)
                 if ownerOnly {
                     ownerResultsList(
@@ -140,6 +160,11 @@ struct TranscriptSearch: View {
                 }
             }
             .screenBackground(palette)
+            .navigationDestination(item: $opened) { target in
+                if let searchHitHost {
+                    SearchHitConversationScreen(target: target, host: searchHitHost, workspace: workspace)
+                }
+            }
             .navigationTitle(ownerOnly ? "이전 지시 찾기" : "전체 검색")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -177,7 +202,6 @@ struct TranscriptSearch: View {
             .onChange(of: ownerOnly) { _, _ in restart() }
             .onChange(of: store.state.projects) { _, rows in
                 if let projectId, !rows.contains(where: { $0.id == projectId }) { self.projectId = nil }
-                restart()
             }
             .onChange(of: request.session) { _, _ in
                 ownerViewModel.resetForConnectionChange(
@@ -310,7 +334,7 @@ struct TranscriptSearch: View {
 
                             if let matchedSession, let matchedProject, onQuoteOnce == nil {
                                 Button {
-                                    open(matchedSession, matchedProject)
+                                    show(matchedSession, matchedProject, itemId: hit.itemId)
                                 } label: {
                                     Text("대화 열기")
                                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -380,7 +404,7 @@ struct TranscriptSearch: View {
             } else {
                 ForEach(matches) { hit in
                     if let session = sessions[hit.sessionId], let project = projects.first(where: { $0.id == session.projectId }) {
-                        Button { open(session, project) } label: {
+                        Button { show(session, project, itemId: hit.itemId) } label: {
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                 Text(project.name).font(.caption).foregroundStyle(palette.fg3)
                                 Text(session.title).font(.headline).foregroundStyle(palette.fg)
@@ -391,6 +415,7 @@ struct TranscriptSearch: View {
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(palette.s1)
+                        .accessibilityIdentifier("transcript-search-hit-\(hit.itemId)")
                     }
                 }
                 if loading { ProgressView("검색 중").listRowBackground(palette.s1) }
@@ -412,6 +437,17 @@ struct TranscriptSearch: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
+    private func show(_ session: ProjectSessionSummary, _ project: ProjectSummary, itemId: String) {
+        guard searchHitHost != nil else { return open(session, project) }
+        opened = SearchHitTarget(
+            sessionId: session.id,
+            itemId: itemId,
+            projectId: project.id,
+            projectName: project.name,
+            title: session.title
+        )
+    }
+
     private func restart() {
         hits.removeAll()
         ownerViewModel.clearResults()
@@ -425,6 +461,10 @@ struct TranscriptSearch: View {
         guard !key.query.isEmpty else {
             loading = false
             ownerViewModel.clearResults()
+            return
+        }
+        guard Self.canRunQuery(requiresRepair: connection.state.requiresRepair) else {
+            loading = false
             return
         }
         if key.ownerOnly {
@@ -449,7 +489,7 @@ struct TranscriptSearch: View {
         defer { if key == request { loading = false } }
         do {
             if key.cursor == nil { try await Task.sleep(for: .milliseconds(300)) }
-            guard let workspace = connection.state.workspace else { throw DomainError.noActiveProfile }
+            guard let workspace else { throw DomainError.noActiveProfile }
             let page = try await workspace.search(key.query, projectId: key.project, cursor: key.cursor)
             guard key == request, !Task.isCancelled else { return }
             var seen = Set(hits.map(\.id))
@@ -457,7 +497,7 @@ struct TranscriptSearch: View {
             next = page.nextCursor == key.cursor ? nil : page.nextCursor
         } catch {
             guard key == request, key.session.accepts(connection, error: error) else { return }
-            failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
+            failure = (error as? DomainError)?.userFacingMessageKo ?? "Nara 연결을 확인하세요."
         }
     }
 }

@@ -1,12 +1,14 @@
 import { ChevronRight, CircleX, FileDiff, Loader2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { duration } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { CommandOutput } from "./command-output";
 import { useShownOutput } from "./cut-output";
 import { entryIcon, entryLabel, toolErrorSummary } from "./tool-meta";
+import { isHiddenMarker } from "./tool-summary";
 
 export const MAX_TOOL_INPUT_PREVIEW_CHARS = 32_768;
 
@@ -29,6 +31,7 @@ export function formatToolInput(value: unknown): string | null {
 }
 
 function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) {
+  const { t } = useI18n();
   const openTab = useLayoutStore((s) => s.openRightTab);
   const shown = useShownOutput(sessionId, entry);
   const rawInput =
@@ -36,6 +39,8 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
       ? entry.input
       : undefined;
   const formattedInput = useMemo(() => formatToolInput(rawInput), [rawInput]);
+  const error = entry.kind === "tool_call" ? entry.error : undefined;
+  const shownError = shown.reason && isHiddenMarker(error?.message) ? undefined : error;
   if (entry.kind === "reasoning") {
     return (
       <p className="text-[13px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground italic">
@@ -54,10 +59,11 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
             exitCode={entry.exitCode}
             cwd={entry.cwd}
             notice={shown.notice}
+            hidden={shown.reason !== null}
           />
-          {entry.error && (
+          {shownError && (
             <p className="mt-1.5 font-mono text-[11.5px] text-status-failed">
-              {entry.error.message}
+              {shownError.message}
             </p>
           )}
         </div>
@@ -87,9 +93,10 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
               <span className="text-diff-del tabular-nums">−{c.deletions ?? 0}</span>
             </div>
           ))}
-          {entry.error && (
+          {shown.reason && <div className="px-3 py-1.5">{shown.reason}</div>}
+          {shownError && (
             <p className="border-t border-border px-3 py-1.5 font-mono text-2xs text-status-failed">
-              {entry.error.message}
+              {shownError.message}
             </p>
           )}
           <button
@@ -97,7 +104,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
             onClick={() => openTab("diff")}
             className="flex w-full items-center gap-1.5 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground hover:text-foreground"
           >
-            <FileDiff className="size-3.5" /> Open in diff panel
+            <FileDiff className="size-3.5" /> {t("thread.work.openInDiff")}
           </button>
         </div>
       );
@@ -115,7 +122,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
               {output}
             </pre>
           )}
-          {entry.error && <p className="text-status-failed">{entry.error.message}</p>}
+          {shownError && <p className="text-status-failed">{shownError.message}</p>}
         </div>
       );
     }
@@ -146,6 +153,7 @@ export function ToolRow(props: ToolRowProps) {
 }
 
 function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
+  const { lang } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const Icon = entryIcon(entry);
   const { verb, target, meta } = entryLabel(entry);
@@ -216,7 +224,9 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
             </span>
           )}
           {ms !== undefined && !running && (
-            <span className="text-3xs text-muted-foreground/60 tabular-nums">{duration(ms)}</span>
+            <span className="text-3xs text-muted-foreground/60 tabular-nums">
+              {duration(ms, lang)}
+            </span>
           )}
           <ChevronRight
             className={cn(

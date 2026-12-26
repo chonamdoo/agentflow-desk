@@ -1,14 +1,20 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -21,10 +27,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -38,10 +49,16 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
@@ -63,9 +80,6 @@ private data class ReviewPicker(
     val selected: String?,
     val pick: (String) -> Unit,
 )
-
-private fun providerLabel(provider: String): String =
-    AccountFailoverProvider.fromWire(provider)?.displayName ?: provider
 
 @Composable
 internal fun CodeReviewSettingsRoute(
@@ -187,6 +201,7 @@ internal fun CodeReviewSettingsScreen(
         if (onSetFloor != null) {
             item {
                 val floorSupported = ParityPermissionPolicy.hasSupportedReviewFloorKit(status.kitCapabilities)
+                val sheetController = LocalNaraSheetController.current
                 var pendingFloor by remember { mutableStateOf<ReviewFloorValue?>(null) }
                 DsCard(Modifier.testTag("code-review-floor-card")) {
                     Text("검토 하한", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
@@ -203,7 +218,20 @@ internal fun CodeReviewSettingsScreen(
                             ReviewFloorValue.entries.forEach { option ->
                                 SecondaryActionButton(
                                     label = option.labelKo,
-                                    onClick = { pendingFloor = option },
+                                    onClick = {
+                                        val spec = NaraAlertSpec(
+                                            title = "검토 하한을 변경할까요?",
+                                            body = "${status.projectId} 프로젝트의 검토 하한을 ${option.labelKo}(${option.wire})로 바꿉니다.",
+                                            confirmLabel = "확인",
+                                            cancelLabel = "취소",
+                                            onConfirm = { onSetFloor(status.projectId, option) },
+                                        )
+                                        if (sheetController != null) {
+                                            sheetController.openAlert(spec)
+                                        } else {
+                                            pendingFloor = option
+                                        }
+                                    },
                                     enabled = !settingFloor && status.floor != option.wire,
                                     modifier = Modifier.testTag("code-review-floor-${option.wire}"),
                                 )
@@ -214,19 +242,21 @@ internal fun CodeReviewSettingsScreen(
                     floorError?.let { err -> NoticeBox("변경 실패", err, tone = NoticeTone.DANGER) }
                 }
                 pendingFloor?.let { chosen ->
-                    AlertDialog(
-                        onDismissRequest = { pendingFloor = null },
-                        title = { Text("검토 하한을 변경할까요?") },
-                        text = { Text("${status.projectId} 프로젝트의 검토 하한을 ${chosen.labelKo}(${chosen.wire})로 바꿉니다.") },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                pendingFloor = null
-                                onSetFloor(status.projectId, chosen)
-                            }) { Text("확인") }
+                    val spec = NaraAlertSpec(
+                        title = "검토 하한을 변경할까요?",
+                        body = "${status.projectId} 프로젝트의 검토 하한을 ${chosen.labelKo}(${chosen.wire})로 바꿉니다.",
+                        confirmLabel = "확인",
+                        cancelLabel = "취소",
+                        onConfirm = {
+                            pendingFloor = null
+                            onSetFloor(status.projectId, chosen)
                         },
-                        dismissButton = {
-                            TextButton(onClick = { pendingFloor = null }) { Text("취소") }
-                        },
+                        onDismiss = { pendingFloor = null },
+                    )
+                    NaraAlert(
+                        spec = spec,
+                        onConfirm = spec.onConfirm,
+                        onDismiss = spec.onDismiss,
                     )
                 }
             }
@@ -360,9 +390,9 @@ internal fun CodeReviewSettingsScreen(
         item { SectionLabel("리뷰어 상태") }
         status.units.forEach { unit ->
             item(key = "unit-${unit.provider}") {
-                val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts)
-                DsCard(Modifier.testTag("code-review-unit-${ReviewPolicyDrafts.normalizeProvider(unit.provider)}")) {
-                    Text(providerLabel(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts, status.providers)
+                DsCard(Modifier.testTag("code-review-unit-${status.providers.keyOf(unit.provider)}")) {
+                    Text(status.providers.nameOf(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     badges.forEach { badge ->
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                             StatusPill(badge.label, badge.tone)
@@ -389,23 +419,59 @@ internal fun CodeReviewSettingsScreen(
         }
     }
     picker?.let { current ->
-        AlertDialog(
-            onDismissRequest = { picker = null },
-            title = { Text(current.title) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    current.options.forEach { (value, label) ->
-                        SettingsRow(
-                            label,
-                            modifier = Modifier.testTag("code-review-option-$value"),
-                            subtitle = if (value == current.selected) "선택됨" else null,
-                            onClick = { current.pick(value); picker = null },
+        NaraSheet(
+            title = current.title,
+            sheetId = "code-review-picker:${current.title}",
+            onDismiss = { picker = null },
+        ) {
+            val rowShape = RoundedCornerShape(AgentFlowRadius.md)
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                current.options.forEach { (value, label) ->
+                    val selected = value == current.selected
+                    val interactionSource = remember(value) { MutableInteractionSource() }
+                    val focused by interactionSource.collectIsFocusedAsState()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .clip(rowShape)
+                            .background(if (selected) tokens.sel else tokens.bg.copy(alpha = 0f), rowShape)
+                            .naraFocusBorder(focused, rowShape)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                role = Role.Button,
+                            ) {
+                                current.pick(value)
+                                picker = null
+                            }
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u)
+                            .testTag("code-review-option-$value"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (selected) tokens.fg else tokens.fg2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (selected) {
+                            Text(
+                                text = "선택됨",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
-            },
-            confirmButton = { TextButton({ picker = null }) { Text("닫기") } },
-        )
+            }
+        }
     }
 }
 
@@ -445,6 +511,7 @@ private fun CandidateRows(
     edit: CandidateEdit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val providers = status.providers
     val accounts = ReviewPolicyDrafts.accountOptions(ReviewPolicyDrafts.unitFor(status, candidate.provider))
     val models = ReviewPolicyDrafts.modelsFor(status, candidate.provider)
     val efforts = ReviewPolicyDrafts.effortsFor(status, candidate.provider, candidate.model)
@@ -461,9 +528,9 @@ private fun CandidateRows(
         SettingsRow(
             "에이전트",
             modifier = Modifier.testTag("$tag-provider"),
-            subtitle = providerLabel(candidate.provider),
+            subtitle = providers.nameOf(candidate.provider),
             onClick = if (editable) ({
-                open("에이전트", status.units.map { it.provider to providerLabel(it.provider) + if (it.usable) "" else " · 사용 불가" }, candidate.provider) { edit.apply(it, null, null, null) }
+                open("에이전트", status.units.map { it.provider to providers.nameOf(it.provider) + if (it.usable) "" else " · 사용 불가" }, candidate.provider) { edit.apply(it, null, null, null) }
             }) else null,
         )
         SettingsRow(

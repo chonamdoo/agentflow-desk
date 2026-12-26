@@ -1,4 +1,4 @@
-import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+import { type AfOperationResult, AfStartRefusalDiagnostic } from "@codeden/contracts";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -15,6 +15,7 @@ export interface ApiRequestErrorDetails {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 }
 
 export function capabilityDetails(payload: unknown): ApiRequestErrorDetails | undefined {
@@ -42,6 +43,7 @@ export class ApiRequestError extends Error {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 
   constructor(
     readonly status: number,
@@ -72,6 +74,9 @@ export class ApiRequestError extends Error {
       if ("conflictBody" in details) {
         this.conflictBody = details.conflictBody;
       }
+      if (details.response !== undefined) {
+        this.response = details.response;
+      }
       if (details.capability !== undefined) {
         this.capability = details.capability;
         this.capabilityReason = details.capabilityReason;
@@ -80,16 +85,47 @@ export class ApiRequestError extends Error {
   }
 }
 
+export function throwIfAfResultFailed(
+  op: string,
+  res: AfOperationResult,
+  reportsPartial = false,
+): void {
+  if (res.timedOut) {
+    throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
+      exitCode: res.code,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      timedOut: true,
+    });
+  }
+  if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new ApiRequestError(
+      200,
+      "af_failed",
+      detail
+        ? `af ${op} failed (exit ${res.code}): ${detail}`
+        : `af ${op} failed with exit code ${res.code}`,
+      {
+        exitCode: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timedOut: false,
+      },
+    );
+  }
+}
+
 function formatAfErrorMessage(
   base: string,
-  code: number,
+  code: number | null,
   stderr: string,
   stdout: string,
   timedOut: boolean,
 ): string {
   const detail = (code !== 0 || timedOut ? stderr || stdout : stderr).trim();
   const hasExit = new RegExp(`\\bexit(?:\\s+code)?\\s+${code}\\b`, "i").test(base);
-  const withExit = hasExit ? base : `${base} (exit ${code})`;
+  const withExit = code === null || hasExit ? base : `${base} (exit ${code})`;
   if (!detail || withExit.includes(detail)) return withExit;
   return `${withExit}: ${detail}`;
 }
@@ -136,6 +172,38 @@ const AUTH_LOSS_FORBIDDEN_CODES = new Set([
   "forbidden_origin",
   "token_revoked",
 ]);
+
+const MOBILE_DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
+
+const STANDARD_ALSO_REFUSED_ALL_METHOD_PATH =
+  /^\/api\/(?:qa-node|network|secrets|shutdown|files|agent-config|directories|fs|skills\/sync\/trust-key|bots\/backups|studios\/backup|lsp|updates\/deployment|webhooks)(?:$|\/)|^\/api\/sessions\/[^/]+\/agent-config\/loaded(?:$|\/)|^\/api\/providers\/[^/]+\/update(?:$|\/)|^\/api\/provider-accounts\/(?:active-env|[^/]+\/impact)(?:$|\/)/;
+
+const STANDARD_ALSO_REFUSED_WRITE_PATH =
+  /^\/api\/(?:provider-accounts|qa-evidence|channels\/(?:pairings|connectors|tickets|inbound)|connectors|mcp-marketplace|bots\/(?:import|packs|templates))(?:$|\/)/;
+
+const PHONE_SEND_EXECUTE_PATH = /^\/api\/connectors\/[^/]+\/send-execute$/;
+
+function isStandardAlsoRefusedPath(method: string, pathname: string): boolean {
+  if (STANDARD_ALSO_REFUSED_ALL_METHOD_PATH.test(pathname)) return true;
+  const upper = method.toUpperCase();
+  if (upper === "GET" || upper === "HEAD") return false;
+  if (upper === "POST" && PHONE_SEND_EXECUTE_PATH.test(pathname)) return false;
+  return STANDARD_ALSO_REFUSED_WRITE_PATH.test(pathname);
+}
+
+function isReadonlyMobileForbiddenResponse(
+  method: string,
+  apiPath: string,
+  errCode: string | undefined,
+  errMessage: string | undefined,
+): boolean {
+  if (errCode === "readonly_forbidden" || errCode === "readonly_scope") return true;
+  if (errCode !== "forbidden" || errMessage !== MOBILE_DEVICE_REFUSAL) return false;
+  const normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+  const fullPath = normalized.startsWith("/api/") ? normalized : `/api${normalized}`;
+  const pathname = new URL(fullPath, "http://127.0.0.1").pathname;
+  return !isStandardAlsoRefusedPath(method, pathname);
+}
 
 export function normalizeConnectionId(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -184,6 +252,7 @@ export function createFetcher(
     const acceptUnprocessable = opts?.acceptUnprocessable ?? false;
     const signal = opts?.signal;
     const epoch = getComposerDraftAuthEpoch();
+    const sentInPeriod = useConnectionStore.getState().connectionPeriod;
     const connectionId = isUnauthenticatedApiPath(path)
       ? null
       : normalizeConnectionId(fetcherOpts.getConnectionId?.());
@@ -202,7 +271,7 @@ export function createFetcher(
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+      throw new ApiRequestError(0, "network", "Can't reach the Nara server");
     }
     if (
       !res.ok &&
@@ -226,7 +295,7 @@ export function createFetcher(
               botId?: string;
             };
         feature?: string;
-        code?: number;
+        code?: number | null;
         stdout?: string;
         stderr?: string;
         timedOut?: boolean;
@@ -265,22 +334,23 @@ export function createFetcher(
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
-      if (
-        res.status === 403 &&
-        epoch === getComposerDraftAuthEpoch() &&
-        errCode !== undefined &&
-        AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
-      ) {
-        fetcherOpts.onAuthLoss?.(403);
-      }
       const errMessage =
         typeof payload?.error === "string"
           ? payload.error === "feature_disabled" && payload.feature
             ? `Feature "${payload.feature}" is disabled`
             : payload.error
           : payload?.error?.message;
+      if (res.status === 403 && epoch === getComposerDraftAuthEpoch()) {
+        if (isReadonlyMobileForbiddenResponse(method, path, errCode, errMessage)) {
+          useConnectionStore.getState().setViewOnly(sentInPeriod);
+        }
+        if (errCode !== undefined && AUTH_LOSS_FORBIDDEN_CODES.has(errCode)) {
+          fetcherOpts.onAuthLoss?.(403);
+        }
+      }
       const hasAfResult =
-        typeof payload?.code === "number" && typeof payload?.timedOut === "boolean";
+        (typeof payload?.code === "number" || payload?.code === null) &&
+        typeof payload.timedOut === "boolean";
       const fallbackCode = hasAfResult
         ? payload.timedOut
           ? "af_timeout"
@@ -290,7 +360,7 @@ export function createFetcher(
           : "http_error";
       const afDetails: ApiRequestErrorDetails | undefined = hasAfResult
         ? {
-            exitCode: payload.code,
+            exitCode: payload.code ?? undefined,
             stdout: typeof payload.stdout === "string" ? payload.stdout : "",
             stderr: typeof payload.stderr === "string" ? payload.stderr : "",
             timedOut: payload.timedOut,
@@ -321,7 +391,7 @@ export function createFetcher(
           ? formatAfErrorMessage(
               errMessage ??
                 (afDetails.timedOut ? `${method} ${path} timed out` : `${method} ${path} failed`),
-              afDetails.exitCode ?? 0,
+              afDetails.exitCode ?? null,
               afDetails.stderr ?? "",
               afDetails.stdout ?? "",
               afDetails.timedOut ?? false,
@@ -335,11 +405,12 @@ export function createFetcher(
         onUnauthorized(errCode ?? "unauthorized");
       }
       const capabilityInfo = capabilityDetails(payload);
+      const details = capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails;
       throw new ApiRequestError(
         res.status,
         errCode ?? fallbackCode,
         finalMessage,
-        capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails,
+        res.status === 403 ? { ...details, response: res } : details,
       );
     }
     return res;

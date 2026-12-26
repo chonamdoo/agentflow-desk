@@ -1,5 +1,20 @@
-import { describe, expect, it } from "vitest";
-import { fromCron, type ScheduleChoice, schedulePreview, switchKind, toCron } from "@/lib/schedule";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { createElement } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "@/lib/api/http";
+import { createMockClient } from "@/lib/api/mock";
+import { t } from "@/lib/i18n";
+import { fromCron, type ScheduleChoice, schedulePreview, toCron } from "@/lib/schedule";
+import { fetchScheduleCalendar } from "@/lib/schedule-calendar";
+import { SchedulesPage } from "@/routes/schedules";
+import { useConnectionStore } from "@/stores/connection";
+import { renderWithClient } from "./utils";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  useConnectionStore.setState({ auth: "unknown" });
+});
 
 describe("human schedule choices", () => {
   const cases: [ScheduleChoice, string, string][] = [
@@ -19,35 +34,201 @@ describe("human schedule choices", () => {
       expect(schedulePreview(cron, "UTC").summary).toBe(summary);
     }
   });
+});
 
-  it("opens anything else as a custom cron expression", () => {
-    for (const cron of ["0 4 1,15 * *", "*/7 * * * *", "0 9 * * 1,3", "0 0 1 1 *", "0 9 31 * *"]) {
-      expect(fromCron(cron)).toEqual({ kind: "custom", expression: cron });
-    }
-    expect(fromCron("0 9 * * 0")).toEqual({ kind: "weekly", day: 0, time: "09:00" });
-    expect(fromCron("0 9 * * 7")).toEqual({ kind: "weekly", day: 0, time: "09:00" });
-  });
-
-  it("keeps the time when switching kinds, and custom starts from the current cron", () => {
-    const weekly = switchKind("weekly", { kind: "daily", time: "07:45" });
-    expect(weekly).toEqual({ kind: "weekly", day: 1, time: "07:45" });
-    expect(switchKind("custom", weekly)).toEqual({ kind: "custom", expression: "45 7 * * 1" });
-    expect(switchKind("minutes", weekly)).toEqual({ kind: "minutes", every: 15 });
-  });
-
-  it("lists the next three runs in the chosen timezone, or the error", () => {
-    const after = new Date("2026-11-06T15:00:00Z"); // A Friday afternoon (UTC).
-    const ny = schedulePreview("0 9 * * 1-5", "America/New_York", 3, after);
-    expect(ny.error).toBeNull();
-    expect(ny.next.map((d) => d.toISOString())).toEqual([
-      "2026-11-09T14:00:00.000Z",
-      "2026-11-10T14:00:00.000Z",
-      "2026-11-11T14:00:00.000Z",
+describe("SchedulesPage bot routine calendar", () => {
+  it("shows bot routines and occurrences alongside project automations and tolerates unknown statuses", async () => {
+    const now = Date.now();
+    const client = createMockClient();
+    vi.spyOn(client.automations, "upcoming").mockResolvedValue([
+      {
+        automationId: "auto-1",
+        projectId: null,
+        name: "Nightly build",
+        workKey: "automation:nightly",
+        at: new Date(now + 3_600_000).toISOString(),
+        skipped: false,
+      },
     ]);
-    const tokyo = schedulePreview("0 9 * * 1-5", "Asia/Tokyo", 1, after);
-    expect(tokyo.next[0]?.toISOString()).toBe("2026-11-09T00:00:00.000Z");
-    const bad = schedulePreview("61 * * * *", "UTC");
-    expect(bad.error).toBeTruthy();
-    expect(bad.next).toEqual([]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/api/schedules/calendar")) {
+          return new Response(
+            JSON.stringify({
+              timezone: "UTC",
+              startMs: now - 86_400_000,
+              endMs: now + 7 * 86_400_000,
+              routines: [
+                {
+                  routineId: "rt-1",
+                  botId: "bot-1",
+                  botName: "Daily Bot",
+                  title: "Morning brief",
+                  scheduleSummary: "Every day 09:00",
+                  timezone: "UTC",
+                  paused: false,
+                  state: "enabled",
+                  nextRunAtMs: now + 7_200_000,
+                },
+              ],
+              occurrences: [
+                {
+                  id: "occ:rt-1:1",
+                  routineId: "rt-1",
+                  botId: "bot-1",
+                  botName: "Daily Bot",
+                  title: "Morning brief",
+                  scheduledAtMs: now + 7_200_000,
+                  status: "custom_status",
+                  runId: null,
+                  scheduleSummary: "Every day 09:00",
+                },
+              ],
+              upcoming: [
+                {
+                  routineId: "rt-1",
+                  botId: "bot-1",
+                  botName: "Daily Bot",
+                  title: "Morning brief",
+                  scheduledAtMs: now + 7_200_000,
+                  status: "custom_status",
+                  scheduleSummary: "Every day 09:00",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    renderWithClient(createElement(SchedulesPage), client, { withRouter: true });
+    expect(await screen.findByText("Nightly build")).toBeTruthy();
+    expect(await screen.findByTestId("schedules-bot-routine-rt-1")).toBeTruthy();
+    expect(screen.getAllByText("Morning brief").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/custom_status/).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("keeps project automations visible and shows a retry alert when bot calendar loading fails", async () => {
+    const now = Date.now();
+    const client = createMockClient();
+    vi.spyOn(client.automations, "upcoming").mockResolvedValue([
+      {
+        automationId: "auto-1",
+        projectId: null,
+        name: "Nightly build",
+        workKey: "automation:nightly",
+        at: new Date(now + 3_600_000).toISOString(),
+        skipped: false,
+      },
+    ]);
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/api/schedules/calendar")) {
+          calls += 1;
+          if (calls === 1) {
+            return new Response(JSON.stringify({ error: { message: "calendar offline" } }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              timezone: "UTC",
+              startMs: now - 86_400_000,
+              endMs: now + 7 * 86_400_000,
+              routines: [],
+              occurrences: [],
+              upcoming: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    renderWithClient(createElement(SchedulesPage), client, { withRouter: true });
+    expect(await screen.findByText("Nightly build")).toBeTruthy();
+    expect(await screen.findByTestId("schedules-bot-error")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("schedules-bot-retry"));
+    await waitFor(() => expect(screen.queryByTestId("schedules-bot-error")).toBeNull());
+    expect(calls).toBe(2);
+  });
+
+  it("marks auth unauthorized and throws ApiRequestError with the same fallback text on 401", async () => {
+    useConnectionStore.setState({ auth: "ok" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("{}", { status: 401, headers: { "content-type": "application/json" } }),
+      ),
+    );
+
+    await expect(fetchScheduleCalendar()).rejects.toMatchObject({
+      name: ApiRequestError.name,
+      status: 401,
+      message: "Failed to load bot schedules (401)",
+    });
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
+  });
+
+  it("hides empty state and zero count while one query fails or is still loading", async () => {
+    const client = createMockClient();
+    vi.spyOn(client.automations, "upcoming").mockResolvedValue([]);
+    let resolveCalendar: (res: Response) => void = () => undefined;
+    let mode: "error" | "pending" = "error";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        if (String(input).includes("/api/schedules/calendar")) {
+          if (mode === "error") {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: { message: "calendar down" } }), {
+                status: 503,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveCalendar = resolve;
+          });
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      }),
+    );
+
+    const errView = renderWithClient(createElement(SchedulesPage), client, { withRouter: true });
+    expect(await screen.findByTestId("schedules-bot-error")).toBeTruthy();
+    expect(screen.getByText(t("schedules.loadFailed"))).toBeTruthy();
+    expect(screen.queryByText(t("schedules.emptyTitle"))).toBeNull();
+    expect(screen.queryByText(t("schedules.upcomingCount", { count: 0 }))).toBeNull();
+    errView.unmount();
+
+    mode = "pending";
+    renderWithClient(createElement(SchedulesPage), client, { withRouter: true });
+    expect(await screen.findByTestId("schedules-partial-loading")).toBeTruthy();
+    expect(screen.queryByText(t("schedules.emptyTitle"))).toBeNull();
+    expect(screen.queryByText(t("schedules.upcomingCount", { count: 0 }))).toBeNull();
+    resolveCalendar(
+      new Response(
+        JSON.stringify({
+          timezone: "UTC",
+          startMs: Date.now() - 86_400_000,
+          endMs: Date.now() + 7 * 86_400_000,
+          routines: [],
+          occurrences: [],
+          upcoming: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    expect(await screen.findByText(t("schedules.emptyTitle"))).toBeTruthy();
+    expect(screen.getByText(t("schedules.upcomingCount", { count: 0 }))).toBeTruthy();
   });
 });

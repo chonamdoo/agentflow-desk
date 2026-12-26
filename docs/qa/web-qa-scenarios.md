@@ -20,11 +20,11 @@ This document defines the UI element/action inventory and executable QA scenario
 
 | ID | Route / Surface | Role / Element | Locator / Test ID | Supported User Actions | State / Visibility Conditions |
 |---|---|---|---|---|---|
-| `UI-SETUP-01` | `/setup` (`SetupPage`) | Setup checklist container | `[data-testid="setup-checklist"]`, `[data-check="claude\|codex\|agy\|gh\|git\|browser"]`, `[data-testid="setup-optional-providers"]` | Wait for detection settle, click `Skip setup` | Visible on initial run or direct `/setup` visit |
+| `UI-SETUP-01` | `/setup` (`SetupPage`) | Setup checklist container | `[data-testid="setup-checklist"]`, `[data-check="claude\|codex\|agy\|gh\|git\|node"]` | Wait for detection settle, click `Skip setup` | Visible on initial run or direct `/setup` visit |
 | `UI-SHELL-01` | App Shell (`Sidebar`) | Left sidebar & resize separator | `aside`, `[data-testid="sidebar-projects"]`, `[role="separator"][aria-label="Resize sidebar"]` | Pointer drag resize (`220px` min–`420px` max, `268px` default) | Desktop inline sidebar (`>= 1024px` non-coarse) |
 | `UI-SHELL-02` | App Shell (`ProjectGroup`) | Project header & `afKit` sub-row | `[data-project-id]`, `[data-testid="sidebar-af-kit-version"]`, `[data-testid="sidebar-af-kit-differs"]`, `[data-testid="sidebar-af-kit-install"]` | Expand/collapse project, hover action links, install kit | `afKit` sub-row renders when `snapshot.af.projects` has kit info |
 | `UI-SHELL-03` | App Shell (`CommandPalette`, `SidebarFooter`, `MobileNavDrawer`) | Palette dialog, theme toggle, mobile drawer | `Mod+K` (`Meta+k` macOS / `Control+k` Linux), `button[aria-label="Light theme"\|"Dark theme"]`, `[data-testid="mobile-nav-button"]`, `[data-testid="mobile-nav"]` | Keyboard open/search/navigate, theme toggle, mobile drawer open/close | Mobile nav button visible at `< 768px` or coarse `< 1024px` |
-| `UI-ORCH-01` | `/` (`HomePage`) | Orchestrator empty state & composer | Heading `What should we build?`, `getByLabel("Message", { exact: true })`, `[data-testid="orchestrator-readonly-badge"]` | Type message, submit with `Enter`, expand `digest-disclosure` | Empty state shown until first orchestrator turn |
+| `UI-ORCH-01` | `/home` (`HomePage`) | Orchestrator empty state & composer | Heading `What should we build?`, `getByLabel("Message", { exact: true })`, `[data-testid="orchestrator-readonly-badge"]` | Type message, submit with `Enter`, expand `digest-disclosure` | Empty state shown until first orchestrator turn |
 | `UI-INBOX-01` | `/inbox` (`InboxPage`) | Inbox header & filter bar | `[data-testid="inbox-filter-bar"]`, filter buttons `All`, `Needs an answer`, `Reviews`, `Problems` | Switch filter pills (`aria-pressed`), inspect items/empty state | Always rendered inside `/inbox` |
 | `UI-BOTS-01` | `/bots` (`BotsPage`, `BotWorkspace`) | Workspace grid, E-Stop & create triggers | `[data-testid="bots-page"]`, `[data-testid="bot-workspace"]`, `[data-testid="bots-status-bar"]`, `[data-testid="open-create-bot-btn"]`, `[data-testid="estop-toggle-btn"]` | Inspect workspace bounds, open create modal, engage/release E-Stop | `open-create-bot-btn` disabled while E-Stop active |
 | `UI-BOTS-02` | `/bots` (`BotPackGallery`, `BotPackInstallerModal`) | Scenario pack cards & L0 installer modal | `[data-testid="bot-pack-gallery"]`, `[data-testid="install-pack-btn-coding_coordinator"]`, `[data-testid="install-pack-btn-research_watch"]`, `[data-testid="bot-pack-installer-modal"]` | Click `Install Pack`, check L0 consent box, click `Confirm L0 Install` | Confirm disabled until L0 consent checkbox is checked |
@@ -47,12 +47,12 @@ This document defines the UI element/action inventory and executable QA scenario
 - **data**: Isolated `E2eServer` session cookie and synthetic incident overview payload.
 - **steps**:
   1. Navigate to `CODEDEN_E2E_LAUNCH_URL` (and `/setup` if setup was already completed by an earlier spec).
-  2. Wait for `setup-checklist` primary tool checks (`claude`, `codex`, `agy`, `gh`, `git`, `browser`) and `setup-optional-providers` to finish checking.
-  3. Click `Skip setup` and verify navigation to `/`.
-  4. Navigate sequentially to `/`, `/inbox`, `/bots`, `/channels`, `/reports`, `/incidents`, `/think`, and `/settings/general`.
+  2. Wait for `setup-checklist` primary tool checks (`claude`, `codex`, `agy`, `gh`, `git`, `node`) to finish checking.
+  3. Click `Skip setup` and verify navigation away from `/setup`.
+  4. Navigate sequentially to `/home`, `/inbox`, `/bots`, `/channels`, `/reports`, `/incidents`, `/think`, and `/settings/general`.
 - **expected**:
   - `/setup` renders all 6 tool checks without hanging in `Checking…`.
-  - `Skip setup` transitions to `/` (`What should we build?`).
+  - `Skip setup` leaves `/setup`; `/home` shows `What should we build?`.
   - All 8 routes render their primary container (`boundingBox().height > 0`), exhibit zero React error boundaries, and emit zero `console.error` or `pageerror` events.
 - **oracle_source**: `APPROVED_CONTRACT` (`router.tsx` routes, `setup.tsx` checklist IDs) + `UI_STANDARD` (zero console/page errors, non-zero rendered bounds).
 - **required_targets**: `chromium-desktop-1440x900`
@@ -132,14 +132,14 @@ This document defines the UI element/action inventory and executable QA scenario
 - **data**: Named bot dispatch prompt and nameless general coordination prompt.
 - **steps**:
   1. Execute `pnpm --dir app --filter @codeden/server exec vitest run test/orchestrator-bots-e2e.test.ts` to verify server-level orchestrator status digest bot awareness, named bot dispatch, and nameless routing via Fake provider.
-  2. In Playwright (`/`), verify the Orchestrator UI renders `orchestrator-readonly-badge` (`Read-only orchestrator`) and accepts a Fake-provider turn without console/page errors.
+  2. In Playwright (`/home`), verify the Orchestrator UI renders `orchestrator-readonly-badge` (`Read-only orchestrator`) and accepts a Fake-provider turn without console/page errors.
 - **expected**:
   - Orchestrator status digest includes loaded active bots.
   - Named dispatch routes to the requested bot; nameless dispatch routes safely without paid LLM calls.
 - **oracle_source**: `APPROVED_CONTRACT` (`orchestrator-bots-e2e.test.ts`, `orchestration.ts`, `home.tsx`).
 - **required_targets**: `server-vitest-integration`, `chromium-desktop-1440x900`
 - **cleanup**: Isolated temp server/DB teardown.
-- **evidence**: `vitest run test/orchestrator-bots-e2e.test.ts` pass output + Playwright `/` orchestrator UI verification.
+- **evidence**: `vitest run test/orchestrator-bots-e2e.test.ts` pass output + Playwright `/home` orchestrator UI verification.
 
 ### S-06: Channels & Inbox View Checks + Zero Console/Page Errors
 - **scenario_id**: `S-06`

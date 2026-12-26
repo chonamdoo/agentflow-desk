@@ -35,4 +35,27 @@ public struct QuietHours: Sendable, Equatable {
     public var summary: String {
         isEnabled ? "\(Self.label(minute: startMinute)) ~ \(Self.label(minute: endMinute))" : "꺼짐"
     }
+
+    public func schedule(timeZoneIdentifier: String) -> QuietHoursSchedule {
+        QuietHoursSchedule(
+            enabled: isEnabled,
+            start: Self.label(minute: startMinute),
+            end: Self.label(minute: endMinute),
+            timezone: timeZoneIdentifier
+        )
+    }
+}
+
+public struct QuietHoursSchedule: Sendable, Equatable {
+    public let enabled: Bool
+    public let start: String
+    public let end: String
+    public let timezone: String
+
+    public init(enabled: Bool, start: String, end: String, timezone: String) {
+        self.enabled = enabled
+        self.start = start
+        self.end = end
+        self.timezone = timezone
+    }
 }

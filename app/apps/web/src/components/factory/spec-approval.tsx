@@ -125,18 +125,22 @@ const NOT_BUILT: Record<string, string> = {
   out_of_scope: "it is out of scope for the vision",
 };
 
+const BUILT = new Set<FactoryItem["stage"]>(["watching", "merged", "reverted"]);
+
 /**
  * After a request for changes: the agent revises its analysis while the item is in building;
  * once it stopped, what the revision decided (or that it stopped before one was submitted).
  */
 function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApproval }) {
   const { t } = useI18n();
-  const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}`;
+  const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt, "en")}` : ""}`;
   const inv = item.investigation;
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
+  const unsent = spec.sentAt === null;
+  const ran = item.stage !== "backlog" && (!!item.runId || BUILT.has(item.stage));
   const text = specChangesUnsent(item)
     ? t("factory.spec.changesSaved")
-    : item.stage === "building" && item.runId && spec.sentAt === null
+    : unsent && ran
       ? t("factory.spec.startedWithout")
       : item.stage === "building"
         ? `${asked}: the agent revises its analysis, then asks you again.`
@@ -144,7 +148,9 @@ function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApprova
           ? t("factory.spec.asksAgain")
           : notBuilt
             ? `${asked}. The revised analysis decided not to build it: ${NOT_BUILT[inv.outcome] ?? inv.outcome}.`
-            : `${asked}. The item stopped before the agent submitted a revised spec.`;
+            : unsent
+              ? t("factory.spec.stoppedUnsent")
+              : `${asked}. The item stopped before the agent submitted a revised spec.`;
   return (
     <p className="flex items-start gap-2">
       <MessageSquareWarning className="mt-0.5 size-3.5 shrink-0 text-status-waiting" />
@@ -167,7 +173,7 @@ function SpecOutcome({ item, spec }: { item: FactoryItem; spec: SpecApproval }) 
       <span>
         {spec.by === "auto"
           ? "Approved automatically: spec approval was turned off while it waited."
-          : `Approved by you${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}.`}
+          : `Approved by you${spec.decidedAt ? ` ${ago(spec.decidedAt, "en")}` : ""}.`}
         {spec.rounds > 0 &&
           ` After ${spec.rounds} round${spec.rounds === 1 ? "" : "s"} of changes.`}
       </span>
@@ -215,13 +221,14 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
     <section data-testid="spec-approval">
       <SectionLabel className="mb-2">Spec approval</SectionLabel>
       {waiting ? (
-        <div className="space-y-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] p-4 text-[13px] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+        <div className="space-y-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] p-4 text-[length:var(--t-body)] shadow-[var(--lift-1)]">
           <p className="leading-relaxed">
             <span className="font-medium">The spec waits for you</span>
             <span className="text-muted-foreground">
               {" "}
-              (submitted {ago(spec.requestedAt)}). Read the analysis and the acceptance criteria
-              above. Approve it and the agent builds it; ask for changes and it isn't built yet.
+              (submitted {ago(spec.requestedAt, "en")}). Read the analysis and the acceptance
+              criteria above. Approve it and the agent builds it; ask for changes and it isn't built
+              yet.
             </span>
           </p>
           {spec.feedback && (

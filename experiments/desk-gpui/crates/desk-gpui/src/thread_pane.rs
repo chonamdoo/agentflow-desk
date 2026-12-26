@@ -2,6 +2,8 @@
 pub mod chat_send;
 #[path = "dictation.rs"]
 mod dictation;
+#[path = "moved_chat.rs"]
+pub(crate) mod moved_chat;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "slash_commands.rs"]
@@ -15,7 +17,9 @@ use crate::ui_components::{
 };
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -91,8 +95,8 @@ use crate::ui_components::{
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
     WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
-    WorkingVisualState, default_failed_note_with_code, default_late_note, default_stopped_note,
-    format_done_summary, render_working_card,
+    WorkingVisualState, default_failed_note_with_code, default_late_note,
+    default_stopped_note_with_reason, format_done_summary, render_working_card,
 };
 use slash_commands::{
     COMPACT_RUNNING_REASON_KO, SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO,
@@ -1908,6 +1912,8 @@ pub struct ThreadPane {
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
     pub session_id: Option<String>,
+    pub session_provider: Option<String>,
+    pub session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub displayed_session_id: Option<String>,
     pub session_title: String,
     pub session_status: String,
@@ -1918,6 +1924,7 @@ pub struct ThreadPane {
     item_thread_ids: HashMap<String, String>,
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
+    collapsed_inline_reports: HashSet<String>,
     pub composer: ComposerBuffer,
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
@@ -1939,6 +1946,7 @@ pub struct ThreadPane {
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
     outbox: SendOutbox,
+    moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
     pub(crate) draft_scope_locked: bool,
@@ -1989,6 +1997,7 @@ pub struct ThreadPane {
     working_final_elapsed_ms: Option<u64>,
     working_details_expanded: bool,
     working_stopped_by_user: bool,
+    working_dismissed_note_key: Option<String>,
     working_last_user_item_id: Option<String>,
     working_last_prompt: Option<gpui::SharedString>,
     working_last_attachments: Vec<ComposerAttachment>,
@@ -2051,7 +2060,7 @@ impl ThreadPane {
         let md_entries = self
             .streaming_md_cache
             .lock()
-            .map(|c| c.entries.len())
+            .map(|c| c.streaming_entry_count())
             .unwrap_or(0);
         (
             self.work_items_order.len(),
@@ -2109,6 +2118,8 @@ impl ThreadPane {
             new_task_draft: false,
             new_task_project_name: None,
             session_id: None,
+            session_provider: None,
+            session_autonomy: None,
             displayed_session_id: None,
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
@@ -2119,6 +2130,7 @@ impl ThreadPane {
             item_thread_ids: HashMap::new(),
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
+            collapsed_inline_reports: HashSet::new(),
             composer: ComposerBuffer::new(),
             dictation: None,
             dictation_owner: None,
@@ -2145,6 +2157,7 @@ impl ThreadPane {
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
             outbox: SendOutbox::default(),
+            moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
             draft_scope_locked: false,
@@ -2195,6 +2208,7 @@ impl ThreadPane {
             working_final_elapsed_ms: None,
             working_details_expanded: false,
             working_stopped_by_user: false,
+            working_dismissed_note_key: None,
             working_last_user_item_id: None,
             working_last_prompt: None,
             working_last_attachments: Vec::new(),
@@ -3183,6 +3197,7 @@ impl ThreadPane {
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.collapsed_inline_reports.clear();
         self.list_state.reset(0);
         self.reset_working_tracking();
     }
@@ -4074,6 +4089,29 @@ impl ThreadPane {
         })
     }
 
+    pub fn set_session_provider(&mut self, provider: Option<String>) {
+        self.session_provider = provider
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+    }
+
+    pub fn set_session_autonomy(
+        &mut self,
+        level: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    ) {
+        self.session_autonomy = level;
+    }
+
+    pub fn relogin_provider_id(&self) -> Option<String> {
+        resolve_relogin_provider_id(
+            self.session_provider.as_deref(),
+            self.model_picker
+                .model_selection
+                .as_ref()
+                .map(|sel| sel.provider.as_str()),
+        )
+    }
+
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
         let chat = self.outbox.fresh_chat();
@@ -4083,6 +4121,8 @@ impl ThreadPane {
         self.unread_message_id = None;
         self.new_task_project_name = project_name;
         self.session_id = None;
+        self.session_provider = None;
+        self.session_autonomy = None;
         self.session_context_usage = None;
         self.close_composer_tools();
         self.context_panel_expanded = false;
@@ -4092,6 +4132,7 @@ impl ThreadPane {
         self.session_archived = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.collapsed_inline_reports.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
         if let Ok(mut cache) = self.streaming_md_cache.lock() {
@@ -4276,6 +4317,7 @@ impl ThreadPane {
         self.working_final_elapsed_ms = None;
         self.working_details_expanded = false;
         self.working_stopped_by_user = false;
+        self.working_dismissed_note_key = None;
         self.working_last_user_item_id = None;
         self.working_last_prompt = None;
         self.release_working_attachments();
@@ -4347,6 +4389,7 @@ impl ThreadPane {
             }
             self.working_final_elapsed_ms = None;
             self.working_stopped_by_user = false;
+            self.working_dismissed_note_key = None;
         } else {
             self.working_progress.finish_turn();
             if let Some(started) = self.working_started_at
@@ -4392,7 +4435,7 @@ impl ThreadPane {
         }
     }
 
-    fn build_working_card_data(&self, now: Instant) -> Option<WorkingCardData> {
+    pub(crate) fn build_working_card_data(&self, now: Instant) -> Option<WorkingCardData> {
         let mut card = build_thread_working_card_data(
             self.session_id.as_deref().unwrap_or("draft"),
             &self.session_status,
@@ -4410,9 +4453,27 @@ impl ThreadPane {
         Some(card)
     }
 
-    pub(crate) fn build_working_card_callbacks(pane: Entity<Self>) -> WorkingCardCallbacks {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_working_card_dismissed(&self) -> bool {
+        let Some(card) = self.build_working_card_data(Instant::now()) else {
+            return false;
+        };
+        working_card_dismiss_key(&card, &self.items)
+            .as_deref()
+            .is_some_and(|key| self.working_dismissed_note_key.as_deref() == Some(key))
+    }
+
+    pub(crate) fn build_working_card_callbacks_for_provider(
+        pane: Entity<Self>,
+        captured_provider: Option<String>,
+    ) -> WorkingCardCallbacks {
         let pane_retry = pane.clone();
-        let pane_toggle = pane;
+        let pane_toggle = pane.clone();
+        let pane_relogin = pane.clone();
+        let pane_dismiss = pane;
+        let captured_provider = captured_provider
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         WorkingCardCallbacks {
             on_stop: None,
             on_retry: Some(Arc::new(move |cx| {
@@ -4428,6 +4489,27 @@ impl ThreadPane {
             })),
             on_copy_command: Some(Arc::new(move |cmd, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+            })),
+            on_relogin: Some(Arc::new(move |cx| {
+                let captured = captured_provider.clone();
+                pane_relogin.update(cx, |this, _| {
+                    if let Some(cb) = this.on_connect_provider.clone() {
+                        let pid = captured.or_else(|| this.relogin_provider_id());
+                        if let Some(provider_id) = pid {
+                            cb(provider_id);
+                        }
+                    }
+                });
+            })),
+            on_dismiss: Some(Arc::new(move |cx| {
+                pane_dismiss.update(cx, |this, cx| {
+                    if let Some(card) = this.build_working_card_data(Instant::now())
+                        && let Some(key) = working_card_dismiss_key(&card, &this.items)
+                    {
+                        this.working_dismissed_note_key = Some(key);
+                        cx.notify();
+                    }
+                });
             })),
         }
     }
@@ -4535,6 +4617,8 @@ impl ThreadPane {
         }
         self.session_id = Some(sid.to_string());
         if changed {
+            self.session_provider = None;
+            self.session_autonomy = None;
             self.displayed_session_id = None;
             self.session_archived = false;
             self.archive_project_id = None;
@@ -4544,6 +4628,7 @@ impl ThreadPane {
             self.pending_approvals.clear();
             self.folded_approvals.clear();
             self.expanded_file_records.clear();
+            self.collapsed_inline_reports.clear();
             self.work_items.clear();
             self.work_items_session_id = None;
             self.session_context_usage = None;
@@ -4551,7 +4636,7 @@ impl ThreadPane {
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
             if let Ok(mut cache) = self.streaming_md_cache.lock() {
-                cache.entries.clear();
+                cache.clear_streaming();
             }
             self.reset_transcript_search();
             self.list_state.reset(0);
@@ -4625,6 +4710,13 @@ impl ThreadPane {
             })
             .flatten()
             .unwrap_or_default();
+        let elsewhere = self.moved_chats.sent_elsewhere.remove(&id);
+        if !failed
+            && !elsewhere
+            && let Some(entry) = self.outbox.entries.get(&id)
+        {
+            self.moved_chats.forget(&entry.intent.origin);
+        }
         let active = self.outbox.finish(id, result.err());
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
@@ -4719,6 +4811,7 @@ impl ThreadPane {
         let items_changed = self.items != items;
         if !was_same_session {
             self.expanded_file_records.clear();
+            self.collapsed_inline_reports.clear();
             self.unread_message_id = None;
             self.reset_transcript_search();
         } else {
@@ -4727,6 +4820,11 @@ impl ThreadPane {
                     items
                         .iter()
                         .any(|item| &item.id == id && item.file_evidence.is_some())
+                });
+                self.collapsed_inline_reports.retain(|id| {
+                    items
+                        .iter()
+                        .any(|item| &item.id == id && item.genui_blocks.is_some())
                 });
             }
             if items_changed && let Some(state) = &self.search_list_state {
@@ -4889,6 +4987,43 @@ impl ThreadPane {
         }
         if self.is_search_filtering() {
             // The full transcript shares expansion state, not the search viewport's indices.
+            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let anchor = self.list_state.logical_scroll_top();
+            self.list_state.splice(ix..ix + 1, 1);
+            if anchor.item_ix == ix {
+                self.list_state.scroll_to(anchor);
+            }
+        }
+        let state = self.active_list_state();
+        let scroll_top = state.logical_scroll_top();
+        state.splice(visible_ix..visible_ix + 1, 1);
+        if scroll_top.item_ix == visible_ix {
+            state.scroll_to(scroll_top);
+        } else if scroll_top.item_ix > visible_ix {
+            state.scroll_to(gpui::ListOffset {
+                item_ix: visible_ix,
+                offset_in_item: px(0.0),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_inline_report(
+        &mut self,
+        visible_ix: usize,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((orig_ix, _)) = self
+            .visible_item_at(visible_ix)
+            .filter(|(_, item)| item.id == id && item.genui_blocks.is_some())
+        else {
+            return;
+        };
+        if !self.collapsed_inline_reports.remove(id) {
+            self.collapsed_inline_reports.insert(id.to_owned());
+        }
+        if self.is_search_filtering() {
             let ix = visible_thread_item_count(&self.items[..orig_ix]);
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
@@ -5383,6 +5518,7 @@ impl ThreadPane {
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
         self.working_stopped_by_user = false;
+        self.working_dismissed_note_key = None;
         self.pending_stop_after_send = false;
         self.working_details_expanded = false;
         self.working_last_user_item_id = None;
@@ -5470,7 +5606,19 @@ impl ThreadPane {
         }
     }
 
+    pub fn is_any_composer_composing(&self) -> bool {
+        self.composer.is_composing() || self.search_composer.is_composing()
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::ime::should_guard_ime_key(
+            self.is_any_composer_composing(),
+            event.keystroke.key.as_str(),
+            None,
+        ) {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
             && !self.context_panel_expanded
@@ -7083,59 +7231,155 @@ pub(crate) fn stabilize_streaming_markdown_tail(tail: &str) -> (String, bool) {
     (out, false)
 }
 
-#[derive(Debug, Clone)]
-struct CachedStreamingHead {
-    head: String,
-    blocks: Vec<MessageBlock>,
-}
+mod streaming_md_cache_mod {
+    use super::{
+        Arc, DefaultHasher, Hash, HashMap, Hasher, MessageBlock, VecDeque, parse_message_blocks,
+        parse_streaming_tail_blocks, split_streaming_markdown_head_tail,
+    };
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StreamingMarkdownCache {
-    entries: HashMap<String, CachedStreamingHead>,
-    pub(crate) head_reparse_count: usize,
-    pub(crate) head_cache_hits: usize,
-}
+    #[derive(Debug, Clone)]
+    struct CachedStreamingHead {
+        head: String,
+        blocks: Vec<MessageBlock>,
+    }
 
-impl StreamingMarkdownCache {
-    pub(crate) fn parse_streaming_blocks(
-        &mut self,
-        msg_key: &str,
-        text: &str,
-    ) -> Vec<MessageBlock> {
-        let (head, tail) = split_streaming_markdown_head_tail(text);
-        let mut blocks = if head.is_empty() {
-            Vec::new()
-        } else if let Some(entry) = self.entries.get(msg_key)
-            && entry.head == head
-        {
-            self.head_cache_hits += 1;
-            entry.blocks.clone()
-        } else {
-            let parsed = parse_message_blocks(head);
-            self.head_reparse_count += 1;
-            if self.entries.len() >= 64 && !self.entries.contains_key(msg_key) {
-                self.entries.clear();
+    #[derive(Debug, Clone)]
+    struct CachedParsedBlocks {
+        body_len: usize,
+        blocks: Arc<Vec<MessageBlock>>,
+    }
+
+    pub(crate) const STREAMING_MD_CACHE_CAP: usize = 64;
+    const PARSED_MD_CACHE_CAP: usize = 128;
+
+    fn hash_markdown_body(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct StreamingMarkdownCache {
+        entries: HashMap<String, CachedStreamingHead>,
+        lru_order: VecDeque<String>,
+        parsed_entries: HashMap<(String, u64), CachedParsedBlocks>,
+        parsed_lru: VecDeque<(String, u64)>,
+        pub(crate) head_reparse_count: usize,
+        pub(crate) head_cache_hits: usize,
+    }
+
+    impl StreamingMarkdownCache {
+        pub(crate) fn parse_streaming_blocks(
+            &mut self,
+            msg_key: &str,
+            text: &str,
+        ) -> Vec<MessageBlock> {
+            let (head, tail) = split_streaming_markdown_head_tail(text);
+            let mut blocks = if head.is_empty() {
+                Vec::new()
+            } else if let Some(entry) = self.entries.get(msg_key)
+                && entry.head == head
+            {
+                self.head_cache_hits += 1;
+                self.lru_order.retain(|k| k != msg_key);
+                self.lru_order.push_back(msg_key.to_string());
+                entry.blocks.clone()
+            } else {
+                let parsed = parse_message_blocks(head);
+                self.head_reparse_count += 1;
+                if self.entries.contains_key(msg_key) {
+                    self.lru_order.retain(|k| k != msg_key);
+                } else if self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                    while self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                        if let Some(oldest) = self.lru_order.pop_front() {
+                            self.entries.remove(&oldest);
+                        } else {
+                            self.entries.clear();
+                            self.lru_order.clear();
+                            break;
+                        }
+                    }
+                }
+                self.lru_order.push_back(msg_key.to_string());
+                self.entries.insert(
+                    msg_key.to_string(),
+                    CachedStreamingHead {
+                        head: head.to_string(),
+                        blocks: parsed.clone(),
+                    },
+                );
+                parsed
+            };
+
+            if !tail.is_empty() {
+                blocks.extend(parse_streaming_tail_blocks(tail));
             }
-            self.entries.insert(
-                msg_key.to_string(),
-                CachedStreamingHead {
-                    head: head.to_string(),
-                    blocks: parsed.clone(),
+            blocks
+        }
+
+        pub(crate) fn parse_cached_blocks(
+            &mut self,
+            msg_key: &str,
+            text: &str,
+        ) -> Arc<Vec<MessageBlock>> {
+            let body_hash = hash_markdown_body(text);
+            let key = (msg_key.to_string(), body_hash);
+            if let Some(entry) = self.parsed_entries.get(&key)
+                && entry.body_len == text.len()
+            {
+                self.parsed_lru.retain(|k| k != &key);
+                self.parsed_lru.push_back(key);
+                return Arc::clone(&entry.blocks);
+            }
+            let parsed = Arc::new(parse_message_blocks(text));
+            if self.parsed_entries.contains_key(&key) {
+                self.parsed_lru.retain(|k| k != &key);
+            } else if self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                while self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                    if let Some(oldest) = self.parsed_lru.pop_front() {
+                        self.parsed_entries.remove(&oldest);
+                    } else {
+                        self.parsed_entries.clear();
+                        self.parsed_lru.clear();
+                        break;
+                    }
+                }
+            }
+            self.parsed_lru.push_back(key.clone());
+            self.parsed_entries.insert(
+                key,
+                CachedParsedBlocks {
+                    body_len: text.len(),
+                    blocks: Arc::clone(&parsed),
                 },
             );
             parsed
-        };
-
-        if !tail.is_empty() {
-            blocks.extend(parse_streaming_tail_blocks(tail));
         }
-        blocks
-    }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        pub(crate) fn clear_streaming(&mut self) {
+            self.entries.clear();
+            self.lru_order.clear();
+        }
+
+        pub(crate) fn clear(&mut self) {
+            self.clear_streaming();
+            self.parsed_entries.clear();
+            self.parsed_lru.clear();
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn streaming_entry_count(&self) -> usize {
+            self.entries.len()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn streaming_lru_len(&self) -> usize {
+            self.lru_order.len()
+        }
     }
 }
+
+pub(crate) use streaming_md_cache_mod::StreamingMarkdownCache;
 
 pub(crate) fn parse_streaming_message_blocks(text: &str) -> Vec<MessageBlock> {
     let mut cache = StreamingMarkdownCache::default();
@@ -7789,6 +8033,32 @@ impl Render for ThreadPane {
                                     },
                                 )
                             });
+                            let report_group = (item.role_kind == ThreadRoleKind::Assistant)
+                                .then_some(item.genui_blocks.as_deref())
+                                .flatten()
+                                .map(|blocks| {
+                                    crate::inline_report_view::extract_inline_report_entries_from_core(
+                                        blocks,
+                                    )
+                                })
+                                .filter(|entries| !entries.is_empty())
+                                .map(|entries| {
+                                    let pane = pane_entity.read(cx);
+                                    let id = item.id.clone();
+                                    let expanded = !pane.collapsed_inline_reports.contains(&id);
+                                    let target = pane_entity.clone();
+                                    crate::inline_report_view::render_inline_report_group(
+                                        orig_ix,
+                                        &entries,
+                                        row_palette,
+                                        expanded,
+                                        Some(Box::new(move |_window, cx| {
+                                            target.update(cx, |pane, cx| {
+                                                pane.toggle_inline_report(visible_ix, &id, cx);
+                                            });
+                                        })),
+                                    )
+                                });
                             let row_el = render_thread_item(
                                 orig_ix,
                                 &item,
@@ -7802,6 +8072,7 @@ impl Render for ThreadPane {
                                 &media_callbacks,
                                 &streaming_md_cache,
                                 evidence_row,
+                                report_group,
                             );
                             if show_unread {
                                 div()
@@ -7890,8 +8161,21 @@ impl Render for ThreadPane {
         } else {
             (None, root.child(body))
         };
-        if let Some(working_card) = self.build_working_card_data(Instant::now()) {
-            let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
+        if let Some(working_card) = self.build_working_card_data(Instant::now())
+            && working_card_dismiss_key(&working_card, &self.items)
+                .as_deref()
+                .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
+        {
+            let captured_provider = self.relogin_provider_id();
+            let has_relogin_target =
+                self.on_connect_provider.is_some() && captured_provider.is_some();
+            let mut callbacks = Self::build_working_card_callbacks_for_provider(
+                cx.entity().clone(),
+                captured_provider,
+            );
+            if !has_relogin_target {
+                callbacks.on_relogin = None;
+            }
             root = root.child(
                 div()
                     .w_full()
@@ -8138,12 +8422,31 @@ impl Render for ThreadPane {
         );
         let unavailable = !self.model_picker.selection_available();
         let unsupported = self.model_picker.show_read_only_unsupported_badge();
-        if unavailable || unsupported {
+        let autonomy_level = self.session_autonomy;
+        if unavailable || unsupported || autonomy_level.is_some() {
             let notices = layout
                 .extras(true)
                 .px(px(crate::theme::composer_layout::INSET))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
+                .when_some(autonomy_level, |d, level| {
+                    let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+                    d.child(
+                        div()
+                            .id("thread-autonomy-badge")
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .border(px(crate::theme::border::HAIRLINE))
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(level.label(lang)),
+                    )
+                })
                 .when(unavailable, |d| {
                     d.child(crate::model_picker::RESELECT_MODEL_KO)
                 })
@@ -8429,140 +8732,112 @@ impl Render for ThreadPane {
             if !self.pending_approvals.is_empty() {
                 let (approve_bg, approve_fg) = primary_action_style(palette, true);
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+                let pending_total = self.pending_approvals.len();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
                 for (ix, item) in self.pending_approvals.iter().enumerate() {
                     let approve_item = item.clone();
                     let reject_item = item.clone();
-                    let mut card = amber_rimmed_card(palette)
-                        .flex_shrink_0()
+                    let mut ask_body = div()
                         .w_full()
-                        .px(px(space::S4U))
-                        .pt(px(space::S3_5U))
-                        .pb(px(space::S4U))
+                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
                         .flex()
                         .flex_col()
-                        .gap(px(space::S2_5U))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S1_5U))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .text_color(rgb(palette.needs))
-                                                .child("◉"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(palette.needs))
-                                                .child("승인 필요"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(type_scale::legacy::T12))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .truncate()
-                                        .child(item.title.clone()),
-                                ),
-                        )
+                        .gap(px(space::S2U))
                         .child(render_approval_reason_callout(
                             palette,
                             explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
                         ));
                     if !item.body.trim().is_empty() {
-                        card = card.child(
+                        ask_body = ask_body.child(
                             div()
                                 .w_full()
-                                .min_w_0()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
                                 .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
                                 .child(humanize_approval_reason_ko(&item.body)),
                         );
                     }
-                    card = card.child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .id(("thread-inline-reject", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3_5U))
-                                    .rounded(px(radius::MD))
-                                    .bg(reject_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .border_1()
-                                    .border_color(reject_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(reject_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.record_inline_approval_decision(&reject_item, false);
-                                        if let Some(cb) = &this.on_decide_approval {
-                                            cb(reject_item.clone(), false);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("거절"),
-                            )
-                            .child(
-                                div()
-                                    .id(("thread-inline-approve", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3_5U))
-                                    .rounded(px(radius::MD))
-                                    .bg(approve_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(approve_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.record_inline_approval_decision(&approve_item, true);
-                                        if let Some(cb) = &this.on_decide_approval {
-                                            cb(approve_item.clone(), true);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("승인"),
-                            ),
-                    );
+                    let ask_actions = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .id(("thread-inline-reject", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3_5U))
+                                .rounded(px(radius::MD))
+                                .bg(reject_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .border_1()
+                                .border_color(reject_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(reject_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.record_inline_approval_decision(&reject_item, false);
+                                    if let Some(cb) = &this.on_decide_approval {
+                                        cb(reject_item.clone(), false);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("거절"),
+                        )
+                        .child(
+                            div()
+                                .id(("thread-inline-approve", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3_5U))
+                                .rounded(px(radius::MD))
+                                .bg(approve_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(approve_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.record_inline_approval_decision(&approve_item, true);
+                                    if let Some(cb) = &this.on_decide_approval {
+                                        cb(approve_item.clone(), true);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("승인"),
+                        );
+                    let card = crate::ui_components::nara::nara_ask(
+                        crate::ui_components::nara::NaraAskCard {
+                            question: format!("승인 필요 · {}", item.title),
+                            body: String::new(),
+                            progress: (pending_total > 1)
+                                .then(|| format!("{}/{pending_total}", ix + 1)),
+                            primary_label: String::new(),
+                            secondary_label: String::new(),
+                            state: crate::ui_components::nara::PartState::Waiting,
+                            summary_when_done: None,
+                            body_slot: Some(ask_body.into_any_element()),
+                            actions_slot: Some(ask_actions.into_any_element()),
+                        },
+                        palette,
+                    )
+                    .flex_shrink_0();
                     pending_col = pending_col.child(card);
                 }
                 let pending_scroll = div()
@@ -8638,6 +8913,10 @@ impl Render for ThreadPane {
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(card)),
             );
+        }
+
+        if let Some(card) = self.render_moved_chat(palette) {
+            root = root.child(card);
         }
 
         let mut out = root.child(
@@ -9004,6 +9283,7 @@ fn render_thread_item(
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
+    report_group: Option<Div>,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -9027,6 +9307,7 @@ fn render_thread_item(
             media_callbacks,
             streaming_md_cache,
             evidence_row,
+            report_group,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => render_tool_row(
@@ -9257,15 +9538,21 @@ fn render_assistant_message(
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
+    report_group: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
-    let blocks = if is_streaming_item {
+    let blocks: Arc<Vec<MessageBlock>> = if is_streaming_item {
+        Arc::new(
+            streaming_md_cache
+                .lock()
+                .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
+                .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body)),
+        )
+    } else {
         streaming_md_cache
             .lock()
-            .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
-            .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body))
-    } else {
-        parse_message_blocks(&item.body)
+            .map(|mut cache| cache.parse_cached_blocks(&item.id, &item.body))
+            .unwrap_or_else(|_| Arc::new(parse_message_blocks(&item.body)))
     };
     let mut content = div()
         .w_full()
@@ -9300,14 +9587,17 @@ fn render_assistant_message(
         .as_deref()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    if let Some(report) = report_group {
+        content = content.child(report);
+    }
     let legacy_fence_count = count_legacy_a2ui_fences(&blocks);
     let mut a2ui_fence_seen = 0usize;
     let mut a2ui_sentinel_seen = 0usize;
-    for (b_ix, block) in blocks.into_iter().enumerate() {
+    for (b_ix, block) in blocks.iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
                 let (styled, links) = render_inline_markdown_with_links(
-                    &prose,
+                    prose,
                     palette,
                     rgb(palette.fg),
                     md_style.code_bg,
@@ -9334,23 +9624,23 @@ fn render_assistant_message(
             }
             MessageBlock::Heading { level, text } => {
                 content = content.child(render_markdown_heading_block(
-                    level,
-                    &text,
+                    *level,
+                    text,
                     md_style,
                     Some(&md_ctx),
                 ));
             }
             MessageBlock::BulletList { ordered, items } => {
                 content = content.child(render_markdown_list_block(
-                    ordered,
-                    &items,
+                    *ordered,
+                    items,
                     md_style,
                     Some(&md_ctx),
                 ));
             }
             MessageBlock::Blockquote(quote) => {
                 content = content.child(render_markdown_blockquote_block(
-                    &quote,
+                    quote,
                     md_style,
                     Some(&md_ctx),
                 ));
@@ -9358,8 +9648,8 @@ fn render_assistant_message(
             MessageBlock::Table { headers, rows } => {
                 content = content.child(render_markdown_table_block(
                     ("thread-md-table", ix * 1000 + b_ix),
-                    &headers,
-                    &rows,
+                    headers,
+                    rows,
                     md_style,
                     Some(&md_ctx),
                 ));
@@ -9374,7 +9664,7 @@ fn render_assistant_message(
                     let fence_index = a2ui_fence_seen;
                     a2ui_fence_seen += 1;
                     let block_id = inline_a2ui_block_id(&item.id, fence_index);
-                    if is_streaming_item && !closed {
+                    if is_streaming_item && !*closed {
                         let card_state = resolve_inline_card_fallback_state(
                             true, false, false, false, false, false,
                         );
@@ -9448,7 +9738,7 @@ fn render_assistant_message(
                         continue;
                     }
                     if let Some(resolved) =
-                        resolve_inline_a2ui_block(&block_id, &code, core_genui_blocks, fence_index)
+                        resolve_inline_a2ui_block(&block_id, code, core_genui_blocks, fence_index)
                     {
                         let ResolvedInlineA2UiBlock {
                             block: a2ui_block,
@@ -9508,7 +9798,7 @@ fn render_assistant_message(
                             on_select_choice,
                             on_toggle,
                         };
-                        let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                        let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
                         ctx.core_choice_surface = choice_surface;
                         ctx.provenance = provenance;
@@ -9543,7 +9833,7 @@ fn render_assistant_message(
                     }
                     if is_streaming_item {
                         let card_state = resolve_inline_card_fallback_state(
-                            true, closed, false, false, false, false,
+                            true, *closed, false, false, false, false,
                         );
                         content =
                             content.child(render_note_panel(palette).child(card_state.label_ko()));
@@ -9572,14 +9862,14 @@ fn render_assistant_message(
                             .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
-                            .child(language),
+                            .child(language.clone()),
                     );
                 }
 
                 let display_code = if code.is_empty() {
                     " ".to_string()
                 } else {
-                    code
+                    code.clone()
                 };
                 let block_id = md_ctx.next_block_id();
                 let code_lines = div()
@@ -9607,7 +9897,7 @@ fn render_assistant_message(
                 let fence_index = legacy_fence_count + a2ui_sentinel_seen;
                 a2ui_sentinel_seen += 1;
                 let block_id = inline_a2ui_block_id(&item.id, fence_index);
-                if is_streaming_item && !closed {
+                if is_streaming_item && !*closed {
                     let card_state =
                         resolve_inline_card_fallback_state(true, false, false, false, false, false);
                     content =
@@ -9615,7 +9905,7 @@ fn render_assistant_message(
                     continue;
                 }
                 if let Some((resolved, mode)) = resolve_session_sentinel_card(
-                    closed,
+                    *closed,
                     core_genui_blocks,
                     fence_index,
                     a2ui_ctx.can_answer(),
@@ -9724,7 +10014,7 @@ fn render_assistant_message(
                         on_select_choice,
                         on_toggle,
                     };
-                    let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                    let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                     ctx.scope_key = Some(&a2ui_ctx.scope_key);
                     ctx.core_choice_surface = choice_surface;
                     ctx.provenance = provenance;
@@ -9759,14 +10049,14 @@ fn render_assistant_message(
                 }
                 if is_streaming_item {
                     let card_state = resolve_inline_card_fallback_state(
-                        true, closed, false, false, false, false,
+                        true, *closed, false, false, false, false,
                     );
                     content =
                         content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
                 let (styled, links) = render_inline_markdown_with_links(
-                    &raw,
+                    raw,
                     palette,
                     rgb(palette.fg),
                     md_style.code_bg,
@@ -10301,7 +10591,12 @@ fn render_error_row(
                             .text_color(rgb(palette.fg))
                             .child(SelectableText::new(
                                 make_block_id(ix, 4, 0),
-                                StyledText::new(item.body.clone()),
+                                StyledText::new(
+                                    crate::ui_components::nara::humanize_stalled_reason(
+                                        &item.body,
+                                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                                    ),
+                                ),
                                 selection,
                                 focus_handle,
                                 palette.mode,
@@ -10555,6 +10850,42 @@ fn is_file_read_tool_item(item: &ThreadItemView) -> bool {
         || badge_lower.contains("list")
 }
 
+pub(crate) fn working_card_dismiss_key(
+    card: &WorkingCardData,
+    items: &[ThreadItemView],
+) -> Option<String> {
+    let last_user_id = items
+        .iter()
+        .rev()
+        .find(|item| item.role_kind == ThreadRoleKind::User)
+        .map(|item| item.id.as_str())
+        .unwrap_or("init");
+    let last_error_id = items
+        .iter()
+        .rev()
+        .find(|item| item.role_kind == ThreadRoleKind::Error)
+        .map(|item| item.id.as_str())
+        .unwrap_or("none");
+    let turn_key = format!("{last_user_id}:{last_error_id}:{}", items.len());
+    card.note_dismiss_key_with_turn(&turn_key)
+}
+
+pub(crate) fn resolve_relogin_provider_id(
+    session_provider: Option<&str>,
+    selected_provider: Option<&str>,
+) -> Option<String> {
+    session_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            selected_provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
 pub fn humanize_approval_reason_ko(text: &str) -> String {
     text.split('\n')
         .map(|line| {
@@ -10575,7 +10906,12 @@ pub fn humanize_approval_reason_ko(text: &str) -> String {
                 "Writing files outside the workspace requires approval" => {
                     "작업 폴더 밖 파일 수정에는 확인이 필요합니다."
                 }
-                _ => return line.to_string(),
+                _ => {
+                    return crate::ui_components::nara::humanize_stalled_reason(
+                        line,
+                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                    );
+                }
             };
             translated.to_string()
         })
@@ -10647,7 +10983,7 @@ pub(crate) fn build_thread_working_card_data(
             "interrupted" | "aborted" | "cancelled" | "stopped"
         );
 
-    if !is_active && !has_tracked_turn && !is_failed_status {
+    if !is_active && !has_tracked_turn && !is_failed_status && !is_stopped_status {
         return None;
     }
 
@@ -10793,7 +11129,8 @@ pub(crate) fn build_thread_working_card_data(
     }
 
     let is_late = is_active && silent_ms >= WORKING_LATE_THRESHOLD_MS;
-    let is_failed = !is_active && (is_failed_status || turn_error.is_some());
+    let is_failed =
+        !is_active && (is_failed_status || (!is_stopped_status && turn_error.is_some()));
     let is_stopped = !is_active && !is_failed && is_stopped_status;
     let has_real_work = !commands.is_empty() || !files.is_empty();
 
@@ -10827,7 +11164,9 @@ pub(crate) fn build_thread_working_card_data(
 
     let note = match visual_state {
         WorkingVisualState::Late => Some(default_late_note(silent_ms / 1000)),
-        WorkingVisualState::Stopped => Some(default_stopped_note()),
+        WorkingVisualState::Stopped => {
+            Some(default_stopped_note_with_reason(turn_error.as_deref()))
+        }
         WorkingVisualState::Failed => Some(default_failed_note_with_code(
             turn_error_code.as_deref(),
             turn_error.as_deref().or(error_message),
@@ -11208,7 +11547,7 @@ pub fn compaction_owner_label_ko(owner: &str) -> &'static str {
         "session" => "세션",
         "user" => "전역 사용자",
         "provider" => "프로바이더",
-        "desk" => "Desk",
+        "desk" => "Nara",
         _ => "미상",
     }
 }
@@ -11219,8 +11558,8 @@ pub fn compaction_source_label_ko(source: &str) -> &'static str {
         "session_provider_delegation" => "세션 · 프로바이더 위임",
         "user_setting" => "전역 설정 상속",
         "provider_default" => "프로바이더 기본 위임",
-        "desk_bot_window" => "Desk 직접 요약 (최근 20개)",
-        "desk_bot_threshold" => "Desk 봇 문맥 임계값",
+        "desk_bot_window" => "Nara 직접 요약 (최근 20개)",
+        "desk_bot_threshold" => "Nara 봇 문맥 임계값",
         _ => "알 수 없음",
     }
 }
@@ -11295,7 +11634,7 @@ pub fn build_session_context_display(
             ""
         };
         format!(
-            "실제 압축 · Desk {} · 프로바이더 {} · 합계 {}{}",
+            "실제 압축 · Nara {} · 프로바이더 {} · 합계 {}{}",
             compaction.desk_compact_count,
             compaction.provider_compact_count,
             compaction.total_compact_count,
@@ -13512,18 +13851,19 @@ mod tests {
                 desk_compact_count: 2,
                 provider_compact_count: 1,
                 count_status: Some("exact".to_string()),
+                idle: None,
             },
         };
         let d_bot = build_session_context_display(&desk_bot_window);
-        assert_eq!(d_bot.owner_label, "Desk");
-        assert_eq!(d_bot.source_label, "Desk 직접 요약 (최근 20개)");
+        assert_eq!(d_bot.owner_label, "Nara");
+        assert_eq!(d_bot.source_label, "Nara 직접 요약 (최근 20개)");
         assert_eq!(
             d_bot.policy_summary,
             "설정 기준 · 최근 20개 유지 (전역 임계값 미적용)"
         );
         assert_eq!(
             d_bot.counts_summary,
-            "실제 압축 · Desk 2 · 프로바이더 1 · 합계 3"
+            "실제 압축 · Nara 2 · 프로바이더 1 · 합계 3"
         );
 
         let mut desk_bot_unknown = desk_bot_window.clone();
@@ -14524,15 +14864,40 @@ mod tests {
                 &format!("{sid}-msg"),
                 &format!("Paragraph for {idx}\n\n```rust\nfn soak_{idx}() {{}}\n```\n\ntail"),
             );
-            assert!(md_cache.entries.len() <= 64);
+            assert!(md_cache.streaming_entry_count() <= 64);
+            assert_eq!(
+                md_cache.streaming_lru_len(),
+                md_cache.streaming_entry_count()
+            );
         }
 
         assert_eq!(work_order.len(), MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS);
         assert!(work_order.contains_key("w7c-unit-soak-119"));
         assert!(!work_order.contains_key("w7c-unit-soak-0"));
-        md_cache.entries.clear();
-        assert_eq!(md_cache.entries.len(), 0);
+        md_cache.clear_streaming();
+        assert_eq!(md_cache.streaming_entry_count(), 0);
+        assert_eq!(md_cache.streaming_lru_len(), 0);
         let _ = ThreadPane::offscreen_cache_counts;
+    }
+
+    #[test]
+    fn streaming_md_cache_keeps_lru_synced_across_repeated_session_clears() {
+        let mut cache = StreamingMarkdownCache::default();
+        for round in 0..5 {
+            for idx in 0..80 {
+                let key = format!("s{round}-m{idx}");
+                let body =
+                    format!("Paragraph {round}-{idx}\n\n```rust\nlet x = {idx};\n```\n\ntail");
+                cache.parse_streaming_blocks(&key, &body);
+                assert_eq!(cache.streaming_lru_len(), cache.streaming_entry_count());
+                assert!(
+                    cache.streaming_entry_count() <= streaming_md_cache_mod::STREAMING_MD_CACHE_CAP
+                );
+            }
+            cache.clear_streaming();
+            assert_eq!(cache.streaming_entry_count(), 0);
+            assert_eq!(cache.streaming_lru_len(), 0);
+        }
     }
 
     #[test]
@@ -15195,5 +15560,99 @@ mod tests {
         );
         readonly_ctx.selected_choice_id = Some("bluegreen");
         let _ = crate::genui_view::render_genui_block(&readonly.block, &readonly_ctx);
+    }
+
+    #[test]
+    fn relogin_prefers_session_provider_and_reloaded_stopped_session_shows_reason() {
+        assert_eq!(
+            resolve_relogin_provider_id(Some("codex"), Some("claude")).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            resolve_relogin_provider_id(Some("  "), Some("claude")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(resolve_relogin_provider_id(None, None), None);
+
+        let items = vec![ThreadItemView {
+            id: "err-1".into(),
+            badge: "오류".into(),
+            role_kind: ThreadRoleKind::Error,
+            body: "attach_stalled: worker 42".into(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        }];
+        let stopped = build_thread_working_card_data(
+            "sess-stop",
+            "stopped",
+            false,
+            &items,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Instant::now(),
+        )
+        .expect("reloaded stopped session must show card");
+        assert_eq!(stopped.visual_state, WorkingVisualState::Stopped);
+        let note = stopped.note.as_ref().expect("stopped note");
+        assert!(note.body.contains("진행이 없어서 멈췄어요."));
+        assert!(note.body.contains("worker 42"));
+        assert!(!note.body.contains("attach_stalled"));
+        let key_turn_1 = working_card_dismiss_key(&stopped, &items).expect("dismiss key");
+        let next_turn_items = vec![
+            ThreadItemView {
+                id: "user-2".into(),
+                badge: String::new(),
+                role_kind: ThreadRoleKind::User,
+                body: "다시 시도".into(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "err-2".into(),
+                badge: "오류".into(),
+                role_kind: ThreadRoleKind::Error,
+                body: "attach_stalled: worker 42".into(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let key_turn_2 =
+            working_card_dismiss_key(&stopped, &next_turn_items).expect("turn 2 dismiss key");
+        assert_ne!(key_turn_1, key_turn_2);
+
+        let stopped_with_unrelated_error = build_thread_working_card_data(
+            "sess-stop-attach",
+            "stopped",
+            false,
+            &[],
+            Some("첨부 파일 크기가 너무 큽니다."),
+            None,
+            None,
+            None,
+            true,
+            false,
+            Instant::now(),
+        )
+        .expect("stopped card without turn error must still render");
+        let unrelated_note = stopped_with_unrelated_error
+            .note
+            .as_ref()
+            .expect("stopped note");
+        assert!(
+            !unrelated_note
+                .body
+                .contains("첨부 파일 크기가 너무 큽니다.")
+        );
+        assert!(!unrelated_note.body.contains("멈춘 이유:"));
     }
 }

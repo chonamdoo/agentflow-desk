@@ -12,6 +12,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let afRun: String?
     public let linkedCardState: CardState?
     public let archivedAt: String?
+    public let createdAt: String?
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -29,7 +30,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         updatedAt: Date? = nil,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
-        archivedAt: String? = nil
+        archivedAt: String? = nil,
+        createdAt: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -42,6 +44,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.afRun = afRun
         self.linkedCardState = linkedCardState
         self.archivedAt = archivedAt
+        self.createdAt = createdAt
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -115,7 +118,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
-            archivedAt: archivedAt
+            archivedAt: archivedAt,
+            createdAt: createdAt
         )
     }
 
@@ -131,7 +135,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
-            archivedAt: archivedAt
+            archivedAt: archivedAt,
+            createdAt: createdAt
         )
     }
 }
@@ -562,25 +567,126 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     }
 }
 
+public struct FollowupSuggestion: Codable, Sendable, Equatable, Hashable {
+    public let prompt: String
+    public let label: String?
+
+    public init(prompt: String, label: String? = nil) {
+        self.prompt = prompt
+        self.label = label
+    }
+}
+
+public struct SessionFollowups: Codable, Sendable, Equatable, Hashable {
+    public static let maxCount = 4
+
+    public let itemId: String
+    public let turnId: String?
+    public let suggestions: [FollowupSuggestion]
+
+    public init(itemId: String, turnId: String? = nil, suggestions: [FollowupSuggestion]) {
+        self.itemId = itemId
+        self.turnId = turnId
+        self.suggestions = Array(
+            suggestions.compactMap { entry -> FollowupSuggestion? in
+                let prompt = entry.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else { return nil }
+                let label = entry.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return FollowupSuggestion(
+                    prompt: prompt,
+                    label: (label?.isEmpty == false) ? label : nil
+                )
+            }
+            .prefix(Self.maxCount)
+        )
+    }
+}
+
+public struct FollowupsSettings: Codable, Sendable, Equatable, Hashable {
+    public let enabled: Bool
+    public let sendOnClick: Bool
+
+    public init(enabled: Bool = true, sendOnClick: Bool = false) {
+        self.enabled = enabled
+        self.sendOnClick = sendOnClick
+    }
+}
+
+public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let sessionId: String
+    public let text: String
+    public let sender: String?
+    public let createdAt: Date?
+    public let editable: Bool?
+    public let attachmentCount: Int
+
+    public init(
+        id: String,
+        sessionId: String,
+        text: String,
+        sender: String? = nil,
+        createdAt: Date? = nil,
+        editable: Bool? = nil,
+        attachmentCount: Int = 0
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.text = text
+        self.sender = sender
+        self.createdAt = createdAt
+        self.editable = editable
+        self.attachmentCount = attachmentCount
+    }
+}
+
+public enum SessionAccessState: Sendable, Equatable {
+    case accessible
+    case unavailable(statusCode: Int?, code: String?)
+
+    public var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+}
+
 public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let session: ProjectSessionSummary
     public let messages: [ProjectSessionMessage]
     public let hasResolvedCardState: Bool
     public let reportedTodoLists: [SessionReportedTodoList]
+    public let activeTodoPlan: ActiveTodoPlan?
     public let observedSubagents: [SessionObservedSubagent]
+    public let userQuestions: [SessionUserQuestion]
+    public let followups: SessionFollowups?
+    public let queuedMessages: [QueuedSessionMessage]
+    public let completionChecks: [CompletionCheck]
+    public let automaticReturns: [AutomaticReturn]
 
     public init(
         session: ProjectSessionSummary,
         messages: [ProjectSessionMessage] = [],
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
-        observedSubagents: [SessionObservedSubagent] = []
+        activeTodoPlan: ActiveTodoPlan? = nil,
+        observedSubagents: [SessionObservedSubagent] = [],
+        userQuestions: [SessionUserQuestion] = [],
+        followups: SessionFollowups? = nil,
+        queuedMessages: [QueuedSessionMessage] = [],
+        completionChecks: [CompletionCheck] = [],
+        automaticReturns: [AutomaticReturn] = []
     ) {
         self.session = session
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
+        self.userQuestions = userQuestions
+        self.followups = followups
+        self.queuedMessages = queuedMessages
+        self.completionChecks = completionChecks
+        self.automaticReturns = automaticReturns
     }
 }
 

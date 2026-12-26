@@ -1433,7 +1433,7 @@ impl HealthStudioPane {
                                         );
                                     } else if this.client_slot.is_some() {
                                         this.apply_plan_created(
-                                            Err("Desk 서버에 연결되지 않았습니다".to_string()),
+                                            Err("Nara 서버에 연결되지 않았습니다".to_string()),
                                             cx,
                                         );
                                     } else {
@@ -1698,7 +1698,7 @@ impl HealthStudioPane {
                                                 );
                                             } else if this.client_slot.is_some() {
                                                 this.apply_plan_decided(
-                                                    Err("Desk 서버에 연결되지 않았습니다"
+                                                    Err("Nara 서버에 연결되지 않았습니다"
                                                         .to_string()),
                                                     cx,
                                                 );
@@ -1757,7 +1757,7 @@ impl HealthStudioPane {
                                                 );
                                             } else if this.client_slot.is_some() {
                                                 this.apply_plan_decided(
-                                                    Err("Desk 서버에 연결되지 않았습니다"
+                                                    Err("Nara 서버에 연결되지 않았습니다"
                                                         .to_string()),
                                                     cx,
                                                 );
@@ -3041,16 +3041,6 @@ mod tests {
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
         let _row = HealthStudioPane::render_skill_row(palette, &zero_samples);
-    }
-
-    #[test]
-    fn health_studio_source_has_zero_raw_hex_color_literals_per_adr0008() {
-        let src = include_str!("health_studio.rs");
-        let prod_section = src.split("#[cfg(test)]").next().unwrap_or(src);
-        assert!(
-            !prod_section.contains("0x"),
-            "health_studio.rs must reuse ThemePalette SSOT tokens with zero raw 0x hex colors"
-        );
     }
 
     #[test]

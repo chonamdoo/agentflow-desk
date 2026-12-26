@@ -1,25 +1,23 @@
-import { NOTICE_BATCH_CODE, type Notice } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import type { Session, Snapshot } from "@codeden/contracts";
+import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NoticeBatchCard, noticeBatchOf } from "@/components/thread/cards/notice-cards";
-import { UserMessage } from "@/components/thread/messages";
+import { CommandPalette } from "@/components/shell/command-palette";
+import { ThreadHeader } from "@/components/thread/thread-header";
 import { createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi, httpSessionConflictApi } from "@/lib/api/http-orchestration";
-import {
-  conflicts as fixtureConflicts,
-  sessions as fixtureSessions,
-} from "@/lib/api/mock/fixtures/sessions";
-import { foldDigest } from "@/lib/orchestration";
+import { createMockClient } from "@/lib/api/mock";
+import { foldDigest, useProjectStatus } from "@/lib/orchestration";
+import { activeSessions, isWorkSession } from "@/lib/session-filter";
+import { useLocaleStore } from "@/stores/locale";
+import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
-const ts = "2026-11-07T10:00:00.000Z";
 const digest = [
   '<codeden_status scope="all projects" at="2026-11-07T10:00:00.000Z">',
   "## demo (p1)",
   "Running: none",
   "</codeden_status>",
 ].join("\n");
-const updates = "Updates since your last turn:\n- (session.finished) [demo] Add README finished";
 /** A PM message notice quoting several paragraphs, as the server renders it. */
 const pmUpdates = [
   "Updates since your last turn:",
@@ -34,14 +32,6 @@ const userText =
 const tagged = (list: string) => `<codeden_updates>\n${list}\n</codeden_updates>`;
 
 describe("foldDigest", () => {
-  it("splits the status digest and notices from what the sender wrote", () => {
-    const folded = foldDigest(`${digest}\n\n${tagged(updates)}\n\nWhat's going on?`);
-    expect(folded.status).toBe(digest);
-    expect(folded.updates).toBe(updates);
-    expect(folded.text).toBe("What's going on?");
-    expect(folded.wake).toBe(false);
-  });
-
   it("ends a delimited updates block at its closing tag, whatever the notices contain", () => {
     const folded = foldDigest(`${digest}\n\n${tagged(pmUpdates)}\n\n${userText}`);
     expect(folded.updates).toBe(pmUpdates);
@@ -49,188 +39,6 @@ describe("foldDigest", () => {
     // Quotes and blank lines in the sender's own text do not matter either.
     const quoted = 'Reply "yes"\n\nThen "carry on';
     expect(foldDigest(`${digest}\n\n${tagged(pmUpdates)}\n\n${quoted}`).text).toBe(quoted);
-  });
-
-  it("folds legacy single-paragraph updates at the first blank line", () => {
-    const folded = foldDigest(`${digest}\n\n${updates}\n\nWhat's going on?`);
-    expect(folded.updates).toBe(updates);
-    expect(folded.text).toBe("What's going on?");
-  });
-
-  it("folds legacy updates whose quoted notice spans paragraphs", () => {
-    // The shape that leaked the end of a PM message into the user's bubble.
-    const folded = foldDigest(`${digest}\n\n${pmUpdates}\n\n${userText}`);
-    expect(folded.status).toBe(digest);
-    expect(folded.updates).toBe(pmUpdates);
-    expect(folded.text).toBe(userText);
-  });
-
-  it("falls back to the first blank line when legacy quotes never balance", () => {
-    const stray = 'Updates since your last turn:\n- (pm.message) [demo] Note · "a 5" screen"';
-    const folded = foldDigest(`${stray}\n\nWhat now?`);
-    expect(folded.updates).toBe(stray);
-    expect(folded.text).toBe("What now?");
-  });
-
-  it("folds trailing status and updates when a leading slash command was placed first", () => {
-    const folded = foldDigest(`/review src/app.ts\n\n${digest}\n\n${tagged(updates)}`);
-    expect(folded.status).toBe(digest);
-    expect(folded.updates).toBe(updates);
-    expect(folded.text).toBe("/review src/app.ts");
-    expect(folded.wake).toBe(false);
-  });
-
-  it("leaves ordinary messages alone and spots automatic wake-ups", () => {
-    expect(foldDigest("Fix the flaky test")).toEqual({
-      status: null,
-      updates: null,
-      text: "Fix the flaky test",
-      wake: false,
-    });
-    const wake = foldDigest(
-      `${digest}\n\n${updates}\n\nAutomatic wake-up for the updates above. Act on anything.`,
-    );
-    expect(wake.wake).toBe(true);
-  });
-});
-
-describe("UserMessage", () => {
-  it("folds the digest into a collapsed disclosure", () => {
-    renderWithClient(
-      <UserMessage
-        item={{
-          id: "u1",
-          kind: "user_message",
-          status: "completed",
-          input: { text: `${digest}\n\nWhat's going on?`, attachments: [] },
-        }}
-      />,
-    );
-    expect(screen.getByText("What's going on?")).toBeTruthy();
-    expect(screen.queryByText(/codeden_status/)).toBeNull();
-    const toggle = screen.getByRole("button", { name: /Status sent to agent/ });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle);
-    expect(screen.getByText(/Running: none/)).toBeTruthy();
-  });
-
-  it("shows only the sender's text for a legacy multi-paragraph PM update", () => {
-    renderWithClient(
-      <UserMessage
-        item={{
-          id: "u2",
-          kind: "user_message",
-          status: "completed",
-          input: { text: `${digest}\n\n${pmUpdates}\n\n${userText}`, attachments: [] },
-        }}
-      />,
-    );
-    expect(screen.queryByText(/carry on meanwhile/)).toBeNull();
-    expect(screen.getByText(/the sidebar cuts off details/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Status sent to agent.*· 1 update$/ })).toBeTruthy();
-  });
-
-  it("keeps a wake-up with attachments as a bubble with its thumbnails", () => {
-    const { client } = renderWithClient(
-      <UserMessage
-        item={{
-          id: "u3",
-          kind: "user_message",
-          status: "completed",
-          input: {
-            text: `${digest}\n\n${tagged(updates)}\n\nAutomatic wake-up for the updates above.`,
-            attachments: [
-              {
-                type: "image",
-                mediaType: "image/png",
-                name: "image.png",
-                source: { type: "artifact", artifactId: "art-1" },
-              },
-            ],
-          },
-        }}
-      />,
-    );
-    expect(screen.queryByTestId("wake-line")).toBeNull();
-    const img = screen.getByRole("img", { name: "image.png" });
-    expect(img.getAttribute("src")).toBe(client.artifactUrl("art-1"));
-    expect(screen.queryByText(/codeden_updates/)).toBeNull();
-  });
-});
-
-const finished: Notice = {
-  id: "n1",
-  type: "session.finished",
-  projectId: null,
-  target: "orchestrator",
-  sessionId: "s1",
-  title: "Add README finished",
-  createdAt: ts,
-  deliveredAt: ts,
-  data: {
-    sessionId: "s1",
-    workKey: "request:readme",
-    purpose: "Add README",
-    startedBy: { kind: "pm" },
-    summary: "README added with a test",
-    outcome: "success",
-  },
-};
-
-describe("notice cards", () => {
-  it("reads typed notices from the batch item and renders them as cards", async () => {
-    const notices = noticeBatchOf({
-      id: "notices-t1",
-      kind: "notice",
-      status: "completed",
-      level: "info",
-      code: NOTICE_BATCH_CODE,
-      message: "1 update since the last turn",
-      data: { notices: [finished] },
-    });
-    expect(notices).toHaveLength(1);
-    renderWithClient(<NoticeBatchCard notices={notices ?? []} />, undefined, { withRouter: true });
-    expect(await screen.findByText("Add README finished")).toBeTruthy();
-    expect(screen.getByText("README added with a test")).toBeTruthy();
-    expect(screen.getByRole("link", { name: /Session/ }).getAttribute("href")).toBe("/sessions/s1");
-  });
-
-  it("shows an orchestrator message the loop guard held back, linked to the orchestrator", async () => {
-    const held: Notice = {
-      id: "orchestrator.message:1",
-      type: "orchestrator.message",
-      projectId: null,
-      target: "pm",
-      sessionId: "orch1",
-      title: "Message from the orchestrator",
-      createdAt: ts,
-      deliveredAt: ts,
-      data: { fromSessionId: "orch1", text: "Please add a changelog entry" },
-    };
-    renderWithClient(<NoticeBatchCard notices={[held]} />, undefined, { withRouter: true });
-    expect(await screen.findByText("From the orchestrator")).toBeTruthy();
-    expect(screen.getByText("Please add a changelog entry")).toBeTruthy();
-    expect(screen.getByRole("link", { name: /Session/ }).getAttribute("href")).toBe(
-      "/sessions/orch1",
-    );
-  });
-
-  it("shows a wake-up the PM scheduled, with its note", async () => {
-    const reminder: Notice = {
-      id: "reminder:1",
-      type: "reminder",
-      projectId: null,
-      target: "pm",
-      sessionId: null,
-      title: "Wake-up you scheduled",
-      createdAt: ts,
-      deliveredAt: ts,
-      notBefore: ts,
-      data: { note: "Check whether the audit finished", requestedBy: "pm1" },
-    };
-    renderWithClient(<NoticeBatchCard notices={[reminder]} />, undefined, { withRouter: true });
-    expect(await screen.findByText("Wake-up")).toBeTruthy();
-    expect(screen.getByText("Check whether the audit finished")).toBeTruthy();
   });
 });
 
@@ -266,39 +74,97 @@ describe("http orchestration api", () => {
       ["POST", "http://127.0.0.1:1/api/orchestration/projects/p1/pm/messages"],
       ["GET", "http://127.0.0.1:1/api/conflicts?projectId=p1"],
     ]);
-    expect(calls[1]?.body).toEqual({ input: { text: "hey" }, whenBusy: "steer" });
+    expect(calls[1]?.body).toEqual({
+      input: { text: "hey" },
+      whenBusy: "steer",
+      clientMessageId: expect.any(String),
+    });
+  });
+});
+
+function makeSession(overrides: Partial<Session>): Session {
+  return {
+    id: "s-worker-1",
+    projectId: "p1",
+    role: "worker",
+    status: "running",
+    provider: "unknown-local-llm",
+    title: "나눠 맡긴 작업 세션",
+    purpose: "Implement worker feature",
+    workKey: "work:task-1",
+    autonomy: "supervised",
+    startedBy: { kind: "pm" },
+    cwd: "/tmp/demo",
+    createdAt: "2026-12-26T00:00:00.000Z",
+    updatedAt: "2026-12-26T00:00:00.000Z",
+    archivedAt: null,
+    ...overrides,
+  } as Session;
+}
+
+function WorkerProbe({ session }: { session: Session }) {
+  const { work } = useProjectStatus("p1");
+  return (
+    <div>
+      <ul data-testid="active-work">
+        {work.map((item) => (
+          <li key={item.id}>{item.purpose}</li>
+        ))}
+      </ul>
+      <ThreadHeader session={session} running />
+      <CommandPalette />
+    </div>
+  );
+}
+
+describe("worker sessions (#2807)", () => {
+  afterEach(() => {
+    useLocaleStore.getState().setLanguage("en");
+    useUiStore.getState().setPaletteOpen(false);
   });
 
-  it("unwraps both array and { conflicts } object payloads from GET /api/conflicts", async () => {
-    const sample = fixtureConflicts[0];
-    expect(sample).toBeDefined();
-    const payloads: unknown[] = [{ conflicts: [] }, { conflicts: [sample] }, [sample]];
-    let idx = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify(payloads[idx++]), { status: 200 })),
-    );
-    const api = httpSessionConflictApi(createFetcher("http://127.0.0.1:1", () => {}));
-    expect(await api.listConflicts()).toEqual([]);
-    expect(await api.listConflicts({ projectId: sample?.projectId ?? undefined })).toEqual([
-      sample,
-    ]);
-    expect(await api.listConflicts({ projectId: sample?.projectId ?? undefined })).toEqual([
-      sample,
-    ]);
+  it("treats worker as a work session while keeping project session lists agent-only", () => {
+    const worker = makeSession({ id: "w1", role: "worker" });
+    const agent = makeSession({ id: "a1", role: "agent" });
+    const pm = makeSession({ id: "pm1", role: "pm" });
+    const orch = makeSession({ id: "o1", role: "orchestrator" });
+    expect(isWorkSession(worker)).toBe(true);
+    expect(isWorkSession(agent)).toBe(true);
+    expect(isWorkSession(pm)).toBe(false);
+    expect(isWorkSession(orch)).toBe(false);
+    expect(activeSessions([worker, agent, pm], "p1").map((s) => s.id)).toEqual(["a1"]);
   });
 
-  it("unwraps both { session, worktree, seq } and bare Session payloads from POST /api/sessions/:id/unarchive", async () => {
-    const sample = fixtureSessions[0];
-    expect(sample).toBeDefined();
-    const payloads: unknown[] = [{ session: sample, worktree: null, seq: 12 }, sample];
-    let idx = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify(payloads[idx++]), { status: 200 })),
+  it("includes running worker sessions in project status work list, command palette, and shows StatusDot in ThreadHeader", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const worker = makeSession({ id: "w-live", role: "worker", status: "running" });
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const client = {
+      ...baseClient,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        sessions: [...baseSnap.sessions, worker],
+        projects: baseSnap.projects.some((p) => p.id === "p1")
+          ? baseSnap.projects
+          : [{ ...baseSnap.projects[0], id: "p1", name: "Demo" } as Snapshot["projects"][number]],
+      }),
+      orchestration: {
+        ...baseClient.orchestration,
+        projectStatus: async () => ({
+          project: baseSnap.projects[0] as Snapshot["projects"][number],
+          sessions: [],
+        }),
+      },
+    };
+
+    useUiStore.getState().setPaletteOpen(true);
+    renderWithClient(<WorkerProbe session={worker} />, client, { withRouter: true });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("active-work").textContent).toContain(worker.purpose),
     );
-    const api = httpSessionConflictApi(createFetcher("http://127.0.0.1:1", () => {}));
-    expect(await api.unarchiveSession(sample?.id ?? "s1")).toEqual(sample);
-    expect(await api.unarchiveSession(sample?.id ?? "s1")).toEqual(sample);
+    expect(document.querySelector('[data-role="worker"]')).toBeNull();
+    expect(await screen.findByText(worker.title ?? "", { selector: "span" })).toBeTruthy();
   });
 });

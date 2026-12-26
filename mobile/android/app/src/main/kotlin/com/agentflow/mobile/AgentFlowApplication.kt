@@ -6,6 +6,7 @@ import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.svg.SvgDecoder
+import com.agentflow.mobile.notification.ApprovalNotifier
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
 import okhttp3.OkHttpClient
@@ -15,6 +16,14 @@ class AgentFlowApplication : Application(), SingletonImageLoader.Factory {
 
     @Inject
     lateinit var okHttpClient: OkHttpClient
+
+    @Inject
+    lateinit var approvalNotifier: ApprovalNotifier
+
+    override fun onCreate() {
+        super.onCreate()
+        approvalNotifier.ensureChannels()
+    }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
         ImageLoader.Builder(context)

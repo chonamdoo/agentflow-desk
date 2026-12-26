@@ -52,14 +52,16 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const { line, steps } = useChildActivity(sessionId, item.childThreadId);
   const { cost, billing } = useSubagentCost(sessionId, item);
   const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, item);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const running = item.status === "in_progress";
   const failed = item.status === "failed";
   const finished = item.status === "completed";
   const statusText = t(`status.subagent.${item.status}`);
   const costText = running ? null : subagentCostText(cost);
-  const stats = running ? [] : [...(costText ? [costText] : []), ...subagentStatsParts(item.stats)];
-  const title = [...subagentCostLines(cost, billing), subagentStatsTitle(item.stats)]
+  const stats = running
+    ? []
+    : [...(costText ? [costText] : []), ...subagentStatsParts(item.stats, lang)];
+  const title = [...subagentCostLines(cost, billing), subagentStatsTitle(item.stats, lang)]
     .filter(Boolean)
     .join("\n");
   const stopTargetLabel = item.description ?? item.agentType ?? "하위 작업";
@@ -67,15 +69,16 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   return (
     <div
       data-testid="subagent-card"
+      data-part="run"
       data-subagent-item-id={item.id}
       data-child-thread-id={item.childThreadId}
       data-status={item.status}
-      className="group flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-3 transition-colors hover:border-primary/30 hover:bg-card/80"
+      className="group flex w-full items-center gap-2 rounded-[var(--r-lg)] bg-[var(--card)] px-3.5 py-3 shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
     >
       <button
         type="button"
         onClick={() => openChild(sessionId, item.childThreadId)}
-        className="flex min-w-0 flex-1 items-start gap-3 text-left"
+        className="nara-focus-inset flex min-w-0 flex-1 items-start gap-3 rounded-[var(--r-md)] text-left"
       >
         <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-chart-4/12 text-chart-4">
           <Bot className="size-4" />
@@ -86,7 +89,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
             <span className="min-w-0 truncate text-[length:var(--t-ui)] font-medium">
-              {item.description ?? "Subagent"}
+              {item.description ?? t("usage.cost.subagentFallback")}
             </span>
             {item.agentType && (
               <span className="shrink-0 rounded-full bg-muted px-2 py-[var(--s0_5u)] font-mono text-3xs text-muted-foreground">
@@ -123,14 +126,14 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
             ) : (
               steps > 0 && (
                 <span className="shrink-0 text-muted-foreground/60 tabular-nums">
-                  · {steps} steps
+                  {t("usage.cost.subagentSteps", { count: steps })}
                 </span>
               )
             )}
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-1 self-center text-2xs text-muted-foreground opacity-70 transition-opacity group-hover:opacity-100">
-          Open <ArrowUpRight className="size-3.5" />
+          {t("stopAll.open")} <ArrowUpRight className="size-3.5" />
         </span>
       </button>
       {canStop ? (
@@ -139,7 +142,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
           data-testid="subagent-stop-button"
           aria-label={`${stopTargetLabel} 멈추기`}
           onClick={() => void requestStop()}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-2xs font-medium text-destructive transition-colors hover:bg-destructive/15"
+          className="nara-focus-inset inline-flex shrink-0 items-center gap-1 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 py-1 text-2xs font-medium text-[var(--failed)] transition-colors hover:bg-[var(--s3)]"
         >
           <Square className="size-2.5 fill-current" />
           <span>멈추기</span>

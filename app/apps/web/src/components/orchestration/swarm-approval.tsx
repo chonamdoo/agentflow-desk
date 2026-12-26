@@ -20,6 +20,12 @@ import {
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import {
+  PlanWorkflow,
+  planRefusalToast,
+  type ShownWorkflows,
+  shownWorkflows,
+} from "./plan-workflow";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -121,6 +127,43 @@ function scopeWarningReason(batch: SwarmBatchDetail, fallback: string): string |
   return null;
 }
 
+function useSwarmBatchesQuery(projectId: string | undefined, updatedAt: string | undefined) {
+  const { orchestration } = useClient();
+  const cache = useQueryClient();
+  const enabled = Boolean(projectId && updatedAt);
+  const query = useQuery({
+    queryKey: swarmBatchesQueryKey(projectId ?? "", updatedAt ?? ""),
+    enabled,
+    queryFn: async ({ signal }) => {
+      const targetProjectId = projectId ?? "";
+      const readEpoch = getSwarmBatchSyncEpoch(cache, targetProjectId);
+      const response = await orchestration.listBatches(targetProjectId, { state: "all" });
+      if (signal.aborted) {
+        throw new DOMException("Swarm batch query cancelled", "AbortError");
+      }
+      return reconcileSwarmBatchList(cache, targetProjectId, response, readEpoch);
+    },
+    placeholderData: (previous, previousQuery) =>
+      projectId && previousQuery?.queryKey[1] === projectId && previous
+        ? reconcileSwarmBatchListReadOnly(cache, projectId, previous)
+        : undefined,
+    retry: false,
+  });
+  const reconciledData =
+    projectId && query.data
+      ? reconcileSwarmBatchListReadOnly(cache, projectId, query.data)
+      : undefined;
+  return { query, reconciledData };
+}
+
+export function useHasProposedSwarmBatch(
+  projectId: string | undefined,
+  updatedAt: string | undefined,
+): boolean {
+  const { reconciledData } = useSwarmBatchesQuery(projectId, updatedAt);
+  return Boolean(reconciledData?.batches.some((batch) => batch.state === "proposed"));
+}
+
 export function SwarmApproval({ projectId, updatedAt }: { projectId: string; updatedAt: string }) {
   const { lang, t } = useI18n();
   const { orchestration } = useClient();
@@ -128,22 +171,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
   const inFlightBatchesRef = useRef<Set<string>>(new Set());
   const actionLocked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
 
-  const batchesQuery = useQuery({
-    queryKey: swarmBatchesQueryKey(projectId, updatedAt),
-    queryFn: async ({ signal }) => {
-      const readEpoch = getSwarmBatchSyncEpoch(cache, projectId);
-      const response = await orchestration.listBatches(projectId, { state: "all" });
-      if (signal.aborted) {
-        throw new DOMException("Swarm batch query cancelled", "AbortError");
-      }
-      return reconcileSwarmBatchList(cache, projectId, response, readEpoch);
-    },
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey[1] === projectId && previous
-        ? reconcileSwarmBatchListReadOnly(cache, projectId, previous)
-        : undefined,
-    retry: false,
-  });
+  const { query: batchesQuery, reconciledData } = useSwarmBatchesQuery(projectId, updatedAt);
 
   const settleBatch = async (scopeProjectId: string, batchId: string) => {
     try {
@@ -161,22 +189,23 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
       batchId,
       planSha,
       action,
+      shown,
     }: {
       scopeProjectId: string;
       batchId: string;
       planSha: string;
       action: "approve" | "reject";
+      shown: ShownWorkflows;
     }) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action);
+      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action, ...shown);
     },
     onSuccess: (result, { action }) => {
       if (result.dispatchError) {
-        toast.error(result.dispatchError.message, {
-          description: t("role.swarmStarted", {
-            count: result.slices.filter((s) => s.afRunId).length,
-          }),
+        const started = t("role.swarmStarted", {
+          count: result.slices.filter((s) => s.afRunId).length,
         });
+        toast.error(...planRefusalToast(result.dispatchError, t, started, true));
         return;
       }
       if (action === "reject") toast.success(t("role.swarmRejected"));
@@ -186,7 +215,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         );
       }
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(...planRefusalToast(error, t)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -214,12 +243,12 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         unknown: result.unknown.length,
       });
       if (result.dispatchError) {
-        toast.error(result.dispatchError.message, { description: summary });
+        toast.error(...planRefusalToast(result.dispatchError, t, summary, true));
         return;
       }
       toast.success(summary);
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(...planRefusalToast(error, t, undefined, true)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -233,10 +262,12 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
 
   const canAct = () => !actionLocked && !isBusy && inFlightBatchesRef.current.size === 0;
 
-  const handleDecide = (batchId: string, planSha: string, action: "approve" | "reject") => {
+  const handleDecide = (batch: SwarmBatchDetail, action: "approve" | "reject") => {
     if (!canAct()) return;
+    const { batchId, planSha } = batch;
+    const shown: ShownWorkflows = action === "approve" ? shownWorkflows(batch.slices) : [];
     inFlightBatchesRef.current.add(batchId);
-    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action });
+    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action, shown });
   };
 
   const handleRetry = (batch: SwarmBatchDetail, sliceRefs: readonly string[]) => {
@@ -261,10 +292,6 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
       {t("role.swarmLoadError")}
     </p>
   ) : null;
-
-  const reconciledData = batchesQuery.data
-    ? reconcileSwarmBatchListReadOnly(cache, projectId, batchesQuery.data)
-    : undefined;
 
   if (refreshFailed && !reconciledData) return loadErrorNotice;
 
@@ -402,6 +429,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                     <p className="whitespace-pre-wrap">
                       {slice.task ?? t("role.swarmMissingTask")}
                     </p>
+                    <PlanWorkflow sliceRef={slice.ref} workflow={slice.composition} />
                     <div className="font-mono text-xs text-fg3">{slice.ownedPaths.join(", ")}</div>
                     <code className="font-mono text-xs">{slice.acceptanceCommand}</code>
 
@@ -437,7 +465,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                       actionLocked ||
                       (action === "approve" && batch.slices.some((s) => !s.task))
                     }
-                    onClick={() => handleDecide(batch.batchId, batch.planSha, action)}
+                    onClick={() => handleDecide(batch, action)}
                   >
                     {t(action === "approve" ? "role.swarmApprove" : "role.swarmReject")}
                   </Button>

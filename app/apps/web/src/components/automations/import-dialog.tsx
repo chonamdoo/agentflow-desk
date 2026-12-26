@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Segmented } from "./form-bits";
 import { describeTrigger } from "./meta";
@@ -79,6 +80,7 @@ function PreviewRow({
   checked: boolean;
   onCheck: (v: boolean) => void;
 }) {
+  const { t } = useI18n();
   const a = item.automation;
   const action = a?.action;
   const level = action?.type === "start_session" ? (action.autonomy ?? "supervised") : null;
@@ -119,7 +121,7 @@ function PreviewRow({
                     const L = AUTONOMY[level];
                     return <L.icon className={cn("size-3", L.tone)} />;
                   })()}
-                  {AUTONOMY[level].label}
+                  {t(`composer.level.${level}`)}
                 </span>
               )}
             </span>
@@ -131,8 +133,9 @@ function PreviewRow({
             {item.fullPermissions && (
               <span className="flex items-start gap-1.5 text-2xs text-status-waiting">
                 <AlertTriangle className="mt-px size-3.5 shrink-0" />
-                Full permissions: it never asks before acting. Check the prompt before you switch it
-                on.
+                <span>
+                  {t("composer.levelFullUnattended")} {t("composer.levelFullImport")}
+                </span>
               </span>
             )}
           </>
@@ -157,6 +160,7 @@ function linkUrl(input: string): string {
  * automations always start off.
  */
 export function ImportDialog({ projectId }: { projectId: string }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const id = useId();
@@ -286,7 +290,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
                   <Link2 className="mt-px size-3.5 shrink-0" />
                   <span>
                     A link to a <code>.md</code> or <code>.zip</code> file, a GitHub file or a
-                    public gist. AgentFlow downloads it once, sends no credentials, and imports
+                    public gist. Nara downloads it once, sends no credentials, and imports
                     exactly what the preview shows.
                   </span>
                 </p>
@@ -367,8 +371,10 @@ export function ImportDialog({ projectId }: { projectId: string }) {
             {fullSelected && (
               <p className="flex items-start gap-1.5 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs text-status-waiting">
                 <AlertTriangle className="mt-px size-3.5 shrink-0" />
-                Some selected automations use Full permissions and would act without asking. They
-                start off; review them before switching them on.
+                <span>
+                  Some selected automations use {t("composer.level.full")} permissions and would act
+                  without asking. They start off; review them before switching them on.
+                </span>
               </p>
             )}
           </div>

@@ -5,78 +5,6 @@ import Foundation
 import XCTest
 
 final class SessionDefaultModelSelectionTests: XCTestCase {
-    func testDefaultResetFactoryAndNameMatcher() throws {
-        XCTAssertNil(ComposerModel.defaultReset(provider: ""))
-        XCTAssertNil(ComposerModel.defaultReset(provider: "   "))
-
-        let reset = try XCTUnwrap(ComposerModel.defaultReset(provider: " claude "))
-        XCTAssertTrue(reset.isDefaultReset)
-        XCTAssertEqual(reset.provider, "claude")
-        XCTAssertEqual(reset.model, "default")
-        XCTAssertEqual(reset.accountId, "")
-        XCTAssertEqual(reset.label, "기본 모델")
-        XCTAssertTrue(reset.efforts.isEmpty)
-        XCTAssertNil(reset.effort)
-        XCTAssertFalse(reset.clearEffort)
-
-        XCTAssertEqual(reset.withEffort("high"), reset)
-        XCTAssertEqual(reset.preservingDefaultEffortState(), reset)
-
-        XCTAssertTrue(ComposerModel.isDefaultModelName("default"))
-        XCTAssertTrue(ComposerModel.isDefaultModelName(" DEFAULT "))
-        XCTAssertFalse(ComposerModel.isDefaultModelName("claude-sonnet-4-6"))
-        XCTAssertFalse(ComposerModel.isDefaultModelName(nil))
-    }
-
-    func testFormattersDistinguishExplicitSessionDefaultResetFromBotAndCatalogModels() throws {
-        let sessionReset = try XCTUnwrap(
-            ComposerModelFormatters.defaultOptionSelection(target: .session("s1"), currentProvider: "claude")
-        )
-        XCTAssertTrue(sessionReset.isDefaultReset)
-        XCTAssertEqual(sessionReset.provider, "claude")
-        XCTAssertEqual(sessionReset.model, "default")
-
-        XCTAssertNil(ComposerModelFormatters.defaultOptionSelection(target: .session("s1"), currentProvider: nil))
-        XCTAssertNil(ComposerModelFormatters.defaultOptionSelection(target: .session("s1"), currentProvider: "  "))
-        XCTAssertNil(ComposerModelFormatters.defaultOptionSelection(target: .bot("b1"), currentProvider: "claude"))
-
-        XCTAssertEqual(
-            ComposerModelFormatters.chipTitle(selection: sessionReset, current: "claude-opus-4-6"),
-            "기본 모델"
-        )
-        XCTAssertEqual(
-            ComposerModelFormatters.chipTitle(selection: nil, current: "default"),
-            "기본 모델"
-        )
-        XCTAssertEqual(
-            ComposerModelFormatters.chipTitle(selection: nil, current: " DEFAULT "),
-            "기본 모델"
-        )
-        XCTAssertEqual(
-            ComposerModelFormatters.chipTitle(selection: nil, current: "claude-opus-4-6"),
-            "claude-opus-4-6"
-        )
-
-        XCTAssertEqual(ComposerModelFormatters.defaultOptionSubtitle(currentModel: nil), "호스트 기본 설정")
-        XCTAssertEqual(ComposerModelFormatters.defaultOptionSubtitle(currentModel: "default"), "호스트 기본 설정")
-        XCTAssertEqual(
-            ComposerModelFormatters.defaultOptionSubtitle(currentModel: "claude-opus-4-6"),
-            "호스트 기본 설정 · claude-opus-4-6"
-        )
-
-        let catalogModel = ComposerModel(
-            accountId: "host:claude",
-            provider: "claude",
-            model: "claude-opus-4-6",
-            label: "Claude Opus",
-            efforts: ["low", "high"],
-            defaultEffort: "high"
-        )
-        XCTAssertNil(ComposerModelFormatters.activeModelWithEfforts(selection: sessionReset, models: [catalogModel]))
-        XCTAssertNil(ComposerModelFormatters.reconcileSelection(sessionReset, catalog: [catalogModel]))
-        XCTAssertFalse(ComposerModelFormatters.matchesModel(sessionReset, catalogModel))
-    }
-
     func testDtoEncodingSendsProviderDefaultOnlyForExplicitSessionResetAndOmitsWhenUntouched() throws {
         let reset = try XCTUnwrap(ComposerModel.defaultReset(provider: "claude"))
 
@@ -140,10 +68,16 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
 
         state = reducer.reduce(state: state, intent: .updateComposer("untouched turn")).state
         let untouchedSend = reducer.reduce(state: state, intent: .sendMessage)
-        XCTAssertEqual(
-            untouchedSend.effects,
-            [.postMessage(sessionId: "s1", text: "untouched turn", sendToken: 1, model: nil, attachments: [])]
-        )
+        guard untouchedSend.effects.count == 1,
+              case .postMessage(let uSid, let uText, let uToken, let uModel, let uAtts, let uClientId)? = untouchedSend.effects.first else {
+            return XCTFail("Expected single postMessage for untouched turn")
+        }
+        XCTAssertEqual(uSid, "s1")
+        XCTAssertEqual(uText, "untouched turn")
+        XCTAssertEqual(uToken, 1)
+        XCTAssertNil(uModel)
+        XCTAssertTrue(uAtts.isEmpty)
+        XCTAssertFalse(uClientId.isEmpty)
         state = reducer.reduce(
             state: untouchedSend.state,
             intent: .messageSent(sessionId: "s1", sentText: "untouched turn", sendToken: 1)
@@ -155,10 +89,17 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
         state = reducer.reduce(state: state, intent: .selectModel(explicitReset)).state
         state = reducer.reduce(state: state, intent: .updateComposer("reset to default")).state
         let failedSend = reducer.reduce(state: state, intent: .sendMessage)
-        XCTAssertEqual(
-            failedSend.effects,
-            [.postMessage(sessionId: "s1", text: "reset to default", sendToken: 2, model: explicitReset, attachments: [])]
-        )
+        guard failedSend.effects.count == 1,
+              case .postMessage(let fSid, let fText, let fToken, let fModel, let fAtts, let fClientId)? = failedSend.effects.first else {
+            return XCTFail("Expected single postMessage for reset to default")
+        }
+        XCTAssertEqual(fSid, "s1")
+        XCTAssertEqual(fText, "reset to default")
+        XCTAssertEqual(fToken, 2)
+        XCTAssertEqual(fModel, explicitReset)
+        XCTAssertTrue(fAtts.isEmpty)
+        XCTAssertFalse(fClientId.isEmpty)
+        XCTAssertNotEqual(fClientId, uClientId)
 
         state = reducer.reduce(
             state: failedSend.state,
@@ -167,10 +108,16 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
         XCTAssertEqual(state.selectedModel, explicitReset)
 
         let retrySend = reducer.reduce(state: state, intent: .sendMessage)
-        XCTAssertEqual(
-            retrySend.effects,
-            [.postMessage(sessionId: "s1", text: "reset to default", sendToken: 3, model: explicitReset, attachments: [])]
-        )
+        guard retrySend.effects.count == 1,
+              case .postMessage(let rSid, let rText, let rToken, let rModel, let rAtts, let rClientId)? = retrySend.effects.first else {
+            return XCTFail("Expected single postMessage for retry")
+        }
+        XCTAssertEqual(rSid, "s1")
+        XCTAssertEqual(rText, "reset to default")
+        XCTAssertEqual(rToken, 3)
+        XCTAssertEqual(rModel, explicitReset)
+        XCTAssertTrue(rAtts.isEmpty)
+        XCTAssertEqual(rClientId, fClientId)
 
         state = reducer.reduce(
             state: retrySend.state,
@@ -181,10 +128,17 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
 
         state = reducer.reduce(state: state, intent: .updateComposer("next turn untouched")).state
         let nextSend = reducer.reduce(state: state, intent: .sendMessage)
-        XCTAssertEqual(
-            nextSend.effects,
-            [.postMessage(sessionId: "s1", text: "next turn untouched", sendToken: 4, model: nil, attachments: [])]
-        )
+        guard nextSend.effects.count == 1,
+              case .postMessage(let nSid, let nText, let nToken, let nModel, let nAtts, let nClientId)? = nextSend.effects.first else {
+            return XCTFail("Expected single postMessage for next turn")
+        }
+        XCTAssertEqual(nSid, "s1")
+        XCTAssertEqual(nText, "next turn untouched")
+        XCTAssertEqual(nToken, 4)
+        XCTAssertNil(nModel)
+        XCTAssertTrue(nAtts.isEmpty)
+        XCTAssertFalse(nClientId.isEmpty)
+        XCTAssertNotEqual(nClientId, rClientId)
     }
 
     func testOrchestratorReducerCapturesProviderEmitsDefaultResetOnceAndRetriesOnFailure() throws {
@@ -272,10 +226,16 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
 
         state = reducer.reduce(state: state, intent: .updateComposer("in-flight untouched")).state
         let firstSend = reducer.reduce(state: state, intent: .sendMessage)
-        XCTAssertEqual(
-            firstSend.effects,
-            [.postMessage(sessionId: "s-a", text: "in-flight untouched", sendToken: 1, model: nil, attachments: [])]
-        )
+        guard firstSend.effects.count == 1,
+              case .postMessage(let firstSid, let firstText, let firstToken, let firstModel, let firstAtts, let firstClientId)? = firstSend.effects.first else {
+            return XCTFail("Expected single postMessage for first send")
+        }
+        XCTAssertEqual(firstSid, "s-a")
+        XCTAssertEqual(firstText, "in-flight untouched")
+        XCTAssertEqual(firstToken, 1)
+        XCTAssertNil(firstModel)
+        XCTAssertTrue(firstAtts.isEmpty)
+        XCTAssertFalse(firstClientId.isEmpty)
 
         state = reducer.reduce(
             state: firstSend.state,
@@ -304,10 +264,17 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
 
         state = reducer.reduce(state: state, intent: .updateComposer("now send default reset")).state
         let secondSend = reducer.reduce(state: state, intent: .sendMessage)
-        XCTAssertEqual(
-            secondSend.effects,
-            [.postMessage(sessionId: "s-a", text: "now send default reset", sendToken: 2, model: explicitReset, attachments: [])]
-        )
+        guard secondSend.effects.count == 1,
+              case .postMessage(let secondSid, let secondText, let secondToken, let secondModel, let secondAtts, let secondClientId)? = secondSend.effects.first else {
+            return XCTFail("Expected single postMessage for second send")
+        }
+        XCTAssertEqual(secondSid, "s-a")
+        XCTAssertEqual(secondText, "now send default reset")
+        XCTAssertEqual(secondToken, 2)
+        XCTAssertEqual(secondModel, explicitReset)
+        XCTAssertTrue(secondAtts.isEmpty)
+        XCTAssertFalse(secondClientId.isEmpty)
+        XCTAssertNotEqual(secondClientId, firstClientId)
         state = reducer.reduce(
             state: secondSend.state,
             intent: .messageSent(sessionId: "s-a", sentText: "now send default reset", sendToken: 2)

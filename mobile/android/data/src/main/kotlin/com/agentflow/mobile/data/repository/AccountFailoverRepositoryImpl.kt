@@ -6,12 +6,15 @@ import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountQuotaSnapshotDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountUsageMetaDto
 import com.agentflow.mobile.core.network.dto.RateLimitWindowDto
+import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.repository.*
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
 import kotlinx.collections.immutable.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.*
 
 @Singleton
@@ -30,28 +33,35 @@ class AccountFailoverRepositoryImpl @Inject constructor(
 
     override suspend fun load(): Result<AccountFailoverSnapshot> = runCatching {
         val activeHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
-        val snapRes = api.getSnapshot()
-        if (snapRes.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
-        val settingsDto = snapRes.body()?.settings ?: run {
-            val res = api.getSettings()
-            if (res.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
-            if (!res.isSuccessful) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 불러오지 못했습니다 (HTTP ${res.code()})")
-            res.body() ?: DeskSettingsDto()
+        val (snapRes, settingsDto, accountsRes, limits) = coroutineScope {
+            val snapDeferred = async { api.getSnapshot() }
+            val accountsDeferred = async { runSuspendCatching { api.getProviderAccounts() } }
+            val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() }.getOrNull()?.body()?.windows.orEmpty() }
+            val snap = snapDeferred.await()
+            if (snap.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+            val resolvedSettings = snap.body()?.settings ?: run {
+                val res = api.getSettings()
+                if (res.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+                if (!res.isSuccessful) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 불러오지 못했습니다 (HTTP ${res.code()})")
+                res.body() ?: DeskSettingsDto()
+            }
+            val accounts = accountsDeferred.await().getOrThrow()
+            if (accounts.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+            if (!accounts.isSuccessful) throw IllegalStateException(parseApiError(accounts.errorBody()?.string())?.message ?: "프로바이더 계정을 불러오지 못했습니다 (HTTP ${accounts.code()})")
+            FailoverReads(snap, resolvedSettings, accounts, limitsDeferred.await())
         }
-        val accountsRes = api.getProviderAccounts()
-        if (accountsRes.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
-        if (!accountsRes.isSuccessful) throw IllegalStateException(parseApiError(accountsRes.errorBody()?.string())?.message ?: "프로바이더 계정을 불러오지 못했습니다 (HTTP ${accountsRes.code()})")
-        val limits = runCatching { api.getUsageLimits() }.getOrNull()?.body()?.windows.orEmpty()
+        val providers = mapProviderDirectory(snapRes.body()?.providers.orEmpty())
         val accounts = accountsRes.body()?.accounts.orEmpty().mapNotNull { envelope ->
             val d = envelope.account
             if (d.archivedAt != null) return@mapNotNull null
-            val provider = AccountFailoverProvider.fromWire(d.providerKind) ?: return@mapNotNull null
+            val provider = providers.idOf(d.providerKind) ?: return@mapNotNull null
             val id = d.id.ifBlank { envelope.id }
             if (id.isBlank()) return@mapNotNull null
             val q = buildQuota(
                 statusSnapshot = envelope.status?.quotaSnapshot,
                 usageMeta = envelope.status?.usage,
                 windows = limits,
+                providers = providers,
                 provider = provider,
                 accountId = id,
                 authMode = d.authMode,
@@ -75,21 +85,30 @@ class AccountFailoverRepositoryImpl @Inject constructor(
                 failureClass = envelope.status?.failureClass,
                 lastCheckedAt = envelope.status?.lastCheckedAt,
                 unavailableReason = envelope.status?.usage?.unavailableReason,
+                providerName = providers.nameOf(provider),
             )
         }.toImmutableList()
         AccountFailoverSnapshot(
             policies = persistentMapOf(),
             accounts = accounts,
             allowConversationAccountSwitch = settingsDto.mobile.allowConversationAccountSwitch,
+            providers = providers,
         )
     }
 
     override suspend fun patchPolicy(
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         autoSwitchOnLimit: Boolean?,
         backupAccountIds: List<String>?,
-    ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> = Result.failure(
+    ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = Result.failure(
         IllegalStateException("구독 계정 자동 전환은 지원하지 않습니다. 계정 관리는 연결된 컴퓨터에서 수행하세요."),
+    )
+
+    private data class FailoverReads(
+        val snapRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.SnapshotResponseDto>,
+        val settingsDto: DeskSettingsDto,
+        val accountsRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto>,
+        val limits: List<RateLimitWindowDto>,
     )
 
     private data class AccountQuotaResult(
@@ -104,7 +123,8 @@ class AccountFailoverRepositoryImpl @Inject constructor(
         statusSnapshot: ProviderAccountQuotaSnapshotDto?,
         usageMeta: ProviderAccountUsageMetaDto?,
         windows: List<RateLimitWindowDto>,
-        provider: AccountFailoverProvider,
+        providers: ProviderDirectory,
+        provider: ProviderId,
         accountId: String,
         authMode: String,
     ): AccountQuotaResult {
@@ -112,7 +132,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
             return AccountQuotaResult(null, false, null, persistentListOf(), usageMeta?.fetchedAt)
         }
         val merged = statusSnapshot?.windows.orEmpty() + windows.filter {
-            AccountFailoverProvider.fromWire(it.provider) == provider && it.accountId?.trim() == accountId
+            providers.keyOf(it.provider) == providers.keyOf(provider.wire) && it.accountId?.trim() == accountId
         }
         val seen = mutableSetOf<String>()
         val summaries = mutableListOf<AccountQuotaWindowSummary>()

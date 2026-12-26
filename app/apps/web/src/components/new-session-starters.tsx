@@ -230,7 +230,6 @@ export function NewSessionStarters({
     project.id,
     selectedMaterialKey,
     draftEpoch,
-    permissionGeneration,
     hostInstanceId,
     accountScope,
   ];
@@ -246,16 +245,19 @@ export function NewSessionStarters({
         throw new Error("Starter issues API unavailable");
       }
       const capturedProjectId = project.id;
-      const capturedGeneration = permissionGeneration;
       const capturedMaterialKey = selectedMaterialKey;
+      const capturedHostInstanceId = hostInstanceId;
+      const capturedAccountScope = accountScope;
       try {
         const res = await client.starterIssues.list(capturedProjectId, { limit: 3 });
+        const conn = useConnectionStore.getState();
         if (
           !mountedRef.current ||
           activeProjectIdRef.current !== capturedProjectId ||
-          permissionGenerationRef.current !== capturedGeneration ||
           !materialAllowsIssuesRef.current ||
           selectedMaterialKeyRef.current !== capturedMaterialKey ||
+          (conn.hostInstanceId ?? "") !== capturedHostInstanceId ||
+          (conn.accountScope ?? "") !== capturedAccountScope ||
           !hasDraftAccessNow()
         ) {
           return null;
@@ -976,7 +978,7 @@ export function NewSessionStarters({
                           {item.title}
                         </p>
                         <p className="text-3xs text-[var(--fg3)]">
-                          {copy.issueDetailLastCheckedLabel} {ago(checkedTimestamp)}
+                          {copy.issueDetailLastCheckedLabel} {ago(checkedTimestamp, lang)}
                           {item.linkedSessionCount > 0
                             ? ` · ${copy.issueDetailLinkedSessions(item.linkedSessionCount)}`
                             : ""}
@@ -1058,7 +1060,7 @@ export function NewSessionStarters({
                     </span>
                     <span>
                       {copy.issueDetailLastCheckedLabel}:{" "}
-                      {ago(starterIssuesData?.syncedAt ?? selectedIssue.lastActivityAt)}
+                      {ago(starterIssuesData?.syncedAt ?? selectedIssue.lastActivityAt, lang)}
                     </span>
                     {selectedIssue.latestSessionTitle && (
                       <span className="truncate">{selectedIssue.latestSessionTitle}</span>

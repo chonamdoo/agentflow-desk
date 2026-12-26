@@ -1,8 +1,10 @@
 package com.agentflow.mobile.data.repository
 
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.StarterIssueItem
+import com.agentflow.mobile.core.model.StarterIssueReasonKind
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.MobileSettingsDto
@@ -16,9 +18,11 @@ import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -51,6 +55,7 @@ class AccountFailoverRepositoryImplTest {
                         settings = DeskSettingsDto(
                             mobile = MobileSettingsDto(allowConversationAccountSwitch = true),
                         ),
+                        providers = testProviderDescriptors,
                     ),
                 )
 
@@ -119,7 +124,7 @@ class AccountFailoverRepositoryImplTest {
         assertEquals("노을", snapshot.accounts[1].displayLabel)
         assertEquals("cli_auth_expired", snapshot.accounts[1].failureClass)
 
-        val patchResult = repo.patchPolicy(AccountFailoverProvider.CODEX, true, listOf("cx2"))
+        val patchResult = repo.patchPolicy(ProviderId("codex"), true, listOf("cx2"))
         assertTrue(patchResult.isFailure)
     }
 
@@ -164,5 +169,47 @@ class AccountFailoverRepositoryImplTest {
         assertEquals("proj-1", body["projectId"]?.jsonPrimitive?.content)
         assertEquals("codex", body["provider"]?.jsonPrimitive?.content)
         assertEquals("cx2", body["accountId"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun newSessionBodyIncludesIssueAndWorkKeyWhenStarterIssueSelected() {
+        val project = RegisteredProject(
+            projectId = "proj-1",
+            name = "Demo",
+            path = "/tmp/demo",
+            defaultProvider = "custom-cli-x",
+        )
+        val issue = StarterIssueItem(
+            repo = "org/repo",
+            number = 42L,
+            title = "Fix\nbug",
+            state = "open",
+            reasonKind = StarterIssueReasonKind.LINKED_OPEN,
+            lastActivityAt = "2026-12-01T00:00:00Z",
+        )
+        val linked = newSessionBody(
+            WorkspaceEdit.Start(
+                project = project,
+                title = "이슈 대화",
+                issue = issue,
+            ),
+        )
+        assertEquals("custom-cli-x", linked["provider"]?.jsonPrimitive?.content)
+        assertEquals("issue:org/repo#42", linked["workKey"]?.jsonPrimitive?.content)
+        val issueObj = linked["issue"]?.jsonObject
+        assertEquals("org/repo", issueObj?.get("repo")?.jsonPrimitive?.content)
+        assertEquals(42, issueObj?.get("number")?.jsonPrimitive?.int)
+        assertEquals("Fix bug", issueObj?.get("title")?.jsonPrimitive?.content)
+        assertEquals("open", issueObj?.get("state")?.jsonPrimitive?.content)
+
+        val invalid = newSessionBody(
+            WorkspaceEdit.Start(
+                project = project,
+                title = "잘못된 이슈",
+                issue = issue.copy(number = 0L),
+            ),
+        )
+        assertFalse(invalid.containsKey("issue"))
+        assertFalse(invalid.containsKey("workKey"))
     }
 }

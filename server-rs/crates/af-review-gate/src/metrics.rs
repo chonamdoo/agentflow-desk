@@ -31,10 +31,17 @@ impl RatioMetric {
             ratio,
         }
     }
+}
 
-    pub fn ratio_or_zero(&self) -> f64 {
-        self.ratio.unwrap_or(0.0)
-    }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvalScore {
+    pub recall: RatioMetric,
+    pub spot_recall: RatioMetric,
+    pub clean_false_alarm_n3: RatioMetric,
+    pub format_compliance: RatioMetric,
+    pub total_cases: u64,
+    pub excluded_from_recall_cases: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

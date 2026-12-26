@@ -1,12 +1,13 @@
 import type {
   AutomationListItem,
   AutomationState,
-  EventEnvelope,
   RunAutomationResponse,
 } from "@codeden/contracts";
 import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import type { AutomationRunsQuery } from "./api/automations-api";
+import { t } from "./i18n";
+import { scheduleCalendarKey } from "./schedule-calendar";
 
 /** Query keys of the automations views; all start with `automations`. */
 export const automationKeys = {
@@ -20,9 +21,6 @@ export const automationKeys = {
 };
 
 const AUTOMATION_EVENTS = new Set<string>([
-  "automation.saved",
-  "automation.deleted",
-  "automation.updated",
   "automation_run.updated",
   "schedule.updated",
   "settings.updated",
@@ -30,9 +28,28 @@ const AUTOMATION_EVENTS = new Set<string>([
   "project.updated",
 ]);
 
+const SCHEDULE_CALENDAR_EVENTS = new Set<string>([
+  "schedule.updated",
+  "bot.routine.created",
+  "bot.routine.updated",
+  "bot.routine.deleted",
+  "bot.routine.wake_claimed",
+]);
+
+export function isAutomationEvent(type: string): boolean {
+  return type.startsWith("automation.") || AUTOMATION_EVENTS.has(type);
+}
+
+export function isScheduleCalendarEvent(type: string): boolean {
+  return SCHEDULE_CALENDAR_EVENTS.has(type);
+}
+
 /** Refetch automation views when definitions, schedule state or runs change (§10). */
-export function invalidateAutomations(queryClient: QueryClient, env: EventEnvelope): void {
-  if (!AUTOMATION_EVENTS.has(env.type)) return;
+export function invalidateAutomations(queryClient: QueryClient, env: { type: string }): void {
+  if (isScheduleCalendarEvent(env.type)) {
+    void queryClient.invalidateQueries({ queryKey: scheduleCalendarKey() });
+  }
+  if (!isAutomationEvent(env.type)) return;
   void queryClient.invalidateQueries({ queryKey: automationKeys.all });
   // The PM digest and Now / Next include the next scheduled runs.
   if (env.type !== "automation.saved") {
@@ -112,14 +129,14 @@ export function switchValue(item: AutomationListItem, projectId?: string): boole
 export function runResultText(res: RunAutomationResponse): string {
   switch (res.status) {
     case "started":
-      return "Run started";
+      return t("automations.run.started");
     case "queued":
-      return "Queued behind running work";
+      return t("automations.run.queued");
     case "skipped":
-      return "Skipped";
+      return t("automations.run.skipped");
     case "joined":
-      return "Sent to the running session";
+      return t("automations.run.joined");
     case "conflict":
-      return "Matching work is already running";
+      return t("automations.run.conflict");
   }
 }

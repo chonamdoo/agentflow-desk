@@ -76,6 +76,7 @@ export interface ModelPickerProps {
   emptyState?: { message: string; hideConnectShortcut?: boolean };
   /** Extra actions under the picker, e.g. "Use the project default". */
   footer?: (close: () => void) => ReactNode;
+  openRequest?: number;
   /** Open with the model picker shortcut (one picker per screen should set this). */
   shortcut?: boolean;
   align?: "start" | "end";
@@ -105,6 +106,7 @@ export function ModelPicker({
   emptyState,
   footer,
   shortcut: listen,
+  openRequest = 0,
   align = "start",
   triggerVariant,
 }: ModelPickerProps) {
@@ -239,6 +241,12 @@ export function ModelPicker({
     setOpen(next);
   };
 
+  const [seenRequest, setSeenRequest] = useState(openRequest);
+  if (openRequest !== seenRequest) {
+    setSeenRequest(openRequest);
+    if (openRequest && !disabled) openPicker(true);
+  }
+
   const commit = (next: ModelChoice) => {
     setOptimistic(next);
     onChange(next);
@@ -358,7 +366,7 @@ export function ModelPicker({
                 type="button"
                 data-testid="model-picker-connect-shortcut"
                 onClick={() => navigateToConnection("setup")}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+                className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-2 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
               >
                 Connect provider <ArrowRight className="size-3" aria-hidden />
               </button>

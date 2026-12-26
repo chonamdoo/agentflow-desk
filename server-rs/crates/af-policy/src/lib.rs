@@ -4,6 +4,10 @@
 extern crate alloc;
 
 mod host_mode;
+pub mod image_engines;
+pub mod pm_delegation_policy;
+mod prices;
+pub mod providers;
 pub mod review_entitlement;
 pub mod review_policy;
 pub mod review_quota;
@@ -318,14 +322,7 @@ pub enum PolicyDecision {
 }
 
 pub fn normalize_provider_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("claude-code") {
-        "claude".to_string()
-    } else if trimmed.eq_ignore_ascii_case("antigravity") {
-        "agy".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    }
+    providers::canonical_provider_id(raw).to_ascii_lowercase()
 }
 
 pub fn stop_decision(input: &StopInput) -> Option<PolicyDenyReason> {

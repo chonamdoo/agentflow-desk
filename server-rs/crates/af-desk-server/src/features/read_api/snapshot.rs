@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use crate::capability::snapshot_capabilities;
 use crate::providers::all_provider_dtos;
-use crate::routes_batch1::{AfAttachReadView, Batch1Context, db_error_response, run_db};
+use crate::routes_batch1::{
+    AF_INBOX_ID_PREFIX, AfAttachReadView, Batch1Context, db_error_response, run_db,
+};
 use crate::routes_wave0::json_response_opts;
 
 pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachReadView>) {
@@ -28,6 +30,7 @@ pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachRead
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     match path {
         "/snapshot" => {
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let data_dir = ctx.data_dir.to_path_buf();
             let version = ctx.version.to_string();
             let host_mode = ctx.host_mode;
@@ -39,14 +42,21 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let af_view = ctx.af_attach.clone();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
-                let settings =
+                let mut settings =
                     try_read_settings_json_with_reply_style(&data_dir, reply_style_available)?;
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
-                let mut sessions = db.snapshot_sessions()?;
+                let allowed_ids = scope.allowed_in(db)?;
+                let mut sessions = db.snapshot_sessions_in_projects(allowed_ids.as_deref())?;
                 let mut archived_counts = db.archived_session_counts()?;
-                let mut inbox = db.list_inbox(Some("open"), None, 500)?;
+                let mut inbox = db.list_inbox_for_session(
+                    Some("open"),
+                    None,
+                    None,
+                    allowed_ids.as_deref(),
+                    500,
+                )?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
                     let (computed, version) = view.versioned_inbox();
                     inbox.extend(computed);
@@ -65,9 +75,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     })
                     .unwrap_or(false);
                 let (mut automations, mut scheduled) = if automations_enabled {
-                    let records = db.list_automations()?;
+                    let mut records = db.list_automations()?;
+                    let aliases = scope.aliases_in(db)?;
+                    crate::mobile_project_scope::retain_automations(
+                        db,
+                        &aliases,
+                        &scope,
+                        &mut records,
+                    )?;
                     let scheduled = crate::automations_catalog::upcoming_for_automations(
-                        db, &records, None, 20,
+                        db, &records, None, &aliases, &scope, 20,
                     )?;
                     let automations = records
                         .iter()
@@ -90,7 +107,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                     None => Vec::new(),
                 };
-                let runners = db.list_runners()?;
+                let mut runners = db.list_runners()?;
                 let home_runner = runners.iter().find(|r| r.is_home);
                 let runner_status = match home_runner {
                     Some(r) => json!({
@@ -123,7 +140,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     None
                 };
 
-                let registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
+                let mut registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
                 for session in &mut sessions {
                     registry.session(session);
                 }
@@ -141,6 +158,35 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 }
                 if let Some(rows) = scheduled.as_array_mut() {
                     registry.public_rows(rows);
+                }
+                let mut af_state = af_state;
+                if scope.is_restricted() {
+                    let mut filtered_projects = std::mem::take(&mut registry.projects);
+                    filtered_projects.retain(|project| scope.allows(Some(&project.id), &registry));
+                    registry.projects = filtered_projects;
+                    inbox.retain(|item| {
+                        !item.id.starts_with(AF_INBOX_ID_PREFIX)
+                            || scope.allows(item.project_id.as_deref(), &registry)
+                    });
+                    archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
+                    pms.retain(|pid, _| scope.allows(Some(pid), &registry));
+                    let mut visible_runners = Vec::with_capacity(runners.len());
+                    for runner in runners.drain(..) {
+                        if crate::mobile_project_scope::runner_in_scope(
+                            db, &registry, &scope, &runner,
+                        )? {
+                            visible_runners.push(runner);
+                        }
+                    }
+                    runners = visible_runners;
+                    crate::mobile_project_scope::filter_settings_value(
+                        &registry,
+                        &scope,
+                        &mut settings,
+                    );
+                    if let Some(af) = af_state.as_mut() {
+                        crate::mobile_project_scope::filter_af_state_value(&registry, &scope, af);
+                    }
                 }
 
                 let disabled = disabled_providers_from_settings(&settings);
@@ -189,13 +235,38 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
                     resp.headers_mut()
                         .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                    let mut volatile = Vec::new();
+                    if let Some(at) = payload.get("generatedAt").and_then(Value::as_str)
+                        && let Ok(encoded) = serde_json::to_string(at)
+                    {
+                        volatile.push(format!("\"generatedAt\":{encoded}"));
+                    }
+                    if let Some(version) = payload.get("afInboxVersion").and_then(Value::as_object)
+                        && let Some(rev) = version.get("revision").and_then(Value::as_u64)
+                    {
+                        let suffix = if version.len() > 1 { "," } else { "}" };
+                        volatile.push(format!("\"afInboxVersion\":{{\"revision\":{rev}{suffix}"));
+                    }
+                    super::etag::mark(&mut resp, true, volatile);
                     resp
                 }
                 Err(err) => db_error_response(err, ctx),
             })
         }
         "/activity" => {
-            let res = run_db(ctx.db, |db| db.activity_summary()).await;
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+            let res = run_db(ctx.db, move |db| {
+                if scope.is_restricted() {
+                    let aliases = super::registry::Registry::aliases(db)?;
+                    db.activity_summary_scoped(
+                        |pid| scope.allows_or_projectless(pid, &aliases),
+                        |pid| scope.allows(pid, &aliases),
+                    )
+                } else {
+                    db.activity_summary()
+                }
+            })
+            .await;
             Some(match res {
                 Ok(payload) => {
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -204,6 +275,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         "/af/state" => {
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let projection = ProjectionReader::for_data_dir(ctx.data_dir);
             let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
                 .ok()
@@ -211,6 +283,24 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .filter(|s| !s.is_empty());
             let mut payload = projection.build_af_state_json(machine_state_root.as_deref());
             insert_attach_state(&mut payload, ctx.af_attach.as_deref());
+            if scope.is_restricted() {
+                let res = run_db(ctx.db, move |db| {
+                    let aliases = super::registry::Registry::aliases(db)?;
+                    crate::mobile_project_scope::filter_af_state_value(
+                        &aliases,
+                        &scope,
+                        &mut payload,
+                    );
+                    Ok(payload)
+                })
+                .await;
+                return Some(match res {
+                    Ok(filtered) => {
+                        json_response_opts(StatusCode::OK, &filtered, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, ctx),
+                });
+            }
             Some(json_response_opts(
                 StatusCode::OK,
                 &payload,
@@ -219,25 +309,31 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         "/settings" => {
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let reply_style_available = ctx.capability_probe.personal_reply_style_state()
                 == crate::capability::State::Available;
-            Some(
-                match try_read_settings_json_with_reply_style(ctx.data_dir, reply_style_available) {
-                    Ok(settings) => {
-                        let locale = read_ui_locale(&settings);
-                        let mut resp = json_response_opts(
-                            StatusCode::OK,
-                            &settings,
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        );
-                        resp.headers_mut()
-                            .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
-                        resp
-                    }
-                    Err(err) => db_error_response(err, ctx),
-                },
-            )
+            let mut settings =
+                try_read_settings_json_with_reply_style(ctx.data_dir, reply_style_available);
+            if scope.is_restricted()
+                && let Ok(value) = &mut settings
+            {
+                let aliases = match run_db(ctx.db, super::registry::Registry::aliases).await {
+                    Ok(aliases) => aliases,
+                    Err(err) => return Some(db_error_response(err, ctx)),
+                };
+                crate::mobile_project_scope::filter_settings_value(&aliases, &scope, value);
+            }
+            Some(match settings {
+                Ok(settings) => {
+                    let locale = read_ui_locale(&settings);
+                    let mut resp =
+                        json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp);
+                    resp.headers_mut()
+                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                    resp
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
         }
         _ => None,
     }

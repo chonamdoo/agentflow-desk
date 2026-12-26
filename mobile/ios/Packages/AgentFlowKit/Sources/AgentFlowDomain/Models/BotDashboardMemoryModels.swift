@@ -709,6 +709,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
     public let confirmedBy: String?
     public let metrics: [BotDashboardMetric]
     public let decisionItems: [BotDashboardDecisionItem]
+    public let decisionsVersion: String?
     public let pendingApprovalsCount: Int
     public let staleAfterSec: Int
     public let lastDataUpdatedAt: Int64?
@@ -733,6 +734,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         confirmedBy: String? = nil,
         metrics: [BotDashboardMetric] = [],
         decisionItems: [BotDashboardDecisionItem] = [],
+        decisionsVersion: String? = nil,
         pendingApprovalsCount: Int = 0,
         staleAfterSec: Int = 900,
         lastDataUpdatedAt: Int64? = nil,
@@ -756,6 +758,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         self.confirmedBy = confirmedBy
         self.metrics = metrics
         self.decisionItems = decisionItems
+        self.decisionsVersion = decisionsVersion
         self.pendingApprovalsCount = pendingApprovalsCount
         self.staleAfterSec = staleAfterSec
         self.lastDataUpdatedAt = lastDataUpdatedAt
@@ -782,6 +785,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         case confirmedBy
         case metrics
         case decisionItems
+        case decisionsVersion
         case pendingApprovalsCount
         case staleAfterSec
         case lastDataUpdatedAt
@@ -808,6 +812,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         self.confirmedBy = try container.decodeIfPresent(String.self, forKey: .confirmedBy)
         self.metrics = try container.decodeIfPresent([BotDashboardMetric].self, forKey: .metrics) ?? []
         self.decisionItems = try container.decodeIfPresent([BotDashboardDecisionItem].self, forKey: .decisionItems) ?? []
+        self.decisionsVersion = try container.decodeIfPresent(String.self, forKey: .decisionsVersion)
         self.pendingApprovalsCount = try container.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
         self.staleAfterSec = try container.decodeIfPresent(Int.self, forKey: .staleAfterSec) ?? 900
         self.lastDataUpdatedAt = try container.decodeIfPresent(Int64.self, forKey: .lastDataUpdatedAt)
@@ -1185,6 +1190,12 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
 public struct BotPageBundleResponse: Codable, Sendable, Equatable, Hashable {
     public let page: BotPageSummary
     public let bundle: BotPageBundleContent
+    public var deadline: BotPageDeadline?
+
+    private enum CodingKeys: String, CodingKey {
+        case page
+        case bundle
+    }
 
     public init(page: BotPageSummary, bundle: BotPageBundleContent) {
         self.page = page
@@ -1610,6 +1621,7 @@ public struct BotMemoryUpdateInput: Sendable, Equatable, Hashable {
     public let priority: Int
     public let sourceRef: String?
     public let scopeRef: String?
+    public let expiresAt: Int64?
 
     public init(
         expectedRev: Int,
@@ -1618,8 +1630,10 @@ public struct BotMemoryUpdateInput: Sendable, Equatable, Hashable {
         pinned: Bool = false,
         priority: Int = 0,
         sourceRef: String? = nil,
-        scopeRef: String? = nil
+        scopeRef: String? = nil,
+        expiresAt: Int64? = nil
     ) {
+        self.expiresAt = expiresAt
         self.expectedRev = expectedRev
         self.title = title
         self.body = body
@@ -1627,6 +1641,63 @@ public struct BotMemoryUpdateInput: Sendable, Equatable, Hashable {
         self.priority = priority
         self.sourceRef = sourceRef
         self.scopeRef = scopeRef
+    }
+}
+
+public struct BotMemoryNoteEdit: Sendable, Equatable {
+    public var title: String
+    public var body: String
+    public var pinned: Bool
+    public private(set) var base: BotMemoryNote
+
+    public init(note: BotMemoryNote) {
+        title = note.title
+        body = note.body
+        pinned = note.pinned
+        base = note
+    }
+
+    public mutating func acceptLatest(_ note: BotMemoryNote) {
+        guard note.botId == base.botId, note.noteId == base.noteId else { return }
+        base = note
+    }
+
+    public var isComplete: Bool {
+        [title, body].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    public var input: BotMemoryUpdateInput {
+        BotMemoryUpdateInput(
+            expectedRev: base.rev,
+            title: title,
+            body: body,
+            pinned: pinned,
+            priority: base.priority,
+            sourceRef: base.sourceRef,
+            scopeRef: base.scopeRef,
+            expiresAt: base.expiresAt
+        )
+    }
+
+    public func target(in notes: [BotMemoryNote], botId: String?) -> BotMemoryEditTarget {
+        guard base.botId == botId,
+              let latest = notes.first(where: { $0.noteId == base.noteId }),
+              latest.effectiveStatus() == .active else { return .gone }
+        return latest.rev == base.rev ? .current : .changed(latest)
+    }
+}
+
+public enum BotMemoryEditTarget: Sendable, Equatable {
+    case current
+    case changed(BotMemoryNote)
+    case gone
+
+    public var blockedMessageKo: String? {
+        switch self {
+        case .current: nil
+        case .changed: "다른 곳에서 바뀐 최신 내용을 먼저 확인해 주세요."
+        case .gone: "이 기억은 철회되었거나 만료되어 수정할 수 없습니다."
+        }
     }
 }
 
@@ -1714,7 +1785,7 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
             if let ref = note.scopeRef?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
                 scopeLabel = "범위 · \(ref)"
             } else {
-                scopeLabel = "봇 전용 · \(botId)"
+                scopeLabel = "봇 전용"
             }
             if seenScopes.insert(scopeLabel).inserted {
                 scopes.append(scopeLabel)
@@ -1773,12 +1844,18 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
                 scopes.append(scopeLabel)
             }
             let isRevoked = !global.isActive
+            let sourceSessionLabel = UserFacingCopy.isOpaqueIdentifier(global.sourceSessionId)
+                ? "연결된 대화"
+                : "세션 \(global.sourceSessionId)"
+            let memoryTitle = UserFacingCopy.isOpaqueIdentifier(global.memoryId)
+                ? "승인된 기억"
+                : "기억 \(global.memoryId)"
             edges.append(
                 BotMemoryGraphEdge(
                     id: "global:\(global.memoryId)",
                     scopeLabel: scopeLabel,
-                    sourceLabel: "세션 \(global.sourceSessionId)",
-                    targetTitle: "기억 \(global.memoryId)",
+                    sourceLabel: sourceSessionLabel,
+                    targetTitle: memoryTitle,
                     injectionStateLabel: isRevoked ? "철회됨(재주입 차단)" : "승인 지속 기억",
                     tone: isRevoked ? .refusal : .done
                 )
@@ -1801,9 +1878,10 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
 }
 
 public enum BotDashboardMemoryPolicy {
-    public static let codingCompletionBoundaryNoticeKo = "봇 대시보드 단계 완료는 코딩 완료(run.done) 판정이 아니며 별도로 추적됩니다."
+    public static let codingCompletionBoundaryNoticeKo = "봇 대시보드 단계 완료는 코딩 작업의 완료 판정이 아니며 별도로 추적됩니다."
     public static let previewNotApprovalNoticeKo = "미리보기 표시 상태는 실행 승인이 아닙니다. 소유자가 확정해야 저장됩니다."
     public static let toneNextTurnNoticeKo = "저장한 말투는 다음 새 턴의 실제 입력부터 적용됩니다."
+    public static let toneMobileRestrictionKo = "말투 파일은 데스크톱 소유자 또는 SSH 연결에서만 바꿀 수 있습니다."
     public static let backupRestoreBoundaryNoticeKo = "전체 백업 복원은 보안상 데스크톱 로컬 소유자 세션에서만 실행할 수 있습니다. 철회된 기억은 복원이나 캐시 재구성 뒤에도 소유자 승인 없이 다시 주입되지 않습니다."
 
     public static func canMutate(
@@ -1827,7 +1905,7 @@ public enum BotDashboardMemoryPolicy {
         isConnected: Bool
     ) -> String? {
         if !isConnected {
-            return "Desk에 연결되어 있지 않아 조회만 가능합니다."
+            return "Nara에 연결되어 있지 않아 조회만 가능합니다."
         }
         if estopActive {
             return "전체 정지 상태에서는 변경할 수 없습니다."
@@ -1867,10 +1945,12 @@ public enum BotDashboardMemoryPolicy {
                     return "대시보드 미리보기 상태가 바뀌었습니다. 최신 상태를 다시 불러온 뒤 확정해 주세요."
                 case "draft_replace_requires_explicit_confirm":
                     return "작성 중인 초안을 덮어쓰려면 명시적 확인이 필요합니다."
-                case "revision_conflict", "stale_revision", "conflict", "http_409":
+                case "note_forgotten", "invalid_note_status":
+                    return "이미 철회되었거나 바꿀 수 없는 기억입니다."
+                case "memory_revision_conflict", "revision_conflict", "stale_revision", "conflict", "http_409":
                     return "다른 기기나 턴에서 먼저 변경되었습니다. 최신 목록을 다시 불러와 확인해 주세요."
                 default:
-                    return message.isEmpty ? "요청이 거절되었습니다(\(code))." : message
+                    return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
                 }
             case .transportFailure:
                 return "서버에 연결할 수 없습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
@@ -1878,7 +1958,12 @@ public enum BotDashboardMemoryPolicy {
                 return domainError.userFacingMessageKo
             }
         }
-        return error.localizedDescription
+        return UserFacingCopy.errorMessageKo(error)
+    }
+
+    public static func isMemoryConflict(_ error: Error) -> Bool {
+        guard case DomainError.serverRefused(let code, _) = error else { return false }
+        return ["memory_revision_conflict", "note_forgotten", "invalid_note_status"].contains(code)
     }
 
     public static func isRevokedError(_ error: Error) -> Bool {
@@ -1909,14 +1994,13 @@ public protocol BotDashboardMemoryClientProtocol: Sendable {
     ) async throws -> BotDashboardConfirmOutcome
     func updateDecisions(
         botId: String,
-        items: [BotDashboardDecisionItem]
+        items: [BotDashboardDecisionItem],
+        expectedVersion: String?
     ) async throws -> [BotDashboardDecisionItem]
     func deleteDashboard(botId: String) async throws -> BotDashboardSnapshot
     func restoreDashboard(botId: String) async throws -> BotDashboardSnapshot
     func revokeDashboard(botId: String) async throws
     func fetchTone(botId: String) async throws -> BotToneFile?
-    func saveTone(botId: String, fileName: String, content: String) async throws -> BotToneFile
-    func deleteTone(botId: String) async throws -> Bool
     func listPages(botId: String) async throws -> [BotPageSummary]
     func fetchPageBundle(botId: String, pageId: String) async throws -> BotPageBundleResponse
     func revokePage(botId: String, pageId: String) async throws

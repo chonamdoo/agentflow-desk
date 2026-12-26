@@ -47,15 +47,12 @@ public enum BotDashboardLifecycleConfirmation: Identifiable, Sendable, Equatable
 }
 
 public enum BotWorkspaceConfirmation: Identifiable, Sendable, Equatable {
-    case deleteTone(fileName: String)
     case revokePage(BotPageSummary)
     case forgetMemory(BotMemoryNote)
     case approveMemory(BotMemoryNote)
 
     public var id: String {
         switch self {
-        case .deleteTone(let name):
-            return "tone:\(name)"
         case .revokePage(let page):
             return "page:\(page.pageId)"
         case .forgetMemory(let note):
@@ -102,6 +99,7 @@ public final class BotDashboardMemoryViewModel {
     private var memoryLoadGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
     private var pageBundleGeneration: UInt64 = 0
+    private var pageCheckSequence: UInt64 = 0
     private var confirmRequestIdByPreviewSha: [String: String] = [:]
 
     public init() {}
@@ -256,52 +254,66 @@ public final class BotDashboardMemoryViewModel {
             }
         }
 
-        do {
-            let loadedDashboard = try await client.fetchDashboard(botId: botId)
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) else { return }
-            dashboard = loadedDashboard
-            dashboardRevoked = loadedDashboard.state == .revoked
-            dashboardError = nil
-        } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
-            dashboardRevoked = BotDashboardMemoryPolicy.isRevokedError(error)
-            dashboardError = BotDashboardMemoryPolicy.userFacingError(error)
-        }
-
-        do {
-            let loadedTone = try await client.fetchTone(botId: botId)
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) else { return }
-            tone = loadedTone
-            toneError = nil
-        } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
-            toneError = BotDashboardMemoryPolicy.userFacingError(error)
-        }
-
-        do {
-            let loadedPages = try await client.listPages(botId: botId)
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) else { return }
-            pages = loadedPages
-            pagesError = nil
-        } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
-            pagesError = BotDashboardMemoryPolicy.userFacingError(error)
-        }
-
+        let unauthorizedNotifier = UnauthorizedNotifier(onUnauthorized)
         memoryLoadGeneration &+= 1
         let memGen = memoryLoadGeneration
-        await reloadMemoryInternal(
+        async let dashboardResult = Self.fetchResult { try await client.fetchDashboard(botId: botId) }
+        async let toneResult = Self.fetchResult { try await client.fetchTone(botId: botId) }
+        async let pagesResult = Self.fetchResult { try await client.listPages(botId: botId) }
+        async let memoryBatch: Void = reloadMemoryInternal(
             memoryGen: memGen,
             botId: botId,
             hostId: hostId,
             authKey: resolvedAuthKey,
             client: client,
             recallClient: recallClient,
-            onUnauthorized: onUnauthorized
+            unauthorizedNotifier: unauthorizedNotifier
         )
+        let loadedDashboardResult = await dashboardResult
+        let loadedToneResult = await toneResult
+        let loadedPagesResult = await pagesResult
+
+        if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+            switch loadedDashboardResult {
+            case .success(let loadedDashboard):
+                dashboard = loadedDashboard
+                dashboardRevoked = loadedDashboard.state == .revoked
+                dashboardError = nil
+            case .failure(let error):
+                unauthorizedNotifier.notifyIfNeeded(error)
+                if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+                    dashboardRevoked = BotDashboardMemoryPolicy.isRevokedError(error)
+                    dashboardError = BotDashboardMemoryPolicy.userFacingError(error)
+                }
+            }
+        }
+
+        if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+            switch loadedToneResult {
+            case .success(let loadedTone):
+                tone = loadedTone
+                toneError = nil
+            case .failure(let error):
+                unauthorizedNotifier.notifyIfNeeded(error)
+                if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+                    toneError = BotDashboardMemoryPolicy.userFacingError(error)
+                }
+            }
+        }
+
+        if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+            switch loadedPagesResult {
+            case .success(let loadedPages):
+                pages = loadedPages
+                pagesError = nil
+            case .failure(let error):
+                unauthorizedNotifier.notifyIfNeeded(error)
+                if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+                    pagesError = BotDashboardMemoryPolicy.userFacingError(error)
+                }
+            }
+        }
+        await memoryBatch
     }
 
     public func reloadMemory(
@@ -317,6 +329,7 @@ public final class BotDashboardMemoryViewModel {
         }
         memoryLoadGeneration &+= 1
         let memGen = memoryLoadGeneration
+        let unauthorizedNotifier = UnauthorizedNotifier(onUnauthorized)
         await reloadMemoryInternal(
             memoryGen: memGen,
             botId: botId,
@@ -324,8 +337,34 @@ public final class BotDashboardMemoryViewModel {
             authKey: authKey,
             client: client,
             recallClient: recallClient,
-            onUnauthorized: onUnauthorized
+            unauthorizedNotifier: unauthorizedNotifier
         )
+    }
+
+    @MainActor
+    private final class UnauthorizedNotifier {
+        private var notified = false
+        private let handler: (@MainActor () -> Void)?
+
+        init(_ handler: (@MainActor () -> Void)?) {
+            self.handler = handler
+        }
+
+        func notifyIfNeeded(_ error: Error) {
+            guard !notified, case DomainError.unauthorized = error else { return }
+            notified = true
+            handler?()
+        }
+    }
+
+    nonisolated private static func fetchResult<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async -> Result<T, Error> {
+        do {
+            return .success(try await operation())
+        } catch {
+            return .failure(error)
+        }
     }
 
     private func reloadMemoryInternal(
@@ -335,64 +374,79 @@ public final class BotDashboardMemoryViewModel {
         authKey: String,
         client: any BotDashboardMemoryClientProtocol,
         recallClient: (any ConversationRecallClientProtocol)?,
-        onUnauthorized: (@MainActor () -> Void)?
+        unauthorizedNotifier: UnauthorizedNotifier
     ) async {
-        do {
-            let notes = try await client.listMemoryNotes(botId: botId, includeInactive: true)
-            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        let scopeFilter = memoryScopeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopeRef = scopeFilter.isEmpty ? nil : scopeFilter
+        func fetchMemories() async -> Result<RecallMemoryListResponse, Error>? {
+            guard let recallClient else { return nil }
+            return await Self.fetchResult { try await recallClient.listMemories(projectId: nil, excludeMemoryIds: []) }
+        }
+        func fetchAudit() async -> Result<RecallAuditListResponse, Error>? {
+            guard let recallClient else { return nil }
+            return await Self.fetchResult { try await recallClient.listAudit(limit: 30) }
+        }
+        async let notesTask = Self.fetchResult { try await client.listMemoryNotes(botId: botId, includeInactive: true) }
+        async let packTask = Self.fetchResult { try await client.fetchMemoryPack(botId: botId, scopeRef: scopeRef) }
+        async let memoriesTask = fetchMemories()
+        async let auditTask = fetchAudit()
+
+        let notesResult = await notesTask
+        let packResult = await packTask
+        let memoriesResult = await memoriesTask
+        let auditResult = await auditTask
+
+        guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        switch notesResult {
+        case .success(let notes):
             memoryNotes = notes
             memoryError = nil
-        } catch {
+        case .failure(let error):
+            unauthorizedNotifier.notifyIfNeeded(error)
             guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             memoryError = BotDashboardMemoryPolicy.userFacingError(error)
         }
 
-        do {
-            let scopeFilter = memoryScopeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pack = try await client.fetchMemoryPack(
-                botId: botId,
-                scopeRef: scopeFilter.isEmpty ? nil : scopeFilter
-            )
-            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        switch packResult {
+        case .success(let pack):
             memoryPack = pack
-        } catch {
+        case .failure(let error):
+            unauthorizedNotifier.notifyIfNeeded(error)
             guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             if memoryError == nil {
                 memoryError = BotDashboardMemoryPolicy.userFacingError(error)
             }
         }
 
-        guard let recallClient else {
-            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        guard let memoriesResult, let auditResult else {
             globalApprovedMemories = []
             recallAuditEntries = []
             globalRecallNotice = "승인된 전역 기억과 감사 기록을 조회할 연결이 없습니다."
             return
         }
 
-        do {
-            let list = try await recallClient.listMemories(projectId: nil, excludeMemoryIds: [])
-            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        switch memoriesResult {
+        case .success(let list):
             globalApprovedMemories = list.items
             globalRecallNotice = nil
-        } catch {
+        case .failure(let error):
+            unauthorizedNotifier.notifyIfNeeded(error)
             guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             globalApprovedMemories = []
             globalRecallNotice = canMutate
                 ? BotDashboardMemoryPolicy.userFacingError(error)
                 : "보기 전용 연결에서는 전역 승인 기억 조회가 서버 정책으로 차단됩니다."
         }
 
-        do {
-            let audit = try await recallClient.listAudit(limit: 30)
-            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+        switch auditResult {
+        case .success(let audit):
             recallAuditEntries = audit.items
-        } catch {
+        case .failure(let error):
+            unauthorizedNotifier.notifyIfNeeded(error)
             guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             recallAuditEntries = []
         }
     }
@@ -413,7 +467,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            mutationError = "연결된 Desk가 없어 시작 질문을 초안에 반영할 수 없습니다."
+            mutationError = "연결된 Nara가 없어 시작 질문을 초안에 반영할 수 없습니다."
             return nil
         }
         guard !isMutating else { return nil }
@@ -468,7 +522,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            mutationError = "연결된 Desk가 없어 미리보기를 만들 수 없습니다."
+            mutationError = "연결된 Nara가 없어 미리보기를 만들 수 없습니다."
             return false
         }
         let cleanGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -544,7 +598,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            mutationError = "연결된 Desk가 없어 대시보드를 확정할 수 없습니다."
+            mutationError = "연결된 Nara가 없어 대시보드를 확정할 수 없습니다."
             return false
         }
         guard !isMutating else { return false }
@@ -601,8 +655,7 @@ public final class BotDashboardMemoryViewModel {
         guard let botId = activeBotId,
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
-              let client,
-              let current = dashboard else {
+              let client else {
             return false
         }
         guard !isMutating else { return false }
@@ -616,20 +669,48 @@ public final class BotDashboardMemoryViewModel {
                 isMutating = false
             }
         }
-        let updatedItems = current.decisionItems.map { existing in
-            existing.itemId == item.itemId
-                ? BotDashboardDecisionItem(
-                    itemId: existing.itemId,
-                    title: existing.title,
-                    reason: existing.reason,
-                    status: status,
-                    evidenceLinks: existing.evidenceLinks,
-                    updatedAt: existing.updatedAt
-                )
-                : existing
-        }
         do {
-            _ = try await client.updateDecisions(botId: botId, items: updatedItems)
+            let latest = try await client.fetchDashboard(botId: botId)
+            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                return false
+            }
+            let matches = latest.decisionItems.indices.filter { Self.isShown(latest.decisionItems[$0], as: item) }
+            guard matches.count == 1, let position = matches.first else {
+                dashboard = latest
+                mutationError = Self.whyDecisionWasNotChanged(shown: item, latest: latest.decisionItems)
+                return false
+            }
+            guard canMutate else {
+                dashboard = latest
+                mutationError = mutationDisabledReason ?? "보기 전용 연결에서는 결정 항목을 변경할 수 없습니다."
+                return false
+            }
+            let updatedItems = latest.decisionItems.enumerated().map { index, existing in
+                index == position
+                    ? BotDashboardDecisionItem(
+                        itemId: existing.itemId,
+                        title: existing.title,
+                        reason: existing.reason,
+                        status: status,
+                        evidenceLinks: existing.evidenceLinks,
+                        updatedAt: existing.updatedAt
+                    )
+                    : existing
+            }
+            do {
+                _ = try await client.updateDecisions(
+                    botId: botId, items: updatedItems, expectedVersion: latest.decisionsVersion
+                )
+            } catch where BotDecisionConflict.matches(error) {
+                guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                    return false
+                }
+                await showDecisionsAgain(
+                    botId: botId, client: client, onUnauthorized: onUnauthorized,
+                    isCurrent: { self.isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) }
+                )
+                return false
+            }
             let refreshed = try await client.fetchDashboard(botId: botId)
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
@@ -645,6 +726,49 @@ public final class BotDashboardMemoryViewModel {
             mutationError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
         }
+    }
+
+    private func showDecisionsAgain(
+        botId: String,
+        client: any BotDashboardMemoryClientProtocol,
+        onUnauthorized: (@MainActor () -> Void)?,
+        isCurrent: @MainActor () -> Bool
+    ) async {
+        do {
+            let latest = try await client.fetchDashboard(botId: botId)
+            guard isCurrent() else { return }
+            dashboard = latest
+            mutationError = BotDecisionConflict.shownAgain
+        } catch {
+            guard isCurrent() else { return }
+            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
+            mutationError = BotDecisionConflict.isLostOnTheWay(error)
+                ? BotDecisionConflict.notReadAgain
+                : BotDashboardMemoryPolicy.userFacingError(error)
+        }
+    }
+
+    private static func isShown(_ item: BotDashboardDecisionItem, as shown: BotDashboardDecisionItem) -> Bool {
+        item.status == shown.status && hasSameContent(item, as: shown)
+    }
+
+    private static func hasSameContent(_ item: BotDashboardDecisionItem, as shown: BotDashboardDecisionItem) -> Bool {
+        item.itemId == shown.itemId && item.title == shown.title && item.reason == shown.reason
+            && item.evidenceLinks == shown.evidenceLinks
+    }
+
+    private static func whyDecisionWasNotChanged(
+        shown: BotDashboardDecisionItem, latest: [BotDashboardDecisionItem]
+    ) -> String {
+        let sameNumber = latest.filter { $0.itemId == shown.itemId }
+        if sameNumber.isEmpty { return "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요." }
+        if sameNumber.contains(where: { isShown($0, as: shown) }) {
+            return "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요."
+        }
+        if sameNumber.contains(where: { hasSameContent($0, as: shown) }) || sameNumber.allSatisfy({ $0.status != shown.status }) {
+            return "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
+        }
+        return "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
     }
 
     @discardableResult
@@ -791,97 +915,6 @@ public final class BotDashboardMemoryViewModel {
     }
 
     @discardableResult
-    public func saveTone(
-        fileName: String,
-        content: String,
-        client: (any BotDashboardMemoryClientProtocol)?,
-        onUnauthorized: (@MainActor () -> Void)? = nil
-    ) async -> Bool {
-        guard canMutate else {
-            toneError = mutationDisabledReason ?? "보기 전용 연결에서는 말투를 저장할 수 없습니다."
-            return false
-        }
-        guard let botId = activeBotId,
-              let hostId = activeHostId,
-              let authKey = activeAuthContextKey,
-              let client else {
-            toneError = "연결된 Desk가 없어 말투를 저장할 수 없습니다."
-            return false
-        }
-        guard !isMutating else { return false }
-        mutationGeneration &+= 1
-        let mutGen = mutationGeneration
-        isMutating = true
-        toneError = nil
-        actionNotice = nil
-        defer {
-            if mutationGeneration == mutGen {
-                isMutating = false
-            }
-        }
-        do {
-            let saved = try await client.saveTone(botId: botId, fileName: fileName, content: content)
-            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
-                return false
-            }
-            tone = saved
-            actionNotice = "말투(\(saved.fileName))를 저장했습니다. 다음 새 턴 입력부터 적용됩니다."
-            return true
-        } catch {
-            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
-                return false
-            }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
-            toneError = BotDashboardMemoryPolicy.userFacingError(error)
-            return false
-        }
-    }
-
-    @discardableResult
-    public func deleteTone(
-        client: (any BotDashboardMemoryClientProtocol)?,
-        onUnauthorized: (@MainActor () -> Void)? = nil
-    ) async -> Bool {
-        guard canMutate else {
-            toneError = mutationDisabledReason ?? "보기 전용 연결에서는 말투를 삭제할 수 없습니다."
-            return false
-        }
-        guard let botId = activeBotId,
-              let hostId = activeHostId,
-              let authKey = activeAuthContextKey,
-              let client else {
-            return false
-        }
-        guard !isMutating else { return false }
-        mutationGeneration &+= 1
-        let mutGen = mutationGeneration
-        isMutating = true
-        toneError = nil
-        actionNotice = nil
-        defer {
-            if mutationGeneration == mutGen {
-                isMutating = false
-            }
-        }
-        do {
-            _ = try await client.deleteTone(botId: botId)
-            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
-                return false
-            }
-            tone = nil
-            actionNotice = "봇 전용 말투 파일을 삭제했습니다."
-            return true
-        } catch {
-            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
-                return false
-            }
-            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
-            toneError = BotDashboardMemoryPolicy.userFacingError(error)
-            return false
-        }
-    }
-
-    @discardableResult
     public func openPageBundle(
         pageId: String,
         client: (any BotDashboardMemoryClientProtocol)?,
@@ -891,7 +924,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            pageBundleError = "연결된 Desk가 없어 문서를 불러올 수 없습니다."
+            pageBundleError = "연결된 Nara가 없어 문서를 불러올 수 없습니다."
             return false
         }
         pageBundleGeneration &+= 1
@@ -925,6 +958,37 @@ public final class BotDashboardMemoryViewModel {
             pageBundleError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
         }
+    }
+
+    struct PageCheck {
+        let opening: UInt64
+        let sequence: UInt64
+    }
+
+    func beginPageCheck() -> PageCheck {
+        pageCheckSequence &+= 1
+        return PageCheck(opening: pageBundleGeneration, sequence: pageCheckSequence)
+    }
+
+    func isSameOpening(_ check: PageCheck) -> Bool {
+        check.opening == pageBundleGeneration
+    }
+
+    func isLatestCheck(_ check: PageCheck) -> Bool {
+        isSameOpening(check) && check.sequence == pageCheckSequence
+    }
+
+    func refreshPageBundle(_ bundle: BotPageBundleResponse, for check: PageCheck) {
+        guard isSameOpening(check), check.sequence == pageCheckSequence,
+              selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
+        selectedPageBundle = bundle
+    }
+
+    func hidePageBundle(pageId: String, reason: String) {
+        guard selectedPageBundle?.page.pageId == pageId else { return }
+        pageBundleGeneration &+= 1
+        selectedPageBundle = nil
+        pageBundleError = reason
     }
 
     @discardableResult
@@ -1051,6 +1115,67 @@ public final class BotDashboardMemoryViewModel {
                 return false
             }
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
+            memoryError = BotDashboardMemoryPolicy.userFacingError(error)
+            return false
+        }
+    }
+
+    func editTarget(_ edit: BotMemoryNoteEdit) -> BotMemoryEditTarget {
+        edit.target(in: memoryNotes, botId: activeBotId)
+    }
+
+    @discardableResult
+    public func updateMemoryNote(
+        _ edit: BotMemoryNoteEdit,
+        client: (any BotDashboardMemoryClientProtocol)?,
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
+        onUnauthorized: (@MainActor () -> Void)? = nil
+    ) async -> Bool {
+        guard canMutate else {
+            memoryError = mutationDisabledReason ?? "보기 전용 연결에서는 기억을 수정할 수 없습니다."
+            return false
+        }
+        if let message = editTarget(edit).blockedMessageKo {
+            memoryError = message
+            return false
+        }
+        guard let botId = activeBotId,
+              let hostId = activeHostId,
+              let authKey = activeAuthContextKey,
+              let client else {
+            return false
+        }
+        guard !isMutating else { return false }
+        mutationGeneration &+= 1
+        let mutGen = mutationGeneration
+        isMutating = true
+        memoryError = nil
+        actionNotice = nil
+        defer {
+            if mutationGeneration == mutGen {
+                isMutating = false
+            }
+        }
+        do {
+            let updated = try await client.updateMemoryNote(
+                botId: botId,
+                noteId: edit.base.noteId,
+                input: edit.input
+            )
+            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                return false
+            }
+            await reloadMemory(client: client, recallClient: recallClient, onUnauthorized: onUnauthorized)
+            actionNotice = "봇 기억 '\(updated.title)'을 수정했습니다."
+            return true
+        } catch {
+            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                return false
+            }
+            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
+            if BotDashboardMemoryPolicy.isMemoryConflict(error) {
+                await reloadMemory(client: client, recallClient: recallClient, onUnauthorized: onUnauthorized)
+            }
             memoryError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
         }
@@ -1205,6 +1330,7 @@ public struct BotDashboardSectionView: View {
     private let onRefreshCards: (() -> Void)?
     @Bindable private var viewModel: BotDashboardMemoryViewModel
     @State private var isExpanded = true
+    @ScaledMetric(relativeTo: .subheadline) private var titleWidth: CGFloat = 80
     @State private var showingPreviewSheet = false
     @State private var previewGoalDraft = ""
     @State private var previewMilestoneDraft = ""
@@ -1246,46 +1372,60 @@ public struct BotDashboardSectionView: View {
         self.onUnauthorized = onUnauthorized
     }
 
+    private func dashboardToggle(_ dashboard: BotDashboardSnapshot?, palette: AgentFlowPalette) -> some View {
+        Button {
+            isExpanded.toggle()
+        } label: {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text("봇 대시보드 · 기억")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(idealWidth: titleWidth, alignment: .leading)
+                if let dashboard {
+                    StatusPill(text: dashboard.state.labelKo, tone: dashboard.state.tone)
+                } else if viewModel.dashboardRevoked {
+                    StatusPill(text: "철회됨", tone: .refusal)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bot-dashboard-toggle")
+    }
+
+    private func workspaceButton(_ palette: AgentFlowPalette) -> some View {
+        Button {
+            onOpenWorkspaceTab(.memory, nil)
+        } label: {
+            Text("기억 · 말투 · 문서")
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg2)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bot-open-detail-workspace")
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let dashboard = viewModel.dashboard
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Button {
-                    isExpanded.toggle()
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        Text("봇 대시보드 · 기억")
-                            .font(AgentFlowFont.ui.weight(.semibold))
-                            .foregroundStyle(palette.fg)
-                        if let dashboard {
-                            StatusPill(text: dashboard.state.labelKo, tone: dashboard.state.tone)
-                        } else if viewModel.dashboardRevoked {
-                            StatusPill(text: "철회됨", tone: .refusal)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(AgentFlowFont.xxxs.weight(.semibold))
-                            .foregroundStyle(palette.fg3)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    dashboardToggle(dashboard, palette: palette)
+                    workspaceButton(palette)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("bot-dashboard-toggle")
-
-                Button {
-                    onOpenWorkspaceTab(.memory, nil)
-                } label: {
-                    Text("기억 · 말투 · 문서")
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.accent)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                VStack(alignment: .leading, spacing: 0) {
+                    dashboardToggle(dashboard, palette: palette)
+                    workspaceButton(palette)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("bot-open-detail-workspace")
             }
 
             if isExpanded {
@@ -1364,59 +1504,58 @@ public struct BotDashboardSectionView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
         .sheet(isPresented: $showingPreviewSheet) {
-            NavigationStack {
-                Form {
-                    Section("목표와 첫 단계 (미리보기)") {
+            NaraSheet(
+                title: "대시보드 미리보기 만들기",
+                onClose: { showingPreviewSheet = false }
+            ) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    NaraForm(saveTitle: nil) {
                         TextField("봇 목표", text: $previewGoalDraft)
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .accessibilityIdentifier("bot-dashboard-preview-goal-field")
                         TextField("첫 마일스톤 제목", text: $previewMilestoneDraft)
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .accessibilityIdentifier("bot-dashboard-preview-milestone-field")
                         Text(BotDashboardMemoryPolicy.previewNotApprovalNoticeKo)
                             .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
                     }
-                }
-                .navigationTitle("대시보드 미리보기 만들기")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("취소") { showingPreviewSheet = false }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("미리보기 저장") {
-                            let goal = previewGoalDraft
-                            let milestone = previewMilestoneDraft
-                            Task {
-                                let ok = await viewModel.createDashboardPreview(
-                                    goal: goal,
-                                    milestoneTitle: milestone,
-                                    client: client,
-                                    onUnauthorized: onUnauthorized
-                                )
-                                if ok {
-                                    showingPreviewSheet = false
-                                }
+                    Button("미리보기 저장") {
+                        let goal = previewGoalDraft
+                        let milestone = previewMilestoneDraft
+                        Task {
+                            let ok = await viewModel.createDashboardPreview(
+                                goal: goal,
+                                milestoneTitle: milestone,
+                                client: client,
+                                onUnauthorized: onUnauthorized
+                            )
+                            if ok {
+                                showingPreviewSheet = false
                             }
                         }
-                        .disabled(
-                            !canMutate
-                                || viewModel.isMutating
-                                || previewGoalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || previewMilestoneDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
-                        .accessibilityIdentifier("bot-dashboard-preview-submit")
                     }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(
+                        !canMutate
+                            || viewModel.isMutating
+                            || previewGoalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || previewMilestoneDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .accessibilityIdentifier("bot-dashboard-preview-submit")
                 }
             }
         }
-        .confirmationDialog(
+        .alert(
             confirmationTitle(for: pendingConfirmation),
             isPresented: Binding(
                 get: { pendingConfirmation != nil },
                 set: { if !$0 { pendingConfirmation = nil } }
             ),
-            titleVisibility: .visible,
             presenting: pendingConfirmation
         ) { action in
             switch action {
@@ -1713,7 +1852,7 @@ public struct BotDashboardSectionView: View {
                         Text("소유자 결정 항목")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg2)
-                        ForEach(dashboard.decisionItems) { item in
+                        ForEach(Array(dashboard.decisionItems.enumerated()), id: \.offset) { _, item in
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     StatusPill(text: item.status.labelKo, tone: item.status.tone)
@@ -1802,7 +1941,7 @@ public struct BotDashboardSectionView: View {
                             .font(AgentFlowFont.xxxs.weight(.medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(link.verified ? palette.accent : palette.failed)
+                    .foregroundStyle(link.verified ? palette.fg : palette.failed)
                     .padding(.horizontal, AgentFlowSpace.u2)
                     .frame(minHeight: 44)
                     .background(
@@ -1836,7 +1975,7 @@ public struct BotDashboardSectionView: View {
     private func confirmationMessage(for action: BotDashboardLifecycleConfirmation) -> String {
         switch action {
         case .confirmPreview(let preview):
-            return "목표 '\(preview.goal)'과 마일스톤을 소유자 권한으로 확정 저장합니다. 코딩 완료(run.done)로 승격되지 않습니다."
+            return "목표 '\(preview.goal)'과 마일스톤을 소유자 권한으로 확정 저장합니다. 코딩 작업이 완료로 바뀌지는 않습니다."
         case .deleteDashboard:
             return "삭제한 대시보드는 나중에 복원할 수 있습니다."
         case .revokeDashboard:
@@ -1864,8 +2003,7 @@ public struct BotDetailWorkspaceSheet: View {
     @State private var selectedTab: BotDetailWorkspaceTab
     @State private var memorySection: BotMemorySectionFilter = .all
     @State private var highlightedNoteId: String?
-    @State private var toneFileNameDraft = "tone.md"
-    @State private var toneContentDraft = ""
+    @State private var editingNote: BotMemoryNote?
     @State private var showingAddMemorySheet = false
     @State private var newMemoryTitle = ""
     @State private var newMemoryBody = ""
@@ -1954,13 +2092,15 @@ public struct BotDetailWorkspaceSheet: View {
                     Button("닫기") { dismiss() }
                 }
             }
-            .onAppear {
-                toneFileNameDraft = viewModel.tone?.fileName ?? "tone.md"
-                toneContentDraft = viewModel.tone?.content ?? ""
-            }
-            .onChange(of: viewModel.tone) { _, updated in
-                toneFileNameDraft = updated?.fileName ?? "tone.md"
-                toneContentDraft = updated?.content ?? ""
+            .sheet(item: $editingNote) { note in
+                BotMemoryEditSheet(note: note, viewModel: viewModel) { edit in
+                    await viewModel.updateMemoryNote(
+                        edit,
+                        client: client,
+                        recallClient: recallClient,
+                        onUnauthorized: onUnauthorized
+                    )
+                }
             }
             .sheet(isPresented: $showingAddMemorySheet) {
                 addMemorySheet
@@ -1976,24 +2116,15 @@ public struct BotDetailWorkspaceSheet: View {
                     onUnauthorized: onUnauthorized
                 )
             }
-            .confirmationDialog(
+            .alert(
                 workspaceConfirmationTitle(pendingConfirmation),
                 isPresented: Binding(
                     get: { pendingConfirmation != nil },
                     set: { if !$0 { pendingConfirmation = nil } }
                 ),
-                titleVisibility: .visible,
                 presenting: pendingConfirmation
             ) { action in
                 switch action {
-                case .deleteTone:
-                    Button("말투 삭제", role: .destructive) {
-                        pendingConfirmation = nil
-                        Task {
-                            await viewModel.deleteTone(client: client, onUnauthorized: onUnauthorized)
-                        }
-                    }
-                    Button("취소", role: .cancel) { pendingConfirmation = nil }
                 case .revokePage(let page):
                     Button("문서 접근 철회", role: .destructive) {
                         pendingConfirmation = nil
@@ -2071,7 +2202,7 @@ public struct BotDetailWorkspaceSheet: View {
                 .accessibilityIdentifier("bot-memory-search-field")
 
             HStack(spacing: AgentFlowSpace.u2) {
-                TextField("범위 필터 (scopeRef)", text: $viewModel.memoryScopeFilter)
+                TextField("범위 필터", text: $viewModel.memoryScopeFilter)
                     .font(AgentFlowFont.xxs)
                     .padding(.horizontal, AgentFlowSpace.u2_5)
                     .frame(minHeight: 44)
@@ -2111,6 +2242,7 @@ public struct BotDetailWorkspaceSheet: View {
                     showingAddMemorySheet = true
                 }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(!canMutate || viewModel.isMutating)
                 .accessibilityIdentifier("bot-memory-add-button")
             }
@@ -2156,6 +2288,7 @@ public struct BotDetailWorkspaceSheet: View {
                         onOpenSettings()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             if let notice = viewModel.globalRecallNotice {
@@ -2320,6 +2453,15 @@ public struct BotDetailWorkspaceSheet: View {
             }
             if effectiveStatus.canApprove || effectiveStatus.canForget {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                    if effectiveStatus == .active {
+                        Button("수정") {
+                            viewModel.memoryError = nil
+                            editingNote = note
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .disabled(!canMutate || viewModel.isMutating)
+                        .accessibilityIdentifier("bot-memory-edit-\(note.noteId)")
+                    }
                     if effectiveStatus.canApprove {
                         Button("소유자 승인") {
                             pendingConfirmation = .approveMemory(note)
@@ -2344,8 +2486,9 @@ public struct BotDetailWorkspaceSheet: View {
         .agentFlowCard()
         .overlay(
             RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                .strokeBorder(isHighlighted ? palette.accent : Color.clear, lineWidth: AgentFlowBorder.focus)
+                .strokeBorder(isHighlighted ? palette.fg3 : Color.clear, lineWidth: AgentFlowBorder.focus)
         )
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("bot-memory-card-\(note.noteId)")
     }
 
@@ -2359,68 +2502,38 @@ public struct BotDetailWorkspaceSheet: View {
         )
 
         if let toneError = viewModel.toneError {
-            RefusalNoticeBanner(title: "말투 저장·조회 오류", detail: toneError) {
+            RefusalNoticeBanner(title: "말투 조회 오류", detail: toneError) {
                 viewModel.toneError = nil
             }
         }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let current = viewModel.tone {
-                HStack(spacing: AgentFlowSpace.u2) {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                     StatusPill(text: "적용 중", tone: .done)
                     Text("\(current.fileName) · \(current.bytes)B · sha \(String(current.sha256.prefix(10)))")
                         .font(AgentFlowFont.monoXxs)
                         .foregroundStyle(palette.fg3)
                 }
+                Text(current.content)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("bot-tone-content")
             } else {
                 StatusPill(text: "미설정", tone: .idle)
             }
-
-            TextField("파일명 (예: tone.md)", text: $toneFileNameDraft)
-                .font(AgentFlowFont.monoSmall)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                .disabled(!canMutate || viewModel.isMutating)
-                .accessibilityIdentifier("bot-tone-filename-field")
-
-            TextEditor(text: $toneContentDraft)
-                .font(AgentFlowFont.ui)
-                .frame(minHeight: 140)
-                .padding(AgentFlowSpace.u2)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                .disabled(!canMutate || viewModel.isMutating)
-                .accessibilityIdentifier("bot-tone-content-editor")
-
-            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                Button("말투 저장") {
-                    let name = toneFileNameDraft
-                    let content = toneContentDraft
-                    Task {
-                        await viewModel.saveTone(
-                            fileName: name,
-                            content: content,
-                            client: client,
-                            onUnauthorized: onUnauthorized
-                        )
-                    }
-                }
-                .buttonStyle(SurfaceSecondaryButtonStyle())
-                .disabled(
-                    !canMutate
-                        || viewModel.isMutating
-                        || toneContentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-                .accessibilityIdentifier("bot-tone-save-button")
-
-                Button("말투 삭제") {
-                    pendingConfirmation = .deleteTone(fileName: viewModel.tone?.fileName ?? toneFileNameDraft)
-                }
-                .buttonStyle(SurfaceSecondaryButtonStyle())
-                .disabled(!canMutate || viewModel.isMutating || viewModel.tone == nil)
-                .accessibilityIdentifier("bot-tone-delete-button")
-            }
+            InlineNotice(
+                tone: .idle,
+                icon: "lock",
+                title: "모바일 변경 제한",
+                detail: BotDashboardMemoryPolicy.toneMobileRestrictionKo
+            )
+            .accessibilityIdentifier("bot-tone-mobile-restriction")
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(AgentFlowSpace.u3)
         .agentFlowCard()
     }
@@ -2490,65 +2603,66 @@ public struct BotDetailWorkspaceSheet: View {
     }
 
     private var addMemorySheet: some View {
-        NavigationStack {
-            Form {
-                Section("새 봇 기억") {
+        NaraSheet(
+            title: "봇 기억 추가",
+            onClose: { showingAddMemorySheet = false }
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraForm(saveTitle: nil) {
                     TextField("제목", text: $newMemoryTitle)
+                        .font(AgentFlowFont.body)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .accessibilityIdentifier("bot-memory-create-title")
                     TextField("내용", text: $newMemoryBody, axis: .vertical)
+                        .font(AgentFlowFont.body)
                         .lineLimit(3...8)
                         .accessibilityIdentifier("bot-memory-create-body")
                     TextField("출처 참조 (선택, 예: session:s-1)", text: $newMemorySourceRef)
-                    TextField("범위 제한 (선택, scopeRef)", text: $newMemoryScopeRef)
-                    Toggle("상단 고정 (pinned)", isOn: $newMemoryPinned)
+                        .font(AgentFlowFont.body)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    TextField("범위 제한 (선택)", text: $newMemoryScopeRef)
+                        .font(AgentFlowFont.body)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    NaraFormRow(label: "상단 고정") {
+                        Toggle("상단 고정", isOn: $newMemoryPinned)
+                            .labelsHidden()
+                    }
                 }
-            }
-            .navigationTitle("봇 기억 추가")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("취소") { showingAddMemorySheet = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") {
-                        let input = BotMemoryCreateInput(
-                            title: newMemoryTitle,
-                            body: newMemoryBody,
-                            pinned: newMemoryPinned,
-                            priority: 0,
-                            sourceRef: newMemorySourceRef,
-                            scopeRef: newMemoryScopeRef
+                Button("저장") {
+                    let input = BotMemoryCreateInput(
+                        title: newMemoryTitle,
+                        body: newMemoryBody,
+                        pinned: newMemoryPinned,
+                        priority: 0,
+                        sourceRef: newMemorySourceRef,
+                        scopeRef: newMemoryScopeRef
+                    )
+                    Task {
+                        let ok = await viewModel.createMemoryNote(
+                            input,
+                            client: client,
+                            recallClient: recallClient,
+                            onUnauthorized: onUnauthorized
                         )
-                        Task {
-                            let ok = await viewModel.createMemoryNote(
-                                input,
-                                client: client,
-                                recallClient: recallClient,
-                                onUnauthorized: onUnauthorized
-                            )
-                            if ok {
-                                showingAddMemorySheet = false
-                            }
+                        if ok {
+                            showingAddMemorySheet = false
                         }
                     }
-                    .disabled(
-                        !canMutate
-                            || viewModel.isMutating
-                            || newMemoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || newMemoryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                    .accessibilityIdentifier("bot-memory-create-submit")
                 }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(
+                    !canMutate
+                        || viewModel.isMutating
+                        || newMemoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || newMemoryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                .accessibilityIdentifier("bot-memory-create-submit")
             }
         }
     }
 
     private func workspaceConfirmationTitle(_ action: BotWorkspaceConfirmation?) -> String {
         switch action {
-        case .deleteTone:
-            return "봇 말투 파일을 삭제할까요?"
         case .revokePage:
             return "생성 문서 접근을 철회할까요?"
         case .forgetMemory:
@@ -2562,8 +2676,6 @@ public struct BotDetailWorkspaceSheet: View {
 
     private func workspaceConfirmationMessage(_ action: BotWorkspaceConfirmation) -> String {
         switch action {
-        case .deleteTone(let name):
-            return "'\(name)' 파일이 삭제되며 다음 턴부터 기본 말투를 사용합니다."
         case .revokePage(let page):
             return "'\(page.title)' 문서 접근을 철회하면 재시작 후에도 뷰어 재접근이 거절됩니다."
         case .forgetMemory(let note):
@@ -2606,14 +2718,15 @@ public struct BotPageBundleViewerSheet: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let displayPage = viewModel.selectedPageBundle?.page ?? pageSummary
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                        KindTag(pageSummary.sourceKindLabelKo)
-                        KindTag("v\(pageSummary.currentVersion)")
-                        if !pageSummary.compiledSha256.isEmpty {
-                            KindTag("sha \(String(pageSummary.compiledSha256.prefix(10)))")
+                        KindTag(displayPage.sourceKindLabelKo)
+                        KindTag("v\(displayPage.currentVersion)")
+                        if !displayPage.compiledSha256.isEmpty {
+                            KindTag("sha \(String(displayPage.compiledSha256.prefix(10)))")
                         }
                     }
 
@@ -2685,7 +2798,10 @@ public struct BotPageBundleViewerSheet: View {
                 .padding(AgentFlowSpace.u4)
             }
             .screenBackground(palette)
-            .navigationTitle(pageSummary.title)
+            .modifier(BotPageWatch(
+                pageId: pageSummary.pageId, viewModel: viewModel, client: client, onUnauthorized: onUnauthorized
+            ))
+            .navigationTitle(displayPage.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -2694,13 +2810,12 @@ public struct BotPageBundleViewerSheet: View {
                     Button("닫기") { dismiss() }
                 }
             }
-            .confirmationDialog(
+            .alert(
                 "문서 접근을 철회할까요?",
                 isPresented: Binding(
                     get: { pendingRevokePage != nil },
                     set: { if !$0 { pendingRevokePage = nil } }
                 ),
-                titleVisibility: .visible,
                 presenting: pendingRevokePage
             ) { page in
                 Button("접근 철회", role: .destructive) {

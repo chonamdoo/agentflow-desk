@@ -102,6 +102,11 @@ public struct GenUiFrameView: View {
         .onChange(of: block.options) { old, new in
             selectedOptionIds = Self.selection(selectedOptionIds, from: old, to: new)
         }
+        .onChange(of: isSubmitted || isSending, initial: true) { _, locked in
+            if SafeTextInput.shouldClearFocus(isLocked: locked) {
+                focusedField = nil
+            }
+        }
     }
 
     private var filledCount: Int {
@@ -123,7 +128,7 @@ public struct GenUiFrameView: View {
                     Image(systemName: "square.3.layers.3d")
                         .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .medium))
                         .foregroundStyle(palette.fg4)
-                    Text("\(block.agentName) 봇이 그린 화면")
+                    Text("\(UserFacingCopy.botSubjectKo(block.agentName))이 그린 화면")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg4)
                 }
@@ -206,7 +211,7 @@ public struct GenUiFrameView: View {
                         Image(systemName: "square.3.layers.3d")
                             .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .medium))
                             .foregroundStyle(palette.fg3)
-                        Text("\(block.agentName) 봇이 그린 화면")
+                        Text("\(UserFacingCopy.botSubjectKo(block.agentName))이 그린 화면")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -259,7 +264,8 @@ public struct GenUiFrameView: View {
     }
 
     private func fieldList(palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+        let isInputLocked = isSubmitted || isSending
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             ForEach(block.fields) { field in
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text(field.label)
@@ -267,19 +273,24 @@ public struct GenUiFrameView: View {
                         .foregroundStyle(palette.fg3)
                     TextField(
                         field.label,
-                        text: Binding(
+                        text: SafeTextInput.binding(
                             get: {
                                 submittedValues?.first { $0.key.utf8.elementsEqual(field.id.utf8) }?.value
                                     ?? fieldValues[field.id] ?? field.value
                             },
-                            set: { fieldValues[field.id] = $0 }
+                            set: { fieldValues[field.id] = $0 },
+                            isLocked: isInputLocked
                         ),
                         prompt: Text(field.placeholder).foregroundStyle(palette.fg4)
                     )
                     .foregroundStyle(palette.fg)
                     .focused($focusedField, equals: field.id)
                     .textFieldStyle(.plain)
-                    .disabled(isSubmitted || isSending)
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == field.id) {
+                        if focusedField == field.id {
+                            focusedField = nil
+                        }
+                    }
                     .padding(.horizontal, AgentFlowSpace.u3)
                     .frame(minHeight: 44)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
@@ -516,7 +527,7 @@ public struct GenUiFrameView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("bot-checklist-error-\(block.id)")
                     }
-                    Text("실행 완료(run.done)나 승인 요청이 아닌 대화 체크리스트예요.")
+                    Text("실행 완료나 승인 요청이 아닌 대화 체크리스트예요.")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg4)
                         .fixedSize(horizontal: false, vertical: true)

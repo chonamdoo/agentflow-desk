@@ -37,42 +37,76 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case unauthorized
     case invalidInput(String)
 
-    public var errorDescription: String? {
-        switch self {
-        case .noActiveProfile:
-            return "연결된 Desk 호스트가 없습니다."
-        case .keychainLocked:
-            return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
-        case .biometricRequired:
-            return "이 작업은 생체 인증이 필요합니다."
-        case .biometricFailed(let reason):
-            return reason
-        case .actionForbiddenOnMobile(let action):
-            return "\(action.rawValue)은(는) 모바일에서 할 수 없습니다."
-        case .approvalExpired(let id):
-            return "승인 \(id)의 TTL이 지났습니다."
-        case .serverRefused(let code, let message):
-            if code == "invalid_datetime" {
-                return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
-            }
-            return "[\(code)] \(message)"
-        case .networkFailure(let message):
-            return message
-        case .transportFailure(_, let message):
-            return message
-        case .unauthorized:
-            return "인증이 필요합니다."
-        case .invalidInput(let message):
-            return message
-        }
-    }
+    public var errorDescription: String? { userFacingMessageKo }
 
     public var userFacingMessageKo: String {
         switch self {
+        case .noActiveProfile:
+            return "연결된 Nara 호스트가 없습니다."
+        case .keychainLocked:
+            return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
+        case .biometricRequired:
+            return "이 작업은 Face ID 확인이 필요합니다."
+        case .biometricFailed(let reason):
+            return UserFacingCopy.sanitizeRawMessageKo(reason, defaultMessage: "Face ID 확인을 완료하지 못했습니다.")
+        case .actionForbiddenOnMobile:
+            return "이 기기에서는 이 작업을 할 수 없습니다."
+        case .approvalExpired:
+            return "확인 유효 시간이 지나 처리할 수 없습니다."
         case .serverRefused(let code, let message):
+            if let accountMessage = ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: code) {
+                return accountMessage
+            }
             return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
+        case .networkFailure(let message):
+            return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "네트워크 오류로 요청을 처리하지 못했습니다.")
+        case .transportFailure(let kind, _):
+            return UserFacingCopy.transportErrorMessageKo(kind)
+        case .unauthorized:
+            return "인증이 필요합니다. 기기를 다시 연결해 주세요."
+        case .invalidInput(let message):
+            return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "입력 내용을 확인해 주세요.")
+        }
+    }
+}
+
+public struct SessionAccessDeniedError: Error, LocalizedError, Sendable, Equatable {
+    public let statusCode: Int
+    public let code: String?
+    public let message: String
+
+    public init(statusCode: Int, code: String?, message: String) {
+        self.statusCode = statusCode
+        self.code = code
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        "이 휴대폰에서 볼 수 없거나 없어진 대화예요"
+    }
+
+    public static func classify(statusCode: Int?, code: String?) -> SessionAccessState? {
+        let normalizedCode = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let authLossCodes: Set<String> = [
+            "mobile_readonly",
+            "readonly_forbidden",
+            "forbidden_origin",
+            "token_revoked",
+            "unauthorized",
+            "sign_in_required",
+            "http_401"
+        ]
+        if let normalizedCode, authLossCodes.contains(normalizedCode) {
+            return nil
+        }
+        if statusCode == 403 || statusCode == 404 {
+            return .unavailable(statusCode: statusCode, code: normalizedCode)
+        }
+        switch normalizedCode {
+        case "project_forbidden", "session_not_found", "project_not_found", "forbidden", "http_403", "http_404":
+            return .unavailable(statusCode: statusCode, code: normalizedCode)
         default:
-            return errorDescription ?? "요청을 처리하지 못했습니다."
+            return nil
         }
     }
 }
@@ -614,6 +648,7 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case terminal(sessionId: String, turnId: String? = nil)
     case resync(sessionId: String)
     case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
+    case followupsUpdated(sessionId: String, followups: SessionFollowups?)
     case disconnected(sessionId: String)
 }
 
@@ -621,6 +656,7 @@ public protocol RoomRealtimeClient: Sendable {
     func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent>
     func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent>
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent>
+    func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent>
 }
 
 public extension RoomRealtimeClient {
@@ -635,15 +671,21 @@ public extension RoomRealtimeClient {
             continuation.finish()
         }
     }
+
+    func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
 }
 
 public protocol AccountFailoverRepository: Sendable {
     func load() async throws -> AccountFailoverSnapshot
     func patchPolicy(
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         autoSwitchOnLimit: Bool?,
         backupAccountIds: [String]?
-    ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData]
+    ) async throws -> [ProviderId: ProviderFailoverPolicyData]
 }
 
 public protocol InboxRepository: Sendable {
@@ -723,6 +765,13 @@ public protocol ProjectRepository: Sendable {
         clientMessageId: String?
     ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
+    func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]?
+    func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]?
+    func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws
     func stopSubagent(
         sessionId: String,
         itemId: String,
@@ -832,6 +881,31 @@ public extension ProjectRepository {
         "interrupted"
     }
 
+    func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 대기 말을 바로 보낼 수 없습니다."
+        )
+    }
+
+    func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 대기 말을 취소할 수 없습니다."
+        )
+    }
+
+    func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 질문에 답할 수 없습니다."
+        )
+    }
+
     func stopSubagent(
         sessionId: String,
         itemId: String,
@@ -871,6 +945,16 @@ public protocol BoardRepository: Sendable {
 
 public protocol NotificationRepository: Sendable {
     func fetchNotifications() async throws -> [NotificationItem]
+    func dismissNotifications(ids: [String]) async throws -> InboxDismissResult
+}
+
+public extension NotificationRepository {
+    func dismissNotifications(ids: [String]) async throws -> InboxDismissResult {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 알림을 치울 수 없습니다."
+        )
+    }
 }
 
 public protocol UsageRepository: Sendable {
@@ -883,7 +967,7 @@ public protocol IncidentRepository: Sendable {
 
 public protocol EvidenceRepository: Sendable {
     func fetchEvidence(project: String, run: String, state: CardState, title: String, pullRequests: [RunPullRequest]) async throws -> RunEvidence
-    func performAction(project: String, run: String, action: RunAction) async throws -> ActionResult
+    func performAction(project: String, run: String, action: RunAction, answer: RunActionAnswer) async throws -> ActionResult
     /// Image bytes for one visual artifact, already checked against the recorded SHA-256.
     func fetchEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data
 }
@@ -898,7 +982,13 @@ public protocol DeviceRepository: Sendable {
 
 public protocol PushRegistrationRepository: Sendable {
     /// Registers this device's APNs token with the connected Desk.
-    func registerApnsToken(_ token: String) async throws
+    func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws
+}
+
+public extension PushRegistrationRepository {
+    func registerApnsToken(_ token: String) async throws {
+        try await registerApnsToken(token, quietHours: nil)
+    }
 }
 
 public protocol HostModeRepository: Sendable {

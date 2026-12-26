@@ -7,24 +7,26 @@ import { EmptyState, ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { APP_SENDER } from "@/lib/app-sender";
+import { APP_TITLE } from "@/lib/attention/title";
+import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { providerName } from "./agent-config-labels";
 import { specSummary } from "./mcp-form";
 import { McpServerDialog } from "./mcp-server-dialog";
 import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
 
 const scopeChip = "chip px-2 py-px text-3xs capitalize";
-const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
-const fullProviderLabel: Record<McpServerEntry["provider"], string> = {
-  ...providerLabel,
-  agy: "AGY",
-};
+const builtinProviderLabels: Readonly<Record<string, string>> = { [APP_SENDER]: APP_TITLE };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
 
 /** MCP servers from `.mcp.json`, Claude's user config and `~/.codex/config.toml` (§12.4). */
 export function McpServers({ projectId }: { projectId: string | null }) {
   const client = useClient();
+  const { t } = useI18n();
   const list = useQuery({
     queryKey: ["agent-config-mcp", projectId],
     queryFn: () => client.agentConfig.listMcp(projectId),
@@ -35,7 +37,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
   const [diffError, setDiffError] = useState<string | null>(null);
 
   const target = (s: McpServerEntry): McpServerTarget => ({
-    provider: s.provider === "codex" ? "codex" : s.provider === "agy" ? "agy" : "claude",
+    provider: s.provider,
     scope: s.scope,
     name: s.name,
     ...(s.projectId ? { projectId: s.projectId } : {}),
@@ -68,8 +70,8 @@ export function McpServers({ projectId }: { projectId: string | null }) {
       <div className="mb-3 flex items-end justify-between gap-4">
         <div>
           <h2 className="text-[15px] font-semibold tracking-tight">MCP servers</h2>
-          <p className="text-[13px] text-muted-foreground">
-            .mcp.json, Claude's user config and ~/.codex/config.toml, edited in place.
+          <p className="t-ui text-muted-foreground" data-testid="mcp-saved-only">
+            {t("agents.mcp.savedOnly")}
           </p>
         </div>
         <Button size="sm" variant="outline" onClick={() => setDialog({ editing: null })}>
@@ -81,7 +83,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
         {list.error && <p className="p-4 text-xs text-[var(--failed)]">{list.error.message}</p>}
         {list.data && servers.length === 0 && (
           <EmptyState icon={<Plug />} title="No MCP servers configured">
-            Add one to give your agents extra tools.
+            {t("agents.mcp.empty")}
           </EmptyState>
         )}
         {servers.map((s) => (
@@ -130,6 +132,7 @@ function McpServerRow({
   onRemove: () => void;
 }) {
   const test = useMcpTest();
+  const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
   const running = test.state?.status === "running";
   return (
     <div
@@ -159,7 +162,9 @@ function McpServerRow({
         </div>
         <span className="flex items-center gap-1.5 text-2xs text-fg3">
           <ProviderMark provider={s.provider} className="size-5" />
-          <span className="hidden lg:inline">{fullProviderLabel[s.provider]}</span>
+          <span className="hidden lg:inline">
+            {providerName(providers, s.provider, builtinProviderLabels)}
+          </span>
         </span>
         {s.provider !== "codeden" && (
           <div className="flex gap-1">

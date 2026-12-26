@@ -14,6 +14,7 @@ use af_desk_server::config::{
 };
 use af_desk_server::disk_guard::{DiskGuard, MIN_FREE_DISK_BYTES};
 use af_desk_server::lock::interpret_kill_probe;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::publish_credential::strip_publish_credential_env;
 use af_desk_server::tailscale_serve::TAILSCALE_DESIRED_FILE;
 use af_redact::redact_sensitive_text;
@@ -39,7 +40,6 @@ const WARN_FREE_DISK_BYTES: u64 = MIN_FREE_DISK_BYTES * 2;
 const MAX_LOCK_FILE_BYTES: u64 = 64;
 const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_JSON_FILE_BYTES: u64 = 256 * 1024;
-const PROVIDER_CLIS: [&str; 3] = ["claude", "codex", "agy"];
 const INFRA_CLIS: [&str; 1] = ["tailscale"];
 const AGENTFLOW_DB_FILENAME: &str = "agentflow.db";
 const DESK_LOCK_FILENAME: &str = "desk.server.lock";
@@ -412,7 +412,7 @@ async fn check_data_dir(home: &Path, timeout: Duration) -> DoctorCheck {
                     "isDir": false,
                 }),
                 remediation: Some(
-                    "Desk 서버를 한 번 시작해 데이터 폴더를 초기화하거나 --home 경로를 확인하세요."
+                    "Nara 서버를 한 번 시작해 데이터 폴더를 초기화하거나 --home 경로를 확인하세요."
                         .to_string(),
                 ),
             };
@@ -667,7 +667,7 @@ fn evaluate_db_probe(report: &DbProbeReport) -> DoctorCheck {
             summary: "데이터베이스 파일(agentflow.db)을 찾지 못했습니다.".to_string(),
             detail,
             remediation: Some(
-                "데이터 폴더 경로(--home)를 확인하거나 Desk 서버를 시작해 데이터베이스를 생성하세요."
+                "데이터 폴더 경로(--home)를 확인하거나 Nara 서버를 시작해 데이터베이스를 생성하세요."
                     .to_string(),
             ),
         };
@@ -693,7 +693,7 @@ fn evaluate_db_probe(report: &DbProbeReport) -> DoctorCheck {
             summary: "데이터베이스에 스키마 마이그레이션 이력이 없습니다.".to_string(),
             detail,
             remediation: Some(
-                "Desk 서버를 정상 기동해 스키마 마이그레이션을 적용하세요.".to_string(),
+                "Nara 서버를 정상 기동해 스키마 마이그레이션을 적용하세요.".to_string(),
             ),
         };
     }
@@ -717,12 +717,12 @@ fn evaluate_db_probe(report: &DbProbeReport) -> DoctorCheck {
             id: "db_readonly",
             status: CheckStatus::Fail,
             summary: format!(
-                "이 버전이 모르는 스키마 마이그레이션이 있어 Desk 서버가 시작을 거부합니다: {}",
+                "이 버전이 모르는 스키마 마이그레이션이 있어 Nara 서버가 시작을 거부합니다: {}",
                 report.unknown_migrations.join(", ")
             ),
             detail,
             remediation: Some(
-                "데이터베이스를 만든 더 새 버전의 Desk를 다시 설치하거나 이 버전에서 만든 백업을 복원하세요."
+                "데이터베이스를 만든 더 새 버전의 Nara를 다시 설치하거나 이 버전에서 만든 백업을 복원하세요."
                     .to_string(),
             ),
         };
@@ -737,7 +737,7 @@ fn evaluate_db_probe(report: &DbProbeReport) -> DoctorCheck {
                 report.missing_migrations.len()
             ),
             detail,
-            remediation: Some("Desk 서버를 재시작해 최신 스키마를 반영하세요.".to_string()),
+            remediation: Some("Nara 서버를 재시작해 최신 스키마를 반영하세요.".to_string()),
         };
     }
 
@@ -980,7 +980,7 @@ fn check_provider_clis() -> DoctorCheck {
     let mut availability: BTreeMap<&str, bool> = BTreeMap::new();
     let mut provider_found = 0usize;
 
-    for bin in PROVIDER_CLIS {
+    for bin in SupportedProvider::ALL.map(|provider| provider.descriptor().binary_name) {
         let present = find_executable_in_path(bin, path_var.as_deref()).is_some();
         if present {
             provider_found += 1;
@@ -1003,7 +1003,11 @@ fn check_provider_clis() -> DoctorCheck {
             "PATH에서 프로바이더 CLI {provider_found}종을 확인했습니다 (실행·인증 파일 읽기 없음)."
         )
     } else {
-        "PATH에서 프로바이더 CLI(claude, codex, agy)를 찾지 못했습니다.".to_string()
+        let names = SupportedProvider::ALL.map(|provider| provider.descriptor().binary_name);
+        format!(
+            "PATH에서 프로바이더 CLI({})를 찾지 못했습니다.",
+            names.join(", ")
+        )
     };
 
     let remediation = if provider_found > 0 {
@@ -1437,7 +1441,7 @@ async fn check_server_health(target: &LoopbackTarget, timeout: Duration) -> Doct
                 "error": redact_sensitive_text(&err),
             }),
             remediation: Some(
-                "Desk 서버가 지정한 포트에서 실행 중인지 확인하거나 오프라인 점검 시 --no-server를 사용하세요."
+                "Nara 서버가 지정한 포트에서 실행 중인지 확인하거나 오프라인 점검 시 --no-server를 사용하세요."
                     .to_string(),
             ),
         },
@@ -1602,7 +1606,7 @@ fn render_korean_summary(report: &DoctorReport) -> String {
     };
     let drivable_label = if report.drivable { "가능" } else { "불가" };
     lines.push(format!(
-        "Desk 진단 결과: {overall_label} · 실행 가능: {drivable_label} ({}ms)",
+        "Nara 진단 결과: {overall_label} · 실행 가능: {drivable_label} ({}ms)",
         report.elapsed_ms
     ));
     lines.push(format!("데이터 폴더: {}", report.home));

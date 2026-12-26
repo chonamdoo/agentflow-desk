@@ -1,5 +1,5 @@
 import {
-  type McpServerEntry,
+  type LoadedAgentConfig,
   type McpServerLiveState,
   type McpServerState,
   mcpServerNeedsAttention,
@@ -9,7 +9,6 @@ import {
 
 /** AgentFlow's own MCP server, as providers name it. */
 const AGENTFLOW_MCP_SERVER = "agentflow";
-export const CODEDEN_MCP_SERVER = AGENTFLOW_MCP_SERVER;
 
 export function isBuiltInMcpServerName(name: string): boolean {
   return name === AGENTFLOW_MCP_SERVER || name === "codeden";
@@ -58,7 +57,7 @@ export interface McpRow {
  * `live` null (no capability, or nothing reported yet) these are the config rows as they are.
  */
 export function mcpRows(
-  entries: readonly McpServerEntry[],
+  entries: LoadedAgentConfig["mcpServers"],
   live: readonly McpServerState[] | null | undefined,
 ): McpRow[] {
   const byName = new Map((live ?? []).map((s) => [s.name, s]));
@@ -77,16 +76,6 @@ export function mcpRows(
     if (!configured.has(s.name)) rows.push({ key: `live:${s.name}`, name: s.name, live: s });
   }
   return rows;
-}
-
-/** A row's tooltip: the config file and, for a server in trouble, the provider's error. */
-export function mcpRowTitle(row: McpRow): string | undefined {
-  const lines = [
-    row.file,
-    row.live && !row.file ? "Reported by the provider; not found in its config files" : undefined,
-    row.live?.error,
-  ].filter(Boolean);
-  return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
 /** Session statuses whose agent no longer runs: their MCP servers don't matter any more. */

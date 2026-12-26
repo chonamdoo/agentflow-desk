@@ -32,7 +32,7 @@ pub struct AttachmentError {
 }
 
 impl AttachmentError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -1552,10 +1552,7 @@ pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_des
     })
 }
 
-pub(crate) fn recover_bot_uploads_on_boot(
-    db: &DeskDb,
-    root: &Path,
-) -> Result<(), af_desk_db::DbError> {
+pub fn recover_bot_uploads_on_boot(db: &DeskDb, root: &Path) -> Result<(), af_desk_db::DbError> {
     match recover_bot_uploads(db, root) {
         Ok(()) => Ok(()),
         Err(af_desk_db::DbError::Io(err)) => {
@@ -1566,7 +1563,7 @@ pub(crate) fn recover_bot_uploads_on_boot(
     }
 }
 
-pub(crate) fn stage_bot_uploads(
+pub fn stage_bot_uploads(
     data_dir: &Path,
     bot_id: &str,
     conversation_id: &str,
@@ -1599,11 +1596,11 @@ pub struct PendingUploads {
 }
 
 impl PendingUploads {
-    pub(crate) fn files(&self) -> &[SavedChatAttachment] {
+    pub fn files(&self) -> &[SavedChatAttachment] {
         &self.files
     }
 
-    pub(crate) fn publish_room(
+    pub fn publish_room(
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         room_id: &str,
@@ -1625,6 +1622,8 @@ impl PendingUploads {
                     sha256: Some(&sha256),
                     project_id: None,
                     session_id: None,
+                    thread_id: None,
+                    item_id: None,
                 },
             )?;
         }
@@ -1632,7 +1631,7 @@ impl PendingUploads {
         Ok(self.files.iter().map(|att| att.id.clone()).collect())
     }
 
-    pub(crate) fn stage_bot_tx(
+    pub fn stage_bot_tx(
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         owner_id: &str,
@@ -1715,6 +1714,8 @@ impl PendingUploads {
                         sha256: Some(&sha256),
                         project_id: None,
                         session_id: None,
+                        thread_id: None,
+                        item_id: None,
                     },
                 )?;
             }
@@ -1742,11 +1743,11 @@ impl PendingUploads {
         }
     }
 
-    pub(crate) fn mark_committed(&mut self) {
+    pub fn mark_committed(&mut self) {
         self.committed = true;
     }
 
-    pub(crate) fn publish_committed(mut self) -> std::io::Result<Vec<SavedChatAttachment>> {
+    pub fn publish_committed(mut self) -> std::io::Result<Vec<SavedChatAttachment>> {
         if !self.has_uploads() {
             return Ok(Vec::new());
         }
@@ -1773,11 +1774,15 @@ impl PendingUploads {
         Ok(std::mem::take(&mut self.files))
     }
 
-    pub(crate) fn has_uploads(&self) -> bool {
+    pub fn has_uploads(&self) -> bool {
         !self.files.is_empty()
     }
 
-    pub(crate) fn publish(&mut self) -> std::io::Result<()> {
+    pub fn artifact_ids(&self) -> Vec<String> {
+        self.files.iter().map(|att| att.id.clone()).collect()
+    }
+
+    pub fn publish(&mut self) -> std::io::Result<()> {
         if !self.has_uploads() {
             return Ok(());
         }
@@ -1804,7 +1809,7 @@ impl PendingUploads {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Vec<SavedChatAttachment> {
+    pub fn finish(mut self) -> Vec<SavedChatAttachment> {
         if self.published != self.files.len() {
             return Vec::new();
         }
@@ -1829,7 +1834,7 @@ impl Drop for PendingUploads {
     }
 }
 
-pub(crate) fn prepare_room_uploads(
+pub fn prepare_room_uploads(
     data_dir: &Path,
     room_id: &str,
     body: &Value,
@@ -1841,7 +1846,7 @@ pub(crate) fn prepare_room_uploads(
     )
 }
 
-pub(crate) fn stage_session_uploads(
+pub fn stage_session_uploads(
     data_dir: &Path,
     session_id: &str,
     body: &Value,
@@ -1956,7 +1961,7 @@ fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
     (!rel_str.is_empty()).then_some(rel_str)
 }
 
-pub(crate) fn load_room_turn_attachments(
+pub fn load_room_turn_attachments(
     db: &DeskDb,
     data_dir: &Path,
     room_id: &str,
@@ -2013,6 +2018,8 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     data_dir: &Path,
     project_id: Option<&str>,
     session_id: Option<&str>,
+    thread_id: Option<&str>,
+    item_id: Option<&str>,
     attachments: &[SavedChatAttachment],
 ) {
     for att in attachments {
@@ -2031,6 +2038,8 @@ pub fn register_saved_attachments_as_artifacts_on_db(
             sha256: sha256.as_deref(),
             project_id,
             session_id,
+            thread_id,
+            item_id,
         });
     }
 }
@@ -2062,19 +2071,7 @@ pub fn rehydrate_saved_attachments(
             .filter(|s| !s.is_empty())
             .and_then(|raw| resolve_contained_attachment_file(data_dir, Path::new(raw)));
 
-        let artifact_id = item
-            .get("source")
-            .filter(|s| s.get("type").and_then(Value::as_str) == Some("artifact"))
-            .and_then(|s| s.get("artifactId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                item.get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+        let artifact_id = af_desk_db::write_sessions::attachment_artifact_id(item);
 
         let mut artifact_meta = None;
         if resolved_path.is_none()
@@ -2936,7 +2933,7 @@ fn check_attachment_directory(
     Ok(())
 }
 
-pub(crate) fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
+pub fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
     let compact: Vec<u8> = encoded
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
@@ -3006,68 +3003,6 @@ mod tests {
             }
         }
         out
-    }
-
-    #[test]
-    fn room_upload_metadata_follows_commit_even_if_response_receiver_is_gone() {
-        let root = std::env::temp_dir().join(new_uuid());
-        let migrations = af_desk_db::test_support::migrations_dir();
-        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
-        db.create_or_upsert_p4_room(&json!({"roomId":"files"}))
-            .unwrap();
-        let flags = crate::policy_shadow::room_turn_grant_flags(
-            "files",
-            af_protocol::policy::ElevationGrant::Absent,
-        );
-        let body = json!({"content":"keep","attachments":[
-            {"name":"note.txt","mimeType":"text/plain","dataBase64":"aGVsbG8="}
-        ]});
-        let (response, receiver) = tokio::sync::oneshot::channel();
-        drop(receiver);
-        let (sanitized, mut pending) = prepare_room_uploads(&root, "files", &body).unwrap();
-        let path = pending.files()[0].path.clone();
-        let sent = db
-            .send_p4_room_request(
-                "files",
-                &sanitized,
-                &flags,
-                None,
-                Some(&mut |tx| pending.publish_room(tx, "files")),
-            )
-            .unwrap();
-        let _ = response.send((sent, pending.finish()));
-        let before = db.get_p4_room("files").unwrap();
-        let (sanitized, mut pending) = prepare_room_uploads(&root, "files", &body).unwrap();
-        let rejected_path = pending.files()[0].path.clone();
-        let result = db.send_p4_room_request(
-            "files",
-            &sanitized,
-            &flags,
-            None,
-            Some(&mut |tx| {
-                pending.publish_room(tx, "files")?;
-                Err(std::io::Error::other("publication interrupted").into())
-            }),
-        );
-        assert!(matches!(result, Err(af_desk_db::DbError::Io(_))));
-        drop(pending);
-        assert!(!rejected_path.exists());
-        assert_eq!(fs::read(&path).unwrap(), b"hello");
-        assert_eq!(
-            db.get_p4_room("files").unwrap()["messages"],
-            before["messages"]
-        );
-        let rows: i64 = db
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-            "SELECT COUNT(*) FROM artifacts a JOIN temp_blob t ON t.id=a.id AND t.relpath=a.path
-             JOIN blob_pin p ON p.blob_id=t.id WHERE p.owner_id='files' AND a.sha256=?1",
-            [format!("{:x}", Sha256::digest(b"hello"))], |row| row.get(0),
-        )?)
-            })
-            .unwrap();
-        assert_eq!(rows, 1);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

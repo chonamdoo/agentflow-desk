@@ -1,0 +1,326 @@
+import {
+  type ItemOf,
+  isActiveSession,
+  type ProviderAccountWithStatus,
+  type Session,
+} from "@codeden/contracts";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { Hourglass, RotateCcw } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import {
+  isAccountUnconfirmed,
+  switchAccount,
+  useAccountRecovery,
+} from "@/components/composer/session-account";
+import { Button } from "@/components/ui/button";
+import { quotaWindowPeriod } from "@/components/usage/format";
+import { useClient } from "@/lib/api";
+import {
+  accountQuotaSummary,
+  effectiveAccountDisplayName,
+  useProviderAccountsList,
+} from "@/lib/api/provider-accounts-api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
+import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
+import {
+  useEnabledProviders,
+  useProjectArchived,
+  useSession,
+  useSnapshotData,
+} from "@/lib/queries";
+import {
+  limitOutlook,
+  limitResetLabel,
+  limitResumeReasonKey,
+  limitStreak,
+  mayCallBot,
+} from "@/lib/usage-limit";
+import { useConnectionStore } from "@/stores/connection";
+import { useSessionLimitsStore } from "@/stores/session-limits";
+import { useTranscriptsStore } from "@/stores/transcripts";
+
+const MAX_RESUMED_STREAK = 3;
+
+function switchTargets(
+  accounts: readonly ProviderAccountWithStatus[],
+  session: Session,
+  limitedId: string,
+) {
+  return accounts.filter(
+    ({ account, status }) =>
+      account.providerKind === session.provider &&
+      account.authMode === "subscription_cli" &&
+      account.enabled &&
+      account.archivedAt === null &&
+      account.id !== limitedId &&
+      account.id !== session.accountId &&
+      status.verificationState === "verified" &&
+      (status.identitySource ?? "none") !== "none" &&
+      !accountQuotaSummary({ account, status }).isLimited,
+  );
+}
+
+export function UsageLimitCard({
+  item,
+  sessionId,
+  latestTurnId,
+  retry,
+}: {
+  item: ItemOf<"error">;
+  sessionId: string;
+  latestTurnId: string | null | undefined;
+  retry: { pending: boolean; run: () => void };
+}) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const { t, lang } = useI18n();
+  const session = useSession(sessionId);
+  const archived = useProjectArchived(session?.projectId);
+  const offline = useConnectionStore((s) => s.disconnected);
+  const autoRetry = useSnapshotData((s) => s.settings.sessions.autoRetry, false);
+  const live = useSessionLimitsStore((s) => {
+    const limit = s.byId[sessionId];
+    return latestTurnId && limit?.turnId === latestTurnId ? limit : undefined;
+  });
+  const transcriptResume = useTranscriptsStore((s) => s.byId[sessionId]?.limitResume);
+  const limitResume = transcriptResume !== undefined ? transcriptResume : session?.limitResume;
+  const matchedResume =
+    limitResume && latestTurnId && limitResume.failedTurnId === latestTurnId ? limitResume : null;
+  const calledBot = useTranscriptsStore((s) => mayCallBot(s.byId[sessionId], latestTurnId));
+  const ownLimitKnown =
+    matchedResume?.state === "scheduled" ||
+    (matchedResume?.state === "not_scheduled" &&
+      matchedResume.reason !== "policy_denied" &&
+      matchedResume.reason !== "reset_unknown");
+  const own = Boolean(live) || ownLimitKnown || !calledBot;
+  const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
+  const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
+  const unconfirmed = useAccountRecovery(sessionId).data === true;
+  const streak = useTranscriptsStore((s) => limitStreak(s.byId[sessionId]));
+  const providers = useEnabledProviders(session?.provider);
+  const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
+  const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
+  const [picked, setPicked] = useState<string | null>(null);
+
+  const opensNew = isCapabilityAvailable(useCapabilities(), "providers.multi_account_login");
+
+  const start = useMutation({
+    scope: { id: `session-options-${sessionId}` },
+    mutationKey: ["session-account", sessionId],
+    networkMode: "always",
+    retry: false,
+    mutationFn: (accountId: string) => {
+      if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
+      return switchAccount(client, queryClient, sessionId, accountId);
+    },
+    onSuccess: (updated) => {
+      if (updated.id === sessionId) {
+        toast.success(t("limit.switched"));
+        return;
+      }
+      toast.success(t("limit.started"), { description: t("limit.startedHint") });
+      void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
+    },
+    onError: (e) =>
+      toast.error(
+        t(
+          isAccountUnconfirmed(queryClient, sessionId)
+            ? "limit.unconfirmed"
+            : opensNew
+              ? "limit.startError"
+              : "limit.switchError",
+        ),
+        { description: e.message },
+      ),
+  });
+
+  const provider = session?.provider ?? "";
+  const providerName = providers.find((p) => p.id === provider)?.displayName ?? provider;
+  const siblings = accounts.filter((entry) => entry.account.providerKind === provider);
+  const nameOf = (entry: ProviderAccountWithStatus) =>
+    `${providerName} · ${effectiveAccountDisplayName(entry, siblings)}`;
+  const chosenId = session?.accountId ?? null;
+  const moved = live?.sessionAccountId !== undefined && chosenId !== live.sessionAccountId;
+  const marked = Boolean(latestTurnId) && switchedTurn === latestTurnId;
+  const currentId = chosenId ?? `default:${provider}`;
+  const limitedId = live ? (live.accountId ?? `default:${provider}`) : currentId;
+  const switched = (moved || marked) && !(live && currentId === limitedId);
+  const known =
+    active && own && (live || !switched)
+      ? siblings.find((entry) => entry.account.id === limitedId)
+      : undefined;
+  const quota = known ? accountQuotaSummary(known) : null;
+  const limited = live || quota?.isLimited ? known : undefined;
+  const windowId = quota?.isLimited ? quota.limitingWindowId : null;
+  const current = siblings.find((entry) => entry.account.id === currentId);
+  const account = limited ? nameOf(limited) : providerName;
+  const title =
+    !active || !own
+      ? t("limit.plainTitle")
+      : windowId && windowId !== "account"
+        ? t("limit.windowTitle", { account, window: quotaWindowPeriod(windowId, lang) })
+        : t("limit.title", { account });
+
+  const isAccountChanged =
+    matchedResume?.state === "not_scheduled" && matchedResume.reason === "account_changed";
+  const resetsAt = isAccountChanged
+    ? null
+    : item.error.resetsAt !== undefined
+      ? item.error.resetsAt
+      : limitResume !== undefined
+        ? (live?.resetsAt ?? null)
+        : live
+          ? live.resetsAt
+          : quota?.isLimited
+            ? quota.limitingResetsAt
+            : null;
+  const outlook = limitOutlook({
+    resetsAt,
+    scheduled:
+      limitResume !== undefined
+        ? matchedResume?.state === "scheduled"
+          ? true
+          : null
+        : live
+          ? live.resumes && streak <= MAX_RESUMED_STREAK
+          : null,
+    autoRetry: limitResume !== undefined ? true : autoRetry,
+  });
+  const targets =
+    active && own && session && !switched && !unconfirmed && (!opensNew || session.role === "agent")
+      ? switchTargets(accounts, session, limitedId)
+      : [];
+  const target = targets.find((entry) => entry.account.id === picked) ?? targets[0];
+  const busy = Boolean(session && isActiveSession(session)) || switching || retry.pending;
+  const outlookText = () => {
+    if (unconfirmed) return t("limit.unconfirmed");
+    if (!own) return t("limit.outlook.other");
+    if (switched)
+      return t(
+        limitResume === undefined && outlook === "resumes"
+          ? "limit.switchedResumes"
+          : "limit.switchedOutlook",
+        {
+          account: current ? nameOf(current) : providerName,
+        },
+      );
+    if (matchedResume?.state === "scheduled") {
+      return t("limit.resume.scheduled", {
+        when: limitResetLabel(matchedResume.resumeAt, lang),
+      });
+    }
+    if (matchedResume?.state === "not_scheduled") {
+      const reasonText = t(limitResumeReasonKey(matchedResume.reason));
+      const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+      if (
+        matchedResume.reason !== "reset_unknown" &&
+        resetsAt &&
+        !Number.isNaN(resetMs) &&
+        resetMs > Date.now()
+      ) {
+        const usableAt = t("limit.resume.usableAt", { when: limitResetLabel(resetsAt, lang) });
+        return `${usableAt} ${reasonText}`;
+      }
+      return reasonText;
+    }
+    return t(`limit.outlook.${outlook}`, {
+      when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
+    });
+  };
+
+  return (
+    <div
+      role="status"
+      data-part="note"
+      data-tone="failed"
+      className="auth-recovery"
+      data-testid="usage-limit-card"
+    >
+      <span>
+        <Hourglass aria-hidden="true" className="size-4.5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <strong>{title}</strong>
+        {active && <p data-testid="usage-limit-outlook">{outlookText()}</p>}
+        {target && (
+          <>
+            <p>{t(opensNew ? "limit.otherAccount" : "limit.otherAccountHere")}</p>
+            <fieldset
+              aria-label={t(opensNew ? "limit.pick" : "limit.pickHere")}
+              className="mb-[var(--s3u)] grid gap-[var(--s2u)] sm:grid-cols-2"
+            >
+              {targets.map((entry) => {
+                const summary = accountQuotaSummary(entry);
+                const left = summary.remainingPercent;
+                const period =
+                  summary.limitingWindowId && summary.limitingWindowId !== "account"
+                    ? `${quotaWindowPeriod(summary.limitingWindowId, lang)} `
+                    : "";
+                return (
+                  <button
+                    key={entry.account.id}
+                    type="button"
+                    aria-pressed={entry === target}
+                    disabled={busy}
+                    onClick={() => setPicked(entry.account.id)}
+                    className="nara-focus-inset grid min-h-11 min-w-0 gap-[var(--s1u)] rounded-[var(--r-md)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-left text-sm text-[var(--fg2)] outline-none hover:bg-[var(--hov)] hover:text-[var(--fg)] aria-pressed:bg-[var(--sel)] aria-pressed:text-[var(--fg)]"
+                  >
+                    <b className="truncate font-medium">{nameOf(entry)}</b>
+                    <span className="text-2xs text-muted-foreground">
+                      {left === null
+                        ? t("limit.noQuota")
+                        : period + t("subscriptions.remaining", { pct: left })}
+                    </span>
+                  </button>
+                );
+              })}
+            </fieldset>
+          </>
+        )}
+        <details>
+          <summary>{t("authRetry.details")}</summary>
+          <div className="break-words whitespace-pre-wrap">{item.error.message}</div>
+          {item.error.detail && item.error.detail !== item.error.message && (
+            <div className="break-words whitespace-pre-wrap">{item.error.detail}</div>
+          )}
+        </details>
+        {active && (
+          <div className="flex flex-wrap gap-2">
+            {target && (
+              <Button
+                className="pointer-coarse:min-h-11"
+                disabled={offline || busy}
+                onClick={() => start.mutate(target.account.id)}
+              >
+                {t(opensNew ? "limit.start" : "limit.switch")}
+              </Button>
+            )}
+            {own &&
+              !unconfirmed &&
+              (switched ||
+                (matchedResume?.state !== "scheduled" &&
+                  (outlook === "unknown" || outlook === "passed"))) && (
+                <Button
+                  variant="outline"
+                  className="pointer-coarse:min-h-11"
+                  disabled={offline || busy}
+                  onClick={retry.run}
+                >
+                  <RotateCcw /> {t("limit.retry")}
+                </Button>
+              )}
+            <Button asChild variant="outline" className="pointer-coarse:min-h-11">
+              <Link to="/settings/$section" params={{ section: "general" }}>
+                {t("limit.settings")}
+              </Link>
+            </Button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

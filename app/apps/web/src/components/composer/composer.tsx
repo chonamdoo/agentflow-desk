@@ -5,8 +5,17 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
-import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  Archive,
+  ArchiveRestore,
+  FolderTree,
+  GitBranch,
+  ListPlus,
+  Shield,
+  Square,
+  Zap,
+} from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -17,6 +26,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import {
+  createClientMessageId,
+  draftSendFingerprint,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -25,16 +39,32 @@ import {
 } from "@/lib/offline-guard";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
+import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
+import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
-import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
+import {
+  clearFailedDraftSend,
+  type Draft,
+  draftActionAllowed,
+  getDraft,
+  getLiveDraft,
+  peekFailedDraftClientMessageId,
+  recordFailedDraftSend,
+  useComposerStore,
+} from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
-import { useTranscriptsStore } from "@/stores/transcripts";
+import { useUiStore } from "@/stores/ui";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useAccountBlocked,
+} from "./account-unavailable";
 import {
   ComposerBox,
   canSendDraft,
@@ -43,9 +73,11 @@ import {
   isSendKey,
 } from "./composer-box";
 import { ComposerSubmitButton } from "./composer-frame";
+import { type FollowupControl, FollowupSuggestionBar } from "./followup-suggestion";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
-import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
+import { parseSideChatDraft } from "./side-chat-command";
+import { SideChatMenuItem } from "./side-chat-item";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { useComposerSuggestions } from "./use-composer-suggestions";
@@ -64,8 +96,9 @@ export function Composer({
   options,
   hasOverflowOptions = false,
   contextSession,
-  aboveBox,
+  toolItems,
   pinnedBanner,
+  followup,
   footer,
   focusOnMount,
   newConversation = false,
@@ -83,8 +116,9 @@ export function Composer({
   options: ReactNode;
   hasOverflowOptions?: boolean;
   contextSession?: Session;
-  aboveBox?: ReactNode;
+  toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
+  followup?: FollowupControl;
   footer?: ReactNode;
   focusOnMount?: boolean;
   newConversation?: boolean;
@@ -102,6 +136,40 @@ export function Composer({
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source);
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
+  const followupBlocked = useConnectionStore(
+    (s) => s.disconnected || s.viewOnly || draftsLocked(s),
+  );
+  const [followupState, setFollowupState] = useState<{
+    readonly signature: string;
+    readonly index: number;
+    readonly dismissed: boolean;
+  }>({ signature: "", index: 0, dismissed: false });
+  const followupList = followup?.suggestions ?? [];
+  const followupSignature = followupList.map((item) => item.prompt).join("\0");
+  if (followupState.signature !== followupSignature) {
+    setFollowupState({ signature: followupSignature, index: 0, dismissed: false });
+  }
+  const followupIndex =
+    followupState.signature === followupSignature && followupList.length > 0
+      ? followupState.index % followupList.length
+      : 0;
+  const followupDismissed =
+    followupState.signature === followupSignature && followupState.dismissed;
+  const activeFollowup =
+    followup &&
+    followupList.length > 0 &&
+    !running &&
+    !sending &&
+    !pinnedBanner &&
+    !followupBlocked &&
+    !suggestions.open &&
+    !followupDismissed &&
+    draft.text.length === 0 &&
+    draft.attachments.length === 0
+      ? (followupList[followupIndex] ?? null)
+      : null;
+  const setText = useComposerStore((s) => s.setText);
+  const focusComposer = useComposerStore((s) => s.focus);
 
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
@@ -146,6 +214,29 @@ export function Composer({
         return;
       }
     }
+    if (activeFollowup && unmodified) {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        setText(draftKey, activeFollowup.prompt);
+        focusComposer();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setFollowupState({ signature: followupSignature, index: followupIndex, dismissed: true });
+        return;
+      }
+      if (followupList.length > 1 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setFollowupState({
+          signature: followupSignature,
+          index: (followupIndex + delta + followupList.length) % followupList.length,
+          dismissed: false,
+        });
+        return;
+      }
+    }
     if (matchesCombo(e.nativeEvent, shortcut("stop").combo) && (running || stoppable) && onStop) {
       e.preventDefault();
       if (!e.repeat && !stopping) onStop();
@@ -165,10 +256,11 @@ export function Composer({
       voiceStop={onStop}
       voiceStopping={stopping}
       draftKey={draftKey}
-      placeholder={placeholder}
+      placeholder={activeFollowup ? activeFollowup.prompt : placeholder}
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
+      onPrefetchSuggestions={suggestions.prefetch}
       textareaRef={ref}
       focusOnMount={focusOnMount}
       newConversation={newConversation}
@@ -177,8 +269,33 @@ export function Composer({
         open: suggestions.open,
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
-      aboveBox={aboveBox}
       pinnedBanner={pinnedBanner}
+      suggestionBar={
+        activeFollowup && followup ? (
+          <FollowupSuggestionBar
+            suggestion={activeFollowup}
+            index={followupIndex}
+            total={followupList.length}
+            sendOnClick={followup.sendOnClick}
+            busy={followup.busy}
+            onCycle={() =>
+              setFollowupState({
+                signature: followupSignature,
+                index: (followupIndex + 1) % followupList.length,
+                dismissed: false,
+              })
+            }
+            onApply={() => {
+              if (followup.sendOnClick) {
+                followup.onSend(activeFollowup.prompt);
+              } else {
+                setText(draftKey, activeFollowup.prompt);
+                focusComposer();
+              }
+            }}
+          />
+        ) : undefined
+      }
       footer={footer}
       menu={
         <>
@@ -188,6 +305,7 @@ export function Composer({
               title={suggestions.title}
               items={suggestions.items}
               active={suggestions.active}
+              loading={suggestions.loading}
               isSlash={suggestions.trigger?.kind === "command"}
               onHover={suggestions.setActive}
               onPick={(s) => {
@@ -208,6 +326,7 @@ export function Composer({
       options={options}
       hasOverflow={hasOverflowOptions || Boolean(running && canSteer)}
       contextSession={contextSession}
+      toolItems={toolItems}
       actions={
         running &&
         canSteer && (
@@ -256,15 +375,6 @@ export function Composer({
                 ? t("composer.steerMessage")
                 : t("composer.queueMessage")
               : t("role.send")
-          }
-          icon={
-            running ? (
-              mode === "steer" && canSteer ? (
-                <Zap aria-hidden="true" />
-              ) : (
-                <ListPlus aria-hidden="true" />
-              )
-            ) : undefined
           }
         />
       )}
@@ -315,12 +425,52 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   );
 }
 
+function ArchivedSessionNotice({ session, compact }: { session: Session; compact: boolean }) {
+  const { t } = useI18n();
+  const actions = useSessionActions(session);
+  const blockedReason = actions.unarchiveBlockedReason;
+  return (
+    <div
+      className={cn(
+        "mx-auto w-full max-w-[46rem]",
+        compact ? "px-3 pb-3" : "px-3 pb-3 sm:px-6 sm:pb-5",
+      )}
+    >
+      <div
+        role="status"
+        className="flex flex-col gap-2 rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Archive className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">{t("composer.archivedSessionReadonly")}</span>
+          {session.role === "agent" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={actions.unarchivePending || blockedReason !== null}
+              onClick={actions.unarchive}
+              className="shrink-0 pointer-coarse:min-h-11"
+            >
+              <ArchiveRestore className="size-3.5" />
+              {t("thread.unarchive")}
+            </Button>
+          )}
+        </div>
+        {session.role === "agent" && blockedReason && (
+          <p className="text-2xs text-muted-foreground">{blockedReason}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SessionComposer({
   session,
   running,
   checking = false,
-  aboveBox,
   pinnedBanner,
+  followup,
   extraOptions,
   allowSideChat,
   compact = false,
@@ -338,8 +488,8 @@ export function SessionComposer({
   session: Session;
   running: boolean;
   checking?: boolean;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
+  followup?: FollowupControl;
   extraOptions?: ReactNode;
   allowSideChat?: boolean;
   compact?: boolean;
@@ -355,16 +505,20 @@ export function SessionComposer({
   deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
+  const sessionArchived = Boolean(session.archivedAt);
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
+  const accountGone = useAccountBlocked(session);
   const homeMentions = useComposerStore(
     (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
   );
@@ -378,11 +532,10 @@ export function SessionComposer({
   const sendLocked =
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     !!missingContext ||
+    sessionArchived ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
-  const hasCompletedReply = useTranscriptsStore((s) =>
-    hasCompletedAssistantReply(s.byId[session.id]),
-  );
+  const goToSideChat = useOpenSideChat();
+  const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
     readonly token: number;
@@ -405,11 +558,7 @@ export function SessionComposer({
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
       ? t("composer.sideChatNested")
-      : !hasCompletedReply
-        ? t("composer.sideChatNeedsReply")
-        : !sideChatAvailable
-          ? t("composer.sideChatNested")
-          : null;
+      : (sideChatEntry.reason ?? (sideChatAvailable ? null : t("composer.sideChatNested")));
 
   const send = useMutation({
     networkMode: "always",
@@ -420,6 +569,7 @@ export function SessionComposer({
       input,
       targetSession,
       attachedMaterialRef,
+      clientMessageId,
     }: {
       sendMode: SendMode;
       input: UserInputInit;
@@ -431,20 +581,24 @@ export function SessionComposer({
       submittedDraft: Draft;
       attachedMaterialRef?: MaterialRef | null;
       deferClear: boolean;
+      retryKey: string;
+      clientMessageId: string;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return sendToSession(
-        client,
-        targetSession,
-        input,
-        sendMode,
-        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
-      );
+      return sendToSession(client, targetSession, input, sendMode, {
+        clientMessageId,
+        ...(attachedMaterialRef ? { materialRef: attachedMaterialRef } : {}),
+      });
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
-      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) => {
+      const restore = deferClear
+        ? undefined
+        : clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      clearFailedDraftSend(targetSessionId);
+      return restore;
+    },
     onSuccess: (
       _d,
       {
@@ -455,19 +609,50 @@ export function SessionComposer({
         delivered,
         epoch,
         deferClear,
+        clientMessageId,
       },
     ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      setAccountBlocked(targetSessionId, undefined);
+      clearFailedDraftSend(targetSessionId, clientMessageId);
       if (deferClear) {
         clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch, deferClear }, restore) => {
+    onError: (
+      e,
+      {
+        sessionId: targetSessionId,
+        epoch,
+        deferClear,
+        retryKey,
+        clientMessageId,
+        attachedMaterialRef,
+        targetSession,
+      },
+      restore,
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
+      if (
+        shouldPreserveClientMessageIdOnError(e) &&
+        draftSendFingerprint(getLiveDraft(targetSessionId), attachedMaterialRef) === retryKey
+      ) {
+        recordFailedDraftSend(targetSessionId, {
+          fingerprint: retryKey,
+          clientMessageId,
+          epoch,
+        });
+      } else {
+        clearFailedDraftSend(targetSessionId, clientMessageId);
+      }
       onSendErrorRef.current?.(e);
+      if (
+        reportAccountUnavailable(queryClient, targetSessionId, targetSession.accountId ?? null, e)
+      )
+        return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -583,10 +768,14 @@ export function SessionComposer({
       inFlightSendSessionsRef.current.add(targetSessionId);
       const restore = clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       setSideChatPending(true);
+      const askedFrom = window.location.pathname + window.location.search;
       void client
         .startSideChat(targetSessionId, parsed.question ? { question: parsed.question } : {})
         .then((res) => {
-          if (epoch === getComposerDraftAuthEpoch()) openSideChat(targetSessionId, res.sessionId);
+          if (epoch !== getComposerDraftAuthEpoch()) return;
+          const onThatChat = useLayoutStore.getState().shellSessionId === targetSessionId;
+          if (onThatChat || window.location.pathname + window.location.search === askedFrom)
+            goToSideChat(targetSessionId, res.sessionId);
         })
         .catch((e: Error) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;
@@ -616,6 +805,10 @@ export function SessionComposer({
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const attachedMaterialRef = materialRef ?? null;
+    const retryKey = draftSendFingerprint(submittedDraft, attachedMaterialRef);
+    const clientMessageId =
+      peekFailedDraftClientMessageId(targetSessionId, retryKey, epoch) ?? createClientMessageId();
     inFlightSendSessionsRef.current.add(targetSessionId);
     if (beforeSend) {
       const token = ++validateTokenRef.current;
@@ -666,8 +859,10 @@ export function SessionComposer({
       targetSession,
       epoch,
       submittedDraft,
-      attachedMaterialRef: materialRef ?? null,
-      deferClear: Boolean(materialRef),
+      attachedMaterialRef,
+      deferClear: Boolean(attachedMaterialRef),
+      retryKey,
+      clientMessageId,
     });
   };
 
@@ -695,6 +890,9 @@ export function SessionComposer({
         </div>
       </div>
     );
+  }
+  if (sessionArchived) {
+    return <ArchivedSessionNotice session={session} compact={compact} />;
   }
 
   return (
@@ -735,7 +933,15 @@ export function SessionComposer({
         contextSession={
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
         }
-        aboveBox={compact ? undefined : aboveBox}
+        toolItems={
+          !compact &&
+          session.role !== "orchestrator" &&
+          session.role !== "pm" &&
+          allowSideChat !== false &&
+          sideChatEntry.available ? (
+            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
+          ) : undefined
+        }
         pinnedBanner={
           missingContext ? (
             <div role="alert" className="px-[var(--s3u)] py-[var(--s2u)] text-sm">
@@ -759,6 +965,11 @@ export function SessionComposer({
                 </Button>
               </div>
             </>
+          ) : accountGone ? (
+            <>
+              {pinnedBanner}
+              <AccountUnavailableNotice sessionId={session.id} />
+            </>
           ) : (
             pinnedBanner
           )
@@ -776,6 +987,7 @@ export function SessionComposer({
         stopping={stop.isPending}
         canSteer={provider?.capabilities.steer ?? false}
         sending={accountLocked || sending || sendLocked}
+        followup={followup}
         onSend={(input, sendMode) => void submitSessionInput(input, sendMode)}
         onStop={handleStop}
       />

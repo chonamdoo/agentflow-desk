@@ -2,8 +2,8 @@ import {
   type FactoryLimits,
   type FactoryTuning,
   MAX_FACTORY_FIX_ATTEMPTS,
-  MAX_REVIEW_ROUNDS,
   type MergePolicy,
+  NO_SIZE_LIMIT,
 } from "@codeden/contracts";
 import { useId, useState } from "react";
 import { Field } from "@/components/automations/form-bits";
@@ -11,9 +11,11 @@ import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type AgentsDraft, AgentsTuning } from "./agents-tuning";
 import { BudgetFields } from "./budget-fields";
 import { WIP_HELP } from "./meta";
+import { PostMergeWatchEditor } from "./post-merge-watch";
 import { type ScoutDraft, ScoutTuning } from "./scout-tuning";
 import { SpotCheckField } from "./spot-check-tuning";
 
@@ -26,12 +28,9 @@ export type TuningDraft = AgentsDraft &
   Pick<
     FactoryTuning,
     | "requireCi"
-    | "maxChangedLines"
-    | "maxChangedFiles"
     | "auditCommand"
     | "maxFixAttempts"
     | "watchTimeoutMin"
-    | "maxOpenPrs"
     | "learnFromReviews"
     | "spotCheckPercent"
   >;
@@ -39,10 +38,7 @@ export type TuningDraft = AgentsDraft &
 /** The editable tuning knobs of a saved tuning. */
 export function tuningDraft(t: FactoryTuning): TuningDraft {
   return {
-    maxOpenPrs: t.maxOpenPrs,
     requireCi: t.requireCi,
-    maxChangedLines: t.maxChangedLines,
-    maxChangedFiles: t.maxChangedFiles,
     auditCommand: t.auditCommand,
     maxFixAttempts: t.maxFixAttempts,
     watchTimeoutMin: t.watchTimeoutMin,
@@ -87,7 +83,11 @@ const MERGE_POLICY_HELP: Record<MergePolicy, string> = {
 };
 
 const MERGE_POLICY_HINT =
-  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, CI on the default branch is still watched after every merge, and a merge that breaks it is reverted.";
+  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, and if post-merge watch is enabled, a confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass.";
+
+function sizeLimit(limit: number): number | null {
+  return limit === NO_SIZE_LIMIT ? null : limit;
+}
 
 /** True when the limits carry the daily budget factory modes require. */
 export function hasBudget(limits: FactoryLimits): boolean {
@@ -119,6 +119,7 @@ export function LimitsEditor({
   dark?: boolean;
 }) {
   const id = useId();
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
   const [authors, setAuthors] = useState(() => limits.trustedAuthors.join("\n"));
   return (
     <div className="space-y-4" data-testid="limits-editor">
@@ -182,7 +183,7 @@ export function LimitsEditor({
       <Field
         label="Trusted authors"
         htmlFor={`${id}-authors`}
-        help={`GitHub logins, one per line. The factory only takes on issues they open${githubLogin ? `, plus @${githubLogin} (the account AgentFlow uses)` : " and the account AgentFlow uses"}. On a public repository anyone can open an issue: everyone else's are ignored until you let one in.`}
+        help={`GitHub logins, one per line. The factory only takes on issues they open${githubLogin ? `, plus @${githubLogin} (the account Nara uses)` : " and the account Nara uses"}. On a public repository anyone can open an issue: everyone else's are ignored until you let one in.`}
       >
         <Textarea
           id={`${id}-authors`}
@@ -213,7 +214,7 @@ export function LimitsEditor({
         <Field
           label="Auto-merges per day"
           htmlFor={`${id}-merges`}
-          hint="With auto-merge on, the most pull requests AgentFlow merges by itself in a day. Once it's reached, more work waits for tomorrow."
+          hint="With auto-merge on, the most pull requests Nara merges by itself in a day. Once it's reached, more work waits for tomorrow."
         >
           <NumberField
             id={`${id}-merges`}
@@ -226,7 +227,7 @@ export function LimitsEditor({
         <Field
           label="Pause after failures"
           htmlFor={`${id}-fails`}
-          hint="The factory pauses after this many failed merge checks or reverts in a row, so a broken setup doesn't keep spending. Resume it from the factory panel."
+          hint="The factory pauses after this many failed items or red-CI holds in a row, so a broken setup doesn't keep spending. Other holds do not count toward this streak. Resume it from the factory panel."
         >
           <NumberField
             id={`${id}-fails`}
@@ -239,26 +240,23 @@ export function LimitsEditor({
           />
         </Field>
       </div>
-      {tuning && onTuningChange && (
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field
-            label="PRs open at most"
-            htmlFor={`${id}-open-prs`}
-            hint={WIP_HELP}
-            help="Empty: the same as Agents at once."
-          >
-            <NumberField
-              id={`${id}-open-prs`}
-              optional
-              min={1}
-              value={tuning.maxOpenPrs}
-              placeholder={`${limits.maxConcurrentSessions} (Agents at once)`}
-              onChange={(maxOpenPrs) => onTuningChange({ ...tuning, maxOpenPrs })}
-              className="text-[13px]"
-            />
-          </Field>
-        </div>
-      )}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Field
+          label="PRs open at most"
+          htmlFor={`${id}-open-prs`}
+          hint={WIP_HELP}
+          help="No new build starts at this many."
+        >
+          <NumberField
+            id={`${id}-open-prs`}
+            min={1}
+            max={NO_SIZE_LIMIT}
+            value={limits.maxOpenPrs}
+            onChange={(maxOpenPrs) => onChange({ ...limits, maxOpenPrs })}
+            className="text-[length:var(--t-ui)]"
+          />
+        </Field>
+      </div>
       <Field
         label="Protected paths"
         htmlFor={`${id}-paths`}
@@ -297,55 +295,62 @@ export function LimitsEditor({
       {dark && tuning && onTuningChange && (
         <ScoutTuning tuning={tuning} onChange={onTuningChange} />
       )}
-      {tuning && onTuningChange && (
-        <div className="space-y-3 border-t border-border pt-4" data-testid="merge-check-tuning">
-          <div>
-            <p className="text-[13px] font-medium">Merge checks</p>
-            <p className="text-3xs text-muted-foreground">
-              What a pull request must meet before it is ready to merge.
-            </p>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field
-              label="Largest change (lines)"
-              htmlFor={`${id}-lines`}
-              help="Lockfiles and generated files don't count. Leave empty for no limit."
-            >
-              <NumberField
-                id={`${id}-lines`}
-                optional
-                min={1}
-                value={tuning.maxChangedLines}
-                placeholder="No limit"
-                onChange={(maxChangedLines) => onTuningChange({ ...tuning, maxChangedLines })}
-                className="text-[13px]"
-              />
-            </Field>
-            <Field
-              label="Most files changed"
-              htmlFor={`${id}-files`}
-              help="Leave empty for no limit."
-            >
-              <NumberField
-                id={`${id}-files`}
-                optional
-                min={1}
-                value={tuning.maxChangedFiles}
-                placeholder="No limit"
-                onChange={(maxChangedFiles) => onTuningChange({ ...tuning, maxChangedFiles })}
-                className="text-[13px]"
-              />
-            </Field>
-          </div>
+      <div className="space-y-3 border-t border-border pt-4" data-testid="merge-check-tuning">
+        <div>
+          <p className="text-[length:var(--t-ui)] font-medium">Merge checks</p>
           <p className="text-3xs text-muted-foreground">
-            Over the limit, the project manager splits the work or allows it as one change (an
-            initial scaffold, say). Nothing waits on you.
+            What a pull request must meet before it is ready to merge.
           </p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field
+            label="Largest change (lines)"
+            htmlFor={`${id}-lines`}
+            help="Lockfiles and generated files don't count. Leave empty for no limit."
+          >
+            <NumberField
+              id={`${id}-lines`}
+              optional
+              min={1}
+              max={NO_SIZE_LIMIT}
+              value={sizeLimit(limits.maxReviewableLines)}
+              placeholder="No limit"
+              onChange={(lines) =>
+                onChange({ ...limits, maxReviewableLines: lines ?? NO_SIZE_LIMIT })
+              }
+              className="text-[length:var(--t-ui)]"
+            />
+          </Field>
+          <Field
+            label="Most files changed"
+            htmlFor={`${id}-files`}
+            help="Leave empty for no limit."
+          >
+            <NumberField
+              id={`${id}-files`}
+              optional
+              min={1}
+              max={NO_SIZE_LIMIT}
+              value={sizeLimit(limits.maxReviewableFiles)}
+              placeholder="No limit"
+              onChange={(files) =>
+                onChange({ ...limits, maxReviewableFiles: files ?? NO_SIZE_LIMIT })
+              }
+              className="text-[length:var(--t-ui)]"
+            />
+          </Field>
+        </div>
+        <p className="text-3xs text-muted-foreground">
+          A pull request over either number stops and waits for you.
+        </p>
+      </div>
+      {tuning && onTuningChange && (
+        <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <Field
               label="Revise rounds"
               htmlFor={`${id}-fixes`}
-              hint={`How many times the builder may revise a pull request after the reviewer asks for changes or a merge check fails (up to ${MAX_FACTORY_FIX_ATTEMPTS}, capping total reviews at ${MAX_REVIEW_ROUNDS} rounds). After that the item stops so you can step back and reconsider the approach before retrying.`}
+              hint="The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes, so this number has no effect now. When CI or a merge check fails, the item stops and waits for you."
             >
               <NumberField
                 id={`${id}-fixes`}
@@ -359,13 +364,25 @@ export function LimitsEditor({
             <Field
               label="Watch main CI (minutes)"
               htmlFor={`${id}-watch`}
-              hint="After an automatic merge, how long the factory watches CI on the default branch. A failure while it watches reverts the merge; CI still running after this long counts as done."
+              hint="After a merge with post-merge watch enabled, how long the factory watches signals. A confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass for you to review and merge."
             >
               <NumberField
                 id={`${id}-watch`}
                 min={1}
-                value={tuning.watchTimeoutMin}
-                onChange={(watchTimeoutMin) => onTuningChange({ ...tuning, watchTimeoutMin })}
+                value={
+                  limits.mainCiWatchSeconds !== undefined
+                    ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
+                    : tuning.watchTimeoutMin
+                }
+                onChange={(minutes) => {
+                  const clamped = Math.max(1, Math.round(minutes));
+                  onChange({
+                    ...limits,
+                    mainCiWatchSeconds: clamped * 60,
+                  });
+                  onTuningChange({ ...tuning, watchTimeoutMin: clamped });
+                }}
+                data-testid="factory-post-merge-duration"
                 className="text-[13px]"
               />
             </Field>
@@ -416,6 +433,7 @@ export function LimitsEditor({
           </Field>
         </div>
       )}
+      {watchAvailable && <PostMergeWatchEditor limits={limits} onChange={onChange} />}
       {tuning && onTuningChange && (
         <AgentsTuning value={tuning} onChange={(a) => onTuningChange({ ...tuning, ...a })} />
       )}

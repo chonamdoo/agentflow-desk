@@ -33,6 +33,7 @@ data class BotSummary(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
     @kotlinx.serialization.Transient val hasServerSlug: Boolean = false,
 ) {
     val isPaused: Boolean
@@ -139,6 +140,24 @@ data class ApprovalSummary(
 
 @Immutable
 @Serializable
+data class SkillScriptFile(
+    val relPath: String,
+    val sha256: String,
+    val bytes: Long,
+)
+
+@Immutable
+@Serializable
+data class SkillScriptApproval(
+    val skillId: String,
+    val skillName: String,
+    val treeSha256: String,
+    val files: ImmutableList<SkillScriptFile> = persistentListOf(),
+    val keptUntil: String = "",
+)
+
+@Immutable
+@Serializable
 data class BotApprovalItem(
     val approvalId: String,
     val botId: String,
@@ -153,6 +172,9 @@ data class BotApprovalItem(
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
+    val skillScript: SkillScriptApproval? = null,
+    val stoppedRun: Boolean = false,
+    val awaitingSend: Boolean = false,
 )
 
 @Serializable
@@ -237,7 +259,12 @@ data class OutboundSendPreview(
     val attachmentSha256s: ImmutableList<String> = persistentListOf(),
     val threadId: String? = null,
     val payloadSha256: String,
-)
+    val wireJson: String? = null,
+    val unlistedChannelName: String? = null,
+) {
+    val channelLabelKo: String
+        get() = unlistedChannelName ?: kind.labelKo
+}
 
 @Immutable
 data class BotRoutineSummary(
@@ -474,6 +501,7 @@ data class ApprovalDecision(
     val policyEpoch: Int = 0,
     /** Approving financial or destructive work needs a server challenge signed by the biometric-bound key before dispatch. */
     val needsBiometricChallenge: Boolean = false,
+    val stoppedRun: StoppedRunTarget? = null,
 )
 
 @Serializable
@@ -483,6 +511,7 @@ data class ApprovalOutcome(
     val exitCode: AfExitCode,
     val awaitingSnapshot: Boolean,
     val detail: String,
+    val errorCode: String? = null,
 )
 
 @Serializable
@@ -511,7 +540,7 @@ data class RunDiffFile(
 @Serializable
 data class EstopState(
     val active: Boolean,
-    val containmentGrade: String = "D · seatbelt",
+    val containmentGrade: String? = null,
     val updatedAtEpochMs: Long = 0L,
 )
 
@@ -551,6 +580,12 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val liveSurfaceAvailable: Boolean = false,
+    val sideChatAvailable: Boolean = false,
+    val providers: ProviderDirectory = ProviderDirectory(),
+    val followupsEnabled: Boolean = true,
+    val followupsSendOnClick: Boolean = false,
+    val knownSessionIds: Set<String>? = null,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -853,12 +888,18 @@ data class ProjectSessionSummary(
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
+    val parentSessionId: String? = null,
+    val forkKind: String? = null,
+    val archivedAt: String? = null,
 ) {
+    val isSideChat: Boolean
+        get() = forkKind == "side_chat"
+
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
 
     val isArchived: Boolean
-        get() = status.trim().equals("archived", ignoreCase = true)
+        get() = !archivedAt.isNullOrBlank() || status.trim().equals("archived", ignoreCase = true)
 
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
@@ -904,6 +945,15 @@ data class RegisteredProject(
 )
 
 @Immutable
+enum class SessionMessageTurnState {
+    SENT,
+    QUEUED,
+    CANCELLED;
+
+    val isSent: Boolean get() = this == SENT
+}
+
+@Immutable
 data class ProjectSessionMessage(
     val messageId: String,
     val role: BotChatRole,
@@ -913,12 +963,28 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
+    val hasAttachments: Boolean = false,
+    val rawUserText: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
 }
 
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
+
+fun formatReplyQuote(text: String, maxChars: Int = 280): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+    val clipped = if (trimmed.length > maxChars) trimmed.take(maxChars).trimEnd() + "…" else trimmed
+    return clipped.lineSequence().joinToString("\n") { line -> "> $line" }
+}
+
+fun appendQuotedReply(draft: String, replyText: String, maxChars: Int = 280): String {
+    val quote = formatReplyQuote(replyText, maxChars)
+    if (quote.isEmpty()) return draft
+    return if (draft.isEmpty()) quote else "$draft\n\n$quote"
+}
 
 fun isRustWhitespace(c: Char): Boolean = when (c) {
     in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
@@ -1047,11 +1113,33 @@ object InlineA2UiFences {
 }
 
 @Immutable
+data class QueuedSessionMessage(
+    val messageId: String,
+    val text: String,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean = false,
+)
+
+class SessionDetailFetchException(
+    val httpStatus: Int,
+    val errorCode: String? = null,
+    message: String,
+) : IllegalStateException(message)
+
+@Immutable
 data class ProjectSessionDetail(
     val session: ProjectSessionSummary,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
+    val reportedTodo: ReportedTodoList? = null,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
+    val activeTodoPlan: ActiveTodoPlan? = null,
+    val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
+    val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),
+    val followups: FollowupList? = null,
 )
 
 @Immutable

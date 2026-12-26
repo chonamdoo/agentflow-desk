@@ -29,8 +29,9 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
+use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::run_db;
 
 const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;
@@ -150,7 +151,13 @@ pub enum PolledAfRunStatus {
     },
 }
 
-fn delegation_poll_interval() -> Duration {
+fn delegation_poll_interval(realtime: &Batch4State) -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(interval) = realtime.delegation_poll_interval() {
+        return interval;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = realtime;
     let raw_ms = std::env::var("AFDESK_DELEGATION_POLL_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -330,7 +337,7 @@ pub fn is_real_git_repo(path: &Path) -> bool {
         })
 }
 
-fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = val
             .get(*key)
@@ -992,7 +999,9 @@ fn stop_block_cause(
         StopEnforceError::Denied(PolicyDenyReason::ReadOnlyUnavailable) => {
             "프로바이더가 읽기 전용 실행을 지원하지 않아"
         }
-        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => "대상 경로가 보호 경로라",
+        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => {
+            "대상 폴더가 보호하는 폴더이거나 실제 위치를 확인할 수 없어"
+        }
         StopEnforceError::StateUnavailable(db_err) => {
             crate::policy_shadow::log_stop_state_unavailable(db_err);
             "정지 상태를 확인하지 못해"
@@ -1637,6 +1646,7 @@ async fn submit_persisted_delegation(
     };
     let provider = start_provider_from_argv(&argv);
     let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
+    let preset = capped_worker_preset(data_dir, preset, false).await;
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let deleg_host_mode = realtime.current_host_mode();
@@ -2223,7 +2233,7 @@ pub fn resume_active_af_delegations_on_boot(
             let shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut shutdown_rx = shutdown_rx;
-                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                     return;
                 }
                 if attempted {
@@ -2268,7 +2278,7 @@ pub fn resume_active_af_delegations_on_boot(
                 let realtime = Arc::clone(&realtime);
                 let mut shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                         return;
                     }
                     mark_workflow_delegation_needs_you(
@@ -2326,7 +2336,7 @@ pub fn resume_active_af_delegations_on_boot(
             let realtime = Arc::clone(&realtime);
             let mut shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
-                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                     return;
                 }
                 resume_workflow_after_verified_delegation_safe(
@@ -2375,7 +2385,7 @@ pub fn resume_active_af_delegations_on_boot(
                     }
                     None => {
                         let mut shutdown_rx = shutdown_rx;
-                        if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                        if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                             return;
                         }
                         fail_unconfirmed_delegation(
@@ -2395,9 +2405,10 @@ pub fn resume_active_af_delegations_on_boot(
             Ok(p) if Path::new(&p.path).is_dir() => p,
             _ => {
                 let db = Arc::clone(&db);
+                let realtime = Arc::clone(&realtime);
                 let mut shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                         return;
                     }
                     fail_unconfirmed_delegation(
@@ -2705,7 +2716,7 @@ async fn mark_workflow_run_needs_you_on_resume_failure(
     let wf_rid = workflow_run_id.to_string();
     let _ = run_db(db, move |d| {
         let now = af_desk_db::write::now_millis();
-        d.with_conn(|conn| {
+        d.with_write_tx(|conn| {
             let changed = conn.execute(
                 "UPDATE workflow_runs \
                  SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
@@ -2886,6 +2897,7 @@ async fn fail_unconfirmed_delegation(
 
 async fn wait_until_estop_clear(
     db: &Arc<DeskDb>,
+    realtime: &Batch4State,
     shutdown_rx: &mut Option<watch::Receiver<bool>>,
 ) -> bool {
     loop {
@@ -2893,7 +2905,7 @@ async fn wait_until_estop_clear(
         if !active {
             return false;
         }
-        if sleep_or_shutdown(delegation_poll_interval(), shutdown_rx).await {
+        if sleep_or_shutdown(delegation_poll_interval(realtime), shutdown_rx).await {
             return true;
         }
     }
@@ -2909,7 +2921,7 @@ async fn resubmit_pending_delegation(
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let mut shutdown_rx = shutdown_rx;
-    if wait_until_estop_clear(db, &mut shutdown_rx).await {
+    if wait_until_estop_clear(db, realtime, &mut shutdown_rx).await {
         return;
     }
     let attempted_before = {
@@ -2999,7 +3011,7 @@ fn spawn_af_delegation_poller_with_delay(
         {
             return;
         }
-        let poll_interval = delegation_poll_interval();
+        let poll_interval = delegation_poll_interval(&ctx.realtime);
         let max_wait = delegation_max_wait();
         poll_af_delegation_until_terminal(ctx, poll_interval, max_wait, RUN_DONE_TOTAL_BUDGET)
             .await;
@@ -4531,5 +4543,72 @@ mod tests {
         )
         .await;
         assert_eq!(card_coord_fallback, WorkerAutonomyPreset::Interactive);
+    }
+
+    fn resume_run_state(db: &DeskDb) -> (String, i64) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status, state_seq FROM workflow_runs WHERE workflow_run_id = 'wfr-resume'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .expect("read workflow run")
+    }
+
+    #[tokio::test]
+    async fn resume_failure_keeps_the_run_status_when_its_event_cannot_be_written() {
+        let fx = TempDelegationDb::open("resume-event-failure");
+        fx.db
+            .create_bot(&json!({
+                "botId": "bot-resume",
+                "slug": "bot-resume",
+                "displayName": "bot-resume",
+                "role": "coding",
+                "autonomyLevel": 1
+            }))
+            .expect("create bot");
+        fx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_sha256,
+                         bot_id, status, step_count, state_seq, state_json, state_sha256,
+                         created_at, updated_at)
+                     VALUES ('wfr-resume', 'wf-resume', 'sha', 'bot-resume', 'RUNNING', 1, 1,
+                         '{}', 'sha', 0, 0);
+                     CREATE TRIGGER reject_needs_you_event BEFORE INSERT ON events
+                     WHEN NEW.type = 'workflow.run.needs_you'
+                     BEGIN SELECT RAISE(ABORT, 'reject needs_you event'); END;",
+                )?;
+                Ok(())
+            })
+            .expect("seed running workflow");
+        let realtime = Arc::new(Batch4State::default());
+
+        mark_workflow_run_needs_you_on_resume_failure(
+            &fx.db,
+            &realtime,
+            "wfr-resume",
+            1,
+            "workflow_state_conflict",
+        )
+        .await;
+        assert_eq!(resume_run_state(&fx.db), ("RUNNING".to_string(), 1));
+
+        fx.db
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER reject_needs_you_event;")?;
+                Ok(())
+            })
+            .expect("drop trigger");
+        mark_workflow_run_needs_you_on_resume_failure(
+            &fx.db,
+            &realtime,
+            "wfr-resume",
+            1,
+            "workflow_state_conflict",
+        )
+        .await;
+        assert_eq!(resume_run_state(&fx.db), ("NEEDS_YOU".to_string(), 2));
     }
 }

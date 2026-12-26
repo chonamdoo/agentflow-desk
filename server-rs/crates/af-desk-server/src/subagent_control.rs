@@ -8,26 +8,33 @@ use af_desk_db::{
     DbError, DeskDb, EventRecord, InsertSubagentStopParams, ItemRecord, SessionRecord,
     SubagentStopState, ThreadRecord,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
-use crate::providers::SupportedProvider;
+use crate::providers::feature_flags::supports_subagent_stop;
+pub use crate::turn_control_wire::{
+    ClaudeControlChannelReceiver, ClaudeStopTaskCommand, StopTaskWireOutcome,
+};
+#[cfg(test)]
+pub(crate) use crate::turn_control_wire::{
+    build_claude_stop_task_request, parse_claude_control_response,
+};
 
 pub(crate) const CONNECTION_ID_HEADER: &str = "x-af-connection-id";
 
 tokio::task_local! {
-    pub(crate) static REQUEST_CONNECTION_ID: Option<String>;
+    pub static REQUEST_CONNECTION_ID: Option<String>;
 }
 
-pub(crate) fn current_request_connection_id() -> Option<String> {
+pub fn current_request_connection_id() -> Option<String> {
     REQUEST_CONNECTION_ID.try_with(Clone::clone).ok().flatten()
 }
 
-pub(crate) fn extract_connection_id_header(headers: &http::HeaderMap) -> Option<String> {
+pub fn extract_connection_id_header(headers: &http::HeaderMap) -> Option<String> {
     let mut values = headers.get_all(CONNECTION_ID_HEADER).iter();
     let first = values.next()?;
     if values.next().is_some() {
@@ -46,29 +53,10 @@ const MAX_ISSUED_GRANTS: usize = 4096;
 const MAX_EVER_ISSUED_TARGETS: usize = 4096;
 const STOP_CMD_CHANNEL_CAPACITY: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopTaskWireOutcome {
-    Success,
-    Error,
-    Disconnected,
-}
-
-pub(crate) struct ClaudeStopTaskCommand {
-    pub(crate) request_id: String,
-    pub(crate) task_id: String,
-    pub(crate) response_timeout: Duration,
-    pub(crate) reply_tx: oneshot::Sender<StopTaskWireOutcome>,
-}
-
 #[derive(Clone)]
-pub(crate) struct ClaudeControlChannelSender {
+pub struct ClaudeControlChannelSender {
     cmd_tx: mpsc::Sender<ClaudeStopTaskCommand>,
     stdin_alive: Arc<AtomicBool>,
-}
-
-pub(crate) struct ClaudeControlChannelReceiver {
-    pub(crate) cmd_rx: mpsc::Receiver<ClaudeStopTaskCommand>,
-    pub(crate) stdin_alive: Arc<AtomicBool>,
 }
 
 pub(crate) fn claude_control_channel() -> (ClaudeControlChannelSender, ClaudeControlChannelReceiver)
@@ -87,6 +75,9 @@ pub(crate) fn claude_control_channel() -> (ClaudeControlChannelSender, ClaudeCon
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchError;
+
 impl ClaudeControlChannelSender {
     pub(crate) fn is_available(&self) -> bool {
         !self.cmd_tx.is_closed() && self.stdin_alive.load(Ordering::Acquire)
@@ -96,12 +87,12 @@ impl ClaudeControlChannelSender {
         self.stdin_alive.store(false, Ordering::Release);
     }
 
-    pub(crate) fn dispatch(
+    pub fn dispatch(
         &self,
         request_id: String,
         task_id: String,
         response_timeout: Duration,
-    ) -> Result<oneshot::Receiver<StopTaskWireOutcome>, ()> {
+    ) -> Result<oneshot::Receiver<StopTaskWireOutcome>, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .try_send(ClaudeStopTaskCommand {
@@ -110,41 +101,13 @@ impl ClaudeControlChannelSender {
                 response_timeout,
                 reply_tx,
             })
-            .map_err(|_| ())?;
+            .map_err(|_| DispatchError)?;
         Ok(reply_rx)
     }
 }
 
-pub(crate) fn build_claude_stop_task_request(request_id: &str, task_id: &str) -> String {
-    json!({
-        "type": "control_request",
-        "request_id": request_id,
-        "request": {
-            "subtype": "stop_task",
-            "task_id": task_id,
-        }
-    })
-    .to_string()
-}
-
-pub(crate) fn parse_claude_control_response(val: &Value) -> Option<(&str, StopTaskWireOutcome)> {
-    if val.get("type").and_then(Value::as_str) != Some("control_response") {
-        return None;
-    }
-    let response = val.get("response")?.as_object()?;
-    let request_id = response
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?;
-    let outcome = match response.get("subtype").and_then(Value::as_str) {
-        Some("success") => StopTaskWireOutcome::Success,
-        _ => StopTaskWireOutcome::Error,
-    };
-    Some((request_id, outcome))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum PrincipalKey {
+pub enum PrincipalKey {
     Local,
     Attach(String),
     Mobile(String),
@@ -167,16 +130,16 @@ struct ActiveWsConn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SubagentTargetBinding {
-    pub(crate) project_id: Option<String>,
-    pub(crate) session_id: String,
-    pub(crate) parent_thread_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) item_id: String,
-    pub(crate) child_thread_id: String,
-    pub(crate) provider: String,
-    pub(crate) task_id: String,
-    pub(crate) execution_gen: u64,
+pub struct SubagentTargetBinding {
+    pub project_id: Option<String>,
+    pub session_id: String,
+    pub parent_thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub child_thread_id: String,
+    pub provider: String,
+    pub task_id: String,
+    pub execution_gen: u64,
 }
 
 #[derive(Clone)]
@@ -195,21 +158,21 @@ struct LiveSubagentHandle {
     handle_active: bool,
 }
 
-pub(crate) struct ActiveGenerationMeta {
-    pub(crate) turn_id: String,
-    pub(crate) task_id: String,
-    pub(crate) execution_gen: u64,
+pub struct ActiveGenerationMeta {
+    pub turn_id: String,
+    pub task_id: String,
+    pub execution_gen: u64,
 }
 
-pub(crate) struct ReservedStopDispatch {
-    pub(crate) request_id: String,
-    pub(crate) task_id: String,
-    pub(crate) channel: ClaudeControlChannelSender,
-    pub(crate) outcome_tx: watch::Sender<Option<SubagentStopState>>,
-    pub(crate) outcome_rx: watch::Receiver<Option<SubagentStopState>>,
+pub struct ReservedStopDispatch {
+    pub request_id: String,
+    pub task_id: String,
+    pub channel: ClaudeControlChannelSender,
+    pub outcome_tx: watch::Sender<Option<SubagentStopState>>,
+    pub outcome_rx: watch::Receiver<Option<SubagentStopState>>,
 }
 
-pub(crate) enum ReserveStopOutcome {
+pub enum ReserveStopOutcome {
     Reserved(ReservedStopDispatch),
     Stale,
     NotFound,
@@ -218,22 +181,22 @@ pub(crate) enum ReserveStopOutcome {
     DatabaseError,
 }
 
-pub(crate) struct ReserveStopInput<'a> {
-    pub(crate) db: &'a DeskDb,
-    pub(crate) principal: &'a PrincipalKey,
-    pub(crate) caller_connection_id: Option<&'a str>,
-    pub(crate) control_id: &'a str,
-    pub(crate) binding: &'a SubagentTargetBinding,
+pub struct ReserveStopInput<'a> {
+    pub db: &'a DeskDb,
+    pub principal: &'a PrincipalKey,
+    pub caller_connection_id: Option<&'a str>,
+    pub control_id: &'a str,
+    pub binding: &'a SubagentTargetBinding,
 }
 
-pub(crate) struct WinningGrantCheck<'a> {
-    pub(crate) session_id: &'a str,
-    pub(crate) item_id: &'a str,
-    pub(crate) control_id: &'a str,
-    pub(crate) principal: &'a PrincipalKey,
-    pub(crate) caller_connection_id: Option<&'a str>,
-    pub(crate) expected: &'a SubagentTargetBinding,
-    pub(crate) expected_sha256: &'a str,
+pub struct WinningGrantCheck<'a> {
+    pub session_id: &'a str,
+    pub item_id: &'a str,
+    pub control_id: &'a str,
+    pub principal: &'a PrincipalKey,
+    pub caller_connection_id: Option<&'a str>,
+    pub expected: &'a SubagentTargetBinding,
+    pub expected_sha256: &'a str,
 }
 
 pub(crate) fn control_id_sha256(control_id: &str) -> String {
@@ -381,7 +344,7 @@ pub struct WsSubagentControl {
 }
 
 impl WsSubagentControl {
-    pub(crate) fn new(
+    pub fn new(
         coordinator: Arc<SubagentControlCoordinator>,
         principal: PrincipalKey,
         access_check: WsAccessChecker,
@@ -395,14 +358,14 @@ impl WsSubagentControl {
         }
     }
 
-    pub(crate) fn connection_id(&self) -> &str {
+    pub fn connection_id(&self) -> &str {
         self.registration.connection_id()
     }
 }
 
 #[derive(Clone)]
 pub struct HttpSubagentControl {
-    pub(crate) coordinator: Arc<SubagentControlCoordinator>,
+    pub coordinator: Arc<SubagentControlCoordinator>,
     pub(crate) principal: Option<PrincipalKey>,
     pub(crate) connection_id: String,
     pub(crate) writable: bool,
@@ -410,7 +373,7 @@ pub struct HttpSubagentControl {
 }
 
 impl HttpSubagentControl {
-    pub(crate) fn new(
+    pub fn new(
         coordinator: Arc<SubagentControlCoordinator>,
         principal: Option<PrincipalKey>,
         connection_id: String,
@@ -427,17 +390,17 @@ impl HttpSubagentControl {
     }
 }
 
-pub(crate) struct HttpEnrichContext<'a> {
-    pub(crate) db: &'a DeskDb,
-    pub(crate) data_dir: &'a Path,
-    pub(crate) session: &'a SessionRecord,
-    pub(crate) raw_project_id: Option<&'a str>,
-    pub(crate) aliases: &'a Registry,
-    pub(crate) threads: &'a [ThreadRecord],
+pub struct HttpEnrichContext<'a> {
+    pub db: &'a DeskDb,
+    pub data_dir: &'a Path,
+    pub session: &'a SessionRecord,
+    pub raw_project_id: Option<&'a str>,
+    pub aliases: &'a Registry,
+    pub threads: &'a [ThreadRecord],
 }
 
 impl SubagentControlCoordinator {
-    pub(crate) fn response_timeout(&self) -> Duration {
+    pub fn response_timeout(&self) -> Duration {
         #[cfg(any(test, feature = "test-support"))]
         if let Ok(guard) = self.response_timeout_override.lock()
             && let Some(timeout) = *guard
@@ -547,7 +510,7 @@ impl SubagentControlCoordinator {
         guard.turn_version_supported.insert(key, supported);
     }
 
-    pub(crate) fn is_turn_version_supported(&self, session_id: &str, turn_id: &str) -> bool {
+    pub fn is_turn_version_supported(&self, session_id: &str, turn_id: &str) -> bool {
         let guard = self
             .inner
             .lock()
@@ -559,14 +522,34 @@ impl SubagentControlCoordinator {
             .unwrap_or(false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_local_agent_handle_for_provider_check(
+        &self,
+        session_id: String,
+        provider: &str,
+    ) -> bool {
+        self.register_local_agent_handle(
+            SubagentTargetBinding {
+                project_id: None,
+                session_id,
+                parent_thread_id: "root".to_string(),
+                turn_id: "turn-1".to_string(),
+                item_id: "item-1".to_string(),
+                child_thread_id: "child-1".to_string(),
+                provider: provider.to_string(),
+                task_id: "task-1".to_string(),
+                execution_gen: 0,
+            },
+            claude_control_channel().0,
+        )
+    }
+
     pub(crate) fn register_local_agent_handle(
         &self,
         mut binding: SubagentTargetBinding,
         channel: ClaudeControlChannelSender,
     ) -> bool {
-        if binding.task_id.trim().is_empty()
-            || SupportedProvider::from_id(&binding.provider) != Ok(SupportedProvider::Claude)
-        {
+        if binding.task_id.trim().is_empty() || !supports_subagent_stop(&binding.provider) {
             return false;
         }
         let mut guard = self
@@ -596,7 +579,7 @@ impl SubagentControlCoordinator {
         true
     }
 
-    pub(crate) fn current_generation_meta(
+    pub fn current_generation_meta(
         &self,
         session_id: &str,
         item_id: &str,
@@ -669,11 +652,7 @@ impl SubagentControlCoordinator {
         }
     }
 
-    pub(crate) fn child_lock(
-        &self,
-        session_id: &str,
-        item_id: &str,
-    ) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn child_lock(&self, session_id: &str, item_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .inner
             .lock()
@@ -693,9 +672,7 @@ impl SubagentControlCoordinator {
         binding: &SubagentTargetBinding,
         already_stopped: bool,
     ) -> Option<String> {
-        if already_stopped
-            || SupportedProvider::from_id(&binding.provider) != Ok(SupportedProvider::Claude)
-        {
+        if already_stopped || !supports_subagent_stop(&binding.provider) {
             return None;
         }
         let mut guard = self
@@ -776,7 +753,7 @@ impl SubagentControlCoordinator {
         Some(control_id)
     }
 
-    pub(crate) fn matches_winning_grant(&self, check: WinningGrantCheck<'_>) -> bool {
+    pub fn matches_winning_grant(&self, check: WinningGrantCheck<'_>) -> bool {
         let guard = self
             .inner
             .lock()
@@ -807,7 +784,7 @@ impl SubagentControlCoordinator {
             && control_id_sha256(check.control_id) == check.expected_sha256
     }
 
-    pub(crate) fn in_flight_receiver(
+    pub fn in_flight_receiver(
         &self,
         session_id: &str,
         item_id: &str,
@@ -822,10 +799,7 @@ impl SubagentControlCoordinator {
             .cloned()
     }
 
-    pub(crate) fn reserve_and_persist_stop(
-        &self,
-        input: ReserveStopInput<'_>,
-    ) -> ReserveStopOutcome {
+    pub fn reserve_and_persist_stop(&self, input: ReserveStopInput<'_>) -> ReserveStopOutcome {
         let mut guard = self
             .inner
             .lock()
@@ -910,7 +884,7 @@ impl SubagentControlCoordinator {
         })
     }
 
-    pub(crate) fn clear_in_flight_watcher(&self, session_id: &str, item_id: &str) {
+    pub fn clear_in_flight_watcher(&self, session_id: &str, item_id: &str) {
         let mut guard = self
             .inner
             .lock()
@@ -920,7 +894,7 @@ impl SubagentControlCoordinator {
             .remove(&(session_id.to_string(), item_id.to_string()));
     }
 
-    pub(crate) fn enrich_items_for_http(
+    pub fn enrich_items_for_http(
         &self,
         ctx: &HttpEnrichContext<'_>,
         items: &mut [ItemRecord],
@@ -934,9 +908,7 @@ impl SubagentControlCoordinator {
             aliases,
             threads,
         } = *ctx;
-        if !caller.writable
-            || SupportedProvider::from_id(&session.provider) != Ok(SupportedProvider::Claude)
-        {
+        if !caller.writable || !supports_subagent_stop(&session.provider) {
             return false;
         }
         let Some(principal) = caller.principal.as_ref() else {
@@ -1028,7 +1000,7 @@ impl SubagentControlCoordinator {
         attached_any
     }
 
-    pub(crate) fn enrich_ws_events(
+    pub fn enrich_ws_events(
         db: &DeskDb,
         data_dir: Option<&Path>,
         aliases: &Registry,
@@ -1102,7 +1074,7 @@ impl SubagentControlCoordinator {
             let Some(session) = session else {
                 continue;
             };
-            if SupportedProvider::from_id(&session.provider) != Ok(SupportedProvider::Claude) {
+            if !supports_subagent_stop(&session.provider) {
                 continue;
             }
             if !is_session_writable_for_stop(
@@ -1270,7 +1242,9 @@ fn is_child_thread_bound_on_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::SupportedProvider;
     use crate::providers::claude::claude_version_supports_subagent_stop;
+    use serde_json::json;
 
     fn sample_binding(item_id: &str, task_id: &str, execution_gen: u64) -> SubagentTargetBinding {
         SubagentTargetBinding {

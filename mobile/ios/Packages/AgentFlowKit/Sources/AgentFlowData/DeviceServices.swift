@@ -28,6 +28,15 @@ public enum DevicePreferences {
             endMinute: defaults.object(forKey: quietEndKey) as? Int ?? QuietHours.defaultEndMinute
         )
     }
+
+    public static func quietHoursSchedule(
+        _ defaults: UserDefaults = .standard,
+        timeZoneIdentifier: String = TimeZone.autoupdatingCurrent.identifier
+    ) -> QuietHoursSchedule {
+        let trimmed = timeZoneIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmed.isEmpty ? TimeZone.current.identifier : trimmed
+        return quietHours(defaults).schedule(timeZoneIdentifier: resolved)
+    }
 }
 
 #if canImport(AVFoundation)
@@ -185,6 +194,7 @@ public final class SpeechReader {
     public static let shared = SpeechReader()
     private let driver: any SpeechSynthesizerDriver
     private var playbackToken: UInt64 = 0
+    private var queued: [String] = []
     public private(set) var state: SpeechPlaybackState = .idle
     public private(set) var isRecordingSuppressed: Bool = false
     #if os(iOS)
@@ -206,6 +216,7 @@ public final class SpeechReader {
             if case .speaking = self.state {
                 self.state = .idle
             }
+            if !self.queued.isEmpty { self.start(self.queued.removeFirst()) }
         }
         #if os(iOS)
         if driver == nil {
@@ -232,6 +243,7 @@ public final class SpeechReader {
 
     public func setRecordingActive(_ active: Bool) {
         isRecordingSuppressed = active
+        if active { queued = [] }
         if active && (isSpeaking || driver.isSpeaking) {
             playbackToken &+= 1
             driver.stopImmediate()
@@ -242,6 +254,17 @@ public final class SpeechReader {
     public func speak(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !isRecordingSuppressed else { return }
+        queued = []
+        start(cleaned)
+    }
+
+    public func enqueue(_ text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSpeaking else { return speak(cleaned) }
+        if !cleaned.isEmpty { queued.append(cleaned) }
+    }
+
+    private func start(_ cleaned: String) {
         playbackToken &+= 1
         let token = playbackToken
         if isSpeaking || driver.isSpeaking {
@@ -252,6 +275,7 @@ public final class SpeechReader {
     }
 
     public func stop() {
+        queued = []
         let wasActive = isSpeaking || driver.isSpeaking
         playbackToken &+= 1
         driver.stopImmediate()
@@ -261,6 +285,7 @@ public final class SpeechReader {
     }
 
     public func handleAudioRouteDisconnect() {
+        queued = []
         guard isSpeaking || driver.isSpeaking else { return }
         playbackToken &+= 1
         driver.stopImmediate()
@@ -268,6 +293,7 @@ public final class SpeechReader {
     }
 
     public func handleAudioInterruptionBegan() {
+        queued = []
         guard isSpeaking || driver.isSpeaking else { return }
         playbackToken &+= 1
         driver.stopImmediate()
@@ -275,6 +301,7 @@ public final class SpeechReader {
     }
 
     public func handleDidEnterBackground() {
+        queued = []
         guard isSpeaking || driver.isSpeaking else { return }
         playbackToken &+= 1
         driver.stopImmediate()
@@ -302,7 +329,7 @@ public actor ApprovalAlertService {
             seen = ids
             return
         }
-        let fresh = approvals.filter { !previous.contains($0.id) }
+        let fresh = approvals.filter { !previous.contains($0.id) && !$0.isStoppedRunWithoutRecord }
         guard !fresh.isEmpty, !DevicePreferences.quietHours(defaults).contains(now) else {
             seen = previous.union(ids)
             return
@@ -321,7 +348,7 @@ public actor ApprovalAlertService {
             let action = approval.source == .sessionTool ? approval.authorityTool : Self.kindLabel(approval.actionClass)
             content.body = "\(approval.botName): \(action) 승인 필요"
             content.sound = .default
-            let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: nil)
+            let request = UNNotificationRequest(identifier: AppLink.localApprovalIdentifier(approval.id), content: content, trigger: nil)
             // A refused local alert has nothing the user could act on; the approval itself stays in the inbox.
             try? await center.add(request)
         }
@@ -344,12 +371,11 @@ public actor ApprovalAlertService {
 }
 
 #if canImport(UserNotifications)
-/// Lets alerts show while the app is open and routes tapped `qa.result` notifications.
 public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
-    private let onQaPush: (@Sendable (QaPushNotificationPayload) -> Void)?
+    private let onTap: @Sendable (String, [AnyHashable: Any]) -> Void
 
-    public init(onQaPush: (@Sendable (QaPushNotificationPayload) -> Void)? = nil) {
-        self.onQaPush = onQaPush
+    public init(onTap: @escaping @Sendable (String, [AnyHashable: Any]) -> Void) {
+        self.onTap = onTap
         super.init()
     }
 
@@ -364,10 +390,8 @@ public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDe
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let userInfo = response.notification.request.content.userInfo
-        if let payload = QaPushNotificationPayload.parse(userInfo: userInfo) {
-            onQaPush?(payload)
-        }
+        let request = response.notification.request
+        onTap(request.identifier, request.content.userInfo)
     }
 }
 #endif
@@ -375,15 +399,46 @@ public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDe
 /// Which notification ids the user has seen. Read state is local to this device.
 public struct ReadNotificationStore: Sendable {
     private let key = "agentflow.notifications.readIds.v1"
+    private let lastReadKey = "agentflow.notifications.lastReadEpochMs.v1"
+    private let suiteName: String?
 
-    public init() {}
+    public init(suiteName: String? = nil) {
+        self.suiteName = suiteName
+    }
+
+    private var defaults: UserDefaults {
+        suiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    }
 
     public func load() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        Set(defaults.stringArray(forKey: key) ?? [])
     }
 
     public func save(_ ids: Set<String>) {
-        UserDefaults.standard.set(Array(ids).sorted(), forKey: key)
+        defaults.set(Array(ids).sorted(), forKey: key)
+    }
+
+    private func lastReadStorageKey(for hostId: String?) -> String {
+        let normalized = hostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !normalized.isEmpty else { return lastReadKey }
+        return "\(lastReadKey).\(normalized)"
+    }
+
+    public func loadLastRead(hostId: String? = nil) -> Date? {
+        let storageKey = lastReadStorageKey(for: hostId)
+        guard defaults.object(forKey: storageKey) != nil else { return nil }
+        let millis = defaults.double(forKey: storageKey)
+        guard millis > 0 else { return nil }
+        return Date(timeIntervalSince1970: millis / 1000.0)
+    }
+
+    public func saveLastRead(_ date: Date?, hostId: String? = nil) {
+        let storageKey = lastReadStorageKey(for: hostId)
+        guard let date else {
+            defaults.removeObject(forKey: storageKey)
+            return
+        }
+        defaults.set(date.timeIntervalSince1970 * 1000.0, forKey: storageKey)
     }
 }
 

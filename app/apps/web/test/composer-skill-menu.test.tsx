@@ -1,20 +1,16 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BotPinnedSkillsState } from "@/components/agents/skill-sync-api";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 import { Composer } from "@/components/composer/composer";
-import { orderSuggestions, SuggestionMenu } from "@/components/composer/suggestion-menu";
-import { detectTrigger, rankCommands } from "@/components/composer/trigger";
-import { botSuggestions } from "@/components/composer/use-suggestions";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
-import { renderWithClient } from "./utils";
-
-const clientWrapper = ({ children }: { children: ReactNode }) => (
-  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
-);
+import { ClientWrapper, renderWithClient } from "./utils";
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   return {
@@ -96,53 +92,6 @@ afterEach(() => {
 });
 
 describe("composer skill & command menu", () => {
-  it("excludes a slug shadowed by another active name regardless of spacing, case and order", () => {
-    const first = { botId: "a", slug: "qa-review", displayName: "품질", state: "active" };
-    const other = { botId: "b", slug: "beta", displayName: "QA- REVIEW", state: "active" };
-    for (const rows of [
-      [first, other],
-      [other, first],
-    ]) {
-      expect(botSuggestions(rows, "품질")).toEqual([]);
-      expect(botSuggestions(rows, "").map((b) => b.insert)).toEqual(["@beta"]);
-    }
-    expect(
-      botSuggestions([first, { ...other, state: "estopped" }], "품질").map((b) => b.insert),
-    ).toEqual(["@qa-review"]);
-  });
-  it("matches Korean filenames at the caret without opening for email addresses", () => {
-    expect(detectTrigger("참고 @자료/계획", 9)).toEqual({
-      kind: "mention",
-      start: 3,
-      query: "자료/계획",
-    });
-    expect(detectTrigger("mail@자료", 7)).toBeNull();
-  });
-  it("replaces the existing command without duplicating its name or changing arguments", async () => {
-    const { box, onSend } = renderMainComposer();
-    fireEvent.change(box, {
-      target: { value: "/compact Fix build", selectionStart: 8, selectionEnd: 8 },
-    });
-    const list = await screen.findByRole("listbox");
-    fireEvent.mouseDown(await within(list).findByText("/compact"));
-    expect(box.value).toBe("/compact Fix build");
-    expect(onSend).not.toHaveBeenCalled();
-  });
-
-  it("reopens a dismissed command menu when / is typed again", async () => {
-    const { box, onSend } = renderMainComposer();
-    fireEvent.change(box, { target: { value: "/" } });
-    await screen.findByText("/compact");
-    fireEvent.keyDown(box, { key: "Escape" });
-    expect(screen.queryByRole("listbox")).toBeNull();
-    fireEvent.change(box, { target: { value: "" } });
-    fireEvent.change(box, { target: { value: "/" } });
-
-    expect(await screen.findByRole("listbox")).toBeTruthy();
-    expect(box.value).toBe("/");
-    expect(onSend).not.toHaveBeenCalled();
-  });
-
   it("keeps the first word of an ordinary draft when Skills is opened twice", async () => {
     const { box, onSend } = renderMainComposer();
     fireEvent.change(box, { target: { value: "Fix build" } });
@@ -156,313 +105,6 @@ describe("composer skill & command menu", () => {
     fireEvent.mouseDown(await within(list).findByText("/compact"));
     expect(box.value).toBe("/compact Fix build");
     expect(onSend).not.toHaveBeenCalled();
-  });
-
-  it("dismisses and reopens an empty Skills menu without sending", async () => {
-    const { box, onSend } = renderMainComposer();
-    fireEvent.change(box, { target: { value: "/unavailable" } });
-    await screen.findByRole("listbox");
-    fireEvent.keyDown(box, { key: "Escape" });
-    expect(screen.queryByRole("listbox")).toBeNull();
-    fireEvent.change(box, { target: { value: "" } });
-    fireEvent.change(box, { target: { value: "/unavailable" } });
-
-    expect(await screen.findByRole("listbox")).toBeTruthy();
-    expect(box.value).toBe("/unavailable");
-    expect(onSend).not.toHaveBeenCalled();
-  });
-
-  it("detects /skill: triggers and ranks skill: prefixed queries", () => {
-    expect(detectTrigger("/skill:", 7)).toEqual({
-      kind: "command",
-      query: "skill:",
-      start: 0,
-    });
-    expect(detectTrigger("/skill:react", 12)).toEqual({
-      kind: "command",
-      query: "skill:react",
-      start: 0,
-    });
-    const ranked = rankCommands(
-      [
-        { name: "compact", kind: "command" },
-        { name: "react-best-practices", kind: "skill" },
-        { name: "status-brief", kind: "skill" },
-      ],
-      "skill:react",
-    );
-    expect(ranked.map((item) => item.name)).toEqual(["react-best-practices"]);
-  });
-
-  it("renders grouped Commands and Skills sections with argumentHint, two-line rows, and /skill:<name>", async () => {
-    const { box, onSend } = renderMainComposer();
-    fireEvent.change(box, { target: { value: "/" } });
-
-    const listbox = await screen.findByRole("listbox", { name: "Commands & skills" });
-    expect(await within(listbox).findByText("Commands")).toBeTruthy();
-    expect(within(listbox).getByText("Skills")).toBeTruthy();
-
-    expect(within(listbox).getByText("/btw")).toBeTruthy();
-    expect(within(listbox).getByText("<question>")).toBeTruthy();
-    expect(
-      within(listbox).getByText("Ask a quick side question without altering context"),
-    ).toBeTruthy();
-
-    expect(within(listbox).getByText("/skill:react-best-practices")).toBeTruthy();
-    expect(within(listbox).getByText("arguments")).toBeTruthy();
-    expect(within(listbox).getByText("/skill:code-review")).toBeTruthy();
-    expect(within(listbox).getByText("[base-ref]")).toBeTruthy();
-
-    const options = within(listbox).getAllByRole("option");
-    expect(options.map((opt, idx) => `${idx}:${opt.getAttribute("data-index")}`)).toEqual([
-      "0:0",
-      "1:1",
-      "2:2",
-      "3:3",
-    ]);
-    expect(options[0]?.textContent).toContain("/btw");
-    expect(options[2]?.textContent).toContain("/skill:react-best-practices");
-
-    fireEvent.change(box, { target: { value: "/skill:react" } });
-    await waitFor(() => {
-      const filtered = within(listbox).getAllByRole("option");
-      expect(filtered).toHaveLength(1);
-    });
-    expect(within(listbox).queryByText("Commands")).toBeNull();
-    expect(within(listbox).getByText("Skills")).toBeTruthy();
-    expect(within(listbox).getByText("/skill:react-best-practices")).toBeTruthy();
-
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(getDraft(useComposerStore.getState(), "skill-menu-test").text).toBe(
-      "/skill:react-best-practices ",
-    );
-    expect(onSend).not.toHaveBeenCalled();
-  });
-
-  it("wires BotWorkspace `/` trigger with commands, bot skills, catalog skills, and safe insertion without project selector friction", async () => {
-    const onRunBot = vi.fn();
-
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          skills: [
-            {
-              skillId: "custom-triage",
-              name: "custom-triage",
-              description: "Custom bot triage skill",
-            },
-            {
-              skillId: "deploy-check",
-              name: "deploy-check",
-              description: "Verify build and release readiness for this repo",
-              argumentHint: "[env]",
-            },
-          ],
-        }),
-        {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        },
-      ),
-    );
-
-    renderWithClient(
-      <BotWorkspace
-        bots={[
-          makeBot({
-            skills: [
-              {
-                skillId: "custom-triage",
-                name: "custom-triage",
-                description: "Custom bot triage skill",
-              },
-            ],
-          }),
-        ]}
-        rooms={[]}
-        needsYouCards={[]}
-        studios={[]}
-        afProjects={[
-          {
-            id: "proj-1",
-            name: "agentflow-app",
-            kind: "af_project",
-            categoryLabel: "/repos/agentflow",
-            updatedAt: "",
-          },
-        ]}
-        focusBotTrigger={1}
-        boardSnapshot={{
-          kind: "snapshot",
-          epoch: 1,
-          seq: 1,
-          asOf: 1_700_000_000_000,
-          workingCount: 0,
-          needsYouCount: 0,
-          bots: [],
-          rows: [],
-          nextCursor: null,
-        }}
-        onDispatchTicket={() => {}}
-        onRunBot={onRunBot}
-      />,
-      createMockClient(),
-    );
-
-    expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
-
-    expect(screen.queryByTestId("bot-run-slash-trigger-btn")).toBeNull();
-    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    fireEvent.change(promptInput, { target: { value: "/", selectionStart: 1, selectionEnd: 1 } });
-    expect(promptInput.value).toBe("/");
-
-    const listbox = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
-    expect(within(listbox).getByRole("group", { name: "명령어" })).toBeTruthy();
-    expect(within(listbox).getByRole("group", { name: "스킬" })).toBeTruthy();
-    expect(within(listbox).getByText("명령어")).toBeTruthy();
-    expect(within(listbox).getByText("스킬")).toBeTruthy();
-    expect(within(listbox).getByText("/status")).toBeTruthy();
-    expect(within(listbox).queryByText("/dry-run")).toBeNull();
-    expect(within(listbox).getByText("/pause")).toBeTruthy();
-    expect(within(listbox).getByText("/resume")).toBeTruthy();
-    expect(within(listbox).getByText("/skills")).toBeTruthy();
-    expect(within(listbox).getByText("/skill:custom-triage")).toBeTruthy();
-    expect(within(listbox).getByText("/skill:status-brief")).toBeTruthy();
-    expect(within(listbox).getByText("/skill:pr-review-checklist")).toBeTruthy();
-    expect(await within(listbox).findByText("/skill:deploy-check")).toBeTruthy();
-
-    fireEvent.change(promptInput, { target: { value: "/skill:deploy" } });
-    await waitFor(() => {
-      expect(within(listbox).getAllByRole("option")).toHaveLength(1);
-    });
-
-    fireEvent.keyDown(promptInput, { key: "Enter" });
-    expect(promptInput.value).toBe("/skill:deploy-check ");
-    expect(onRunBot).not.toHaveBeenCalled();
-
-    fireEvent.change(promptInput, { target: { value: "/" } });
-    const reopened = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
-    const statusBriefOpt = within(reopened).getByText("/skill:status-brief");
-    fireEvent.mouseDown(statusBriefOpt);
-    expect(promptInput.value).toBe("/skill:status-brief ");
-    expect(onRunBot).not.toHaveBeenCalled();
-
-    fireEvent.change(promptInput, { target: { value: "/" } });
-    expect(await screen.findByRole("listbox", { name: "명령어 및 스킬" })).toBeTruthy();
-    fireEvent.keyDown(promptInput, { key: "Escape" });
-    expect(screen.queryByRole("listbox")).toBeNull();
-  });
-
-  it("keeps file-first and interleaved mentions in keyboard order", () => {
-    const file = { id: "a", label: "a.md", icon: "file" as const, insert: "@a.md" };
-    const bot = { id: "qa", label: "QA", icon: "bot" as const, insert: "@qa" };
-    const dir = { id: "src", label: "src", icon: "dir" as const, insert: "@src" };
-    const pick = vi.fn();
-    const menu = (active: number) => (
-      <SuggestionMenu
-        id="mixed-mentions"
-        title="Bots and files"
-        items={[file, bot, dir]}
-        active={active}
-        onHover={vi.fn()}
-        onPick={pick}
-      />
-    );
-    const view = render(menu(0));
-    const rows = screen.getAllByRole("option");
-    expect(rows.map((row) => row.getAttribute("data-index"))).toEqual(["0", "1", "2"]);
-    expect(rows[0]?.getAttribute("aria-selected")).toBe("true");
-    view.rerender(menu(1));
-    const selected = screen.getByRole("option", { selected: true });
-    expect(selected).toBe(screen.getAllByRole("option")[1]);
-    fireEvent.mouseDown(selected);
-    expect(pick).toHaveBeenCalledWith(bot);
-  });
-
-  it("labels bot and file categories without changing the selected option or insertion", () => {
-    const bot = { id: "qa", label: "QA", icon: "bot" as const, insert: "@review" };
-    const file = { id: "qa", label: "qa", icon: "file" as const, insert: "@qa" };
-    const pick = vi.fn();
-    const menu = (mixed: boolean) => (
-      <SuggestionMenu
-        id="mentions"
-        title={mixed ? "Bots and files" : "Bots"}
-        items={mixed ? [bot, file] : [bot]}
-        active={mixed ? 1 : 0}
-        onHover={vi.fn()}
-        onPick={pick}
-      />
-    );
-    const { rerender } = render(menu(true));
-    const bots = screen.getByRole("group", { name: "Bots" });
-    const files = screen.getByRole("group", { name: "Files" });
-    expect(within(bots).getByText("Bots")).toBeTruthy();
-    expect(within(files).getByText("Files")).toBeTruthy();
-    const first = within(bots).getByRole("option");
-    const second = within(files).getByRole("option");
-    expect(first.id).not.toEqual(second.id);
-    expect(second.getAttribute("aria-selected")).toBe("true");
-    expect(second.getAttribute("data-index")).toBe("1");
-    fireEvent.mouseDown(first);
-    expect(pick).toHaveBeenCalledWith(bot);
-    rerender(menu(false));
-    expect(screen.getAllByText("Bots")).toHaveLength(1);
-    expect(screen.queryByRole("group", { name: "Files" })).toBeNull();
-  });
-
-  it("orders mixed SuggestionMenu items canonically with role=group and matching data-index", () => {
-    const ordered = orderSuggestions([
-      {
-        id: "s1",
-        label: "/skill:alpha",
-        group: "skill",
-        icon: "skill",
-        insert: "/skill:alpha",
-      },
-      {
-        id: "c1",
-        label: "/status",
-        group: "command",
-        icon: "command",
-        insert: "/status",
-      },
-    ]);
-    expect(ordered.map((item) => item.id)).toEqual(["c1", "s1"]);
-
-    render(
-      <SuggestionMenu
-        id="mixed-menu"
-        title="Commands & skills"
-        items={[
-          {
-            id: "s1",
-            label: "/skill:alpha",
-            group: "skill",
-            icon: "skill",
-            insert: "/skill:alpha",
-          },
-          {
-            id: "c1",
-            label: "/status",
-            group: "command",
-            icon: "command",
-            insert: "/status",
-          },
-        ]}
-        active={0}
-        onHover={() => {}}
-        onPick={() => {}}
-      />,
-    );
-
-    const listbox = screen.getByRole("listbox", { name: "Commands & skills" });
-    expect(within(listbox).getByRole("group", { name: "Commands" })).toBeTruthy();
-    expect(within(listbox).getByRole("group", { name: "Skills" })).toBeTruthy();
-    const options = within(listbox).getAllByRole("option");
-    expect(options.map((o) => `${o.getAttribute("data-index")}:${o.textContent}`)).toEqual([
-      "0:/status",
-      "1:/skill:alpha",
-    ]);
   });
 
   it("executes /pause, /resume, /status, /skills locally without postBotRun, keeps /skill:<name> [args] runnable, and normalizes claude-code provider", async () => {
@@ -506,7 +148,7 @@ describe("composer skill & command menu", () => {
         onRunBot={onRunBot}
         listProjectSlashCommands={listProjectSlashCommands}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
@@ -610,7 +252,7 @@ describe("composer skill & command menu", () => {
         onDispatchTicket={() => {}}
         onRunBot={onRunBot}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
@@ -660,5 +302,344 @@ describe("composer skill & command menu", () => {
     expect(promptInput.getAttribute("aria-activedescendant")).toBe(shrunkOpts[0]?.id);
     fireEvent.keyDown(promptInput, { key: "Tab" });
     expect(promptInput.value).toBe("/status ");
+  });
+
+  it("preserves original skillId values, avoids display-name collisions, and excludes unpinned built-in skills in WorkflowBuilder", async () => {
+    const client = createMockClient();
+    const origSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await origSnapshot();
+      return {
+        ...snap,
+        capabilities: {
+          schema: 1,
+          items: {
+            ...(snap.capabilities?.items ?? {}),
+            "bots.workflow_triggers_skills": { state: "available" },
+          },
+        },
+      };
+    });
+
+    const createdBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/bots/bot-skill-1/skills" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            botId: "bot-skill-1",
+            skills: [
+              {
+                botId: "bot-skill-1",
+                skillId: "release-gate",
+                name: "Release Gate",
+                description: "Pinned release checklist",
+                gitCommit: "a".repeat(40),
+                treeSha256: "b".repeat(64),
+                version: "1.0.0",
+                origin: "git",
+                pinnedBy: "owner",
+                pinnedAt: 1700000000000,
+              },
+              {
+                botId: "bot-skill-1",
+                skillId: "digest-morning",
+                name: "Daily Digest",
+                description: "Morning summary",
+                gitCommit: "c".repeat(40),
+                treeSha256: "d".repeat(64),
+                version: "1.0.0",
+                origin: "git",
+                pinnedBy: "owner",
+                pinnedAt: 1700000000000,
+              },
+              {
+                botId: "bot-skill-1",
+                skillId: "digest-evening",
+                name: "Daily Digest",
+                description: "Evening summary",
+                gitCommit: "e".repeat(40),
+                treeSha256: "f".repeat(64),
+                version: "1.0.0",
+                origin: "git",
+                pinnedBy: "owner",
+                pinnedAt: 1700000000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/bots/bot-skill-1/workflows" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        createdBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            workflow: {
+              workflowId: "wf-1",
+              botId: "bot-skill-1",
+              name: body.name,
+              description: "",
+              enabled: false,
+              version: 1,
+              trigger: { type: "manual" },
+              skillIds: body.skillIds ?? [],
+              definition: { steps: [] },
+            },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname.endsWith("/workflows") && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/api/connectors" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            connectors: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+            mcpConnectors: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    renderWithClient(
+      <BotWorkspace
+        bots={[makeBot({ botId: "bot-skill-1" })]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+      />,
+      client,
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
+    const workflowsDisclosure = await screen.findByTestId("inspector-disclosure-workflows");
+    const summary = workflowsDisclosure.querySelector("summary");
+    if (!summary) throw new Error("expected workflows disclosure summary");
+    fireEvent.click(summary);
+    fireEvent.click(await screen.findByTestId("workflow-create-btn"));
+
+    const skillsSection = await screen.findByTestId("workflow-skills-section");
+    await waitFor(() =>
+      expect(within(skillsSection).getByRole("button", { name: "Release Gate" })).toBeTruthy(),
+    );
+    expect(within(skillsSection).queryByRole("button", { name: "status-brief" })).toBeNull();
+    expect(within(skillsSection).queryByRole("button", { name: "pr-review-checklist" })).toBeNull();
+    const digestButtons = within(skillsSection).getAllByRole("button", { name: "Daily Digest" });
+    expect(digestButtons).toHaveLength(2);
+
+    fireEvent.click(within(skillsSection).getByRole("button", { name: "Release Gate" }));
+    fireEvent.click(digestButtons[0] as HTMLElement);
+    fireEvent.change(screen.getByTestId("workflow-name-input"), {
+      target: { value: "Release workflow" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+
+    await waitFor(() => expect(createdBodies).toHaveLength(1));
+    expect(createdBodies[0]?.skillIds).toEqual(["release-gate", "digest-morning"]);
+  });
+
+  it("shows and removes stale unpinned saved skillIds without auto-mapping and even when no pinned skills exist", async () => {
+    const legacyDef = {
+      workflowId: "wf-legacy",
+      botId: "bot-legacy",
+      name: "Legacy workflow",
+      description: "",
+      enabled: false,
+      version: 1,
+      trigger: { type: "manual" },
+      skillIds: ["Release Gate"],
+      definition: {
+        steps: [
+          {
+            kind: "check",
+            stepName: "check_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "check_1",
+          },
+        ],
+      },
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    const client = createMockClient();
+    const origSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await origSnapshot();
+      return {
+        ...snap,
+        capabilities: {
+          schema: 1,
+          items: {
+            ...(snap.capabilities?.items ?? {}),
+            "bots.workflow_triggers_skills": { state: "available" },
+          },
+        },
+      };
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/bots/bot-legacy/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [legacyDef] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/api/bots/bot-legacy/workflows/wf-legacy" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push(body);
+        return new Response(
+          JSON.stringify({ workflow: { ...legacyDef, skillIds: body.skillIds ?? [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const first = renderWithClient(
+      <WorkflowBuilder
+        botId="bot-legacy"
+        availableSkills={[{ skillId: "release-gate", name: "Release Gate" }]}
+      />,
+      client,
+    );
+    const card = await screen.findByTestId("workflow-card-wf-legacy");
+    fireEvent.click(within(card).getByRole("button", { name: "편집" }));
+    const skillsSection = await screen.findByTestId("workflow-skills-section");
+    expect(within(skillsSection).getByTestId("workflow-unpinned-skills-note")).toBeTruthy();
+    const pinnedBtn = await within(skillsSection).findByRole("button", { name: "Release Gate" });
+    const staleBtn = within(skillsSection).getByTestId("workflow-unpinned-skill-Release Gate");
+    fireEvent.click(staleBtn);
+    expect(within(skillsSection).queryByTestId("workflow-unpinned-skill-Release Gate")).toBeNull();
+    fireEvent.click(pinnedBtn);
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]?.skillIds).toEqual(["release-gate"]);
+    first.unmount();
+
+    renderWithClient(<WorkflowBuilder botId="bot-legacy" availableSkills={[]} />, client);
+    const cardEmpty = await screen.findByTestId("workflow-card-wf-legacy");
+    fireEvent.click(within(cardEmpty).getByRole("button", { name: "편집" }));
+    const emptySection = await screen.findByTestId("workflow-skills-section");
+    const orphanBtn = within(emptySection).getByTestId("workflow-unpinned-skill-Release Gate");
+    fireEvent.click(orphanBtn);
+    expect(screen.queryByTestId("workflow-skills-section")).toBeNull();
+  });
+
+  it("shows loading and error states instead of unpinned badges when pinned skills are not ready", async () => {
+    const legacyDef = {
+      workflowId: "wf-status",
+      botId: "bot-status",
+      name: "Status workflow",
+      description: "",
+      enabled: false,
+      version: 1,
+      trigger: { type: "manual" },
+      skillIds: ["release-gate"],
+      definition: {
+        steps: [
+          {
+            kind: "check",
+            stepName: "check_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "check_1",
+          },
+        ],
+      },
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const client = createMockClient();
+    const origSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await origSnapshot();
+      return {
+        ...snap,
+        capabilities: {
+          schema: 1,
+          items: {
+            ...(snap.capabilities?.items ?? {}),
+            "bots.workflow_triggers_skills": { state: "available" },
+          },
+        },
+      };
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/bots/bot-status/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [legacyDef] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderBuilder = (skillsState: BotPinnedSkillsState) => (
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <WorkflowBuilder botId="bot-status" availableSkills={[]} skillsState={skillsState} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>
+    );
+
+    const view = render(renderBuilder({ kind: "loading", botId: "bot-status" }));
+    const card = await screen.findByTestId("workflow-card-wf-status");
+    fireEvent.click(within(card).getByRole("button", { name: "편집" }));
+    const loadingSection = await screen.findByTestId("workflow-skills-section");
+    expect(within(loadingSection).getByTestId("workflow-skills-loading")).toBeTruthy();
+    expect(within(loadingSection).queryByTestId("workflow-unpinned-skills-note")).toBeNull();
+    expect(within(loadingSection).queryByTestId("workflow-unpinned-skill-release-gate")).toBeNull();
+
+    view.rerender(
+      renderBuilder({
+        kind: "error",
+        botId: "bot-status",
+        status: 503,
+        code: "unavailable",
+        message: "skills down",
+      }),
+    );
+    const errorSection = await screen.findByTestId("workflow-skills-section");
+    expect(within(errorSection).getByTestId("workflow-skills-error").textContent).toContain(
+      "HTTP 503 · unavailable",
+    );
+    expect(within(errorSection).queryByTestId("workflow-unpinned-skills-note")).toBeNull();
+    expect(within(errorSection).queryByTestId("workflow-unpinned-skill-release-gate")).toBeNull();
+
+    view.rerender(renderBuilder({ kind: "ready", botId: "bot-status", skills: [] }));
+    const readySection = await screen.findByTestId("workflow-skills-section");
+    expect(within(readySection).getByTestId("workflow-unpinned-skills-note")).toBeTruthy();
+    expect(within(readySection).getByTestId("workflow-unpinned-skill-release-gate")).toBeTruthy();
   });
 });

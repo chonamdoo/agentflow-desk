@@ -1,10 +1,13 @@
 import type { RateLimitsResponse, RateLimitWindow } from "@codeden/contracts";
 import { AlertTriangle, Gauge, OctagonX } from "lucide-react";
 import { ProviderMark } from "@/components/common/bits";
+import { NaraNum } from "@/components/nara";
 import { Meter } from "@/components/ui/design-system";
 import { ago, until } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import { useCachedProviders } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { PROVIDER_NAMES } from "./format";
+import { resolveProviderDisplayName } from "./format";
 
 type Tone = "ok" | "warning" | "limited" | "stale";
 
@@ -54,30 +57,58 @@ function headline(w: RateLimitWindow, tone: Tone): string {
 }
 
 function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: number }) {
+  const { lang, t } = useI18n();
   const tone = toneOf(w, warnPercent);
   const used = w.usedPercent;
   const asOf = (used !== null ? w.usedPercentAt : null) ?? w.observedAt;
   const meterValue = used === null ? 0 : tone === "stale" ? 0 : Math.max(used, used > 0 ? 2 : 0);
+  const showMeasuredValue = used !== null && tone !== "stale";
+  const displayValue = showMeasuredValue ? usedText(used) : headline(w, tone);
+  const showAlertBadge = tone === "limited" || (tone === "warning" && showMeasuredValue);
+  const badgeText = !showMeasuredValue
+    ? null
+    : tone === "limited"
+      ? w.status === "restricted"
+        ? "Restricted"
+        : "Limit reached"
+      : "Close to the limit";
   return (
     <div className="space-y-1.5" data-testid="limit-window" data-tone={tone}>
-      <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="font-medium text-fg2">{w.label}</span>
-        <span
-          className={cn(
-            "inline-flex items-center gap-1 font-mono tabular-nums",
-            tone === "limited"
-              ? "font-semibold text-[var(--failed)]"
-              : tone === "warning"
-                ? "font-semibold text-[var(--needs)]"
-                : tone === "stale"
-                  ? "text-fg4"
-                  : "text-fg3",
-          )}
-        >
-          {tone === "warning" && <AlertTriangle className="size-3 text-[var(--needs)]" />}
-          {tone === "limited" && <OctagonX className="size-3 text-[var(--failed)]" />}
-          {headline(w, tone)}
-        </span>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1" title={new Date(asOf).toLocaleString()}>
+          <NaraNum
+            label={w.label}
+            value={displayValue}
+            compareLabel={
+              w.resetsAt
+                ? tone === "stale"
+                  ? t("time.resetDone", { time: ago(w.resetsAt, lang) })
+                  : t("time.resetNext", { time: until(w.resetsAt, lang) })
+                : t("time.resetUnknown")
+            }
+            measuredAt={t("time.asOf", { ago: ago(asOf, lang) })}
+            state={tone === "stale" ? "offline" : "ready"}
+            className={
+              tone === "stale"
+                ? "opacity-65"
+                : tone === "limited" && !showMeasuredValue
+                  ? "[&_b]:text-[var(--failed)]"
+                  : undefined
+            }
+          />
+        </div>
+        {showAlertBadge && (
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 pt-0.5 font-mono text-[length:var(--t-2xs)] font-semibold tabular-nums",
+              tone === "limited" ? "text-[var(--failed)]" : "text-[var(--needs)]",
+            )}
+          >
+            {tone === "warning" && <AlertTriangle className="size-3 text-[var(--needs)]" />}
+            {tone === "limited" && <OctagonX className="size-3 text-[var(--failed)]" />}
+            {badgeText}
+          </span>
+        )}
       </div>
       {used !== null && (
         <Meter
@@ -87,16 +118,6 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
           aria-label={`${w.label} used`}
         />
       )}
-      <div className="flex justify-between gap-2 text-3xs text-fg4">
-        <span>
-          {w.resetsAt
-            ? tone === "stale"
-              ? `Reset ${ago(w.resetsAt)}`
-              : `Resets ${until(w.resetsAt)}`
-            : "Reset time not reported"}
-        </span>
-        <span title={new Date(asOf).toLocaleString()}>as of {ago(asOf)}</span>
-      </div>
     </div>
   );
 }
@@ -134,8 +155,12 @@ function groupRateLimitWindows(windows: readonly RateLimitWindow[]): AccountWind
   return [...byKey.values()];
 }
 
-function formatAccountHeading(group: AccountWindowGroup, multiAccount: boolean): string {
-  const providerName = PROVIDER_NAMES[group.provider] ?? group.provider;
+function formatAccountHeading(
+  group: AccountWindowGroup,
+  multiAccount: boolean,
+  providers: readonly { readonly id: string; readonly displayName?: string }[],
+): string {
+  const providerName = resolveProviderDisplayName(group.provider, providers);
   if (group.accountLabel) {
     return group.accountLabel.startsWith(providerName)
       ? group.accountLabel
@@ -149,6 +174,7 @@ function formatAccountHeading(group: AccountWindowGroup, multiAccount: boolean):
 }
 
 export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined }) {
+  const providers = useCachedProviders() ?? [];
   const windows = data?.windows ?? [];
   const groups = groupRateLimitWindows(windows);
   if (!data || groups.length === 0) {
@@ -177,12 +203,12 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
             <div
               key={group.key}
               data-testid="rate-limit-account-card"
-              className="card space-y-4 p-5"
+              className="space-y-4 rounded-[var(--r-lg)] bg-[var(--card)] p-5 shadow-[var(--lift-1)]"
             >
               <div className="flex items-center gap-2">
                 <ProviderMark provider={group.provider} className="size-5 text-[10px]" />
                 <span className="t-ui font-semibold text-fg">
-                  {formatAccountHeading(group, multiAccount)}
+                  {formatAccountHeading(group, multiAccount, providers)}
                 </span>
                 <span className="chip ml-auto px-2.5 py-0.5 text-3xs">
                   {billing === "subscription"

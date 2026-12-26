@@ -1,5 +1,7 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { Send } from "lucide-react";
+import type { OutboundSendProblem } from "@/components/bots/outbound-send";
+import type { useI18n } from "@/lib/i18n";
 
 export interface ApprovalSendPreviewCardProps {
   readonly preview: OutboundSendPreview;
@@ -18,27 +20,44 @@ const KIND_LABELS: Readonly<Record<OutboundSendPreview["kind"], string>> = {
   linkedin: "LinkedIn",
 };
 
+export function sendChannelName(preview: OutboundSendPreview): string {
+  return Object.hasOwn(KIND_LABELS, preview.kind) ? KIND_LABELS[preview.kind] : preview.kind;
+}
+
+export function sendFailureText(
+  t: ReturnType<typeof useI18n>["t"],
+  preview: OutboundSendPreview | undefined,
+  failure: { readonly error: string; readonly problem?: OutboundSendProblem },
+): string {
+  return preview && failure.problem
+    ? t(`bots.send.${failure.problem}`, {
+        channel: sendChannelName(preview),
+        reason: failure.error,
+      })
+    : failure.error;
+}
+
 export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreviewCardProps) {
   return (
     <div
       data-testid={`send-preview-${cardId}`}
-      className="authority rounded-[12px] bg-[var(--s2,var(--secondary))] p-3 text-xs"
+      className="authority rounded-[var(--r-md)] bg-[var(--s2)] p-3 text-xs"
       style={{
         boxShadow:
           "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--fg) 20%, transparent)",
       }}
     >
-      <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/85 uppercase">
+      <p className="mb-2 flex items-center gap-1.5 text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-bold tracking-[0.1em] text-foreground/85 uppercase">
         <Send className="size-3.5 shrink-0" />
         <span>외부 전송 미리보기 (내용 보고 승인하기)</span>
       </p>
-      <dl className="kv grid grid-cols-[84px_1fr] gap-x-2 gap-y-1 text-[11px] leading-[15px]">
+      <dl className="kv grid grid-cols-[84px_1fr] gap-x-2 gap-y-1 text-[length:var(--t-2xs)] leading-[var(--lh-2xs)]">
         <dt className="font-semibold text-muted-foreground">전송 대상</dt>
         <dd
           className="font-mono break-all text-foreground"
           data-testid={`send-preview-target-${cardId}`}
         >
-          [{KIND_LABELS[preview.kind]}] {preview.recipientsOrTarget.join(", ")}
+          [{sendChannelName(preview)}] {preview.recipientsOrTarget.join(", ")}
         </dd>
         <dt className="font-semibold text-muted-foreground">계정</dt>
         <dd className="font-mono break-all text-foreground">{preview.accountLabel}</dd>
@@ -61,7 +80,7 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
             : ""}
         </dd>
       </dl>
-      <div className="mt-2 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-[11.5px] leading-relaxed whitespace-pre-wrap text-foreground">
+      <div className="mt-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] p-2.5 text-[length:var(--t-2xs)] leading-relaxed whitespace-pre-wrap text-foreground">
         {preview.bodyPreview}
       </div>
     </div>

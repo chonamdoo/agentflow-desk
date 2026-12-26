@@ -10,14 +10,14 @@ use serde::Serialize;
 use crate::account_auth_runtime::{UsageCacheKey, UsagePolicySnapshot, UsageQueryCache};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WindowScopeMeta {
+pub struct WindowScopeMeta {
     pub auth_generation: i64,
     pub observation_source: RateLimitObservationSource,
     pub observed_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DetailedQuotaSummary {
+pub struct DetailedQuotaSummary {
     pub limiting: LimitingWindowSummary,
     pub status: &'static str,
     pub state: &'static str,
@@ -31,13 +31,15 @@ pub(crate) struct DetailedQuotaSummary {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EnrichedRateLimitWindow {
+pub struct EnrichedRateLimitWindow {
     #[serde(flatten)]
     pub window: RateLimitWindowRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_source: Option<RateLimitObservationSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_scope: Option<String>,
 }
 
 pub(crate) fn parse_observation_source(raw: &str) -> Option<RateLimitObservationSource> {
@@ -56,7 +58,7 @@ pub(crate) fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-pub(crate) fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) -> Option<String> {
+pub fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut best: Option<(DateTime<Utc>, &str)> = None;
     for raw in resets {
         let Some(dt) = parse_rfc3339_utc(raw) else {
@@ -73,15 +75,14 @@ pub(crate) fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) 
     best.map(|(_, raw)| raw.to_owned())
 }
 
-pub(crate) fn load_active_window_meta_and_generations(
+pub type WindowMetaAndGenerations = (
+    HashMap<(String, String, String), WindowScopeMeta>,
+    HashMap<String, (String, i64)>,
+);
+
+pub fn load_active_window_meta_and_generations(
     db: &DeskDb,
-) -> Result<
-    (
-        HashMap<(String, String, String), WindowScopeMeta>,
-        HashMap<String, (String, i64)>,
-    ),
-    af_desk_db::DbError,
-> {
+) -> Result<WindowMetaAndGenerations, af_desk_db::DbError> {
     let mut meta = HashMap::new();
     let mut generations = HashMap::new();
     db.with_conn(|conn| {
@@ -149,7 +150,7 @@ pub(crate) fn load_active_window_meta_and_generations(
     Ok((meta, generations))
 }
 
-pub(crate) fn peek_usage_snapshot(
+pub fn peek_usage_snapshot(
     cache: &UsageQueryCache,
     data_dir: &Path,
     provider: &str,
@@ -178,7 +179,7 @@ pub(crate) fn window_meta_lookup<'a>(
     meta.get(&key)
 }
 
-pub(crate) fn enrich_windows(
+pub fn enrich_windows(
     windows: Vec<RateLimitWindowRecord>,
     meta: &HashMap<(String, String, String), WindowScopeMeta>,
 ) -> Vec<EnrichedRateLimitWindow> {
@@ -186,7 +187,13 @@ pub(crate) fn enrich_windows(
         .into_iter()
         .map(|window| {
             let entry = window_meta_lookup(meta, &window);
+            let model_scope = af_protocol::providers::provider_window_model_scope(
+                &window.provider,
+                &window.window_id,
+            )
+            .map(ToString::to_string);
             EnrichedRateLimitWindow {
+                model_scope,
                 window,
                 auth_generation: entry.map(|m| m.auth_generation),
                 observation_source: entry.map(|m| m.observation_source),
@@ -249,7 +256,7 @@ pub(crate) fn summarize_rate_limit_windows(
     summarize_windows_with_optional_meta(windows, None, now, None, None).limiting
 }
 
-pub(crate) fn normalize_fallback_status(raw: Option<&str>) -> &'static str {
+pub fn normalize_fallback_status(raw: Option<&str>) -> &'static str {
     match raw {
         Some("ok") => "ok",
         Some("warning") => "warning",
@@ -262,7 +269,7 @@ pub(crate) fn normalize_fallback_status(raw: Option<&str>) -> &'static str {
     }
 }
 
-pub(crate) fn summarize_windows_with_optional_meta(
+pub fn summarize_windows_with_optional_meta(
     windows: &[RateLimitWindowRecord],
     meta: Option<&HashMap<(String, String, String), WindowScopeMeta>>,
     now: DateTime<Utc>,
@@ -1149,5 +1156,66 @@ mod tests {
         assert_eq!(synth_only.status, "limited");
         assert_eq!(synth_only.state, "limited");
         assert_eq!(synth_only.primary_data_source, None);
+    }
+
+    #[test]
+    fn usage_windows_say_which_model_a_limit_blocks() {
+        use af_protocol::providers::{LimitScope, ProviderId};
+
+        let observed = "2026-12-06T11:50:00Z";
+        let window = |provider: &str, window_id: &str| RateLimitWindowRecord {
+            provider: provider.to_string(),
+            ..mk(window_id, "limited", None, None, None, observed, false)
+        };
+        let sent = |provider: &str, window_id: &str| {
+            let enriched = enrich_windows(vec![window(provider, window_id)], &HashMap::new());
+            serde_json::to_value(&enriched[0]).expect("serialize")
+        };
+        let first_scoped = ProviderId::ALL.iter().find_map(|provider| {
+            let LimitScope::AccountAndModel(windows) = provider.registration().limit_scope else {
+                return None;
+            };
+            windows
+                .first()
+                .and_then(|win| win.window_ids.first().copied())
+        });
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            assert!(
+                sent(registration.id, "weekly").get("modelScope").is_none(),
+                "{} weekly",
+                registration.id
+            );
+            match registration.limit_scope {
+                LimitScope::AccountAndModel(windows) => {
+                    for spec in windows {
+                        for &window_id in spec.window_ids {
+                            assert_eq!(
+                                sent(registration.id, window_id)["modelScope"],
+                                spec.model_scope,
+                                "{} {window_id}",
+                                registration.id
+                            );
+                        }
+                    }
+                }
+                LimitScope::Account => {
+                    if let Some(window_id) = first_scoped {
+                        assert!(
+                            sent(registration.id, window_id).get("modelScope").is_none(),
+                            "{} {window_id}",
+                            registration.id
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(sent("newcli", "model:alpha")["modelScope"], "alpha");
+        if let Some(window_id) = first_scoped {
+            assert!(
+                sent("newcli", window_id).get("modelScope").is_none(),
+                "newcli {window_id}"
+            );
+        }
     }
 }

@@ -1,0 +1,168 @@
+pub use af_desk_db_sessions::pm_swarm::work::*;
+#[path = "attempts.rs"]
+pub mod attempts;
+use super::{PmSwarmPlan, PmSwarmSlice};
+use crate::migrate::DeskDb;
+use af_desk_db_core::DbError;
+use af_desk_db_sessions::SessionsDb;
+use std::collections::HashSet;
+
+impl DeskDb {
+    pub fn create_pm_work_plan(
+        &self,
+        input: &PmWorkPlanInput<'_>,
+    ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        SessionsDb(&self.handle).create_pm_work_plan(input, super::validate_pinned_provider)
+    }
+
+    pub fn revise_pm_work_plan(
+        &self,
+        input: &PmWorkPlanInput<'_>,
+        expected_plan_sha: Option<&str>,
+    ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
+        SessionsDb(&self.handle).revise_pm_work_plan(
+            input,
+            expected_plan_sha,
+            super::validate_pinned_provider,
+        )
+    }
+
+    pub fn list_pm_work_tasks(&self, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {
+        SessionsDb(&self.handle).list_pm_work_tasks(parent_session_id)
+    }
+
+    pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
+        SessionsDb(&self.handle).pm_work_session_notes(session_id)
+    }
+
+    pub fn pm_answer_summary(&self, session_id: &str) -> Result<PmAnswerSummary, DbError> {
+        SessionsDb(&self.handle).pm_answer_summary(session_id)
+    }
+
+    pub fn list_pm_work_send_channels(&self) -> Result<Vec<WorkSendChannel>, DbError> {
+        SessionsDb(&self.handle).list_pm_work_send_channels()
+    }
+
+    pub fn list_pm_work_parents(&self) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).list_pm_work_parents()
+    }
+
+    pub fn pm_work_plan_parent(&self, plan_id: &str) -> Result<Option<String>, DbError> {
+        SessionsDb(&self.handle).pm_work_plan_parent(plan_id)
+    }
+
+    pub fn live_pm_work_parent_for_run(
+        &self,
+        project_id: &str,
+        run_or_request_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        SessionsDb(&self.handle).live_pm_work_parent_for_run(project_id, run_or_request_id)
+    }
+
+    pub fn accepted_pm_work_slices(&self, plan_id: &str) -> Result<HashSet<String>, DbError> {
+        SessionsDb(&self.handle).accepted_pm_work_slices(plan_id)
+    }
+
+    pub fn get_pm_work_task(&self, task_id: &str) -> Result<Option<PmWorkTask>, DbError> {
+        SessionsDb(&self.handle).get_pm_work_task(task_id)
+    }
+
+    pub fn pm_work_task_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<PmWorkTask>, DbError> {
+        SessionsDb(&self.handle).pm_work_task_for_session(session_id)
+    }
+
+    pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
+        SessionsDb(&self.handle).refuse_pm_slice_start(slice_id)
+    }
+
+    pub fn claim_pm_work_run(
+        &self,
+        task_id: &str,
+        done_checks: &[String],
+    ) -> Result<PmSwarmSlice, DbError> {
+        SessionsDb(&self.handle).claim_pm_work_run(task_id, done_checks)
+    }
+
+    pub fn start_pm_work_session(
+        &self,
+        task_id: &str,
+        done_checks: &[String],
+        first_message: &str,
+    ) -> Result<PmWorkTask, DbError> {
+        SessionsDb(&self.handle).start_pm_work_session(
+            task_id,
+            done_checks,
+            first_message,
+            crate::write_sessions::create_session_on_conn_with_data_dir,
+        )
+    }
+
+    pub fn finish_pm_work_message(&self, task_id: &str, key: &str) -> Result<(), DbError> {
+        SessionsDb(&self.handle).finish_pm_work_message(task_id, key)
+    }
+
+    pub fn fail_pm_work_message(&self, task_id: &str) -> Result<(), DbError> {
+        SessionsDb(&self.handle).fail_pm_work_message(task_id)
+    }
+
+    pub fn open_pm_work_request(
+        &self,
+        session_id: &str,
+        input: &NewWorkRequest,
+    ) -> Result<WorkRequest, DbError> {
+        SessionsDb(&self.handle).open_pm_work_request(
+            session_id,
+            input,
+            crate::read::get_inbox_item_on_conn,
+        )
+    }
+
+    pub fn begin_pm_work_send(&self, task_id: &str) -> Result<Option<WorkRequest>, DbError> {
+        SessionsDb(&self.handle).begin_pm_work_send(task_id, crate::read::get_inbox_item_on_conn)
+    }
+
+    pub fn finish_pm_work_send(
+        &self,
+        task_id: &str,
+        outcome: &WorkSendOutcome,
+    ) -> Result<(), DbError> {
+        SessionsDb(&self.handle).finish_pm_work_send(
+            task_id,
+            outcome,
+            crate::read::get_inbox_item_on_conn,
+        )
+    }
+
+    pub fn pause_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
+        SessionsDb(&self.handle)
+            .pause_pm_work_task(task_id, crate::limit_resume::end_limit_resume_on_conn)
+    }
+
+    pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {
+        SessionsDb(&self.handle).check_pm_work_task_resumable(task_id)
+    }
+
+    pub fn resume_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
+        SessionsDb(&self.handle).resume_pm_work_task(task_id)
+    }
+
+    pub fn note_interrupted_pm_work_turns(&self) -> Result<usize, DbError> {
+        SessionsDb(&self.handle).note_interrupted_pm_work_turns()
+    }
+
+    pub fn recover_pm_work_tasks_on_restart(&self) -> Result<Vec<PmSwarmSlice>, DbError> {
+        SessionsDb(&self.handle)
+            .recover_pm_work_tasks_on_restart(crate::read::get_inbox_item_on_conn)
+    }
+
+    pub fn active_pm_work_sessions(&self) -> Result<Vec<(String, String)>, DbError> {
+        SessionsDb(&self.handle).active_pm_work_sessions()
+    }
+
+    pub fn pm_work_session_provider(&self, slice_id: &str) -> Result<Option<String>, DbError> {
+        SessionsDb(&self.handle).pm_work_session_provider(slice_id)
+    }
+}

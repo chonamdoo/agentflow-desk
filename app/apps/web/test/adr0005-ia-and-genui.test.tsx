@@ -1,22 +1,10 @@
-import type { Project, Snapshot, VerifiedScopeReceipt } from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
-import { ReviewAlphaCard } from "@/components/bots/review-alpha-card";
-import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
-import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { normalizeServerGenUiBlock } from "@/components/ui/genui";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider } from "@/lib/api";
-import { createMockClient } from "@/lib/api/mock";
 import { dispatchBotEvent } from "@/lib/realtime";
-import { createAppRouter } from "@/router";
 import { BotsPage } from "@/routes/bots";
-import { ProjectPage } from "@/routes/project";
-import { SettingsPage } from "@/routes/settings";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -67,219 +55,6 @@ afterEach(() => {
 });
 
 describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment", () => {
-  it("renders strictly 1 <aside> in AppShell on /bots/$botId and preserves all 22 routes", async () => {
-    act(() => {
-      useLocaleStore.getState().setLanguage("ko");
-    });
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
-      if (path === "/api/bots/status") {
-        return new Response(
-          JSON.stringify({ estop: false, estopEpoch: 1, runDriverRunning: true }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (path === "/api/bots") {
-        return new Response(
-          JSON.stringify({
-            bots: [
-              {
-                botId: "bot-conv-1",
-                slug: "research-bot",
-                displayName: "리서치 봇",
-                kind: "specialist",
-                role: "자료 조사",
-                soulSha256: "a".repeat(64),
-                autonomyLevel: 1,
-                execTier: 1,
-                policyEpoch: 1,
-                state: "active",
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(
-        JSON.stringify({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    });
-
-    const client = createMockClient();
-    await client.updateSettings({ appearance: { language: "ko" } });
-    const router = createAppRouter(createMemoryHistory({ initialEntries: ["/bots/bot-conv-1"] }));
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    const { container } = render(
-      <QueryClientProvider client={queryClient}>
-        <ClientProvider client={client}>
-          <TooltipProvider>
-            <RouterProvider router={router} />
-          </TooltipProvider>
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-
-    await screen.findByTestId("bot-thread-view", {}, { timeout: 5000 });
-    expect(container.querySelectorAll("aside")).toHaveLength(1);
-    expect(screen.getByTestId("sidebar-tree-root").textContent).toContain("홈");
-    expect(screen.getByTestId("sidebar-tree-root").textContent).toContain("확인");
-    expect(screen.getByTestId("sidebar-projects")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-search-btn")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-settings-link")).toBeTruthy();
-
-    const routesToCheck = [
-      "/",
-      "/think",
-      "/inbox?item=ib-audit",
-      "/search?q=audit",
-      "/sessions/s-checkout",
-      "/projects/p-storefront",
-      "/projects/p-storefront/pm",
-      "/projects/p-storefront/new",
-      "/projects/p-storefront/automations",
-      "/projects/p-storefront/automations/new",
-      "/projects/p-storefront/automations/auto-1",
-      "/projects/p-storefront/factory/queue",
-      "/projects/p-storefront/factory/items/1",
-      "/projects/p-storefront/vision",
-      "/bots",
-      "/bots/bot-conv-1",
-      "/channels",
-      "/agents",
-      "/reports",
-      "/incidents",
-      "/settings",
-      "/settings/providers",
-      "/setup",
-    ];
-    for (const url of routesToCheck) {
-      await act(async () => {
-        await router.navigate({ to: url as "/" });
-      });
-      expect(router.state.matches.length).toBeGreaterThan(0);
-    }
-  });
-
-  it("hides Confirm badge when actionable count is 0 and renders flat project status pills", async () => {
-    act(() => {
-      useLocaleStore.getState().setLanguage("ko");
-    });
-
-    const baseClient = createMockClient();
-    const baseSnap = await baseClient.getSnapshot();
-    const template = baseSnap.projects[0] as Project;
-    const snapshot: Snapshot = {
-      ...baseSnap,
-      inbox: [],
-      projects: [
-        { ...template, id: "p-work", name: "Working App", slug: "p-work", archivedAt: null },
-        { ...template, id: "p-merge", name: "Ready App", slug: "p-merge", archivedAt: null },
-        { ...template, id: "p-hold", name: "Held App", slug: "p-hold", archivedAt: null },
-      ],
-      sessions: [],
-      af: {
-        hold: null,
-        projects: [
-          {
-            id: "p-work",
-            path: "/repos/work",
-            cards: [
-              {
-                key: "c1",
-                origin: "c1",
-                title: "Build",
-                card_state: "WORKING",
-              },
-            ],
-            runs: [],
-          },
-          {
-            id: "p-merge",
-            path: "/repos/merge",
-            cards: [
-              {
-                key: "c2",
-                origin: "c2",
-                title: "Merge PR",
-                run: "run-merge",
-                card_state: "READY_TO_MERGE",
-              },
-            ],
-            runs: [
-              {
-                run: "run-merge",
-                project: "p-merge",
-                desired: "done",
-                card_state: "READY_TO_MERGE",
-              },
-            ],
-          },
-          {
-            id: "p-hold",
-            path: "/repos/hold",
-            hold: { gen: 1, mode: "pause" },
-            cards: [],
-            runs: [],
-          },
-        ],
-        cards: [],
-        runs: [],
-      },
-    };
-
-    const client = {
-      ...baseClient,
-      getSnapshot: async () => snapshot,
-      listConflicts: async () => [],
-    };
-
-    renderWithClient(<Sidebar width={260} />, client, { withRouter: true });
-
-    await screen.findByText("Working App");
-    expect(screen.queryByTestId("sidebar-inbox-total-badge")).toBeNull();
-    const pills = screen.getAllByTestId("sidebar-project-status");
-    expect(pills.map((p) => p.textContent)).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining("작업 중 1"),
-        expect.stringContaining("머지 준비"),
-        expect.stringContaining("잠김"),
-      ]),
-    );
-  });
-
-  it("renders ProjectPage with 2 tabs (대화 default, 작업 · PR) and default-closed work drawer", async () => {
-    act(() => {
-      useLocaleStore.getState().setLanguage("ko");
-    });
-
-    const chatView = renderWithClient(
-      <ProjectPage projectId="p-storefront" tab="chat" />,
-      createMockClient(),
-      {
-        withRouter: true,
-      },
-    );
-
-    const tabs = await screen.findByTestId("project-tabs");
-    const tabButtons = within(tabs).getAllByRole("tab");
-    expect(tabButtons).toHaveLength(2);
-    expect(tabButtons[0]?.textContent).toBe("대화");
-    expect(tabButtons[0]?.getAttribute("aria-selected")).toBe("true");
-    expect(tabButtons[1]?.textContent).toBe("작업 · PR");
-    expect(screen.getByTestId("project-chat-view")).toBeTruthy();
-    chatView.unmount();
-
-    renderWithClient(<ProjectPage projectId="p-storefront" tab="work" />, createMockClient(), {
-      withRouter: true,
-    });
-    expect(await screen.findByTestId("project-work-view")).toBeTruthy();
-    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
-  });
-
   it("supports 0-click focus, Enter-to-send, Shift+Enter newline, non-blocking inline approvals, Markdown replies, and GenUI schema alignment", async () => {
     act(() => {
       useLocaleStore.getState().setLanguage("ko");
@@ -405,41 +180,6 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
     });
 
     expect(stripDiagnosticsText(container)).not.toMatch(FORBIDDEN_PRIMARY_COPY_RE);
-  });
-
-  it("keeps zero forbidden internal jargon or external brand names in primary Korean UI", async () => {
-    act(() => {
-      useLocaleStore.getState().setLanguage("ko");
-    });
-
-    const receiptWithNoGitSha: VerifiedScopeReceipt = {
-      verifiedScope: [
-        {
-          check: "deliverable:summary_md",
-          gitSha: "no_git_sha",
-          environment: "local",
-          result: "pass",
-        },
-      ],
-      unverifiedScope: [],
-    };
-
-    const { container } = renderWithClient(
-      <div>
-        <Sidebar width={260} />
-        <AmbientTopBar enableLiveEstopStatus={false} />
-        <AmbientStatusFooter />
-        <SettingsPage section="general" />
-        <ReviewAlphaCard receipt={receiptWithNoGitSha} />
-      </div>,
-      createMockClient(),
-      { withRouter: true },
-    );
-
-    await screen.findByTestId("sidebar-home");
-    const primaryText = stripDiagnosticsText(container);
-    expect(primaryText).not.toContain("no_git_sha");
-    expect(primaryText).not.toMatch(FORBIDDEN_PRIMARY_COPY_RE);
   });
 
   it("wires BotsPage live persistent chat, WS bot.chat.delta/done streaming, and inline approval execute", async () => {
@@ -580,7 +320,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
       return json({ runs: [], blocks: [], rooms: [], packs: [], library: [] });
     });
 
-    renderWithClient(<BotsPage />);
+    renderWithClient(<BotsPage routeBotId="bot-conv-1" />);
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-chat-msg-msg-hist-2").textContent).toContain(

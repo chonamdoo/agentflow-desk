@@ -12,8 +12,10 @@ import androidx.core.app.NotificationManagerCompat
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.isStoppedRunWithoutRecord
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.push.approvalAlertWording
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Collections
 import javax.inject.Inject
@@ -33,6 +35,7 @@ class ApprovalNotifier @Inject constructor(
         environmentId: String? = null,
         deviceId: String? = null,
     ): Boolean {
+        if (item.isStoppedRunWithoutRecord) return false
         val posted = context.postNotificationIfPermitted(item.approvalId.hashCode()) {
             ensureChannel()
             val intent = buildApprovalIntent(
@@ -50,7 +53,7 @@ class ApprovalNotifier @Inject constructor(
             )
             val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_agentflow)
-                .setContentTitle("AgentFlow · 확인 필요")
+                .setContentTitle("Nara · 확인 필요")
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .build()
@@ -104,22 +107,44 @@ class ApprovalNotifier @Inject constructor(
         deferredApprovalIds.clear()
     }
 
+    fun ensureChannels() {
+        ensureChannel()
+        ensureSilentChannel()
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "승인 알림", NotificationManager.IMPORTANCE_HIGH).apply {
-                        description = "승인이 필요할 때만 보냅니다."
-                        lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
-                    },
-                )
-            }
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "승인 알림", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "${approvalAlertWording()}."
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                },
+            )
+        }
+    }
+
+    private fun ensureSilentChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    SILENT_CHANNEL_ID,
+                    "승인 알림 (무음)",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "조용한 시간에 소리나 진동 없이 승인 알림을 보여 줘요."
+                    setSound(null, null)
+                    enableVibration(false)
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                },
+            )
         }
     }
 
     companion object {
         const val CHANNEL_ID = "agentflow_approvals"
+        const val SILENT_CHANNEL_ID = "agentflow_approvals_silent"
 
         fun buildApprovalIntent(
             context: Context,

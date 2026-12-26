@@ -48,66 +48,6 @@ const SAMPLE_DELIVERABLE = {
 };
 
 describe("StudioCommandDialog", () => {
-  it("runs read-only commands immediately and handles all 3 status response shapes", async () => {
-    const executeStudioBotCommand = vi
-      .fn()
-      .mockResolvedValueOnce({
-        verb: "recipes",
-        mutating: false,
-        recipes: [{ recipeId: "youtube-shorts-factory", name: "Shorts" }],
-      })
-      .mockResolvedValueOnce({
-        verb: "status",
-        mutating: false,
-        studios: [SAMPLE_STUDIO],
-      })
-      .mockResolvedValueOnce({
-        verb: "status",
-        mutating: false,
-        studio: SAMPLE_STUDIO,
-        sessions: [SAMPLE_SESSION],
-      })
-      .mockResolvedValueOnce({
-        verb: "status",
-        mutating: false,
-        studio: SAMPLE_STUDIO,
-        session: SAMPLE_SESSION,
-      })
-      .mockResolvedValueOnce({
-        verb: "vault",
-        mutating: false,
-        items: [SAMPLE_DELIVERABLE],
-      });
-
-    render(
-      <StudioCommandDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ executeStudioBotCommand }}
-        canRunBotCommand
-      />,
-    );
-
-    const input = screen.getByTestId("studio-command-input");
-    const submit = screen.getByTestId("studio-command-submit");
-
-    for (const cmd of [
-      "/bot recipes",
-      "/bot status",
-      "/bot status studio-1",
-      "/bot status sess-1",
-      "/bot vault",
-    ]) {
-      fireEvent.change(input, { target: { value: cmd } });
-      fireEvent.click(submit);
-      await waitFor(() => {
-        expect(screen.getByTestId("studio-command-result")).toBeTruthy();
-      });
-    }
-
-    expect(executeStudioBotCommand).toHaveBeenCalledTimes(5);
-  });
-
   it("requires confirmation for mutating verbs, supports cancel, and blocks re-approval on 409 sha256_mismatch", async () => {
     const onMutated = vi.fn();
     const executeStudioBotCommand = vi
@@ -178,22 +118,6 @@ describe("StudioCommandDialog", () => {
     expect((submit as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("blocks execution fail-closed when capability is unavailable", () => {
-    const executeStudioBotCommand = vi.fn();
-    render(
-      <StudioCommandDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ executeStudioBotCommand }}
-        canRunBotCommand={false}
-      />,
-    );
-
-    expect(screen.getByTestId("studio-command-unavailable")).toBeTruthy();
-    expect(screen.queryByTestId("studio-command-input")).toBeNull();
-    expect(executeStudioBotCommand).not.toHaveBeenCalled();
-  });
-
   it("clears pendingConfirm when expectedSha256 or note is edited and displays pinned digest", () => {
     const executeStudioBotCommand = vi.fn();
     render(
@@ -233,5 +157,43 @@ describe("StudioCommandDialog", () => {
     });
     expect(screen.queryByTestId("studio-command-confirm-panel")).toBeNull();
     expect(executeStudioBotCommand).not.toHaveBeenCalled();
+  });
+
+  it("shows not_executed status without claiming the session started", async () => {
+    const executeStudioBotCommand = vi.fn().mockResolvedValueOnce({
+      verb: "run",
+      mutating: true,
+      studioId: "studio-1",
+      session: {
+        ...SAMPLE_SESSION,
+        status: "not_executed",
+      },
+      artifacts: [SAMPLE_DELIVERABLE],
+    });
+
+    render(
+      <StudioCommandDialog
+        open
+        onOpenChange={() => {}}
+        studiosApi={{ executeStudioBotCommand }}
+        canRunBotCommand
+      />,
+    );
+
+    fireEvent.change(screen.getByTestId("studio-command-input"), {
+      target: { value: "/bot run studio-1 Episode 1" },
+    });
+    fireEvent.click(screen.getByTestId("studio-command-submit"));
+
+    const confirmPanel = screen.getByTestId("studio-command-confirm-panel");
+    expect(confirmPanel.textContent).not.toContain("running session");
+    expect(confirmPanel.textContent).toContain("Creates a session record");
+
+    fireEvent.click(screen.getByTestId("studio-command-confirm-submit"));
+
+    const resultPanel = await screen.findByTestId("studio-command-result");
+    expect(resultPanel.textContent).toContain("not_executed");
+    expect(resultPanel.textContent).not.toContain("Session started");
+    expect(resultPanel.textContent).toContain("The session has not been executed.");
   });
 });

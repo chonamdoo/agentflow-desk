@@ -32,6 +32,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 
 @Singleton
@@ -71,6 +73,7 @@ class HostConnectionRepositoryImpl internal constructor(
         sessionExpiry = sessionExpiry,
     )
 
+    private val storeWrites = Mutex()
     private val mutableProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
     private val mutableActiveProfile = MutableStateFlow<HostProfile?>(null)
 
@@ -85,6 +88,13 @@ class HostConnectionRepositoryImpl internal constructor(
             val matchesEpoch = endpoint.pairedAtEpochMs == 0L || endpoint.pairedAtEpochMs == active.pairedAtEpochMs
             if (matchesHost && matchesEpoch && active.baseUrl == endpoint.baseUrl && activeHostRegistry.snapshot() === endpoint) {
                 sessionExpiry.expire(active)
+            }
+        }
+        scope.launch {
+            try {
+                storeWrites.withLock { store.forgetUnlistedTokens() }
+            } catch (_: IOException) {
+                return@launch
             }
         }
         scope.launch {
@@ -112,7 +122,7 @@ class HostConnectionRepositoryImpl internal constructor(
         mutableActiveProfile.value = active
     }
 
-    override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
+    override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = storeWrites.withLock {
         val storedProfiles = store.readProfiles()
         val previousEpoch = storedProfiles.firstOrNull { it.id == profile.id }?.pairedAtEpochMs
             ?: mutableActiveProfile.value?.pairedAtEpochMs
@@ -133,23 +143,23 @@ class HostConnectionRepositoryImpl internal constructor(
         publishActiveHost(updated, activated, effectiveToken)
     }
 
-    override suspend fun switchActiveHost(profileId: String): HostProfile? {
+    override suspend fun switchActiveHost(profileId: String): HostProfile? = storeWrites.withLock {
         val current = store.readProfiles()
-        val target = current.firstOrNull { it.id == profileId } ?: return null
+        val target = current.firstOrNull { it.id == profileId } ?: return@withLock null
         val activated = target.copy(isActive = true)
         val updated = current.map { it.copy(isActive = it.id == profileId) }
         val token = store.readToken(profileId)
         store.saveProfiles(updated)
         publishActiveHost(updated, activated, token)
-        return activated
+        activated
     }
 
-    override suspend fun removeProfile(profileId: String) {
+    override suspend fun removeProfile(profileId: String) = storeWrites.withLock {
         val remaining = store.readProfiles().filterNot { it.id == profileId }
         val nextActive = remaining.firstOrNull { it.isActive } ?: remaining.firstOrNull()
         val normalized = remaining.map { it.copy(isActive = it.id == nextActive?.id) }
-        store.saveProfiles(normalized)
         store.saveToken(profileId, null)
+        store.saveProfiles(normalized)
         val token = nextActive?.let { store.readToken(it.id) }
         publishActiveHost(normalized, nextActive, token)
     }
@@ -337,9 +347,9 @@ class HostConnectionRepositoryImpl internal constructor(
     }
 
     override suspend fun signOutActiveDevice(): Result<Unit> {
-        val active = mutableActiveProfile.value ?: return Result.failure(IllegalStateException("연결된 Desk 호스트가 없습니다"))
+        val active = mutableActiveProfile.value ?: return Result.failure(IllegalStateException("연결된 Nara 호스트가 없습니다"))
         val response = runCatching { apiService.signOut() }.getOrElse { return Result.failure(it) }
-        if (!response.isSuccessful) {
+        if (response.code() != 401 && !response.isSuccessful) {
             return Result.failure(IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()})"))
         }
         removeProfile(active.id)

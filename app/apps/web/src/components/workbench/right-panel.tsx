@@ -1,4 +1,4 @@
-import type { DiffScope } from "@codeden/contracts";
+import type { DiffScope, SessionWorkItemStatus } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import {
   Bot,
@@ -10,16 +10,29 @@ import {
   ListChecks,
   type LucideIcon,
   MessageSquareText,
-  X,
+  PictureInPicture2,
 } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  NaraDock,
+  NaraOverviewCard,
+  type NaraOverviewSection,
+  NaraPip,
+  NaraPipStrip,
+  NaraRightStack,
+  useNaraPipStore,
+} from "@/components/nara";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
-import { Button } from "@/components/ui/button";
+import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
+import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
-import { useSession } from "@/lib/queries";
+import { useClientDisconnected } from "@/lib/offline-guard";
+import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
+import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
@@ -76,20 +89,241 @@ export function useRightPanelAutoOpen(
   return modifiedCount;
 }
 
-export function RightPanel({ sessionId, width }: { sessionId: string; width: number | string }) {
+const GIT_STATUS_LABELS: Record<string, { ko: string; en: string }> = {
+  "??": { ko: "새 파일", en: "Untracked" },
+  M: { ko: "수정", en: "Modified" },
+  A: { ko: "추가", en: "Added" },
+  D: { ko: "삭제", en: "Deleted" },
+  R: { ko: "이름 바뀜", en: "Renamed" },
+};
+
+function formatOverviewGitStatus(status: string, lang: "ko" | "en"): string {
+  const mapped = GIT_STATUS_LABELS[status.trim()];
+  return mapped ? mapped[lang] : status;
+}
+
+function workItemStatusLabel(
+  status: SessionWorkItemStatus,
+  lang: "ko" | "en",
+  openLabel: string,
+): string {
+  switch (status) {
+    case "open":
+      return openLabel;
+    case "in_progress":
+      return lang === "ko" ? "진행 중" : "In progress";
+    case "blocked":
+      return lang === "ko" ? "차단됨" : "Blocked";
+    case "verified_done":
+      return lang === "ko" ? "검증 완료" : "Verified done";
+    case "dropped_by_user":
+      return lang === "ko" ? "사용자 철회" : "Dropped by user";
+  }
+}
+
+function splitFileLabel(path: string): { label: string; meta?: string } {
+  const parts = path.split(/[\\/]/);
+  const label = parts.at(-1) ?? path;
+  const dir = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+  return dir ? { label, meta: dir } : { label };
+}
+
+export function SessionRightStack({
+  sessionId,
+  showOverview = true,
+  className,
+}: {
+  sessionId: string;
+  showOverview?: boolean;
+  className?: string;
+}) {
   const { t, lang } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
+  const client = useClient();
+  const session = useSession(sessionId);
+  const hasWorkbench = hasRightPanel(session);
+  const openRightTab = useLayoutStore((s) => s.openRightTab);
+  const offline = useClientDisconnected();
+  const hostResources = useConnectionStore((s) => s.hostResources);
+  const hostServers = useConnectionStore((s) => s.hostServers);
+  const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
+  const pip = useNaraPipStore((s) => s.item);
+  const pipCollapsed = useNaraPipStore((s) => s.collapsed);
+  const pipWide = useNaraPipStore((s) => s.wide);
+  const togglePipCollapsed = useNaraPipStore((s) => s.toggleCollapsed);
+  const togglePipWide = useNaraPipStore((s) => s.toggleWide);
+  const clearPip = useNaraPipStore((s) => s.clearPip);
+
+  const enabled = Boolean(showOverview && sessionId && hasWorkbench);
+  const git = useQuery({
+    queryKey: ["git-status", sessionId],
+    queryFn: () => client.gitStatus(sessionId),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+  const workItemsQuery = useQuery({
+    queryKey: sessionWorkItemsKey(sessionId),
+    queryFn: () => listSessionWorkItems(sessionId),
+    enabled: Boolean(enabled && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const sections = useMemo<NaraOverviewSection[]>(() => {
+    const out: NaraOverviewSection[] = [];
+    const files = git.data?.files ?? [];
+    if (files.length > 0) {
+      out.push({
+        id: "changes",
+        title: locale === "ko" ? "바뀐 파일" : "Changed files",
+        initialCount: 3,
+        items: files.map((file) => {
+          const { label, meta } = splitFileLabel(file.path);
+          return {
+            id: file.path,
+            label,
+            meta,
+            statusLabel: formatOverviewGitStatus(file.status, locale),
+            statusTone: "go",
+            onSelect: () => openRightTab("diff"),
+          };
+        }),
+      });
+    }
+    const openWorkItems = (workItemsQuery.data?.workItems ?? []).filter(
+      (item) => item.status !== "verified_done" && item.status !== "dropped_by_user",
+    );
+    if (openWorkItems.length > 0) {
+      const openLabel = t("status.issue.open");
+      out.push({
+        id: "work-items",
+        title: locale === "ko" ? "할 일" : "To-do",
+        initialCount: 3,
+        items: openWorkItems.map((item) => ({
+          id: item.id,
+          label: item.title,
+          statusLabel: workItemStatusLabel(item.status, locale, openLabel),
+          statusTone: item.status === "blocked" ? "warn" : "default",
+          onSelect: () => openRightTab("work-items"),
+        })),
+      });
+    }
+    return out;
+  }, [git.data?.files, workItemsQuery.data?.workItems, openRightTab, locale, t]);
+
+  const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
+  const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
+  const activePip = pip && pip.sessionId === sessionId ? pip : null;
+  if ((!showOverview || (sections.length === 0 && !showHostSection)) && !activePip) return null;
+
+  const hostHeaderContent = showHostSection ? (
+    <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+      {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
+      <HostServersSection
+        servers={hostServers}
+        sessionId={sessionId}
+        currentProjectId={session?.projectId ?? undefined}
+        hasWorkbench={hasWorkbench}
+      />
+    </section>
+  ) : undefined;
+
+  return (
+    <NaraRightStack className={className}>
+      {showOverview && (
+        <NaraOverviewCard
+          headerContent={hostHeaderContent}
+          sections={sections}
+          expandLabel={(count) => (locale === "ko" ? `더 보기 (${count})` : `Show more (${count})`)}
+          collapseLabel={locale === "ko" ? "접기" : "Collapse"}
+        />
+      )}
+      {activePip && (
+        <NaraPip
+          item={activePip}
+          lang={locale}
+          collapsed={pipCollapsed}
+          wide={pipWide}
+          onToggleCollapse={togglePipCollapsed}
+          onToggleWide={togglePipWide}
+          onExpand={() => {
+            clearPip();
+            openRightTab("browser");
+          }}
+          onClose={clearPip}
+        />
+      )}
+    </NaraRightStack>
+  );
+}
+
+export function SessionPipStrip({ sessionId }: { sessionId: string }) {
+  const { lang } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
+  const pip = useNaraPipStore((s) => s.item);
+  const clearPip = useNaraPipStore((s) => s.clearPip);
+  const openRightTab = useLayoutStore((s) => s.openRightTab);
+  if (!pip || pip.sessionId !== sessionId) return null;
+  return (
+    <div className="nara-pst-wrap">
+      <NaraPipStrip
+        item={pip}
+        lang={locale}
+        onOpen={() => {
+          clearPip();
+          openRightTab("browser");
+        }}
+      />
+    </div>
+  );
+}
+
+export function RightPanel({
+  sessionId,
+  width,
+  wide,
+  fill = false,
+  canPinPip = false,
+  onToggleWide,
+}: {
+  sessionId: string;
+  width: number | string;
+  wide?: boolean;
+  fill?: boolean;
+  canPinPip?: boolean;
+  onToggleWide?: () => void;
+}) {
+  const { t, lang } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
+  const noteClosed = useSideChatClosedNote();
+  const togglePanel = useToggleRightPanel();
+  const setPip = useNaraPipStore((s) => s.setPip);
+  const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const observeBrowser = useCallback((node: HTMLDivElement | null) => {
+    bodyRef.current = node;
+    if (!node) return;
+    const sync = () => setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
+    sync();
+    const observer =
+      typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
+    observer?.observe(node, { childList: true, subtree: true });
+    return () => observer?.disconnect();
+  }, []);
   const workItemsQuery = useQuery({
     queryKey: sessionWorkItemsKey(sessionId),
     queryFn: () => listSessionWorkItems(sessionId),
@@ -108,35 +342,68 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
     {
       id: "diff",
-      label: lang === "ko" ? "변경" : "Diff",
+      label: locale === "ko" ? "변경" : "Diff",
       icon: FileDiff,
       ...(modifiedCount > 0 ? { count: formatTabCount(modifiedCount) } : {}),
     },
-    { id: "files", label: lang === "ko" ? "폴더" : "Files", icon: Files },
+    { id: "files", label: locale === "ko" ? "폴더" : "Files", icon: Files },
     {
       id: "work-items",
-      label: lang === "ko" ? "작업 항목" : "Work Items",
+      label: locale === "ko" ? "할 일" : "To-do",
       icon: ListChecks,
       ...(openWorkItemsCount > 0 ? { count: formatTabCount(openWorkItemsCount) } : {}),
     },
-    { id: "browser", label: lang === "ko" ? "브라우저" : "Browser", icon: Globe },
-    { id: "github", label: lang === "ko" ? "이슈 · PR" : "Issue / PR", icon: GitPullRequest },
-    { id: "details", label: lang === "ko" ? "세부 정보" : "Details", icon: Info },
+    { id: "browser", label: locale === "ko" ? "브라우저" : "Browser", icon: Globe },
+    { id: "github", label: locale === "ko" ? "이슈 · PR" : "Issue / PR", icon: GitPullRequest },
+    { id: "details", label: locale === "ko" ? "세부 정보" : "Details", icon: Info },
   ];
 
   const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
   const active =
-    !hasWorkbench && showSideChat
-      ? "side-chat"
-      : tab === "thread" && showChild
-        ? "thread"
-        : tab === "side-chat" && showSideChat
-          ? "side-chat"
+    tab === "thread" && showChild
+      ? "thread"
+      : showSideChat && (!hasWorkbench || tab === "side-chat")
+        ? "side-chat"
+        : !hasWorkbench && showChild
+          ? "thread"
           : validTab;
 
+  const pinBrowserToPip = () => {
+    const canvas = bodyRef.current?.querySelector<HTMLCanvasElement>(
+      '[data-testid="browser-panel"] canvas',
+    );
+    let previewUrl: string | undefined;
+    try {
+      const captured = canvas?.toDataURL("image/png");
+      if (captured && captured.length > 32) previewUrl = captured;
+    } catch {
+      previewUrl = undefined;
+    }
+    const activeTabTitle =
+      bodyRef.current
+        ?.querySelector('[data-testid="browser-panel"] [role="tab"][aria-selected="true"]')
+        ?.textContent?.trim() || undefined;
+    setPip({
+      id: `browser:${sessionId}`,
+      sessionId,
+      name: activeTabTitle || (locale === "ko" ? "브라우저" : "Browser"),
+      kind: "browser",
+      previewUrl,
+    });
+    togglePanel(false, sessionId);
+  };
+
   return (
-    <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">
-      <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/60 px-2">
+    <NaraDock
+      wide={wide}
+      fill={fill}
+      onToggleWide={onToggleWide}
+      onClose={() => togglePanel(false, sessionId)}
+      closeLabel="Close panel"
+      wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
+      narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
+      className="border-l border-[var(--line)] bg-[var(--s1)]"
+      headerContent={
         <div
           className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
           role="tablist"
@@ -147,7 +414,6 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               onClick={() => openTab("side-chat")}
               icon={MessageSquareText}
               label={t("sideChat.title")}
-              accent
             />
           )}
           {showChild && (
@@ -155,8 +421,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               active={active === "thread"}
               onClick={() => openTab("thread")}
               icon={Bot}
-              label={lang === "ko" ? "서브에이전트" : "Subagent"}
-              accent
+              label={locale === "ko" ? "서브에이전트" : "Subagent"}
             />
           )}
           {hasWorkbench &&
@@ -172,17 +437,22 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               />
             ))}
         </div>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="shrink-0 text-muted-foreground"
-          onClick={() => toggleRight(false, sessionId)}
-          aria-label="Close panel"
-        >
-          <X />
-        </Button>
-      </div>
-      <div className="relative min-h-0 flex-1">
+      }
+      headerActions={
+        active === "browser" && hasWorkbench && canPinPip && browserOpen ? (
+          <button
+            type="button"
+            onClick={pinBrowserToPip}
+            aria-label={locale === "ko" ? "작은 화면으로 보기" : "Pin to mini view"}
+            data-testid="nara-pin-pip"
+            className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            <PictureInPicture2 className="size-3.5" aria-hidden="true" />
+          </button>
+        ) : undefined
+      }
+    >
+      <div ref={observeBrowser} className="relative flex h-full min-h-0 flex-col">
         {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
         {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
         {active === "work-items" && hasWorkbench && (
@@ -206,11 +476,12 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
             onClose={() => {
               closeSideChat();
               if (!hasWorkbench) toggleRight(false, sessionId);
+              noteClosed(sessionId, openedSideChat);
             }}
           />
         )}
       </div>
-    </aside>
+    </NaraDock>
   );
 }
 
@@ -237,7 +508,6 @@ function TabButton({
   label,
   count,
   compact,
-  accent,
 }: {
   active: boolean;
   onClick: () => void;
@@ -245,7 +515,6 @@ function TabButton({
   label: string;
   count?: string;
   compact?: boolean;
-  accent?: boolean;
 }) {
   return (
     <button
@@ -257,10 +526,8 @@ function TabButton({
       title={label}
       onClick={onClick}
       className={cn(
-        "ds-press flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--accent))]/70 hover:text-[var(--fg,var(--foreground))]",
-        active &&
-          "bg-[var(--s2,var(--accent))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-1)]",
-        accent && "text-[var(--sealed,oklch(0.720_0.170_278))]",
+        "nara-focus-inset flex h-7 shrink-0 items-center gap-1 rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-11",
+        active && "bg-[var(--sel)] text-[var(--fg)]",
       )}
     >
       <Icon className="size-3.5" />
@@ -268,7 +535,7 @@ function TabButton({
       {count && (
         <span
           aria-hidden="true"
-          className="rounded-full bg-[var(--s3,var(--muted))] px-1.5 py-px font-mono text-[10px] leading-none text-[var(--fg2,var(--foreground))] tabular-nums"
+          className="rounded-[var(--r-pill)] bg-[var(--s3)] px-1.5 font-mono text-[length:var(--t-2xs)] leading-4 text-[var(--fg2)] tabular-nums"
         >
           {count}
         </span>

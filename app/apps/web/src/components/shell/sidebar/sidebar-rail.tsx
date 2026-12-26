@@ -1,9 +1,10 @@
+import type { Project } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Activity, CheckCircle2, Cpu, Home, PanelLeftOpen, Search } from "lucide-react";
-import { Fragment, type ReactNode } from "react";
+import { Activity, Cpu, PanelLeftOpen, Search, ShieldCheck } from "lucide-react";
+import { Fragment, type ReactNode, useMemo } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { SIDEBAR, useLayoutStore } from "@/stores/layout";
@@ -29,9 +30,8 @@ function RailItem({
       <TooltipTrigger asChild>
         <div
           className={cn(
-            "relative flex size-9 shrink-0 pointer-coarse:size-11 items-center justify-center rounded-[var(--r-md,9px)] text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center",
-            active &&
-              "bg-[var(--s2,var(--sidebar-accent))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
+            "relative flex size-9 shrink-0 pointer-coarse:size-11 items-center justify-center rounded-[var(--r-md)] text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg has-[:focus-visible]:bg-[var(--hov)] has-[:focus-visible]:text-fg has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:focus-visible]:outline-offset-[calc(-1*var(--border-focus))] [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>a]:outline-none [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center [&>button]:outline-none",
+            active && "bg-[var(--sel)] text-fg has-[:focus-visible]:bg-[var(--sel)]",
           )}
         >
           {children}
@@ -42,13 +42,27 @@ function RailItem({
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+const EMPTY_PROJECT_IDS: string[] = [];
+
 export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
-  const { data } = useSnapshot();
+  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
+  const waitingProjectIds = useSnapshotData(
+    (snap) =>
+      [
+        ...new Set(
+          snap.sessions.flatMap((session) =>
+            session.status === "waiting" && session.projectId ? [session.projectId] : [],
+          ),
+        ),
+      ].sort(),
+    EMPTY_PROJECT_IDS,
+  );
+  const waitingProjects = useMemo(() => new Set(waitingProjectIds), [waitingProjectIds]);
   const { t } = useI18n();
   const toggleLayout = useLayoutStore((s) => s.toggleSidebar);
   const toggleSidebar = onExpand ?? toggleLayout;
   const openPalette = useUiStore((s) => s.setPaletteOpen);
-  const homeActive = useIsActive("/");
   const inboxActive = useIsActive("/inbox");
   const botsActive = useIsActive("/bots", false);
   const healthStudioActive = useIsActive("/health-studio", false);
@@ -58,7 +72,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
     <aside
       style={{ width: SIDEBAR.rail }}
       data-testid="app-sidebar-rail"
-      className="flex h-full shrink-0 flex-col items-center bg-[var(--sunk,var(--sidebar))]"
+      className="flex h-full shrink-0 flex-col items-center bg-[var(--rail,var(--sidebar))]"
     >
       <div className="flex h-12 items-center">
         <Logo className="size-[22px]" small />
@@ -80,14 +94,9 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
             <Search className="size-4" />
           </button>
         </RailItem>
-        <RailItem label={t("nav.home")} active={homeActive}>
-          <Link to="/" aria-label={t("nav.home")}>
-            <Home className="size-4" />
-          </Link>
-        </RailItem>
         <RailItem label={t("nav.railInbox", { count: inboxCount })} active={inboxActive}>
           <Link to="/inbox" aria-label={t("nav.inbox")}>
-            <CheckCircle2 className="size-4" />
+            <ShieldCheck className="size-4" />
             {inboxCount > 0 && (
               <span className="absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-waiting px-1 text-[9px] font-bold text-black/80">
                 {inboxCount}
@@ -108,9 +117,9 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
       </div>
       <div className="my-3 h-px w-6 bg-sidebar-border" />
       <div className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto pb-8 scroll-pb-8 scroll-thin">
-        {data?.projects.map((p, i) => {
-          const waiting = data.sessions.some((s) => s.projectId === p.id && s.status === "waiting");
-          const endsPinned = p.pinned && data.projects[i + 1]?.pinned === false;
+        {projects.map((p, i) => {
+          const waiting = waitingProjects.has(p.id);
+          const endsPinned = p.pinned && projects[i + 1]?.pinned === false;
           return (
             <Fragment key={p.id}>
               <RailItem label={p.pinned ? t("nav.railPinned", { name: p.name }) : p.name}>

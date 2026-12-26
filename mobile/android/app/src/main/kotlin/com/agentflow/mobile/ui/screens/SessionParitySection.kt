@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -11,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -26,13 +29,21 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
+import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import kotlinx.coroutines.flow.Flow
 
 @Composable
 fun SessionCompactAction(
@@ -59,22 +70,59 @@ fun SessionCompactAction(
         }
     }
     if (confirming) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text("이 세션을 압축할까요?") },
-            text = {
-                Text("실행 중이거나 대기 중인 턴을 중단하고 재개 토큰을 제거합니다. 진행 중인 작업이 있을 수 있습니다.")
+        val spec = NaraAlertSpec(
+            title = "이 세션을 압축할까요?",
+            body = "실행 중인 턴을 중단하고 재개 토큰을 제거합니다. 실행 중이었다면 줄 선 말을 압축한 뒤 차례로 보냅니다.",
+            confirmLabel = "압축 실행",
+            cancelLabel = "취소",
+            onConfirm = {
+                confirming = false
+                onCompact()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirming = false
-                    onCompact()
-                }) { Text("압축 실행") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirming = false }) { Text("취소") }
-            },
+            onDismiss = { confirming = false },
         )
+        NaraAlert(
+            spec = spec,
+            onConfirm = {
+                confirming = false
+                onCompact()
+            },
+            onDismiss = { confirming = false },
+        )
+    }
+}
+
+internal fun toolApprovalBlockedReason(
+    approval: SessionToolApproval,
+    scope: String,
+    offline: Boolean,
+    nowMs: Long,
+    authExpired: Boolean = false,
+): String = when {
+    authExpired -> ""
+    offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
+    !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
+    ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
+    else -> "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다."
+}
+
+internal val ProjectSessionUiState.lastQuestionId: String?
+    get() = messages.lastOrNull { it.role == BotChatRole.USER }?.messageId
+
+@Composable
+internal fun FollowSessionToolApprovals(
+    host: HostProfile?,
+    sessionId: String,
+    lastQuestionId: String?,
+    changes: Flow<String>,
+    viewModel: SessionParityViewModel,
+) {
+    LaunchedEffect(host, sessionId) {
+        viewModel.bind(host, sessionId)
+        changes.collect { if (it == sessionId) viewModel.refreshToolApprovals() }
+    }
+    LaunchedEffect(host, sessionId, lastQuestionId) {
+        viewModel.followQuestion(sessionId, lastQuestionId)
     }
 }
 
@@ -86,6 +134,8 @@ fun SessionToolApprovalsSection(
     onRefresh: () -> Unit,
     onDecide: (SessionToolApproval, String) -> Unit,
     modifier: Modifier = Modifier,
+    offline: Boolean = false,
+    authExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
@@ -102,7 +152,7 @@ fun SessionToolApprovalsSection(
                 Text(if (state.loadingApprovals) "불러오는 중" else "새로고침")
             }
         }
-        state.noticeMessage?.let { msg ->
+        state.approvalNotice?.let { msg ->
             NoticeBox("처리 결과", msg, emphasized = false)
         }
         state.approvalsError?.let { err ->
@@ -114,8 +164,8 @@ fun SessionToolApprovalsSection(
         }
         state.toolApprovals.forEach { approval ->
             val busy = approval.approvalId in state.busyApprovalIds
-            val canApprove = ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
-            val canDeny = ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
+            val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
+            val canDeny = !offline && !authExpired && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
             val tone = when (approval.riskLevel) {
                 ToolApprovalRiskLevel.LOW -> StatusTone.DONE
                 ToolApprovalRiskLevel.MEDIUM -> StatusTone.NEEDS
@@ -141,11 +191,14 @@ fun SessionToolApprovalsSection(
                     modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
                 )
                 if (!canApprove) {
-                    Text(
-                        "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.fg3,
-                    )
+                    val reason = toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired)
+                    if (reason.isNotBlank()) {
+                        Text(
+                            reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     PrimaryActionButton(
@@ -162,15 +215,21 @@ fun SessionToolApprovalsSection(
             }
         }
     }
-    pendingDecision?.let { (approval, decision) ->
+    pendingDecision?.takeIf { (asked, _) -> state.toolApprovals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
         AlertDialog(
             onDismissRequest = { pendingDecision = null },
+            containerColor = tokens.s1,
+            titleContentColor = tokens.fg,
+            textContentColor = tokens.fg2,
             title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
             text = {
                 Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    modifier = Modifier
+                        .heightIn(max = AgentFlowComponentSize.composerPanel)
+                        .verticalScroll(rememberScrollState())
+                        .testTag("tool-approval-confirm-scroll"),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     KeyValueRow("도구", approval.toolName)
@@ -184,13 +243,29 @@ fun SessionToolApprovalsSection(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    pendingDecision = null
-                    onDecide(approval, decision)
-                }) { Text(if (isApprove) "승인 실행" else "거절 실행") }
+                if (isApprove) {
+                    PrimaryActionButton(
+                        label = "승인 실행",
+                        onClick = {
+                            pendingDecision = null
+                            onDecide(approval, decision)
+                        },
+                    )
+                } else {
+                    DangerActionButton(
+                        label = "거절 실행",
+                        onClick = {
+                            pendingDecision = null
+                            onDecide(approval, decision)
+                        },
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDecision = null }) { Text("취소") }
+                SecondaryActionButton(
+                    label = "취소",
+                    onClick = { pendingDecision = null },
+                )
             },
         )
     }

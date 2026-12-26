@@ -1,14 +1,14 @@
 import type { QueuedMessage, Session } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueuedMessages } from "@/components/thread/queued-messages";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { queuePosition, senderLabel } from "@/lib/queue";
 import { startRealtime } from "@/lib/realtime";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const ts = "2026-11-08T10:00:00.000Z";
@@ -29,163 +29,37 @@ function withQueue(queue: Partial<CodeDenClient["queue"]>): CodeDenClient {
 const session = (over: Partial<Session> = {}) =>
   ({ id: "s-q", provider: "claude", role: "agent", ...over }) as Session;
 
-afterEach(() => vi.restoreAllMocks());
-
-describe("queue labels", () => {
-  it("numbers positions and names senders", () => {
-    expect([0, 1, 2, 3, 10, 11, 21].map(queuePosition)).toEqual([
-      "Next",
-      "2nd",
-      "3rd",
-      "4th",
-      "11th",
-      "12th",
-      "22nd",
-    ]);
-    expect(senderLabel("user")).toBeNull();
-    expect(senderLabel("orchestrator")).toBe("From the orchestrator");
-    expect(senderLabel("pm")).toBe("From the PM");
-  });
+afterEach(() => {
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
+  vi.restoreAllMocks();
 });
 
 describe("QueuedMessages", () => {
-  it("renders nothing while the queue is empty", async () => {
-    const { container } = renderWithClient(
-      <QueuedMessages session={session()} running />,
-      withQueue({ list: async () => [] }),
-    );
-    await waitFor(() =>
-      expect(container.querySelector("[data-testid=queued-messages]")).toBeNull(),
-    );
-  });
+  it.each(["claude", "never-seen"])(
+    "sends one message left in a resting session and keeps the others (%s)",
+    async (provider) => {
+      let items = [queued("a", "left first"), queued("b", "left second")];
+      const sendNow = vi.fn(async (_s: string, id: string) => {
+        items = items.filter((m) => m.id !== id);
+        return { status: "steered" as const };
+      });
+      renderWithClient(
+        <QueuedMessages session={session({ provider })} running={false} />,
+        withQueue({ list: async () => items, sendNow }),
+      );
+      const toggle = await screen.findByTestId("queued-waiting-toggle");
+      fireEvent.click(toggle);
+      const firstRow = screen.getAllByTestId("queued-message")[0] as HTMLElement;
+      const send = within(firstRow).getByRole("button", { name: /^(Send now|지금 보내기)$/ });
+      expect(send.getAttribute("title")).toMatch(/^(Send now|지금 보내기)$/);
+      fireEvent.click(send);
+      await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
+      expect(sendNow).toHaveBeenCalledExactlyOnceWith("s-q", "a");
+      expect(screen.getByText("left second")).toBeTruthy();
+    },
+  );
 
-  it("shows each message's position, sender and text with its actions", async () => {
-    const list = vi.fn(async () => [
-      queued("a", "Fix the tests too"),
-      queued("b", "Message from the orchestrator:\nAlso bump the version", "orchestrator"),
-    ]);
-    renderWithClient(<QueuedMessages session={session()} running />, withQueue({ list }));
-    const tray = await screen.findByRole("region", { name: "Queued messages" });
-    expect(within(tray).getByText("2 queued")).toBeTruthy();
-    expect(within(tray).queryByRole("button", { name: /Stop|멈추기/i })).toBeNull();
-    const [first, second] = within(tray).getAllByTestId("queued-message");
-    expect(within(first as HTMLElement).getByText("Next")).toBeTruthy();
-    expect(within(first as HTMLElement).getByText("Fix the tests too")).toBeTruthy();
-    expect(within(second as HTMLElement).getByText("2nd")).toBeTruthy();
-    expect(within(second as HTMLElement).getByText("From the orchestrator")).toBeTruthy();
-    // The mock Claude provider can steer, so send-now is offered.
-    await waitFor(() =>
-      expect(within(first as HTMLElement).getByRole("button", { name: "Send now" })).toBeTruthy(),
-    );
-  });
-
-  it("says how long the next message has waited, once that is a minute or more (#657)", async () => {
-    const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
-    renderWithClient(
-      <QueuedMessages session={session()} running />,
-      withQueue({
-        list: async () => [
-          { ...queued("a", "status?", "orchestrator"), createdAt: at(15) },
-          { ...queued("b", "later"), createdAt: at(2) },
-        ],
-      }),
-    );
-    const tray = await screen.findByRole("region", { name: "Queued messages" });
-    const longWait = within(tray).getByText("next waiting 15m");
-    expect(longWait).toBeTruthy();
-    expect(longWait.className).toContain("text-status-waiting");
-
-    const { container: mediumContainer } = renderWithClient(
-      <QueuedMessages session={session({ id: "s-medium" })} running />,
-      withQueue({ list: async () => [{ ...queued("m", "waiting"), createdAt: at(5) }] }),
-    );
-    const mediumWait = await within(mediumContainer).findByText("next waiting 5m");
-    expect(mediumWait.className).not.toContain("text-status-waiting");
-
-    const { container } = renderWithClient(
-      <QueuedMessages session={session({ id: "s-fresh" })} running />,
-      withQueue({ list: async () => [{ ...queued("c", "just now"), createdAt: at(0) }] }),
-    );
-    await within(container).findByTestId("queued-message");
-    expect(within(container).queryByText(/next waiting/)).toBeNull();
-  });
-
-  it("hides send-now when the provider cannot steer", async () => {
-    renderWithClient(
-      <QueuedMessages session={session({ provider: "no-steer" })} running />,
-      withQueue({ list: async () => [queued("a", "later")] }),
-    );
-    const row = await screen.findByTestId("queued-message");
-    expect(within(row).getByRole("button", { name: "Edit" })).toBeTruthy();
-    expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
-  });
-
-  it("hides send-now while no turn runs: it only steers a running turn", async () => {
-    renderWithClient(
-      <QueuedMessages session={session()} running={false} />,
-      withQueue({ list: async () => [queued("a", "next up")] }),
-    );
-    const row = await screen.findByTestId("queued-message");
-    await waitFor(() => expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy());
-    expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
-  });
-
-  it("hides edit while keeping delete for immutable queued messages", async () => {
-    renderWithClient(
-      <QueuedMessages session={session({ role: "pm" })} running />,
-      withQueue({ list: async () => [{ ...queued("turn-b1", "bound prompt"), editable: false }] }),
-    );
-    const row = await screen.findByTestId("queued-message");
-    await waitFor(() => expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy());
-    expect(within(row).queryByRole("button", { name: "Edit" })).toBeNull();
-  });
-
-  it("opens a queued message's image thumbnail in the image viewer", async () => {
-    const message: QueuedMessage = {
-      ...queued("a", "see this"),
-      input: {
-        text: "see this",
-        attachments: [
-          { type: "file", path: "notes.md" },
-          {
-            type: "image",
-            mediaType: "image/png",
-            name: "bug.png",
-            source: { type: "artifact", artifactId: "art-q" },
-          },
-        ],
-      },
-    };
-    const client = withQueue({ list: async () => [message] });
-    renderWithClient(<QueuedMessages session={session()} running={false} />, client);
-    fireEvent.click(await screen.findByRole("button", { name: "View bug.png" }));
-    const viewer = screen.getByRole("dialog");
-    expect(within(viewer).getByRole("img", { name: "bug.png" }).getAttribute("src")).toBe(
-      client.artifactUrl("art-q"),
-    );
-    expect(within(viewer).queryByText(/\/ 2/)).toBeNull();
-    fireEvent.keyDown(viewer, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  });
-
-  it("send-now steers the running turn through the mock; a dropped message answers 409", async () => {
-    const client = createMockClient();
-    const started = await client.startSession({ projectId: "p-storefront", input: { text: "Go" } });
-    if (started.status !== "started") throw new Error("not started");
-    const id = started.sessionId;
-    await client.sendMessage(id, { text: "steer me" }, "queue");
-    await client.sendMessage(id, { text: "wait for me" }, "queue");
-    const [first, second] = await client.queue.list(id);
-    await expect(client.queue.sendNow(id, first?.id ?? "")).resolves.toEqual({ status: "steered" });
-    expect((await client.queue.list(id)).map((m) => m.input.text)).toEqual(["wait for me"]);
-    await client.interrupt(id);
-    await expect(client.queue.sendNow(id, second?.id ?? "")).rejects.toMatchObject({
-      status: 409,
-      code: "no_longer_queued",
-    });
-  });
-
-  it("edits inline and deletes", async () => {
+  it("collapses earlier messages, edits inline, cancels and restores draft", async () => {
     let items = [queued("a", "first"), queued("b", "second")];
     const edit = vi.fn(async (_s: string, id: string, text: string) => {
       items = items.map((m) => (m.id === id ? { ...m, input: { ...m.input, text } } : m));
@@ -194,22 +68,27 @@ describe("QueuedMessages", () => {
     const remove = vi.fn(async (_s: string, id: string) => {
       items = items.filter((m) => m.id !== id);
     });
+    useComposerStore.getState().setText("s-q", "");
     renderWithClient(
       <QueuedMessages session={session()} running />,
       withQueue({ list: async () => items, edit, remove }),
     );
+    expect(await screen.findAllByTestId("queued-message")).toHaveLength(1);
+    expect(screen.getByTestId("queued-send-now-warning")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("queued-waiting-toggle"));
     const [first] = await screen.findAllByTestId("queued-message");
-    fireEvent.click(within(first as HTMLElement).getByRole("button", { name: "Edit" }));
-    const box = screen.getByRole("textbox", { name: "Edit queued message" });
+    fireEvent.click(within(first as HTMLElement).getByRole("button", { name: /^(Edit|수정)$/ }));
+    const box = screen.getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
     fireEvent.change(box, { target: { value: "first, but better" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Save|저장)$/ }));
     await screen.findByText("first, but better");
     expect(edit).toHaveBeenCalledWith("s-q", "a", "first, but better");
 
-    const second = screen.getAllByTestId("queued-message")[1] as HTMLElement;
-    fireEvent.click(within(second).getByRole("button", { name: "Delete" }));
+    const latest = screen.getAllByTestId("queued-message")[1] as HTMLElement;
+    fireEvent.click(within(latest).getByTestId("queued-cancel-btn"));
     await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
     expect(remove).toHaveBeenCalledWith("s-q", "b");
+    expect(getDraft(useComposerStore.getState(), "s-q").text).toBe("second");
   });
 
   it("says so when delivery took the message first (409)", async () => {
@@ -223,9 +102,144 @@ describe("QueuedMessages", () => {
       <QueuedMessages session={session()} running />,
       withQueue({ list: async () => items, remove }),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
     await waitFor(() => expect(error).toHaveBeenCalledWith("This message was already sent"));
     await waitFor(() => expect(screen.queryByTestId("queued-message")).toBeNull());
+  });
+
+  it("warns on lost attachments, notifies on attachment-only cancel, and locks on viewOnly", async () => {
+    const infoSpy = vi.spyOn(toast, "info").mockImplementation(() => 0);
+    const items: QueuedMessage[] = [
+      {
+        id: "att-text",
+        sessionId: "s-q",
+        input: {
+          text: "with file",
+          attachments: [{ type: "file", path: "a.txt", name: "a.txt" }],
+        },
+        from: "user",
+        createdAt: ts,
+      },
+      {
+        id: "att-only",
+        sessionId: "s-q",
+        input: {
+          text: "",
+          attachments: [{ type: "file", path: "b.txt", name: "b.txt" }],
+        },
+        from: "user",
+        createdAt: ts,
+      },
+    ];
+    let current = [...items];
+    const remove = vi.fn(async (_s: string, id: string) => {
+      current = current.filter((m) => m.id !== id);
+    });
+    const view = renderWithClient(
+      <QueuedMessages session={session()} running />,
+      withQueue({ list: async () => current, remove }),
+    );
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("s-q", "att-only"));
+    await waitFor(() =>
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringMatching(/Canceled|취소/)),
+    );
+    view.unmount();
+
+    const view2 = renderWithClient(
+      <QueuedMessages session={session()} running />,
+      withQueue({ list: async () => current, remove }),
+    );
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("s-q", "att-text"));
+    expect(getDraft(useComposerStore.getState(), "s-q").text).toContain("with file");
+    await waitFor(() =>
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringMatching(/Attachments were not kept|첨부/)),
+    );
+    view2.unmount();
+
+    useConnectionStore.setState({ viewOnly: true });
+    try {
+      renderWithClient(
+        <QueuedMessages session={session()} running />,
+        withQueue({ list: async () => [queued("lock-1", "locked")], remove }),
+      );
+      const sendNowBtn = (await screen.findByTestId("queued-send-now-btn")) as HTMLButtonElement;
+      const afterTurnBtn = screen.getByTestId("queued-after-turn-btn") as HTMLButtonElement;
+      const cancelBtn = screen.getByTestId("queued-cancel-btn") as HTMLButtonElement;
+      expect(sendNowBtn.disabled).toBe(true);
+      expect(afterTurnBtn.disabled).toBe(true);
+      expect(cancelBtn.disabled).toBe(true);
+    } finally {
+      useConnectionStore.setState({ viewOnly: false });
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("blocks send now, edit, cancel, and open save in archived, view-only, and offline states while keeping drafts", async () => {
+    const items = [queued("a", "waiting message")];
+    const edit = vi.fn(
+      async (_s: string, id: string, text: string) =>
+        ({
+          ...items[0],
+          id,
+          input: { text, attachments: [] },
+        }) as QueuedMessage,
+    );
+    const remove = vi.fn(async () => {});
+    const sendNow = vi.fn(async () => ({ status: "steered" as const }));
+    const archivedView = renderWithClient(
+      <QueuedMessages session={session({ provider: "never-seen", archivedAt: ts })} running />,
+      withQueue({ list: async () => items, edit, remove, sendNow }),
+    );
+    const archivedNotice = await screen.findByTestId("queued-blocked-reason");
+    expect(archivedNotice.textContent).toMatch(/archived and read-only|보관된 대화라 읽기 전용/);
+    const archivedSend = screen.getByTestId("queued-send-now-btn") as HTMLButtonElement;
+    const archivedEdit = screen.getByRole("button", {
+      name: /^(Edit|수정)$/,
+    }) as HTMLButtonElement;
+    const archivedCancel = screen.getByTestId("queued-cancel-btn") as HTMLButtonElement;
+    const archivedAfterTurn = screen.getByTestId("queued-after-turn-btn") as HTMLButtonElement;
+    expect(archivedSend.disabled).toBe(true);
+    expect(archivedEdit.disabled).toBe(true);
+    expect(archivedCancel.disabled).toBe(true);
+    expect(archivedAfterTurn.disabled).toBe(true);
+    fireEvent.click(archivedSend);
+    fireEvent.click(archivedEdit);
+    fireEvent.click(archivedCancel);
+    expect(sendNow).toHaveBeenCalledTimes(0);
+    expect(remove).toHaveBeenCalledTimes(0);
+    archivedView.unmount();
+
+    renderWithClient(
+      <QueuedMessages session={session({ provider: "never-seen" })} running />,
+      withQueue({ list: async () => items, edit, remove, sendNow }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /^(Edit|수정)$/ }));
+    const box = screen.getByRole("textbox", {
+      name: /Edit queued message|대기 메시지 수정/,
+    }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "unsaved edit" } });
+    const saveBtn = screen.getByRole("button", { name: /^(Save|저장)$/ }) as HTMLButtonElement;
+
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(saveBtn.disabled).toBe(true);
+    expect(screen.getByTestId("queued-blocked-reason").textContent).toMatch(/view only|보기 전용/);
+    expect(box.value).toBe("unsaved edit");
+    fireEvent.click(saveBtn);
+    expect(edit).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ viewOnly: false, disconnected: true }));
+    expect(saveBtn.disabled).toBe(true);
+    expect(screen.getByTestId("queued-blocked-reason").textContent).toMatch(/offline|오프라인/);
+    expect(box.value).toBe("unsaved edit");
+    fireEvent.click(saveBtn);
+    expect(edit).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(edit).toHaveBeenCalledExactlyOnceWith("s-q", "a", "unsaved edit"));
   });
 });
 

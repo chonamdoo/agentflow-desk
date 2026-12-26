@@ -196,6 +196,12 @@ export const CreateProjectResponse = z.object({
 });
 export type CreateProjectResponse = z.infer<typeof CreateProjectResponse>;
 
+export const ProjectStatusResponse = z.object({
+  project: Project,
+  sessions: z.array(Session),
+});
+export type ProjectStatusResponse = z.infer<typeof ProjectStatusResponse>;
+
 /** `PATCH /api/projects/:id`. */
 export const UpdateProjectRequest = z.object({
   name: z.string().trim().min(1).max(100).optional(),
@@ -591,6 +597,7 @@ export const SendMessageRequest = z.object({
   input: UserInput,
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   materialRef: MaterialRef.optional(),
+  clientMessageId: z.string().trim().min(1).max(256).optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;
@@ -601,20 +608,38 @@ export const MessageDeliveryStatus = z.preprocess(
 );
 export type MessageDeliveryStatus = z.infer<typeof MessageDeliveryStatus>;
 
-export const SendMessageResponse = z.object({
-  status: MessageDeliveryStatus,
-});
+export const DuplicateTurnStatus = z.enum([
+  "sent",
+  "queued",
+  "steered",
+  "running",
+  "starting",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+export type DuplicateTurnStatus = z.infer<typeof DuplicateTurnStatus>;
+
+export const SendMessageResponse = z.union([
+  z.object({
+    duplicate: z.literal(true),
+    status: DuplicateTurnStatus,
+  }),
+  z.object({
+    duplicate: z.literal(false).optional(),
+    status: MessageDeliveryStatus,
+  }),
+]);
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 
 /**
- * `POST /api/sessions/:id/compact` ("Compact now"): the provider compacts the conversation as a
- * turn of its own (`ProviderCapabilities.compact`). Its progress arrives as ordinary turn and
- * notice events; messages sent meanwhile queue behind it. 409 `turn_running` while a turn runs or
- * messages wait, `checks_running` while the project's checks run after a turn (§9),
- * `unsupported` when the provider can't compact on demand, `not_started` and `archived` for
- * sessions with no conversation to compact.
+ * `POST /api/sessions/:id/compact` ("Compact now"): the next turn starts from a handoff of the
+ * conversation. A running turn is interrupted and the waiting messages then go out in order.
+ * Messages waiting in a resting session stay as they are. `status` is `queued` when the session
+ * wasn't `idle` before and messages still wait, else `idle`. 409 `session_archived` for an
+ * archived session.
  */
-export const CompactSessionResponse = z.object({ status: z.literal("compacting") });
+export const CompactSessionResponse = z.object({ status: z.enum(["idle", "queued"]) });
 export type CompactSessionResponse = z.infer<typeof CompactSessionResponse>;
 
 export const StopSubagentRequest = z
@@ -767,15 +792,10 @@ export const DismissInboxRequest = z
   });
 export type DismissInboxRequest = z.infer<typeof DismissInboxRequest>;
 
-/**
- * What a bulk dismiss did: how many items it dismissed and which (for Undo), and how many open
- * items in its scope it left because they wait on the user.
- */
 export const DismissInboxResponse = z.object({
-  dismissed: z.int().nonnegative(),
-  ids: z.array(Id).default([]),
-  kept: z.int().nonnegative().default(0),
-  skippedAfIds: z.array(Id).optional(),
+  ok: z.literal(true),
+  updated: z.int().nonnegative(),
+  skippedAfIds: z.array(Id).default([]),
 });
 export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 
@@ -787,11 +807,10 @@ export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 export const RestoreInboxRequest = z.object({ ids: z.array(Id).min(1).max(INBOX_BULK_MAX) });
 export type RestoreInboxRequest = z.infer<typeof RestoreInboxRequest>;
 
-/** How many items a restore reopened, and which. */
 export const RestoreInboxResponse = z.object({
-  restored: z.int().nonnegative(),
-  ids: z.array(Id),
-  skippedAfIds: z.array(Id).optional(),
+  ok: z.literal(true),
+  updated: z.int().nonnegative(),
+  skippedAfIds: z.array(Id).default([]),
 });
 export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 
@@ -824,24 +843,14 @@ export type InboxCounts = z.infer<typeof InboxCounts>;
  * A first-run check (§14): the agent CLIs (`claude`, `codex`, `agy`, `opencode`, `cursor`: the
  * Cursor CLI, `agent`), then `gh`, `git`, the browser and Node.js.
  */
-export const SetupToolId = z.enum([
-  "claude",
-  "codex",
-  "agy",
-  "opencode",
-  "cursor",
-  "gh",
-  "git",
-  "browser",
-  "node",
-]);
+export const SetupToolId = z.string().min(1);
 export type SetupToolId = z.infer<typeof SetupToolId>;
 
 /**
  * Setup checks whose sign-in command the UI can run in its embedded terminal (`cursor` runs
  * `agent login`; `agy` runs `agy acp --login`).
  */
-export const LoginToolId = z.enum(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
+export const LoginToolId = z.string().min(1);
 export type LoginToolId = z.infer<typeof LoginToolId>;
 
 /** A command the UI runs in its embedded terminal to fix a check (§14 step 3). */
@@ -867,6 +876,7 @@ export const SetupCheck = z.object({
   authMethod: z.string().nullable(),
   account: z.string().nullable(),
   loginExpiresAt: Timestamp.nullable(),
+  sdkRequired: z.boolean().optional(),
   /** Human-readable summary of the state. */
   message: z.string(),
   /**
@@ -978,6 +988,7 @@ export const FileContent = z.object({
   /** Null when the file does not exist. */
   sha256: z.string().nullable(),
   sizeBytes: z.int().nonnegative(),
+  isExecutable: z.boolean().optional(),
 });
 export type FileContent = z.infer<typeof FileContent>;
 
@@ -1017,7 +1028,7 @@ export const AnySecretKey = z.union([SecretKey, ProviderSecretKey]);
 export type AnySecretKey = z.infer<typeof AnySecretKey>;
 
 export const SecretsStatus = z.object({
-  backend: z.enum(["keyring", "memory"]),
+  backend: z.union([z.enum(["keyring", "memory", "file"]), z.string()]),
   keys: z.array(z.object({ key: SecretKey, set: z.boolean() })),
   providerKeys: z.array(z.object({ key: ProviderSecretKey, set: z.boolean() })).optional(),
 });

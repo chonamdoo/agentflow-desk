@@ -10,16 +10,17 @@ use super::mobile::{
     IOS_FRAMESTATS_BLOCKED_REASON, IOS_HIERARCHY_BLOCKED_REASON, Platform, ScrollDirection,
     UiSelector,
 };
-use super::policy::{Viewport, browser_url};
+pub use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
-use super::{QaBrowserManager, QaError, QaResult};
-use crate::capability::{Capability, Reason};
+use super::{AllowedProjects, QaBrowserManager, QaError, QaResult, SessionHandle};
+use af_desk_core::capability_status::{Capability, Reason};
 
-pub(crate) async fn handle(
+pub async fn handle(
     method: &Method,
     path: &str,
     raw_query: Option<&str>,
     manager: &Arc<QaBrowserManager>,
+    allowed: AllowedProjects<'_>,
     body: &[u8],
 ) -> Option<QaResult<Reply>> {
     let segments = path
@@ -27,9 +28,9 @@ pub(crate) async fn handle(
         .split('/')
         .collect::<Vec<_>>();
     let response = match (method, segments.as_slice()) {
-        (&Method::GET, ["browser", "sessions"]) => Ok(Reply::ok(manager.list().await)),
-        (&Method::POST, ["browser", "sessions"]) => create(manager, body).await,
-        (&Method::DELETE, ["browser", "sessions", id]) => close(manager, id).await,
+        (&Method::GET, ["browser", "sessions"]) => Ok(Reply::ok(manager.list(allowed).await)),
+        (&Method::POST, ["browser", "sessions"]) => create(manager, allowed, body).await,
+        (&Method::DELETE, ["browser", "sessions", id]) => close(manager, allowed, id).await,
         (
             &Method::POST,
             [
@@ -47,7 +48,13 @@ pub(crate) async fn handle(
                 id,
                 action @ ("screenshot" | "diagnostics" | "surface"),
             ],
-        ) => session_action(manager, id, method, action, body).await,
+        ) => match parse_session_id(id) {
+            Ok(id) => match manager.get(id, allowed).await {
+                Ok(handle) => session_action(&handle, method, action, body).await,
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        },
         (&Method::GET, ["mobile", "devices"]) => Ok(Reply::ok(mobile::devices().await)),
         (&Method::GET, ["mobile", "devices", platform, id, "screenshot"]) => {
             mobile_screenshot(platform, id).await
@@ -90,34 +97,45 @@ pub(crate) async fn handle(
     Some(response)
 }
 
-async fn create(manager: &Arc<QaBrowserManager>, body: &[u8]) -> QaResult<Reply> {
+pub async fn create(
+    manager: &Arc<QaBrowserManager>,
+    allowed: AllowedProjects<'_>,
+    body: &[u8],
+) -> QaResult<Reply> {
     let body = JsonBody::parse(body)?;
     let url = body.string("url")?.map(browser_url).transpose()?;
     let viewport = Viewport::parse(body.string("preset")?.unwrap_or("desktop"))?;
-    body.string("projectId")?;
-    let session = manager.create(viewport, url).await?;
+    let project_id = body.string("projectId")?.unwrap_or_default().trim();
+    if allowed.is_some_and(|ids| !ids.iter().any(|id| id == project_id)) {
+        return Err(QaError::project_not_found(project_id));
+    }
+    let session = manager
+        .create(viewport, url, project_id.to_string())
+        .await?;
     Ok(Reply::Json(
         StatusCode::CREATED,
         json!({"session": session}),
     ))
 }
 
-async fn close(manager: &Arc<QaBrowserManager>, id: &str) -> QaResult<Reply> {
+async fn close(
+    manager: &Arc<QaBrowserManager>,
+    allowed: AllowedProjects<'_>,
+    id: &str,
+) -> QaResult<Reply> {
     let id = parse_session_id(id)?;
-    manager.close(id).await?;
+    manager.close(id, allowed).await?;
     Ok(Reply::ok(
         json!({"closed": true, "sessionId": id.to_string()}),
     ))
 }
 
 async fn session_action(
-    manager: &QaBrowserManager,
-    id: &str,
+    handle: &SessionHandle,
     method: &Method,
     action: &str,
     body: &[u8],
 ) -> QaResult<Reply> {
-    let handle = manager.get(parse_session_id(id)?).await?;
     let mut guard = handle.lock().await;
     let session = guard.as_mut().ok_or_else(QaError::not_found)?;
     session.last_activity = Instant::now();
@@ -314,7 +332,7 @@ fn parse_session_id(id: &str) -> QaResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| QaError::not_found())
 }
 
-pub(crate) enum Reply {
+pub enum Reply {
     Json(StatusCode, Value),
     Png(Vec<u8>),
 }
@@ -358,7 +376,7 @@ impl JsonBody {
             .ok_or_else(|| QaError::invalid(&format!("Missing {key}")))
     }
 
-    fn number(&self, key: &str) -> QaResult<Option<f64>> {
+    pub fn number(&self, key: &str) -> QaResult<Option<f64>> {
         self.optional(key, Value::as_f64)
     }
 
@@ -494,6 +512,7 @@ mod tests {
             "/api/qa/mobile/devices/windows/dev-1/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -507,6 +526,7 @@ mod tests {
             "/api/qa/mobile/devices/android/avd:-inject/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -520,6 +540,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/not-a-uuid/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -533,6 +554,7 @@ mod tests {
             "/api/qa/mobile/devices/android/avd:Medium_Phone/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await;
@@ -554,6 +576,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/framestats",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -567,6 +590,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/framestats",
             Some("package=com.bad;id"),
             &manager,
+            None,
             b"",
         )
         .await
@@ -580,6 +604,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/hierarchy",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -595,6 +620,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/baseline",
             None,
             &manager,
+            None,
             b"{}",
         )
         .await
@@ -609,6 +635,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/framestats",
             Some("package=com.example.app"),
             &manager,
+            None,
             b"",
         )
         .await
@@ -623,6 +650,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/launch",
             None,
             &manager,
+            None,
             br#"{"bundleId":"com.bad;whoami"}"#,
         )
         .await
@@ -636,6 +664,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/compare",
             None,
             &manager,
+            None,
             b"{}",
         )
         .await
@@ -661,6 +690,7 @@ mod tests {
             "/api/qa/mobile/devices/web/emulator-5554/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -674,6 +704,7 @@ mod tests {
             "/api/qa/mobile/devices/android/R3CW123456/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -692,6 +723,7 @@ mod tests {
             "/api/qa/mobile/devices/android/avd:Medium_Phone/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -709,6 +741,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/not-a-uuid/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -722,6 +755,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await;

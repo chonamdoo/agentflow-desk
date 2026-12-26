@@ -1158,6 +1158,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                         ],
                         lessons: Vec::new(),
                         start_throttle: None,
+                        worker_refusal: None,
                         worker: None,
                     }),
                     Some(FactoryScorecard {
@@ -2102,8 +2103,24 @@ pub fn run() {
                 "draftId": inc_id,
                 "projectId": project_id
             });
-            if ix == 1 {
-                payload["target"] = json!("owner/repo#42");
+            match action {
+                "reassign" => {
+                    payload["ownerRepo"] = json!("desk");
+                    payload["target"] = json!("owner/repo#42");
+                }
+                "link" => payload["issueRef"] = json!("owner/repo#41"),
+                "merge" => {
+                    let twin = client
+                        .post_incident_action(
+                            "report",
+                            &json!({"summary": "같은 장애의 다른 초안"}),
+                        )
+                        .await
+                        .expect("report the draft to merge");
+                    payload["sourceId"] = json!(twin.id);
+                }
+                "tracking" => payload["assigned"] = json!(true),
+                _ => {}
             }
             let ack = client
                 .post_incident_action(action, &payload)
@@ -2777,7 +2794,7 @@ pub fn run() {
                     "name": "Scout & Tick Real Server",
                     "path": scout_repo_dir.display().to_string(),
                     "kind": "github",
-                    "github": { "owner": "acme", "repo": "demo" }
+                    "github": { "owner": "acme", "repo": "demo", "remoteUrl": "https://github.com/acme/demo.git", "defaultBranch": "main" }
                 }),
             );
             assert_eq!(scout_proj_status, 201, "create scout project failed: {scout_proj_json}");

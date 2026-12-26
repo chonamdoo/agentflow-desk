@@ -81,10 +81,10 @@ struct ChannelPairingsSectionView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
                 KindTag(status.localizedLabelKo)
             }
-            Text("\(row.provider) · 권한 \(row.scopes.joined(separator: ", "))")
+            Text("\(UserFacingCopy.channelName(row.provider)) · 권한 \(row.scopes.map(UserFacingCopy.channelScopeLabelKo).joined(separator: ", "))")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-            Text("만료: \(row.expiresAt)")
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(row.expiresAt))")
                 .font(AgentFlowFont.monoSmall)
                 .foregroundStyle(palette.fg3)
         }
@@ -102,10 +102,10 @@ struct ChannelPairingsSectionView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
                 KindTag(status.localizedLabelKo)
             }
-            Text("\(row.provider) · 요청 권한 \(row.requestedScopes.joined(separator: ", "))")
+            Text("\(UserFacingCopy.channelName(row.provider)) · 요청 권한 \(row.requestedScopes.map(UserFacingCopy.channelScopeLabelKo).joined(separator: ", "))")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-            Text("만료: \(row.expiresAt)")
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(row.expiresAt))")
                 .font(AgentFlowFont.monoSmall)
                 .foregroundStyle(palette.fg3)
         }
@@ -219,6 +219,11 @@ struct ImageEnginesSectionView: View {
 }
 
 struct UsageSettingsSectionView: View {
+    private enum Field: Hashable {
+        case timezone
+        case warnPercent
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
     @State private var preferences: UsagePreferences?
@@ -228,12 +233,14 @@ struct UsageSettingsSectionView: View {
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var statusMessage: String?
+    @FocusState private var focusedField: Field?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let scope = DirectoryScope(connection.state)
         let canEdit = Wave3ParityPolicy.canSaveUsageSettings(scope: connection.state.activeProfile?.scope)
             && connection.state.canEditWorkspace
+        let isInputLocked = !canEdit || isSaving
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "사용량 · 예산 설정")
             if let errorMessage {
@@ -246,12 +253,24 @@ struct UsageSettingsSectionView: View {
                 ProgressView("사용량 설정 불러오는 중")
             } else if let preferences {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    TextField("시간대 (예: Asia/Seoul)", text: $timezoneDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!canEdit || isSaving)
-                    TextField("한도 경고 비율 (1~100)", text: $warnPercentDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!canEdit || isSaving)
+                    TextField(
+                        "시간대 (예: Asia/Seoul)",
+                        text: SafeTextInput.binding($timezoneDraft, isLocked: isInputLocked)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .timezone)
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == .timezone) {
+                        if focusedField == .timezone { focusedField = nil }
+                    }
+                    TextField(
+                        "한도 경고 비율 (1~100)",
+                        text: SafeTextInput.binding($warnPercentDraft, isLocked: isInputLocked)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .warnPercent)
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == .warnPercent) {
+                        if focusedField == .warnPercent { focusedField = nil }
+                    }
                     KeyValueCard(rows: [
                         ("등록 예산", "\((preferences.settings.budgets ?? []).count)건"),
                         ("사용자 가격표", "\((preferences.settings.prices ?? []).count)건"),
@@ -259,6 +278,7 @@ struct UsageSettingsSectionView: View {
                     ])
                     if canEdit {
                         Button(isSaving ? "저장 중..." : "사용량 설정 저장") {
+                            focusedField = nil
                             Task { await save(expectedScope: scope) }
                         }
                         .buttonStyle(.borderedProminent)
@@ -276,6 +296,11 @@ struct UsageSettingsSectionView: View {
                 }
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
+                .onChange(of: isInputLocked, initial: true) { _, locked in
+                    if SafeTextInput.shouldClearFocus(isLocked: locked) {
+                        focusedField = nil
+                    }
+                }
             } else {
                 Text("호스트에 연결하면 사용량 설정을 확인하고 수정할 수 있습니다.")
                     .font(AgentFlowFont.xxs)
@@ -372,6 +397,9 @@ struct HostSetupStatusSectionView: View {
                 Button(isLoading ? "확인 중..." : "다시 점검") {
                     Task { await load(refresh: true, expectedScope: scope) }
                 }
+                .font(AgentFlowFont.ui.weight(.medium))
+                .frame(minHeight: AgentFlowLayout.controlMinHeight)
+                .contentShape(Rectangle())
                 .disabled(isLoading || connection.state.workspace == nil)
                 .accessibilityIdentifier("setup-status-refresh")
             }
@@ -384,7 +412,7 @@ struct HostSetupStatusSectionView: View {
                 KeyValueCard(rows: [
                     ("전체 준비", status.isVerifiedReady ? "준비 완료" : "조치 필요"),
                     ("설정 완료", status.setupCompleted ? "예" : "아니오"),
-                    ("점검 시각", status.checkedAt)
+                    ("점검 시각", UserFacingCopy.formatIsoDateTimeKo(status.checkedAt))
                 ])
                 ForEach(status.checks) { check in
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
@@ -464,7 +492,7 @@ struct SettingsSignOutGate: View {
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
-            .confirmationDialog("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
+            .alert("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut) {
                 Button("로그아웃", role: .destructive) {
                     guard !connection.state.isSigningOut else { return }
                     connection.send(.signOutThisDevice)
@@ -477,6 +505,7 @@ struct SettingsSignOutGate: View {
 
 struct HarnessProgressSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let connection: ConnectionStore
     var projectId: String? = nil
     var provider: String? = nil
@@ -518,7 +547,7 @@ struct HarnessProgressSectionView: View {
                                 Spacer(minLength: AgentFlowSpace.u2)
                                 KindTag(run.source.localizedLabelKo)
                             }
-                            Text("\(run.provider) · \(run.state) · \(run.connected ? "연결됨" : "비연결")")
+                            Text("\(ComposerModelFormatters.providerDisplayName(run.provider, providers: providers)) · \(UserFacingCopy.runStateLabelKo(run.state)) · \(run.connected ? "연결됨" : "비연결")")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                             if let model = run.model, !model.isEmpty {
@@ -527,7 +556,7 @@ struct HarnessProgressSectionView: View {
                                     .foregroundStyle(palette.fg3)
                             }
                             if let observed = run.lastObservedAt {
-                                Text("최근 관측: \(observed.formatted(date: .abbreviated, time: .shortened))")
+                                Text("최근 관측: \(UserFacingCopy.formatDateTimeKo(observed, dateStyle: .abbreviated))")
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
                             }

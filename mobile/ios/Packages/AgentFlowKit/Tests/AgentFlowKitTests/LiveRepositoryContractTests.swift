@@ -706,7 +706,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             id: "inb-1",
             source: .decisionInbox,
             botId: "proj-1",
-            botName: "Desk Inbox",
+            botName: "Nara Inbox",
             runId: "sess-1",
             actionId: "req-1",
             actionClass: .writeLocal,
@@ -1020,6 +1020,228 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
     }
 
+    func testApnsTokenRegistrationSendsQuietHoursAndHandlesDisabledState() async throws {
+        let surface = try await makeSurface()
+        let realServerResponse = Data(#"{"ok":true,"registered":true,"platform":"apns","serverPushEnabled":true}"#.utf8)
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/mobile/push-token")
+            XCTAssertEqual(request.httpMethod, "POST")
+            return (try self.response(url), realServerResponse)
+        }
+
+        let overnight = QuietHours(isEnabled: true, startMinute: 22 * 60, endMinute: 7 * 60)
+            .schedule(timeZoneIdentifier: "Asia/Seoul")
+        try await surface.registerApnsToken("abcdef0123456789", quietHours: overnight)
+
+        let disabled = QuietHours(isEnabled: false, startMinute: 9 * 60 + 5, endMinute: 18 * 60 + 30)
+            .schedule(timeZoneIdentifier: "America/New_York")
+        try await surface.registerApnsToken("abcdef0123456789", quietHours: disabled)
+
+        try await surface.registerApnsToken("abcdef0123456789", quietHours: nil)
+
+        let requests = MockDeskURLProtocol.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+
+        let firstBody = try jsonBody(requests[0])
+        XCTAssertEqual(firstBody["platform"] as? String, "apns")
+        XCTAssertEqual(firstBody["token"] as? String, "abcdef0123456789")
+        let firstQuiet = try XCTUnwrap(firstBody["quietHours"] as? [String: Any])
+        XCTAssertEqual(firstQuiet["enabled"] as? Bool, true)
+        XCTAssertEqual(firstQuiet["start"] as? String, "22:00")
+        XCTAssertEqual(firstQuiet["end"] as? String, "07:00")
+        XCTAssertEqual(firstQuiet["timezone"] as? String, "Asia/Seoul")
+
+        let secondBody = try jsonBody(requests[1])
+        let secondQuiet = try XCTUnwrap(secondBody["quietHours"] as? [String: Any])
+        XCTAssertEqual(secondQuiet["enabled"] as? Bool, false)
+        XCTAssertEqual(secondQuiet["start"] as? String, "09:05")
+        XCTAssertEqual(secondQuiet["end"] as? String, "18:30")
+        XCTAssertEqual(secondQuiet["timezone"] as? String, "America/New_York")
+
+        let thirdBody = try jsonBody(requests[2])
+        XCTAssertNil(thirdBody["quietHours"])
+    }
+
+    @MainActor
+    func testPushRegistrationCoordinatorDedupesResendsOnChangeAndRetriesAfterFailure() async throws {
+        final class RecordingPushRepo: PushRegistrationRepository, @unchecked Sendable {
+            struct Call: Sendable, Equatable {
+                let token: String
+                let quietHours: QuietHoursSchedule?
+            }
+
+            private let lock = NSLock()
+            private var _calls: [Call] = []
+            private var _results: [Result<Void, Error>] = []
+
+            func enqueue(_ result: Result<Void, Error>) {
+                lock.lock()
+                _results.append(result)
+                lock.unlock()
+            }
+
+            func calls() -> [Call] {
+                lock.lock()
+                defer { lock.unlock() }
+                return _calls
+            }
+
+            func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws {
+                let next: Result<Void, Error> = lock.withLock {
+                    _calls.append(Call(token: token, quietHours: quietHours))
+                    return _results.isEmpty ? .success(()) : _results.removeFirst()
+                }
+                try next.get()
+            }
+        }
+
+        final class TimeZoneBox {
+            var id = "Asia/Seoul"
+        }
+
+        let suiteName = "agentflow.test.push.quiet.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let repo = RecordingPushRepo()
+        let timeZone = TimeZoneBox()
+        let coordinator = PushRegistrationCoordinator(
+            pushRepo: repo,
+            defaults: defaults,
+            tokenProvider: { "abcdef0123456789" },
+            timeZoneProvider: { timeZone.id }
+        )
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")),
+            environmentId: "env-1"
+        )
+        let state = ConnectionState(profiles: [profile], activeProfileId: profile.id)
+
+        let firstExp = expectation(description: "first sync")
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { firstExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [firstExp], timeout: 2.0)
+
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { XCTFail("duplicate sync should not re-register") },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await Task.yield()
+        XCTAssertEqual(repo.calls().count, 1)
+        XCTAssertEqual(
+            repo.calls()[0].quietHours,
+            QuietHoursSchedule(enabled: true, start: "22:00", end: "07:00", timezone: "Asia/Seoul")
+        )
+
+        timeZone.id = "America/New_York"
+        let tzExp = expectation(description: "timezone change sync")
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { tzExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [tzExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 2)
+        XCTAssertEqual(repo.calls()[1].quietHours?.timezone, "America/New_York")
+
+        defaults.set(false, forKey: DevicePreferences.quietEnabledKey)
+        repo.enqueue(.failure(DomainError.networkFailure("offline")))
+        let failExp = expectation(description: "failed sync")
+        var recordedFailure: String?
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { XCTFail("failed sync must not report registered") },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { message in
+                recordedFailure = message
+                failExp.fulfill()
+            }
+        )
+        await fulfillment(of: [failExp], timeout: 2.0)
+        XCTAssertEqual(recordedFailure, UserFacingCopy.errorMessageKo(DomainError.networkFailure("offline")))
+        XCTAssertEqual(defaults.object(forKey: DevicePreferences.quietEnabledKey) as? Bool, false)
+        XCTAssertNil(coordinator.lastSentKey)
+
+        let retryExp = expectation(description: "retry sync")
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { retryExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [retryExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 4)
+        XCTAssertEqual(
+            repo.calls()[3].quietHours,
+            QuietHoursSchedule(enabled: false, start: "22:00", end: "07:00", timezone: "America/New_York")
+        )
+        XCTAssertEqual(coordinator.lastSentKey?.quietHours.enabled, false)
+
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { XCTFail("duplicate retry should not re-register") },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await Task.yield()
+        XCTAssertEqual(repo.calls().count, 4)
+
+        let hostB = RemoteHostProfile(
+            id: "host-b",
+            label: "Mac-B",
+            baseURL: URL(string: "https://desk-b.ts.net")!,
+            environmentId: "env-2",
+            scope: .standard
+        )
+        var stateB = ConnectionState(profiles: [hostB], activeProfileId: hostB.id)
+        stateB = ConnectionReducer().reduce(state: stateB, intent: .pairingSucceeded(hostB, attemptId: stateB.pairingAttemptId)).state
+        let hostBExp = expectation(description: "host switch sync")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { hostBExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [hostBExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 5)
+        XCTAssertEqual(coordinator.lastSentKey?.profileId, "host-b")
+
+        stateB = ConnectionReducer().reduce(state: stateB, intent: .pairingSucceeded(hostB, attemptId: stateB.pairingAttemptId)).state
+        let repairExp = expectation(description: "re-pair generation bump sync")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { repairExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [repairExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 6)
+        XCTAssertEqual(coordinator.lastSentKey?.pairedGeneration, 2)
+
+        coordinator.reset()
+        XCTAssertNil(coordinator.lastSentKey)
+        repo.enqueue(.failure(DomainError.unauthorized))
+        let unauthExp = expectation(description: "401 triggers onUnauthorized and resets")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { XCTFail("401 must not register") },
+            onUnauthorized: { unauthExp.fulfill() },
+            onFailed: { XCTFail("401 must call onUnauthorized not onFailed: \($0)") }
+        )
+        await fulfillment(of: [unauthExp], timeout: 2.0)
+        XCTAssertNil(coordinator.lastSentKey)
+    }
+
     func testEvidenceImageIsShownOnlyWhenBytesMatchRecordedSha256() async throws {
         let surface = try await makeSurface()
         let bytes = Data("png-bytes".utf8)
@@ -1148,6 +1370,26 @@ final class LiveRepositoryContractTests: XCTestCase {
         let paths = MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }
         XCTAssertTrue(paths.contains("/api/qa-evidence"))
         XCTAssertFalse(paths.contains("/api/harness-progress/qa-evidence"))
+    }
+
+    func testFetchEvidenceShowsTheStateTheServerHasNow() async throws {
+        let surface = try await makeSurface()
+        for (raw, expected) in [("WORKING", CardState.working), ("needs_you", .needsYou), ("SOMETHING_NEW", .idle)] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let body: String
+                switch url.path {
+                case "/api/af/state": body = #"{"projects":[{"id":"p1","runs":[{"run":"r1","card_state":"\#(raw)"}]}]}"#
+                case "/api/snapshot": body = #"{"sessions":[]}"#
+                default: body = #"{"records":[]}"#
+                }
+                return (try self.response(url), Data(body.utf8))
+            }
+            let evidence = try await surface.fetchEvidence(
+                project: "p1", run: "r1", state: .readyToMerge, title: "t", pullRequests: []
+            )
+            XCTAssertEqual(evidence.cardState, expected, raw)
+        }
     }
 
     func testFetchProjectsDecodesRegisteredProjectsAndNonArchivedSessionsWithoutAfRuns() async throws {
@@ -1284,6 +1526,9 @@ final class LiveRepositoryContractTests: XCTestCase {
                 let input = try XCTUnwrap(decoded["input"] as? [String: Any])
                 XCTAssertEqual(input["text"] as? String, "이어서 진행해줘")
                 XCTAssertEqual(decoded["whenBusy"] as? String, "queue")
+                let clientMessageId = decoded["clientMessageId"] as? String
+                XCTAssertFalse((clientMessageId ?? "").isEmpty)
+                XCTAssertLessThanOrEqual((clientMessageId ?? "").utf8.count, 256)
                 return (try self.response(url), Data(#"{"ok":true,"status":"running"}"#.utf8))
             }
             XCTFail("Unexpected endpoint \(request.httpMethod ?? "") \(url.path)")
@@ -1998,7 +2243,7 @@ extension LiveRepositoryContractTests {
         }
 
         struct NoopPushRepo: PushRegistrationRepository {
-            func registerApnsToken(_ token: String) async throws {}
+            func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws {}
         }
 
         let existing = RemoteHostProfile(
@@ -2213,6 +2458,89 @@ extension LiveRepositoryContractTests {
             XCTAssertEqual(code, "kit_upgrade_blocked")
         }
         XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, 1)
+    }
+
+    func testCreateEmptyProjectChecksCodeAndMapsRefusalMessages() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, "/api/projects/empty")
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body["name"] as? String, "우리 동네 지도")
+            XCTAssertNil(body["parentDir"])
+            let reply = #"{"code":0,"registration":{"project":{"id":"p-empty","path":"/home/me/AgentFlow/우리 동네 지도"}}}"#
+            return (try self.response(url), Data(reply.utf8))
+        }
+        let created = try await workspace.createEmpty(name: "우리 동네 지도")
+        XCTAssertEqual(created, WorkspaceClient.CreatedEmptyProject(id: "p-empty", path: "/home/me/AgentFlow/우리 동네 지도"))
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body["name"] as? String, "alpha")
+            XCTAssertEqual(body["parentDir"] as? String, "/tmp/work")
+            return (try self.response(url), Data(#"{"code":2,"stderr":"af: project_moved"}"#.utf8))
+        }
+        do {
+            _ = try await workspace.createEmpty(name: "alpha", parentDir: "  /tmp/work  ")
+            XCTFail("code가 0이 아닌 응답을 성공으로 처리했습니다.")
+        } catch {
+            XCTAssertEqual(WorkspaceClient.emptyProjectErrorMessage(for: error), "af: project_moved")
+            XCTAssertFalse(WorkspaceClient.isProjectFolderExists(error))
+        }
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let reply = #"{"code":0,"registration":{"project":{"id":"p-blocked","path":"/home/me/AgentFlow/alpha"},"kit":{"action":"blocked"}}}"#
+            return (try self.response(url), Data(reply.utf8))
+        }
+        do {
+            _ = try await workspace.createEmpty(name: "alpha")
+            XCTFail("kit이 blocked인 응답을 성공으로 처리했습니다.")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "kit_upgrade_blocked")
+        }
+
+        let cases: [(Int, String)] = [
+            (400, "invalid_project_name"),
+            (400, "project_folder_unavailable"),
+            (409, "project_folder_exists"),
+            (503, "git_not_found"),
+            (403, "project_add_restricted"),
+            (403, "forbidden")
+        ]
+        var messages = Set<String>()
+        for (status, code) in cases {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let reply = #"{"error":{"code":"\#(code)","message":"raw"}}"#
+                return (try self.response(url, status), Data(reply.utf8))
+            }
+            do {
+                _ = try await workspace.createEmpty(name: "alpha")
+                XCTFail("\(code) 오류를 실패로 처리하지 못했습니다.")
+            } catch {
+                let message = WorkspaceClient.emptyProjectErrorMessage(for: error)
+                XCTAssertNotEqual(message, WorkspaceClient.emptyProjectFallbackMessage)
+                XCTAssertTrue(messages.insert(message).inserted, "중복 오류 문구: \(code)")
+                XCTAssertEqual(WorkspaceClient.isProjectFolderExists(error), code == "project_folder_exists")
+            }
+        }
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 500), Data(#"{"error":{"code":"future_unknown_code","message":"internal"}}"#.utf8))
+        }
+        do {
+            _ = try await workspace.createEmpty(name: "alpha")
+            XCTFail("모르는 오류 코드를 실패로 처리하지 못했습니다.")
+        } catch {
+            XCTAssertEqual(WorkspaceClient.emptyProjectErrorMessage(for: error), WorkspaceClient.emptyProjectFallbackMessage)
+        }
     }
 
     func testArchiveAndSearchDoNotMixProjectsOrLoseKoreanQuery() async throws {
@@ -2511,5 +2839,118 @@ extension LiveRepositoryContractTests {
             }
             XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
         }
+    }
+
+    func testApproveRunExit75ReturnsRemoteUnreachableOutcome() async throws {
+        let (repo, _) = try await makeRepository()
+        let action = RunAction(index: 0, op: "approve", label: "병합 승인", actionKey: "k-approve")
+        let approval = ApprovalRequest(
+            id: "af:p1:c1:approval:0",
+            cardId: "c1",
+            source: .decisionInbox,
+            botId: "r1",
+            botName: "작업 r1",
+            runId: "r1",
+            actionId: "a1",
+            actionClass: .writeLocal,
+            title: "병합 승인 요청",
+            authorityTool: "af act",
+            authorityTarget: "r1",
+            payloadSha256: "hash",
+            botExplanation: "병합 승인",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 0,
+            createdAt: Date(),
+            expiresAt: Date().addingTimeInterval(3600),
+            runAction: RunActionTarget(project: "p1", run: "r1", action: action)
+        )
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/af/act")
+            return (try self.response(url), Data(#"{"code":75,"stderr":"ssh failed"}"#.utf8))
+        }
+        let outcome = try await repo.submitApprovalDecision(
+            approval: approval,
+            decision: .approve,
+            biometricAttested: false,
+            denialReason: nil
+        )
+        XCTAssertFalse(outcome.acceptedByServer)
+        XCTAssertEqual(outcome.refusalCode, "remote_unreachable")
+        XCTAssertTrue(outcome.message.contains("결과를 확인하고 있어요"))
+    }
+
+    func testCreateEmptySendsNormalizedParentAndHandlesReceiptFailures() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let activeProfile = await profiles.activeProfile()
+        let active = try XCTUnwrap(activeProfile)
+        let workspace = repo.workspace(for: active)
+        let route = "/api/projects/empty"
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, route)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+            let name = body["name"] as? String
+            if name == "alpha" {
+                XCTAssertNil(body["parentDir"])
+            } else if name == "beta" {
+                XCTAssertEqual(body["parentDir"] as? String, "/tmp/custom")
+            }
+            let payload: String
+            switch name {
+            case "timeout":
+                payload = #"{"timedOut":true}"#
+            case "dup":
+                payload = #"{"code":1,"error":{"code":"project_folder_exists","message":"already exists"}}"#
+            case "blocked":
+                payload = #"{"code":0,"registration":{"project":{"id":"p-2","path":"/tmp/blocked"},"kit":{"action":"blocked"}}}"#
+            default:
+                payload = #"{"code":0,"registration":{"project":{"id":"p-1","path":"/tmp/alpha"},"kit":{"action":"ok"}}}"#
+            }
+            return (try self.response(url, 200), Data(payload.utf8))
+        }
+
+        let created = try await workspace.createEmpty(name: "alpha", parentDir: "   ")
+        XCTAssertEqual(created, WorkspaceClient.CreatedEmptyProject(id: "p-1", path: "/tmp/alpha"))
+        _ = try await workspace.createEmpty(name: "beta", parentDir: " /tmp/custom ")
+
+        do {
+            _ = try await workspace.createEmpty(name: "timeout")
+            XCTFail("Expected timedOut refusal")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "project_add_failed")
+        }
+
+        do {
+            _ = try await workspace.createEmpty(name: "dup")
+            XCTFail("Expected project_folder_exists")
+        } catch {
+            XCTAssertTrue(WorkspaceClient.isProjectFolderExists(error))
+        }
+
+        do {
+            _ = try await workspace.createEmpty(name: "blocked")
+            XCTFail("Expected kit_upgrade_blocked")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "kit_upgrade_blocked")
+        }
+
+        let readonly = RemoteHostProfile(
+            id: "https://ro-desk.tail.ts.net",
+            label: "RO",
+            baseURL: try XCTUnwrap(URL(string: "https://ro-desk.tail.ts.net")),
+            scope: .readonly
+        )
+        try await profiles.saveProfile(readonly, bearerToken: "ro_token")
+        _ = try await profiles.selectProfile(id: readonly.id)
+        let beforeCount = MockDeskURLProtocol.recordedRequests().count
+        do {
+            _ = try await repo.workspace(for: readonly).createEmpty(name: "ro")
+            XCTFail("Expected readonly refusal")
+        } catch {}
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, beforeCount)
     }
 }

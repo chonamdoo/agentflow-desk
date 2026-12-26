@@ -1,8 +1,4 @@
-import {
-  type AgentConfigFileContent,
-  type AgentConfigProvider,
-  AgentConfigProvider as AgentConfigProviderSchema,
-} from "@codeden/contracts";
+import type { AgentConfigFileContent } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -19,15 +15,17 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
-import { PROVIDER_LABELS } from "./agent-config-labels";
+import { useI18n } from "@/lib/i18n";
+import { providerDisplayName } from "@/lib/provider-choices";
+import { useSnapshotData } from "@/lib/queries";
 import {
   CONFIG_NAME,
   type NewConfigKind,
   newConfigLocation,
   newConfigTemplate,
+  supportsNewConfig,
 } from "./config-templates";
 
-/** Create a skill or subagent in the provider's own folder, from a small template. */
 export function NewConfigFileDialog({
   kind,
   projectId,
@@ -41,31 +39,44 @@ export function NewConfigFileDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (file: AgentConfigFileContent) => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
-  const [provider, setProvider] = useState<AgentConfigProvider>("claude");
+  const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
   const [scope, setScope] = useState<"user" | "project">(projectId ? "project" : "user");
+  const supportedProviders = providers.filter((item) => supportsNewConfig(kind, item, scope));
+  const [pickedProvider, setPickedProvider] = useState<string | null>(null);
+  const selectedDescriptor =
+    supportedProviders.find((item) => item.id === pickedProvider) ?? supportedProviders[0];
+  const providerId = selectedDescriptor?.id ?? "";
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const valid = CONFIG_NAME.test(name) && (scope === "user" || projectId !== null);
-  const location = newConfigLocation(kind, provider, scope, name || "<name>", projectId);
+  const location = newConfigLocation(kind, selectedDescriptor, scope, name || "<name>", projectId);
+  const valid =
+    CONFIG_NAME.test(name) && (scope === "user" || projectId !== null) && location !== null;
   const noun = kind === "skill" ? "skill" : "subagent";
 
   const create = useMutation({
-    mutationFn: () =>
-      client.agentConfig.write(
+    mutationFn: () => {
+      const target = newConfigLocation(kind, selectedDescriptor, scope, name, projectId);
+      if (!target) {
+        return Promise.reject(new Error(`No ${noun} directory for this provider and scope.`));
+      }
+      return client.agentConfig.write(
         {
-          ...newConfigLocation(kind, provider, scope, name, projectId),
-          content: newConfigTemplate(kind, provider, name, description),
+          ...target,
+          content: newConfigTemplate(kind, selectedDescriptor?.subagentFormat, name, description),
         },
         { create: true },
-      ),
+      );
+    },
     onSuccess: (res) => {
-      const loc = newConfigLocation(kind, provider, scope, name, projectId);
+      const loc = newConfigLocation(kind, selectedDescriptor, scope, name, projectId);
+      if (!loc) return;
       const createdFile: AgentConfigFileContent = res.file ?? {
         ...loc,
         absolutePath: loc.path,
         exists: true,
-        content: newConfigTemplate(kind, provider, name, description),
+        content: newConfigTemplate(kind, selectedDescriptor?.subagentFormat, name, description),
         sha256: "sha256" in res ? res.sha256 : null,
       };
       toast.success(`Created ${name}`, { description: createdFile.absolutePath });
@@ -88,14 +99,16 @@ export function NewConfigFileDialog({
         </DialogHeader>
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            <Segmented
-              value={provider}
-              onChange={setProvider}
-              options={(kind === "skill"
-                ? AgentConfigProviderSchema.options
-                : (["claude", "codex"] as const)
-              ).map((value) => ({ value, label: PROVIDER_LABELS[value] }))}
-            />
+            {supportedProviders.length > 0 && (
+              <Segmented
+                value={providerId}
+                onChange={(next) => setPickedProvider(next)}
+                options={supportedProviders.map((item) => ({
+                  value: item.id,
+                  label: providerDisplayName(providers, item.id, {}),
+                }))}
+              />
+            )}
             <Segmented
               value={scope}
               onChange={setScope}
@@ -125,13 +138,14 @@ export function NewConfigFileDialog({
             />
           </div>
           <p className="font-mono text-3xs break-all text-muted-foreground">
-            {location.root === "home" ? "~/" : "<project>/"}
-            {location.path}
+            {location
+              ? `${location.root === "home" ? "~/" : "<project>/"}${location.path}`
+              : `No provider declares a ${noun} folder for this scope.`}
           </p>
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
+            {t("ambient.cancel")}
           </Button>
           <Button disabled={!valid || create.isPending} onClick={() => create.mutate()}>
             {create.isPending ? "Creating…" : `Create ${noun}`}

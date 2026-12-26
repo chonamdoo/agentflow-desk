@@ -2,7 +2,6 @@ import type { BrokenExecutableCode, SetupCheck, SetupStatus } from "@codeden/con
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
-  ChevronRight,
   Copy,
   Download,
   Loader2,
@@ -12,15 +11,14 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/design-system";
-import { PROVIDER_NAMES } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { setupKey, useSetupStatus, useSnapshotData } from "@/lib/queries";
-import { isNeutralSetupCheck, SUBSCRIPTION_CLI_IDS } from "@/lib/setup-compat";
+import { isNeutralSetupCheck } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { ClaudeSupportRow } from "./claude-support";
 import { fixLabelKey, SetupFixDialog } from "./fix-dialog";
@@ -29,24 +27,11 @@ import { ProviderCliUpdateRow } from "./provider-cli-update-row";
 type RowState = SetupCheck["state"] | "checking";
 type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
 
-const PENDING: { id: string; label: string }[] = [
-  { id: "claude", label: "Claude Code" },
-  { id: "codex", label: "Codex" },
-  { id: "agy", label: PROVIDER_NAMES.agy ?? "Antigravity (agy)" },
+const PENDING_TOOLS: { id: string; label: string }[] = [
   { id: "gh", label: "GitHub CLI" },
-  { id: "git", label: "git identity" },
-  { id: "browser", label: "Browser for agents" },
+  { id: "git", label: "git" },
+  { id: "node", label: "Node.js" },
 ];
-
-const SUBSCRIPTION_CLI_SET = new Set<string>(SUBSCRIPTION_CLI_IDS);
-const SUBSCRIPTION_CLI_ORDER: Readonly<Record<string, number>> = {
-  claude: 0,
-  codex: 1,
-  agy: 2,
-};
-
-const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "browser", "node"]);
-const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
 
 function markResult(state: RowState): MarkResult {
   if (state === "checking" || state === "unknown") return "idle";
@@ -109,7 +94,7 @@ function CheckDetails({ check }: { check: SetupCheck }) {
               const code = b.code ?? "unknown";
               return (
                 <li key={b.path} className="break-all" data-code={code}>
-                  <Chip className="t-3xs mr-1 py-px px-2 font-normal">
+                  <Chip className="t-3xs mr-1 py-0 px-2 font-normal">
                     {t(BROKEN_CODE_LABEL[code])}
                   </Chip>
                   <code className="font-mono">{b.path}</code> {b.reason}
@@ -133,15 +118,15 @@ function CheckDetails({ check }: { check: SetupCheck }) {
   );
 }
 
-function sortPrimaryRows<T extends { id: string }>(rows: readonly T[]): T[] {
-  return [...rows].sort((a, b) => {
-    const aOrder = SUBSCRIPTION_CLI_ORDER[a.id];
-    const bOrder = SUBSCRIPTION_CLI_ORDER[b.id];
-    if (aOrder !== undefined && bOrder !== undefined) return aOrder - bOrder;
-    if (aOrder !== undefined) return -1;
-    if (bOrder !== undefined) return 1;
-    return 0;
-  });
+function sortPrimaryRows<T extends { id: string }>(
+  rows: readonly T[],
+  registeredIds: readonly string[],
+): T[] {
+  const rank = ({ id }: T) => {
+    const index = registeredIds.indexOf(id);
+    return index < 0 ? registeredIds.length : index;
+  };
+  return [...rows].sort((a, b) => rank(a) - rank(b));
 }
 
 export { useSetupStatus };
@@ -152,24 +137,33 @@ export function SetupChecklist() {
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
-  const { data, isError } = useSetupStatus();
+  const recheckSeqRef = useRef(0);
+  const { data, isError } = useSetupStatus({ staleTime: 60_000 });
   const unavailable = isError && !data && !rechecking;
   const providers = useSnapshotData((s) => s.runner.providers, []);
-  const providerIds = new Set(providers.map((p) => p.id));
+  const registered = useSnapshotData((s) => s.providers, undefined) ?? [];
+  const registeredIds = registered.map((p) => p.id);
+  const providerIds = new Set([...providers.map((p) => p.id), ...registeredIds]);
+  const subscriptionIds = new Set(registered.filter((p) => p.loginCommand).map((p) => p.id));
 
   const recheck = async (focus?: SetupCheck) => {
+    const seq = ++recheckSeqRef.current;
     setRechecking(true);
     try {
       const next = await client.getSetupStatus({ refresh: true });
+      if (seq !== recheckSeqRef.current) return;
       queryClient.setQueryData<SetupStatus>(setupKey, next);
       const after = focus && next.checks.find((c) => c.id === focus.id);
       if (focus && after?.state === "ok") {
         toast.success(t("setup.readyToast", { label: focus.label }));
       }
     } catch {
+      if (seq !== recheckSeqRef.current) return;
       toast.error(t("setup.recheckError"), { description: t("setup.statusErrorHint") });
     } finally {
-      setRechecking(false);
+      if (seq === recheckSeqRef.current) {
+        setRechecking(false);
+      }
     }
   };
   const closeFix = () => {
@@ -180,16 +174,12 @@ export function SetupChecklist() {
 
   const rows: { id: string; label: string; check?: SetupCheck }[] = data
     ? data.checks.map((c) => ({ id: c.id, label: c.label, check: c }))
-    : PENDING;
+    : [
+        ...registered.map((p) => ({ id: p.id, label: p.setupLabel || p.displayName || p.id })),
+        ...PENDING_TOOLS,
+      ];
 
-  const isPrimaryRow = (row: { id: string; check?: SetupCheck }): boolean => {
-    if (PRIMARY_CHECK_IDS.has(row.id)) return true;
-    if (OPTIONAL_PROVIDER_IDS.has(row.id)) return row.check?.state === "ok";
-    return true;
-  };
-
-  const primaryRows = sortPrimaryRows(rows.filter(isPrimaryRow));
-  const optionalRows = rows.filter((row) => !isPrimaryRow(row));
+  const primaryRows = sortPrimaryRows(rows, registeredIds);
   const primaryFixableChecks = primaryRows
     .map((row) => row.check)
     .filter((check): check is SetupCheck =>
@@ -205,12 +195,12 @@ export function SetupChecklist() {
     label: string;
     check?: SetupCheck;
   }) => {
-    const state: RowState = unavailable ? "unknown" : !c || rechecking ? "checking" : c.state;
-    const neutral = !rechecking && isNeutralSetupCheck(c);
+    const state: RowState = unavailable ? "unknown" : !c ? "checking" : c.state;
+    const neutral = isNeutralSetupCheck(c);
     const needsAttention = state !== "ok" && state !== "checking" && !neutral;
     const neutralBadgeText = t("setup.verifyOnSessionStart");
-    const brokenInstall = !rechecking && isBrokenInstall(c);
-    const shadowedBroken = !rechecking && c?.installed === true ? brokenCopies(c).length : 0;
+    const brokenInstall = isBrokenInstall(c);
+    const shadowedBroken = c?.installed === true ? brokenCopies(c).length : 0;
     const subtitle =
       state === "checking"
         ? t("setup.checking")
@@ -233,7 +223,7 @@ export function SetupChecklist() {
           <div className="min-w-0 flex-1">
             <div className="t-ui flex flex-wrap items-center gap-2 font-medium text-foreground">
               <span>{label}</span>
-              {SUBSCRIPTION_CLI_SET.has(id) ? (
+              {subscriptionIds.has(id) ? (
                 <Chip className="t-3xs py-px px-2 font-normal">
                   {t("setup.subscriptionCliTag")}
                 </Chip>
@@ -249,6 +239,18 @@ export function SetupChecklist() {
                 <Badge tone="failed" icon="warn" data-testid="setup-broken-badge">
                   {t("setup.brokenBadge")}
                 </Badge>
+              ) : null}
+              {rechecking && c ? (
+                <span
+                  className="inline-flex items-center gap-1"
+                  data-testid="setup-rechecking-badge"
+                >
+                  <Loader2
+                    className="size-3 animate-spin text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <Badge tone="idle">{t("setup.checking")}</Badge>
+                </span>
               ) : null}
             </div>
             <div
@@ -300,8 +302,8 @@ export function SetupChecklist() {
             <span />
           )}
         </div>
-        {id === "claude" && c?.installed && <ClaudeSupportRow />}
-        {SUBSCRIPTION_CLI_SET.has(id) && c?.installed ? (
+        {c?.sdkRequired === true && c.installed && <ClaudeSupportRow />}
+        {registeredIds.includes(id) && c?.installed ? (
           <ProviderCliUpdateRow providerId={id} installed={c.installed} />
         ) : null}
       </Fragment>
@@ -331,24 +333,6 @@ export function SetupChecklist() {
       <div className="wlist ds-card-enter" data-testid="setup-checklist">
         {primaryRows.map(renderRow)}
       </div>
-      {optionalRows.length > 0 ? (
-        <details className="wlist ds-card-enter group mt-3" data-testid="setup-optional-providers">
-          <summary className="wrow cursor-pointer list-none select-none text-muted-foreground transition-colors hover:bg-[var(--s2)]/40 hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <ChevronRight
-              className="ic size-4 shrink-0 transition-transform duration-[var(--dur-2)] ease-[var(--e-spring)] group-open:rotate-90"
-              aria-hidden="true"
-            />
-            <span className="t-ui font-medium text-foreground">{t("setup.optionalProviders")}</span>
-            <Chip
-              className="t-3xs py-px px-2 tabular-nums"
-              data-testid="setup-optional-providers-count"
-            >
-              {optionalRows.length}
-            </Chip>
-          </summary>
-          <div className="border-t border-[var(--line)]">{optionalRows.map(renderRow)}</div>
-        </details>
-      ) : null}
       {data && !data.ready ? (
         <Card
           className="mt-4 p-4"

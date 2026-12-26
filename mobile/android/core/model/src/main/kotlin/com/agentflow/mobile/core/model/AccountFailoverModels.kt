@@ -4,21 +4,6 @@ import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.*
 import kotlin.math.roundToInt
 
-enum class AccountFailoverProvider(val wire: String, val displayName: String) {
-    CLAUDE("claude", "Claude"),
-    CODEX("codex", "Codex"),
-    AGY("agy", "AGY");
-
-    companion object {
-        fun fromWire(raw: String?): AccountFailoverProvider? = when (raw?.trim()?.lowercase()) {
-            "claude", "claude-code" -> CLAUDE
-            "codex" -> CODEX
-            "agy", "antigravity" -> AGY
-            else -> null
-        }
-    }
-}
-
 @Immutable data class AccountQuotaWindowSummary(
     val id: String,
     val label: String,
@@ -29,7 +14,7 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
 
 @Immutable data class ProviderAccountItem(
     val id: String,
-    val provider: AccountFailoverProvider,
+    val provider: ProviderId,
     val label: String,
     val authMode: String,
     val enabled: Boolean,
@@ -46,6 +31,7 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
     val failureClass: String? = null,
     val lastCheckedAt: String? = null,
     val unavailableReason: String? = null,
+    val providerName: String = provider.wire,
 ) {
     val isSubscriptionCli: Boolean get() = authMode == "subscription_cli"
     val isApiKeyBilling: Boolean get() = authMode == "api_key"
@@ -64,18 +50,22 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
 )
 
 @Immutable data class AccountFailoverSnapshot(
-    val policies: ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData> = persistentMapOf(),
+    val policies: ImmutableMap<ProviderId, ProviderFailoverPolicyData> = persistentMapOf(),
     val accounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val allowConversationAccountSwitch: Boolean = false,
+    val providers: ProviderDirectory = ProviderDirectory(),
 )
 
 @Immutable data class ProviderFailoverSlice(
-    val provider: AccountFailoverProvider,
+    val provider: ProviderId,
+    val providerName: String = provider.wire,
+    val usesLogin: Boolean = true,
     val autoSwitchOnLimit: Boolean = false,
     val backupAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val availableAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val isSaving: Boolean = false,
     val errorMessage: String? = null,
+    val accountCapabilities: ProviderAccountCapabilities = ProviderAccountCapabilities.DEFAULT_DISABLED,
 ) {
     val allAccounts: ImmutableList<ProviderAccountItem>
         get() = (backupAccounts + availableAccounts).distinctBy { it.id }.toImmutableList()
@@ -84,9 +74,9 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
 @Immutable data class AccountFailoverUiState(
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
-    val slices: ImmutableList<ProviderFailoverSlice> = AccountFailoverProjection.defaultSlices(),
+    val slices: ImmutableList<ProviderFailoverSlice> = persistentListOf(),
     val allowConversationAccountSwitch: Boolean = false,
-    val selectedNewChatAccounts: ImmutableMap<AccountFailoverProvider, String> = persistentMapOf(),
+    val selectedNewChatAccounts: ImmutableMap<ProviderId, String> = persistentMapOf(),
 )
 
 @Immutable data class AccountRecoveryBanner(
@@ -97,7 +87,7 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
 
 object AccountRecoveryClassifier {
     fun classify(account: ProviderAccountItem): AccountRecoveryBanner? {
-        val fullLabel = "${account.provider.displayName} · ${account.displayLabel}"
+        val fullLabel = "${account.providerName} · ${account.displayLabel}"
         return when (account.failureClass) {
             "mobile_unpaired" -> AccountRecoveryBanner(
                 title = "이 기기의 연결이 해제됐어요",
@@ -180,22 +170,27 @@ object FailoverNoticeCopy {
 }
 
 object AccountFailoverProjection {
-    fun defaultSlices(): ImmutableList<ProviderFailoverSlice> = AccountFailoverProvider.entries.map { ProviderFailoverSlice(provider = it) }.toImmutableList()
-
-    fun buildSlices(snapshot: AccountFailoverSnapshot, savingProviders: Set<AccountFailoverProvider> = emptySet(), providerErrors: Map<AccountFailoverProvider, String?> = emptyMap()): ImmutableList<ProviderFailoverSlice> =
-        AccountFailoverProvider.entries.map { provider ->
+    fun buildSlices(snapshot: AccountFailoverSnapshot, savingProviders: Set<ProviderId> = emptySet(), providerErrors: Map<ProviderId, String?> = emptyMap()): ImmutableList<ProviderFailoverSlice> =
+        providersOf(snapshot).map { provider ->
             val providerAccounts = snapshot.accounts.filter { it.provider == provider }.sortedWith(
                 compareBy<ProviderAccountItem>({ it.defaultDisplayNumber ?: (it.priority + 1) }, { it.id }),
             )
             ProviderFailoverSlice(
                 provider = provider,
+                providerName = snapshot.providers.nameOf(provider),
+                usesLogin = snapshot.providers.entry(provider.wire)?.usesLogin ?: true,
                 autoSwitchOnLimit = false,
                 backupAccounts = persistentListOf(),
                 availableAccounts = providerAccounts.toImmutableList(),
                 isSaving = provider in savingProviders,
                 errorMessage = providerErrors[provider],
+                accountCapabilities = snapshot.providers.entry(provider.wire)?.accountCapabilities
+                    ?: ProviderAccountCapabilities.DEFAULT_DISABLED,
             )
         }.toImmutableList()
+
+    private fun providersOf(snapshot: AccountFailoverSnapshot): List<ProviderId> =
+        (snapshot.providers.entries.map { it.id } + snapshot.accounts.map { it.provider }.sortedBy { it.wire }).distinct()
 
     fun remainingPercentFromUsed(usedPercent: Double?): Int? = usedPercent?.let { (100.0 - it).roundToInt().coerceIn(0, 100) }
 }

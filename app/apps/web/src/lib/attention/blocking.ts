@@ -1,10 +1,11 @@
-import type { InboxItem, InboxItemKind } from "@codeden/contracts";
+import type { InboxItem } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 
 /**
  * Inbox kinds that leave an agent blocked until the user acts. Only these chime, keep a sticky
  * toast and badge the favicon; every other kind is informational.
  */
-export const BLOCKING_KINDS: ReadonlySet<InboxItemKind> = new Set(["approval", "question"]);
+export const BLOCKING_KINDS: ReadonlySet<InboxItem["kind"]> = new Set(["approval", "question"]);
 
 /** The item is an approval or a question (whatever its status). */
 export function isBlockingKind(item: Pick<InboxItem, "kind">): boolean {
@@ -65,13 +66,13 @@ export function nativeNotificationContent(item: Pick<InboxItem, "kind" | "title"
 } {
   if (item.kind === "question") {
     return {
-      title: "Question from an agent",
-      body: "Waiting on your response",
+      title: t("attention.question"),
+      body: t("attention.waitingResponse"),
     };
   }
   const safeTitle = item.title.replace(/\s+/g, " ").trim();
   return {
-    title: "Approval needed",
-    body: safeTitle.length > 0 ? safeTitle : "Tool approval needed",
+    title: t("approval.needed"),
+    body: safeTitle.length > 0 ? safeTitle : t("attention.toolApproval"),
   };
 }

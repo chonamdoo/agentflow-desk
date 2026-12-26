@@ -582,7 +582,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               });
               const form = await page.getByTestId("room-composer-form").boundingBox();
               if (!form) throw new Error("Missing room composer");
-              expect(form.width).toBeCloseTo(Math.min(760, screenWidth - 28), 0);
+              expect(form.width).toBeCloseTo(Math.min(680, screenWidth - 28), 0);
               expect(height - form.y - form.height).toBeLessThanOrEqual(72);
               await captureLayout(
                 page.getByTestId("room-thread-view"),
@@ -862,7 +862,10 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
                 await expect(list.getByTestId("mobile-bot-row-beta-bot")).toBeVisible();
                 await expect(list.getByTestId("mobile-room-row-check-send")).toHaveCount(0);
               } else {
-                await expect(page.getByTestId("bot-workspace")).toBeVisible();
+                const list = page.getByTestId("bots-roster-section");
+                await expect(list).toBeVisible();
+                await expect(list.getByTestId("bot-list-row-beta-bot")).toBeVisible();
+                await expect(list.getByTestId("bot-room-row-check-send")).toHaveCount(0);
               }
               await expect(page.getByTestId("room-composer-input")).toHaveCount(0);
               expect(await countOutboxEntries(page)).toBe(0);
@@ -946,11 +949,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (mode === "steer") {
             const selected = page.getByTestId("room-reply-target-pill");
             await expect(selected).toHaveText(`답장: ${longName}`);
-            const audience = page.getByTestId("room-audience-pill");
+            const audience = page.getByTestId("room-audience");
             await expect(audience).toContainText(longName);
-            for (const label of [audience, selected]) {
+            for (const label of [audience, selected.locator("span")]) {
               expect(
-                await label.locator("span").evaluate((el) => ({
+                await label.evaluate((el) => ({
                   horizontal: el.scrollWidth - el.clientWidth,
                   vertical: el.scrollHeight - el.clientHeight,
                 })),

@@ -11,6 +11,7 @@ use af_desk_db::write::{now_iso, sha256_lower_hex};
 use af_desk_server::capability::Capability;
 use af_desk_server::chat_attachments::encode_base64;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -19,6 +20,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+#[path = "common/fake_provider.rs"]
+pub mod fake_provider;
 
 const TOKEN: &str = "smalls-parity-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +54,15 @@ impl Harness {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        Self::boot(root).await
+    }
+
+    async fn restart(self) -> Self {
+        self.server.shutdown().await;
+        Self::boot(self.root).await
+    }
+
+    async fn boot(root: PathBuf) -> Self {
         let lock_home = root.join("home");
         let data_dir = root.join("data");
         let discovery_home = root.join("discovery-home");
@@ -236,6 +249,287 @@ fn spawn_mock_image_http_server(expected_auth_header: &'static str) -> String {
         }
     });
     format!("http://{addr}")
+}
+
+fn spawn_recording_image_server() -> (String, std::sync::mpsc::Receiver<Value>) {
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind recording http");
+    let addr = listener.local_addr().expect("addr");
+    let png_b64 = encode_base64(ONE_BY_ONE_PNG);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let body = loop {
+                let Ok(n) = stream.read(&mut buf) else {
+                    break None;
+                };
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                if let Ok(body) = serde_json::from_slice::<Value>(&raw[head_end + 4..]) {
+                    break Some(body);
+                }
+            };
+            let Some(body) = body else {
+                continue;
+            };
+            let reply = if body.get("contents").is_some() {
+                json!({ "candidates": [{ "content": { "parts": [{
+                    "inlineData": { "mimeType": "image/png", "data": png_b64 }
+                }] } }] })
+            } else {
+                json!({ "data": [{ "b64_json": png_b64 }] })
+            }
+            .to_string();
+            let _ = tx.send(body);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[tokio::test]
+async fn images_test_asks_for_the_saved_size_and_quality() {
+    let h = Harness::start("img-output").await;
+    let (api, requests) = spawn_recording_image_server();
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{api}/v1")), Some(api));
+    for key in ["openai.apiKey", "gemini.apiKey"] {
+        let (status, body) = send_req(
+            h.port(),
+            TOKEN,
+            "PUT",
+            &format!("/api/secrets/{key}"),
+            Some(r#"{"value":"test-key"}"#),
+        )
+        .await;
+        assert!(status.is_success(), "save {key}: {body}");
+    }
+    let saved = json!({
+        "defaultSize": "1536x1024",
+        "quality": "high",
+        "projects": { "proj-a": { "defaultSize": "1024x1536", "quality": "medium" } }
+    });
+    let unknown = json!({ "defaultSize": "9x9" });
+    for (settings, request, size, quality, aspect_ratio) in [
+        (json!({}), json!({}), "1024x1024", "low", "1:1"),
+        (
+            json!({ "quality": "auto" }),
+            json!({}),
+            "1024x1024",
+            "low",
+            "1:1",
+        ),
+        (
+            json!({ "quality": "auto", "qualityChosen": true }),
+            json!({}),
+            "1024x1024",
+            "auto",
+            "1:1",
+        ),
+        (
+            json!({ "quality": "auto", "qualityChosen": "true" }),
+            json!({}),
+            "1024x1024",
+            "low",
+            "1:1",
+        ),
+        (saved.clone(), json!({}), "1536x1024", "high", "3:2"),
+        (
+            saved,
+            json!({ "projectId": "proj-a" }),
+            "1024x1536",
+            "medium",
+            "2:3",
+        ),
+        (unknown, json!({}), "1024x1024", "low", "1:1"),
+    ] {
+        fs::write(
+            h.data_dir.join("settings.json"),
+            json!({ "imageGeneration": settings }).to_string(),
+        )
+        .expect("settings");
+        for engine in ["openai", "gemini"] {
+            let mut body = request.clone();
+            body["engine"] = json!(engine);
+            body["generate"] = json!(true);
+            let (status, reply) = send_req(
+                h.port(),
+                TOKEN,
+                "POST",
+                "/api/images/test",
+                Some(&body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{engine}: {reply}");
+            assert_eq!(reply["ok"], true, "{engine}: {reply}");
+            let sent = requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("image request");
+            if engine == "openai" {
+                assert_eq!(sent["size"], size);
+                assert_eq!(sent["quality"], quality);
+            } else {
+                assert_eq!(
+                    sent["generationConfig"]["imageConfig"]["aspectRatio"],
+                    aspect_ratio
+                );
+            }
+        }
+    }
+}
+
+async fn record_image_requests(h: &Harness) -> std::sync::mpsc::Receiver<Value> {
+    let (api, requests) = spawn_recording_image_server();
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{api}/v1")), Some(api));
+    let (status, body) = send_req(
+        h.port(),
+        TOKEN,
+        "PUT",
+        "/api/secrets/openai.apiKey",
+        Some(r#"{"value":"test-key"}"#),
+    )
+    .await;
+    assert!(status.is_success(), "save key: {body}");
+    requests
+}
+
+async fn assert_shown_and_sent_quality(
+    h: &Harness,
+    requests: &std::sync::mpsc::Receiver<Value>,
+    project: Option<&str>,
+    want: &str,
+) {
+    let (status, settings) = send_req(h.port(), TOKEN, "GET", "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let images = &settings["imageGeneration"];
+    let shown = match project {
+        Some(id) => &images["projects"][id]["quality"],
+        None => &images["quality"],
+    };
+    assert_eq!(*shown, want, "shown for {project:?}: {images}");
+    assert!(
+        !images.to_string().contains("qualityChosen"),
+        "the mark stays in the server: {images}"
+    );
+
+    let mut body = json!({ "engine": "openai", "generate": true });
+    if let Some(id) = project {
+        body["projectId"] = json!(id);
+    }
+    let (status, reply) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let sent = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("image request");
+    assert_eq!(sent["quality"], want, "sent for {project:?}");
+}
+
+fn stored_images(h: &Harness) -> Value {
+    let raw = fs::read_to_string(h.data_dir.join("settings.json")).expect("settings");
+    let settings: Value = serde_json::from_str(&raw).expect("settings json");
+    settings["imageGeneration"].clone()
+}
+
+async fn patch_images(h: &Harness, images: Value) {
+    let patch = json!({ "imageGeneration": images }).to_string();
+    let (status, body) = send_req(h.port(), TOKEN, "PATCH", "/api/settings", Some(&patch)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn images_quality_auto_counts_only_when_picked_and_saved_by_this_server() {
+    let h = Harness::start("img-auto").await;
+    let old = json!({
+        "imageGeneration": {
+            "quality": "auto",
+            "projects": { "proj-a": { "quality": "auto" } }
+        }
+    })
+    .to_string();
+    fs::write(h.data_dir.join("settings.json"), &old).expect("old settings");
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+    assert_eq!(
+        fs::read_to_string(h.data_dir.join("settings.json")).expect("settings"),
+        old,
+        "reading must not rewrite the old file"
+    );
+
+    patch_images(&h, json!({ "dailyCap": 40 })).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    assert_eq!(stored_images(&h)["quality"], "auto");
+    assert!(!stored_images(&h).to_string().contains("qualityChosen"));
+
+    patch_images(
+        &h,
+        json!({ "projects": { "proj-a": { "dailyCap": 7, "quality": "low" } } }),
+    )
+    .await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+    assert!(!stored_images(&h).to_string().contains("qualityChosen"));
+
+    patch_images(&h, json!({ "quality": "auto" })).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "auto").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+
+    patch_images(
+        &h,
+        json!({ "projects": { "proj-a": { "quality": "auto" } } }),
+    )
+    .await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "auto").await;
+
+    let h = h.restart().await;
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "auto").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "auto").await;
+
+    for quality in ["low", "medium", "high"] {
+        patch_images(&h, json!({ "quality": quality })).await;
+        assert_shown_and_sent_quality(&h, &requests, None, quality).await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn images_test_without_saved_settings_shows_and_sends_low_quality() {
+    let h = Harness::start("img-unsaved").await;
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    patch_images(&h, json!({ "dailyCap": 9 })).await;
+    let stored = stored_images(&h);
+    assert!(
+        stored.get("quality").is_none(),
+        "a filled-in value must not be saved: {stored}"
+    );
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -649,6 +943,7 @@ async fn providers_history_e2e_covers_preview_hide_and_guards() {
     let hidden_flag = h.root.join("th-owned-idle.archived");
     let codex_script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 PATH="$PATH:/usr/bin:/bin"
 if [ "$1" = "app-server" ]; then
   while IFS= read -r line; do
@@ -962,6 +1257,11 @@ async fn studios_backup_verify_and_bot_command_e2e_cover_integrity_and_auth() {
     )
     .await;
     assert_eq!(status_run, StatusCode::CREATED, "run={body_run}");
+    assert_eq!(body_run["session"]["status"], "not_executed");
+    assert!(body_run["session"].get("model").is_none());
+    assert!(body_run["session"].get("provider").is_none());
+    assert!(body_run["session"].get("contextUsedPct").is_none());
+    assert!(body_run["session"].get("activeCount").is_none());
     let art_id = body_run["artifacts"][0]["id"].as_str().expect("art id");
     let art_sha = body_run["artifacts"][0]["sha256"]
         .as_str()
@@ -1276,6 +1576,895 @@ async fn studios_negative_error_codes_cover_all_rejection_paths() {
     .await;
     assert_eq!(st_empty_sha, StatusCode::CONFLICT);
     assert_eq!(body_empty_sha["error"]["code"], "sha256_mismatch");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn studio_sessions_normalize_saved_and_submitted_running_status_to_not_executed() {
+    let h = Harness::start("studios-status").await;
+    let seed = json!({
+        "studios": {
+            "studio-legacy": {
+                "id": "studio-legacy",
+                "name": "Legacy Studio",
+                "sessions": [
+                    { "id": "sess-old-run", "studioId": "studio-legacy", "title": "Old run", "status": "running" },
+                    { "id": "sess-old-act", "studioId": "studio-legacy", "title": "Old act", "status": "active" },
+                    { "id": "sess-old-stopped", "studioId": "studio-legacy", "title": "Old stopped", "status": "stopped" }
+                ],
+                "deliverables": []
+            }
+        },
+        "recipes": {}
+    });
+    fs::write(
+        h.data_dir.join("studios.json"),
+        serde_json::to_string(&seed).expect("seed json"),
+    )
+    .expect("write studios seed");
+
+    let (st_list, body_list) = send_req(h.port(), TOKEN, "GET", "/api/studios", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let sessions = body_list["studios"][0]["sessions"]
+        .as_array()
+        .expect("sessions");
+    assert_eq!(sessions[0]["status"], "not_executed");
+    assert_eq!(sessions[1]["status"], "not_executed");
+    assert_eq!(sessions[2]["status"], "stopped");
+
+    let (st_create_studio, body_create_studio) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios",
+        Some(r#"{"id":"studio-new","name":"New","sessions":[{"id":"sess-in","title":"In","status":"running"}]}"#),
+    )
+    .await;
+    assert_eq!(st_create_studio, StatusCode::CREATED);
+    assert_eq!(body_create_studio["sessions"][0]["status"], "not_executed");
+
+    let (st_patch_studio, body_patch_studio) = send_req(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/studios/studio-new",
+        Some(r#"{"sessions":[{"id":"sess-in2","title":"In2","status":"active"}]}"#),
+    )
+    .await;
+    assert_eq!(st_patch_studio, StatusCode::OK);
+    assert_eq!(body_patch_studio["sessions"][0]["status"], "not_executed");
+
+    let (st_default, body_default) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/studio-legacy/sessions",
+        Some(r#"{"id":"sess-default","title":"Default"}"#),
+    )
+    .await;
+    assert_eq!(st_default, StatusCode::CREATED);
+    assert_eq!(body_default["session"]["status"], "not_executed");
+
+    let (st_run, body_run) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/studio-legacy/sessions",
+        Some(r#"{"id":"sess-run","title":"Run","status":"running"}"#),
+    )
+    .await;
+    assert_eq!(st_run, StatusCode::CREATED);
+    assert_eq!(body_run["session"]["status"], "not_executed");
+
+    let (st_patch, body_patch) = send_req(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/studios/studio-legacy/sessions/sess-default",
+        Some(r#"{"status":"running"}"#),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK);
+    assert_eq!(body_patch["session"]["status"], "not_executed");
+
+    let (st_patch_stopped, body_patch_stopped) = send_req(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/studios/studio-legacy/sessions/sess-default",
+        Some(r#"{"status":"stopped"}"#),
+    )
+    .await;
+    assert_eq!(st_patch_stopped, StatusCode::OK);
+    assert_eq!(body_patch_stopped["session"]["status"], "stopped");
+
+    h.shutdown().await;
+}
+
+async fn wait_for_turn_count_idle(port: u16, sid: &str, expected_turns: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, snap) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let turns = snap["turns"].as_array().cloned().unwrap_or_default();
+        if snap["session"]["status"] == "idle"
+            && turns.len() >= expected_turns
+            && turns.iter().all(|t| {
+                matches!(
+                    t["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted")
+                )
+            })
+        {
+            return snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session {sid} did not reach {expected_turns} settled turns: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[tokio::test]
+async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() {
+    let h = Harness::start("artifact-thread-item").await;
+    let work_dir = h.root.join("ws");
+    fs::create_dir_all(&work_dir).expect("ws");
+
+    let fake_cli = h.root.join("fake-cli.sh");
+    fake_provider::build_universal_fake_cli(&fake_cli, &fake_provider::FakeCliSpec::default());
+
+    h.server.set_test_provider_bin(Some(fake_cli));
+    let port = h.port();
+    let db = h.server.state().db.clone().expect("db");
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7,
+    ];
+    let png_b64 = encode_base64(&png_bytes);
+
+    for provider in SupportedProvider::ALL {
+        let provider_id = provider.id();
+        let (status, created) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            "/api/sessions",
+            Some(
+                &json!({
+                    "provider": provider_id,
+                    "cwd": work_dir.display().to_string(),
+                    "input": {
+                        "text": "initial artifact turn",
+                        "attachments": [{
+                            "type": "image",
+                            "mediaType": "image/png",
+                            "name": "initial.png",
+                            "source": { "type": "base64", "data": png_b64 }
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{provider_id}: {created}");
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+        let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
+        assert_eq!(
+            snap1["turns"][0]["status"], "completed",
+            "{provider_id}: {snap1}"
+        );
+
+        let legacy_art_id = format!("art-legacy-3224-{provider_id}");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, session_id, thread_id, item_id, created_at)
+                 VALUES (?1, 'file', 'legacy.txt', 'text/plain', 'artifacts/legacy.txt', 1, ?2, NULL, NULL, '2026-12-01T00:00:00Z')",
+                [&legacy_art_id, &sid],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy artifact");
+
+        let (status, steered) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/steer"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "followup artifact turn",
+                        "attachments": [{
+                            "type": "image",
+                            "mediaType": "image/png",
+                            "name": "followup.png",
+                            "source": { "type": "base64", "data": png_b64 }
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider_id}: {steered}");
+        let snap2 = wait_for_turn_count_idle(port, &sid, 2).await;
+        assert_eq!(
+            snap2["turns"][1]["status"], "completed",
+            "{provider_id}: {snap2}"
+        );
+
+        let items = db.list_items(&sid).expect("items");
+        let initial_item = items
+            .iter()
+            .find(|rec| rec.item["input"]["text"].as_str() == Some("initial artifact turn"))
+            .expect("initial user item");
+        let followup_item = items
+            .iter()
+            .find(|rec| rec.item["input"]["text"].as_str() == Some("followup artifact turn"))
+            .expect("followup user item");
+        let initial_art_id = initial_item.item["input"]["attachments"][0]["source"]["artifactId"]
+            .as_str()
+            .expect("initial artifactId")
+            .to_string();
+        let followup_art_id = followup_item.item["input"]["attachments"][0]["source"]["artifactId"]
+            .as_str()
+            .expect("followup artifactId")
+            .to_string();
+        let initial_thread_id = initial_item.thread_id.clone();
+        let followup_thread_id = followup_item.thread_id.clone();
+        let initial_item_id = initial_item.item["id"]
+            .as_str()
+            .expect("initial item id")
+            .to_string();
+        let followup_item_id = followup_item.item["id"]
+            .as_str()
+            .expect("followup item id")
+            .to_string();
+
+        let (status, queued) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "queued artifact message",
+                        "attachments": [
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "queued.png",
+                                "source": { "type": "base64", "data": png_b64 }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "removed.png",
+                                "source": { "type": "base64", "data": png_b64 }
+                            },
+                            {
+                                "type": "file",
+                                "mediaType": "text/plain",
+                                "name": "legacy.txt",
+                                "source": { "type": "artifact", "artifactId": legacy_art_id }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "initial.png",
+                                "source": { "type": "artifact", "artifactId": initial_art_id }
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{provider_id}: {queued}");
+        let queue_msg_id = queued["message"]["id"]
+            .as_str()
+            .expect("queue message id")
+            .to_string();
+        let queued_att_meta = queued["message"]["input"]["attachments"][0].clone();
+        let queued_art_id = queued_att_meta["source"]["artifactId"]
+            .as_str()
+            .expect("queued artifactId")
+            .to_string();
+        let removed_art_id = queued["message"]["input"]["attachments"][1]["source"]["artifactId"]
+            .as_str()
+            .expect("removed artifactId")
+            .to_string();
+
+        let (status_pre, list_pre) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts?sessionId={sid}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_pre, StatusCode::OK, "{provider_id}: {list_pre}");
+        let entries_pre = list_pre.as_array().expect("artifacts array");
+        let find_pre = |id: &str| {
+            entries_pre
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("{provider_id}: missing artifact {id}: {list_pre}"))
+        };
+        assert!(
+            find_pre(&queued_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_pre(&queued_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_pre(&legacy_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_pre(&legacy_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert_eq!(
+            find_pre(&initial_art_id)["threadId"].as_str(),
+            Some(initial_thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            find_pre(&initial_art_id)["itemId"].as_str(),
+            Some(initial_item_id.as_str()),
+            "{provider_id}"
+        );
+
+        let (status, patched) = send_req(
+            port,
+            TOKEN,
+            "PATCH",
+            &format!("/api/sessions/{sid}/queue/{queue_msg_id}"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "patched queued artifact message",
+                        "attachments": [
+                            queued_att_meta,
+                            {
+                                "type": "file",
+                                "mediaType": "text/plain",
+                                "name": "legacy.txt",
+                                "source": { "type": "artifact", "artifactId": legacy_art_id }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "initial.png",
+                                "source": { "type": "artifact", "artifactId": initial_art_id }
+                            },
+                            {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "patched.png",
+                                "source": { "type": "base64", "data": png_b64 }
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider_id}: {patched}");
+        let patched_art_id = patched["input"]["attachments"][3]["source"]["artifactId"]
+            .as_str()
+            .expect("patched artifactId")
+            .to_string();
+
+        let (status_patch_list, list_patch) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts?sessionId={sid}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status_patch_list,
+            StatusCode::OK,
+            "{provider_id}: {list_patch}"
+        );
+        let entries_patch = list_patch.as_array().expect("artifacts array");
+        let find_patch = |id: &str| {
+            entries_patch
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("{provider_id}: missing artifact {id}: {list_patch}"))
+        };
+        assert!(
+            find_patch(&queued_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&queued_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&patched_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&patched_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&legacy_art_id)["threadId"].is_null(),
+            "{provider_id}"
+        );
+        assert!(
+            find_patch(&legacy_art_id)["itemId"].is_null(),
+            "{provider_id}"
+        );
+
+        let (status, sent_now) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue/{queue_msg_id}/send-now"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider_id}: {sent_now}");
+        let snap3 = wait_for_turn_count_idle(port, &sid, 3).await;
+        assert_eq!(
+            snap3["turns"][2]["status"], "completed",
+            "{provider_id}: {snap3}"
+        );
+
+        let items_after = db.list_items(&sid).expect("items after send-now");
+        let promoted_item = items_after
+            .iter()
+            .find(|rec| {
+                rec.item["input"]["text"].as_str() == Some("patched queued artifact message")
+            })
+            .expect("promoted queued user item");
+        let promoted_item_id = promoted_item.item["id"].as_str().expect("promoted item id");
+        let sent_flag_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                    [format!("queued_msg_artifacts:{sid}:{queue_msg_id}")],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("sent flag count");
+        assert_eq!(sent_flag_count, 0, "{provider_id}");
+
+        let (status_drop_q, dropped_q) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "queue message to drop",
+                        "attachments": [{
+                            "type": "image",
+                            "mediaType": "image/png",
+                            "name": "drop.png",
+                            "source": { "type": "base64", "data": png_b64 }
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status_drop_q,
+            StatusCode::CREATED,
+            "{provider_id}: {dropped_q}"
+        );
+        let drop_msg_id = dropped_q["message"]["id"].as_str().expect("drop msg id");
+        let drop_art_id = dropped_q["message"]["input"]["attachments"][0]["source"]["artifactId"]
+            .as_str()
+            .expect("drop artifactId")
+            .to_string();
+        let (status_del_q, deleted_q) = send_req(
+            port,
+            TOKEN,
+            "DELETE",
+            &format!("/api/sessions/{sid}/queue/{drop_msg_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_del_q, StatusCode::OK, "{provider_id}: {deleted_q}");
+        let flag_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                    [format!("queued_msg_artifacts:{sid}:{drop_msg_id}")],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("flag count");
+        assert_eq!(flag_count, 0, "{provider_id}");
+
+        let (status1, list1) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts?sessionId={sid}"),
+            None,
+        )
+        .await;
+        assert_eq!(status1, StatusCode::OK, "{provider_id}: {list1}");
+        let (status2, list2) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts?sessionId={sid}"),
+            None,
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK, "{provider_id}: {list2}");
+        assert_eq!(list1, list2, "{provider_id}");
+
+        let entries = list1.as_array().expect("artifacts array");
+        let find_art = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("{provider_id}: missing artifact {id}: {list1}"))
+        };
+
+        let initial_art = find_art(&initial_art_id);
+        assert_eq!(
+            initial_art["threadId"].as_str(),
+            Some(initial_thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            initial_art["itemId"].as_str(),
+            Some(initial_item_id.as_str()),
+            "{provider_id}"
+        );
+
+        let followup_art = find_art(&followup_art_id);
+        assert_eq!(
+            followup_art["threadId"].as_str(),
+            Some(followup_thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            followup_art["itemId"].as_str(),
+            Some(followup_item_id.as_str()),
+            "{provider_id}"
+        );
+
+        let queued_art = find_art(&queued_art_id);
+        assert_eq!(
+            queued_art["threadId"].as_str(),
+            Some(promoted_item.thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            queued_art["itemId"].as_str(),
+            Some(promoted_item_id),
+            "{provider_id}"
+        );
+
+        let patched_art = find_art(&patched_art_id);
+        assert_eq!(
+            patched_art["threadId"].as_str(),
+            Some(promoted_item.thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            patched_art["itemId"].as_str(),
+            Some(promoted_item_id),
+            "{provider_id}"
+        );
+
+        let removed_art = find_art(&removed_art_id);
+        assert!(removed_art["threadId"].is_null(), "{provider_id}");
+        assert!(removed_art["itemId"].is_null(), "{provider_id}");
+
+        let dropped_art = find_art(&drop_art_id);
+        assert!(dropped_art["threadId"].is_null(), "{provider_id}");
+        assert!(dropped_art["itemId"].is_null(), "{provider_id}");
+
+        let legacy_art = find_art(&legacy_art_id);
+        assert!(legacy_art["threadId"].is_null(), "{provider_id}");
+        assert!(legacy_art["itemId"].is_null(), "{provider_id}");
+
+        let (meta_status, meta) = send_req(
+            port,
+            TOKEN,
+            "GET",
+            &format!("/api/artifacts/{initial_art_id}/meta"),
+            None,
+        )
+        .await;
+        assert_eq!(meta_status, StatusCode::OK, "{provider_id}: {meta}");
+        assert_eq!(
+            meta["threadId"].as_str(),
+            Some(initial_thread_id.as_str()),
+            "{provider_id}"
+        );
+        assert_eq!(
+            meta["itemId"].as_str(),
+            Some(initial_item_id.as_str()),
+            "{provider_id}"
+        );
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_busy_message_artifacts_bind_and_clear_on_delete() {
+    let h = Harness::start("artifact-busy-queue").await;
+    let work_dir = h.root.join("ws");
+    fs::create_dir_all(&work_dir).expect("ws");
+
+    let real_fake_cli = h.root.join("fake-cli.sh");
+    fake_provider::build_universal_fake_cli(&real_fake_cli, &fake_provider::FakeCliSpec::default());
+    let gate_file = h.root.join("gate.hold");
+    fs::write(&gate_file, "hold").expect("gate file");
+    let gated_cli = h.root.join("gated-fake-cli.sh");
+    let wrapper = format!(
+        "#!/bin/sh\ngate=\"{}\"\ni=0\nwhile [ -f \"$gate\" ] && [ \"$i\" -lt 200 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\nexec \"{}\" \"$@\"\n",
+        gate_file.display(),
+        real_fake_cli.display()
+    );
+    fake_provider::write_executable(&gated_cli, &wrapper);
+
+    h.server.set_test_provider_bin(Some(gated_cli));
+    let port = h.port();
+    let db = h.server.state().db.clone().expect("db");
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7,
+    ];
+    let png_b64 = encode_base64(&png_bytes);
+    let provider_id = SupportedProvider::ALL[0].id();
+
+    let (status, created) = send_req(
+        port,
+        TOKEN,
+        "POST",
+        "/api/sessions",
+        Some(
+            &json!({
+                "provider": provider_id,
+                "cwd": work_dir.display().to_string(),
+                "input": {
+                    "text": "blocking initial turn",
+                    "attachments": [{
+                        "type": "image",
+                        "mediaType": "image/png",
+                        "name": "block.png",
+                        "source": { "type": "base64", "data": png_b64 }
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let legacy_art_id = "art-legacy-busy-3224";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, session_id, thread_id, item_id, created_at)
+             VALUES (?1, 'file', 'legacy.txt', 'text/plain', 'artifacts/legacy.txt', 1, ?2, NULL, NULL, '2026-12-01T00:00:00Z')",
+            [legacy_art_id, sid.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy artifact");
+
+    let (keep_status, keep_resp) = send_req(
+        port,
+        TOKEN,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        Some(
+            &json!({
+                "whenBusy": "queue",
+                "input": {
+                    "text": "busy queued keep",
+                    "attachments": [{
+                        "type": "image",
+                        "mediaType": "image/png",
+                        "name": "busy-keep.png",
+                        "source": { "type": "base64", "data": png_b64 }
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(keep_status, StatusCode::OK, "{keep_resp}");
+    assert_eq!(keep_resp["status"], "queued", "{keep_resp}");
+
+    let (del_status, del_resp) = send_req(
+        port,
+        TOKEN,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        Some(
+            &json!({
+                "whenBusy": "queue",
+                "input": {
+                    "text": "busy queued delete",
+                    "attachments": [{
+                        "type": "image",
+                        "mediaType": "image/png",
+                        "name": "busy-del.png",
+                        "source": { "type": "base64", "data": png_b64 }
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK, "{del_resp}");
+    assert_eq!(del_resp["status"], "queued", "{del_resp}");
+    let del_turn_id = del_resp["turnId"].as_str().expect("del turnId").to_string();
+
+    let items_before = db.list_items(&sid).expect("items before delete");
+    let block_item = items_before
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("blocking initial turn"))
+        .expect("block item");
+    let keep_item = items_before
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("busy queued keep"))
+        .expect("keep item");
+    let del_item = items_before
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("busy queued delete"))
+        .expect("del item");
+    let block_art_id = block_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("block art id")
+        .to_string();
+    let keep_art_id = keep_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("keep art id")
+        .to_string();
+    let del_art_id = del_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("del art id")
+        .to_string();
+    let del_item_id = del_item.item["id"]
+        .as_str()
+        .expect("del item id")
+        .to_string();
+
+    let (list_st_before, list_before) = send_req(
+        port,
+        TOKEN,
+        "GET",
+        &format!("/api/artifacts?sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(list_st_before, StatusCode::OK, "{list_before}");
+    let before_entries = list_before.as_array().expect("artifacts array");
+    let find_before = |id: &str| {
+        before_entries
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing artifact {id}: {list_before}"))
+    };
+    assert_eq!(
+        find_before(&keep_art_id)["threadId"].as_str(),
+        Some(keep_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_before(&keep_art_id)["itemId"].as_str(),
+        keep_item.item["id"].as_str()
+    );
+    assert_eq!(
+        find_before(&del_art_id)["threadId"].as_str(),
+        Some(del_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_before(&del_art_id)["itemId"].as_str(),
+        Some(del_item_id.as_str())
+    );
+
+    let (cancel_st, cancel_resp) = send_req(
+        port,
+        TOKEN,
+        "DELETE",
+        &format!("/api/sessions/{sid}/queue/turn-{del_turn_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK, "{cancel_resp}");
+
+    let items_after_del = db.list_items(&sid).expect("items after delete");
+    let cancelled_item = items_after_del
+        .iter()
+        .find(|rec| rec.item["id"].as_str() == Some(del_item_id.as_str()))
+        .expect("cancelled item");
+    assert_eq!(cancelled_item.item["status"], "cancelled");
+    assert_eq!(
+        cancelled_item.item["input"]["attachments"]
+            .as_array()
+            .expect("cancelled attachments")
+            .len(),
+        0
+    );
+
+    let (list_st_after, list_after) = send_req(
+        port,
+        TOKEN,
+        "GET",
+        &format!("/api/artifacts?sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(list_st_after, StatusCode::OK, "{list_after}");
+    let after_entries = list_after.as_array().expect("artifacts array");
+    let find_after = |id: &str| {
+        after_entries
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing artifact {id}: {list_after}"))
+    };
+    assert!(find_after(&del_art_id)["threadId"].is_null());
+    assert!(find_after(&del_art_id)["itemId"].is_null());
+    assert_eq!(
+        find_after(&del_art_id)["sessionId"].as_str(),
+        Some(sid.as_str())
+    );
+    assert_eq!(
+        find_after(&keep_art_id)["threadId"].as_str(),
+        Some(keep_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_after(&keep_art_id)["itemId"].as_str(),
+        keep_item.item["id"].as_str()
+    );
+    assert_eq!(
+        find_after(&block_art_id)["threadId"].as_str(),
+        Some(block_item.thread_id.as_str())
+    );
+    assert_eq!(
+        find_after(&block_art_id)["itemId"].as_str(),
+        block_item.item["id"].as_str()
+    );
+    assert!(find_after(legacy_art_id)["threadId"].is_null());
+    assert!(find_after(legacy_art_id)["itemId"].is_null());
+
+    let _ = fs::remove_file(&gate_file);
+    let snap = wait_for_turn_count_idle(port, &sid, 2).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
 
     h.shutdown().await;
 }

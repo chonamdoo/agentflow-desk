@@ -6,6 +6,18 @@ import {
   DeviceDiscoveryRequestSchema,
   type DeviceDiscoveryResponse,
   DeviceDiscoveryResponseSchema,
+  type DeviceInsertRequest,
+  DeviceInsertRequestSchema,
+  type DeviceInsertResponse,
+  DeviceInsertResponseSchema,
+  type DevicePermissionRequest,
+  DevicePermissionRequestSchema,
+  type DevicePermissionResponse,
+  DevicePermissionResponseSchema,
+  type DeviceQueryRequest,
+  DeviceQueryRequestSchema,
+  type DeviceQueryResponse,
+  DeviceQueryResponseSchema,
   type NetworkAddress,
   NetworkStatus,
   passwordProblem,
@@ -38,15 +50,21 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
+  deletePassword(): Promise<void>;
   signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
   signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
-  discoverDeviceQueries(input: DeviceDiscoveryRequest): Promise<DeviceDiscoveryResponse>;
+  discoverDeviceQueries(
+    input: DeviceDiscoveryRequest,
+    signal?: AbortSignal,
+  ): Promise<DeviceDiscoveryResponse>;
+  setDeviceQueryPermission(input: DevicePermissionRequest): Promise<DevicePermissionResponse>;
+  askDevice(input: DeviceQueryRequest, signal?: AbortSignal): Promise<DeviceQueryResponse>;
+  insertDeviceAnswer(input: DeviceInsertRequest): Promise<DeviceInsertResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
 export interface AuthApi {
   status(): Promise<AuthStatus>;
-  signOut(): Promise<void>;
 }
 
 function revokeCurrentSession(epoch: number) {
@@ -123,15 +141,39 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
   const parseTailscale = (v: unknown) => TailscaleStatus.parse(v);
   return {
     status: () => http.get("/network", parse),
-    discoverDeviceQueries: (input) =>
+    discoverDeviceQueries: (input, signal) =>
       http.post(
         "/personal-connections/device/discovery",
         DeviceDiscoveryRequestSchema.parse(input),
         DeviceDiscoveryResponseSchema.parse,
+        signal ? { signal } : {},
+      ),
+    setDeviceQueryPermission: (input) =>
+      http.call(
+        "PUT",
+        "/personal-connections/device-permission",
+        DevicePermissionRequestSchema.parse(input),
+        (v) => DevicePermissionResponseSchema.parse(v),
+      ),
+    askDevice: (input, signal) =>
+      http.post(
+        "/personal-connections/device/query",
+        DeviceQueryRequestSchema.parse(input),
+        (v) => DeviceQueryResponseSchema.parse(v),
+        signal ? { signal } : {},
+      ),
+    insertDeviceAnswer: (input) =>
+      http.post(
+        "/personal-connections/device/insert",
+        DeviceInsertRequestSchema.parse(input),
+        (v) => DeviceInsertResponseSchema.parse(v),
       ),
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
+    deletePassword: async () => {
+      await http.raw("DELETE", "/network/password");
+    },
     signOutDevice: async (id, options) => {
       const epoch = getComposerDraftAuthEpoch();
       const current = useConnectionStore.getState().draftScope?.deviceId;
@@ -176,11 +218,6 @@ export function httpAuthApi(origin: string): AuthApi {
       const status = AuthStatus.parse(await res.json());
       if (!status.signedIn) revokeCurrentSession(epoch);
       return status;
-    },
-    async signOut() {
-      const epoch = getComposerDraftAuthEpoch();
-      const res = await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
-      if (res.ok || res.status === 401) revokeCurrentSession(epoch);
     },
   };
 }
@@ -281,6 +318,23 @@ export function mockNetworkApi(): NetworkApi {
         presenceExpiresInMs: 0,
       });
     },
+    async setDeviceQueryPermission(input) {
+      const parsed = DevicePermissionRequestSchema.parse(input);
+      return DevicePermissionResponseSchema.parse({
+        allowed: parsed.allow,
+        deviceId: parsed.deviceId,
+        queryKind: parsed.queryKind,
+        permissionVersion: 1,
+      });
+    },
+    async askDevice(input) {
+      DeviceQueryRequestSchema.parse(input);
+      throw new ApiRequestError(503, "source_unavailable", "Selected device is offline");
+    },
+    async insertDeviceAnswer(input) {
+      DeviceInsertRequestSchema.parse(input);
+      throw new ApiRequestError(409, "permission_changed", "No answer to insert");
+    },
     async setEnabled(enabled) {
       if (enabled && !status.passwordSet) {
         throw new ApiRequestError(400, "password_required", "Set a password first.");
@@ -298,6 +352,9 @@ export function mockNetworkApi(): NetworkApi {
       if (problem) throw new ApiRequestError(400, "weak_password", problem);
       const next = set({ passwordSet: true, passwordSetAt: new Date().toISOString(), devices: [] });
       return { status: next, generated };
+    },
+    async deletePassword() {
+      set({ passwordSet: false, passwordSetAt: null });
     },
     signOutDevice: async (id, options) => {
       const existed = status.devices.some((d) => d.id === id);
@@ -374,6 +431,13 @@ export function mockNetworkApi(): NetworkApi {
           env: "mock-host-id",
           scope,
         });
+        const pairParams = new URLSearchParams({
+          host: baseUrl,
+          code,
+          env: "mock-host-id",
+          version: "0.1.0",
+          scope,
+        });
         tailscaleStatus = {
           ...tailscaleStatus,
           state: "pairing_open",
@@ -383,9 +447,11 @@ export function mockNetworkApi(): NetworkApi {
           pairId,
           code,
           qrUri: `afdesk-pair://v1?${params.toString()}`,
+          pairUri: `agentflow://pair?${pairParams.toString()}`,
           scope,
           host,
           expiresAt,
+          ...(scope === "qa:node" ? { nodeId: `qa-node-${pairSeq}` } : {}),
         };
       },
     },
@@ -396,6 +462,5 @@ export function mockNetworkApi(): NetworkApi {
 export function mockAuthApi(): AuthApi {
   return {
     status: async () => ({ remote: false, signedIn: true, networkEnabled: false }),
-    signOut: async () => useConnectionStore.getState().setAuth("unauthorized"),
   };
 }

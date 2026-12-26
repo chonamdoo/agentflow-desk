@@ -247,6 +247,7 @@ fn write_fake_cli(path: &Path) {
     fs::write(
         path,
         concat!(r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 "#, include_str!("fixtures/room_native_tool.sh"), r#"
 root=${0%/*} ; count=0 ; mode="split"
@@ -518,8 +519,8 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
         raw_query: None,
         body: b"{}",
     };
-    let r_f = handle_room_card_triangulate("r-single", &cid1, &ctx).await;
-    let g_f = handle_bot_genui_triangulate("bot-g", "blk-n", &ctx).await;
+    let r_f = handle_room_card_triangulate("r-single", &cid1, &ctx.as_triangulation()).await;
+    let g_f = handle_bot_genui_triangulate("bot-g", "blk-n", &ctx.as_triangulation()).await;
     let oc = "subscription_owner_only_required";
     assert_err(resp_parts(r_f).await, S::FORBIDDEN, oc);
     assert_err(resp_parts(g_f).await, S::FORBIDDEN, oc);

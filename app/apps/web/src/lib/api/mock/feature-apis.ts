@@ -110,7 +110,7 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     listMcp: () => delay({ servers }),
     upsertMcp: (req) => {
       if (req.provider !== "claude" && req.provider !== "codex") {
-        throw new Error(`AgentFlow does not edit ${req.provider} MCP servers`);
+        throw new Error(`Nara does not edit ${req.provider} MCP servers`);
       }
       const { spec, ...t } = req;
       servers = servers.filter(
@@ -186,6 +186,7 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     },
     ...hooksApi,
     ...skillsApi,
+    cliDiff: () => delay({ changed: false, items: [] }, 80),
     syncCli: () => delay({ ok: true, outcomes: [] }, 80),
     loaded: async (sessionId) => {
       const files = configFiles.filter((f) => f.exists);

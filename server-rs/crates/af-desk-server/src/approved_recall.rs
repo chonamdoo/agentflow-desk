@@ -23,9 +23,9 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
-use crate::routes_batch3::Batch3Context;
+use crate::http_primitives::run_db;
+use crate::http_primitives::{RouteRequest, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+pub use crate::recall_scope::recall_error;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
@@ -40,48 +40,7 @@ const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
     "forkedFrom",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecallProjectScope {
-    Unrestricted,
-    Projects(Vec<String>),
-}
-
-impl RecallProjectScope {
-    pub fn from_allowed(allowed: Option<Vec<String>>) -> Self {
-        match allowed {
-            Some(list) if !list.is_empty() => Self::Projects(list),
-            _ => Self::Unrestricted,
-        }
-    }
-
-    pub(crate) fn allows(&self, storage_project_id: Option<&str>, aliases: &Registry) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Projects(allowed) => storage_project_id.is_some_and(|storage| {
-                let mut public = storage.to_string();
-                aliases.public_id(&mut public);
-                allowed
-                    .iter()
-                    .any(|candidate| candidate == storage || *candidate == public)
-            }),
-        }
-    }
-
-    pub(crate) fn project_filter(
-        self,
-        db: &DeskDb,
-    ) -> Result<impl Fn(&str) -> bool + use<>, DbError> {
-        let aliases = match self {
-            Self::Unrestricted => Registry::default(),
-            Self::Projects(_) => Registry::aliases(db)?,
-        };
-        Ok(move |project_id: &str| {
-            let mut stored = project_id.to_string();
-            aliases.storage_id(&mut stored);
-            self.allows(Some(&stored), &aliases)
-        })
-    }
-}
+pub use crate::recall_scope::{RecallProjectScope, RecallScope, recall_scope_unverified};
 
 pub struct ApproveMemoryRequest {
     pub source: QuoteRef,
@@ -120,15 +79,6 @@ pub fn actor_can_use_approved_recall(actor: &str) -> bool {
 
 fn record_audit_best_effort(db: &DeskDb, entry: &RecallAuditEntry) {
     let _ = db.record_recall_audit(entry);
-}
-
-fn recall_error(status: StatusCode, code: &'static str, message: &str) -> RecallError {
-    RecallError {
-        status,
-        code,
-        message: message.to_string(),
-        capability: None,
-    }
 }
 
 fn permission_denied(message: &str) -> RecallError {
@@ -303,7 +253,7 @@ fn plan_new_session_recall_gated(
     }
 }
 
-fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
+pub fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
     if matches!(scope, RecallProjectScope::Unrestricted) {
         return true;
     }
@@ -823,7 +773,7 @@ fn parse_approve_body(body: &Value) -> Result<ApproveMemoryRequest, DbError> {
 fn scope_from_bearer(
     actor: &str,
     bearer: Option<&str>,
-    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+    verify: impl Fn(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
 ) -> Result<RecallProjectScope, RecallError> {
     let mobile_actor = actor.starts_with("mobile:");
     let Some(bearer) = bearer.filter(|tok| tok.starts_with("cds_")) else {
@@ -849,27 +799,15 @@ fn scope_from_bearer(
             "This endpoint is not permitted for a qa:node session.",
         ));
     }
-    Ok(RecallProjectScope::from_allowed(Some(
-        verified.allowed_project_ids,
-    )))
+    Ok(verified.project_scope())
 }
-
-pub type RecallScope = Result<RecallProjectScope, RecallError>;
 
 pub fn recall_scope_for_bearer(
     actor: &str,
     bearer: Option<&str>,
-    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+    verify: impl Fn(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
 ) -> RecallScope {
     scope_from_bearer(actor, bearer, verify)
-}
-
-pub fn recall_scope_unverified() -> RecallScope {
-    Err(recall_error(
-        StatusCode::UNAUTHORIZED,
-        "unauthorized",
-        "Missing or invalid token",
-    ))
 }
 
 #[cfg(test)]
@@ -919,18 +857,8 @@ pub fn visible_recall_audit_rows(
         .collect()
 }
 
-fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
-    scope_from_bearer(ctx.actor, ctx.bearer_token, |tok| {
-        ctx.b2.verify_cds_token(tok)
-    })
-}
-
-pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallScope {
-    request_scope(ctx)
-}
-
 fn respond(
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
     res: Result<Result<(StatusCode, Value), RecallError>, DbError>,
 ) -> Response<Full<Bytes>> {
     match res {
@@ -945,7 +873,8 @@ fn respond(
 pub async fn handle_recall_memories(
     method: &Method,
     trimmed_path: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    request_scope: &(dyn Fn() -> Result<RecallProjectScope, RecallError> + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     let rest = if trimmed_path == "/recall/memories" {
         ""
@@ -963,7 +892,7 @@ pub async fn handle_recall_memories(
     if let Err(err) = ensure_actor(ctx.actor) {
         return Some(err.into_response(ctx.csp_host, ctx.skip_csp));
     }
-    let scope = match request_scope(ctx) {
+    let scope = match request_scope() {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
@@ -975,7 +904,7 @@ pub async fn handle_recall_memories(
         .collect();
     let resp = match (method, segments.as_slice()) {
         (&Method::GET, []) => {
-            let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
+            let q = crate::http_primitives::parse_query_map(ctx.raw_query);
             let project_id = q
                 .get("projectId")
                 .map(|s| s.trim().to_string())
@@ -1513,6 +1442,16 @@ mod tests {
         )
     }
 
+    fn launch_text(transport: &crate::providers::TurnTransport) -> String {
+        let spec = transport.spawn_spec();
+        spec.args
+            .iter()
+            .chain(spec.input.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn claude_auto_transport(prompt: &str) -> crate::providers::TurnTransport {
         provider_transport(
             crate::providers::SupportedProvider::Claude,
@@ -1546,6 +1485,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -1569,7 +1509,7 @@ mod tests {
         let counter = dir.join("codex-count");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\nprintf 'CALL%s:%s' \"$n\" \"$*\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
+            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\naf_in=$(/bin/cat)\ncase \" $* \" in *\" exec \"*\" - \") if [ -z \"$af_in\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac\nprintf 'CALL%s:%s %s' \"$n\" \"$*\" \"$af_in\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
             count = counter.display(),
             log = prompt_log.display(),
         );
@@ -1642,13 +1582,17 @@ mod tests {
             vec![memory.memory_id.clone()]
         );
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
         *state.session_auto_retry_delays.lock().expect("delays") =
             Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state,
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.clone(),
             session: db.get_session(&session.id).expect("load"),
@@ -1752,7 +1696,7 @@ mod tests {
 
     async fn run_owner_turn_to_idle(
         db: &std::sync::Arc<DeskDb>,
-        state: &std::sync::Arc<crate::routes_batch3::Batch3State>,
+        state: &std::sync::Arc<crate::session_state::SessionRuntimeState>,
         dir: &Path,
         session_id: &str,
         text: &str,
@@ -1827,7 +1771,7 @@ mod tests {
         let calls = dir.join("claude-calls.log");
         let cli = dir.join("claude");
         let script = format!(
-            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf 'MODE=%s ARGS=%s' \"$mode\" \"$*\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
+            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$*\" in *--input-format*) input='' ;; *) input=$(/bin/cat) ;; esac\ncase \" $* \" in *--input-format*) ;; \" -p \"*) if [ -z \"$input\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac\nprintf 'MODE=%s ARGS=%s %s' \"$mode\" \"$*\" \"$input\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
             log = calls.display(),
         );
         std::fs::write(&cli, script).expect("script");
@@ -1878,8 +1822,12 @@ mod tests {
             })
             .expect("approve")
             .memory;
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
 
         let warm = new_session();
         run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false).await;
@@ -2111,7 +2059,7 @@ mod tests {
 
         let active = claude_auto_transport(&first_launch);
         let memory_free = claude_auto_transport(retry_prompt);
-        let active_args = active.spawn_spec().args.join("\n");
+        let active_args = launch_text(&active);
         assert!(active_args.contains("SYNTH_MEMORY_ONLY_ONCE"));
         assert!(active_args.contains("auto"));
 
@@ -2119,7 +2067,7 @@ mod tests {
             .expect("memory-free fallback base");
         let fallback = crate::providers::claude::transport_with_claude_accept_edits_fallback(base)
             .expect("acceptEdits fallback");
-        let fallback_args = fallback.spawn_spec().args.join("\n");
+        let fallback_args = launch_text(&fallback);
         assert!(fallback_args.contains("acceptEdits"));
         assert!(!fallback_args.contains("SYNTH_MEMORY_ONLY_ONCE"));
 
@@ -2178,7 +2126,7 @@ mod tests {
         record_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
         let (launched, session) = decided_auto.apply(claude_auto_transport(&first_launch));
         assert!(session.is_some());
-        let launched_args = launched.spawn_spec().args.join("\n");
+        let launched_args = launch_text(&launched);
         assert!(!launched_args.contains("acceptEdits"), "{launched_args}");
         assert!(launched_args.contains(memory_text));
 
@@ -2279,14 +2227,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn verified(scope: &str, allowed: &[&str]) -> crate::routes_batch2::VerifiedMobileSession {
-        crate::routes_batch2::VerifiedMobileSession {
+    fn verified(scope: &str, allowed: &[&str]) -> crate::http_primitives::VerifiedMobileSession {
+        crate::http_primitives::VerifiedMobileSession {
             session_id: "m-1".to_string(),
             label: "phone".to_string(),
             scope: scope.to_string(),
             bound_host: "desk.local".to_string(),
             node_id: None,
             allowed_project_ids: allowed.iter().map(ToString::to_string).collect(),
+            project_scope_restricted: false,
             allowed_platforms: Vec::new(),
         }
     }

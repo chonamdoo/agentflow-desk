@@ -5,11 +5,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Button } from "@/components/ui/button";
-import {
-  recordAfSnapshotCards,
-  recordUiCancelAfResponse,
-  recordUiCancelClick,
-} from "@/lib/af-diagnostics";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -41,6 +36,7 @@ import {
   type TaskDetailTrigger,
   useAfTaskNavStore,
 } from "./af-task-navigation";
+import { explainStartRefusal } from "./af-workflow-codec";
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
@@ -402,7 +398,6 @@ export function AfCardList({
   }, [project, afState, reachable]);
 
   const startKey = `${projectId}:start`;
-  recordAfSnapshotCards(afState);
 
   const clearTargetTimer = (targetKey: string, expectedAttemptId?: number) => {
     const existing = deadlineTimersRef.current.get(targetKey);
@@ -456,20 +451,12 @@ export function AfCardList({
     }
   };
 
-  const runPinnedAbort = async (target: PinnedAbortTarget, cardOrigin?: string | null) => {
+  const runPinnedAbort = async (target: PinnedAbortTarget) => {
     if (effectiveMutationsLocked) return;
     const targetId = pinnedTargetId(target);
     const pendingKey = `${projectId}:cancel:${targetId}`;
     const attemptId = attemptSeqRef.current + 1;
     attemptSeqRef.current = attemptId;
-
-    const diagTarget = {
-      projectId,
-      runId: target.kind === "run" ? target.run : null,
-      requestId: target.kind === "request" ? target.requestId : null,
-      origin: cardOrigin ?? null,
-    };
-    recordUiCancelClick(diagTarget);
 
     clearTargetTimer(targetId);
     pendingAttemptRef.current.set(pendingKey, attemptId);
@@ -496,7 +483,6 @@ export function AfCardList({
     try {
       const result = await client.afOp(target.op, target.body);
       clearTargetTimer(targetId, attemptId);
-      recordUiCancelAfResponse(diagTarget);
 
       setRequestBanners((current) => {
         const existing = current[targetId];
@@ -549,7 +535,7 @@ export function AfCardList({
   };
 
   const executeAf =
-    (actionKey: string, cancelKey = actionKey, card?: AfCard): ExecuteAf =>
+    (actionKey: string, cancelKey = actionKey): ExecuteAf =>
     async (op, body, successMsg) => {
       if (
         (op === "start" && effectiveStartLocked) ||
@@ -559,21 +545,10 @@ export function AfCardList({
       }
       const isCancel = op === "abort" || op === "abort-run";
       const key = isCancel ? cancelKey : actionKey;
-      const diagTarget = isCancel
-        ? {
-            projectId,
-            runId: typeof body.run === "string" ? body.run : (card?.run ?? null),
-            requestId:
-              typeof body.request_id === "string" ? body.request_id : (card?.request_id ?? null),
-            origin: typeof body.card === "string" ? `card:${body.card}` : (card?.origin ?? null),
-          }
-        : null;
-      if (diagTarget) recordUiCancelClick(diagTarget);
       if (op === "start") setStartRefusal(null);
       setPending((current) => new Set(current).add(key));
       try {
         const result = await client.afOp(op, body);
-        if (diagTarget) recordUiCancelAfResponse(diagTarget);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
         scheduleProjectionSync();
         const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
@@ -598,14 +573,19 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
-        const description = err instanceof Error ? err.message : String(err);
+        const reason = err instanceof Error ? err.message : String(err);
+        const startReason =
+          op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
+        const gcUnsupported =
+          op === "gc" && err instanceof ApiRequestError && err.code === "capability_unavailable";
+        const description = gcUnsupported ? t("project.gcUnsupported") : (startReason ?? reason);
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }
         if (op === "start") {
           if (err instanceof ApiRequestError) {
             setStartRefusal({
-              message: description,
+              message: reason,
               status: err.status,
               code: err.code,
               exitCode: err.exitCode,
@@ -614,10 +594,14 @@ export function AfCardList({
               diagnostic: err.diagnostic,
             });
           } else {
-            setStartRefusal({ message: description });
+            setStartRefusal({ message: reason });
           }
         }
-        toast.error("조작 실패", { description });
+        if (op === "merge" && err instanceof ApiRequestError && err.timedOut) {
+          toast.warning(t("project.mergeUnconfirmed"));
+        } else {
+          toast.error("조작 실패", { description });
+        }
         return false;
       } finally {
         setPending((current) => {
@@ -641,7 +625,7 @@ export function AfCardList({
       size="sm"
       variant="outline"
       data-testid="af-action-edit-workflows"
-      className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
+      className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--hov)] max-md:min-h-[var(--sz-control-lg)] max-md:px-[var(--s3u)] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:px-[var(--s3u)]"
       onClick={() => {
         setWorkflowDialogCompositionId(null);
         setWorkflowDialogOpen(true);
@@ -660,7 +644,7 @@ export function AfCardList({
         variant="outline"
         disabled={effectiveStartLocked}
         data-testid="af-action-new-task"
-        className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
+        className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--hov)] max-md:min-h-[var(--sz-control-lg)] max-md:px-[var(--s3u)] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:px-[var(--s3u)]"
         onClick={() => {
           setStartRefusal(null);
           setStartCard(null);
@@ -739,7 +723,7 @@ export function AfCardList({
           data-testid="af-cards-empty"
           className="space-y-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-8 text-center text-xs text-[var(--fg3)]"
         >
-          <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
+          <p>등록된 Nara 작업(카드)이 없습니다.</p>
           {capacityBadge && <div className="flex justify-center">{capacityBadge}</div>}
           <div className="flex justify-center">{startButton}</div>
         </div>
@@ -878,18 +862,17 @@ export function AfCardList({
                     mutationsLocked={effectiveMutationsLocked}
                     reachable={reachable}
                     requestBanners={cardBanners}
-                    onAbortTarget={(target) => void runPinnedAbort(target, card.origin)}
-                    onRetryBanner={(banner) => void runPinnedAbort(banner.target, card.origin)}
+                    onAbortTarget={(target) => void runPinnedAbort(target)}
+                    onRetryBanner={(banner) => void runPinnedAbort(banner.target)}
                     onRereadBoard={rereadBoard}
-                    executeAf={executeAf(actionKey, cancelKey, card)}
-                    onRenderReport={(report) => void client.reportAfRender(report).catch(() => {})}
+                    executeAf={executeAf(actionKey, cancelKey)}
                   />
                 );
               })
             ) : cards.length > 0 ? (
               <div
                 data-testid="af-cards-search-empty"
-                className="flex flex-col items-center gap-2.5 px-4 py-10 text-center text-xs text-[var(--fg3)]"
+                className="flex flex-col items-center gap-2.5 px-4 py-[calc(var(--s7u)+var(--s2u))] text-center text-xs text-[var(--fg3)]"
               >
                 <Search className="size-4 text-[var(--fg4)]" aria-hidden="true" />
                 <p className="font-medium text-[var(--fg)]">일치하는 작업이 없습니다</p>

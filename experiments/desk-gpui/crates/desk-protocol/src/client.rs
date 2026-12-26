@@ -1240,6 +1240,21 @@ impl DeskClient {
         self.get_json("api/inbox").await
     }
 
+    pub async fn list_resolved_inbox(&self, limit: usize) -> Result<Vec<InboxItem>, DeskError> {
+        let mut url = self.config().http_url("api/inbox")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("status", "resolved");
+            pairs.append_pair("limit", &limit.to_string());
+        }
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Calls `POST /api/sessions/:id/respond` to answer an approval request or user question.
     pub async fn respond_session_request(
         &self,

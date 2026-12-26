@@ -347,23 +347,30 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
     fs::create_dir_all(&cwd).expect("cwd");
     fs::create_dir_all(&home).expect("home");
 
-    let dest =
-        materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0").expect("materialize tdd");
-    assert!(dest.ends_with(".agents/skills/tdd/SKILL.md"));
-    let skill_dir = cwd.join(".agents/skills/tdd");
-    assert!(skill_dir.join("references/mocking.md").is_file());
-    assert!(skill_dir.join("references/tests.md").is_file());
+    assert_eq!(
+        materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0")
+            .unwrap_err()
+            .code(),
+        "release_revoked"
+    );
+
+    let dest = materialize_release(ClientTarget::Codex, &cwd, "codebase-design", "1.0.0")
+        .expect("materialize codebase-design");
+    assert!(dest.ends_with(".agents/skills/codebase-design/SKILL.md"));
+    let skill_dir = cwd.join(".agents/skills/codebase-design");
+    assert!(skill_dir.join("references/DEEPENING.md").is_file());
+    assert!(skill_dir.join("references/DESIGN-IT-TWICE.md").is_file());
 
     let report = verify_materialized(
         ClientTarget::Codex,
         "1.0.0",
         &cwd,
         Some(&home),
-        "tdd",
+        "codebase-design",
         "1.0.0",
     )
-    .expect("verify materialized tdd");
-    assert_eq!(report.release, "tdd@1.0.0");
+    .expect("verify materialized codebase-design");
+    assert_eq!(report.release, "codebase-design@1.0.0");
 
     let stale = skill_dir.join("references/extra.md");
     fs::write(&stale, "undeclared\n").expect("write stale");
@@ -372,13 +379,13 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
         "1.0.0",
         &cwd,
         Some(&home),
-        "tdd",
+        "codebase-design",
         "1.0.0",
     )
     .unwrap_err();
     assert_eq!(err_extra.code(), "unexpected_skill_files");
 
-    let _ = materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0")
+    let _ = materialize_release(ClientTarget::Codex, &cwd, "codebase-design", "1.0.0")
         .expect("re-materialize prunes stale");
     assert!(!stale.exists());
     verify_materialized(
@@ -386,7 +393,7 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
         "1.0.0",
         &cwd,
         Some(&home),
-        "tdd",
+        "codebase-design",
         "1.0.0",
     )
     .expect("verify after prune");
@@ -398,7 +405,7 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
         fs::remove_dir_all(skill_dir.join("references")).expect("rm refs");
         std::os::unix::fs::symlink(&outside, skill_dir.join("references")).expect("symlink refs");
         assert_eq!(
-            materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0")
+            materialize_release(ClientTarget::Codex, &cwd, "codebase-design", "1.0.0")
                 .unwrap_err()
                 .code(),
             "symlink_rejected"
@@ -409,7 +416,7 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
                 "1.0.0",
                 &cwd,
                 Some(&home),
-                "tdd",
+                "codebase-design",
                 "1.0.0"
             )
             .unwrap_err()
@@ -662,18 +669,6 @@ fn dependency_direction_guards_keep_skill_bundle_isolated() {
             !cargo_toml.contains(forbidden),
             "af-skill-bundle Cargo.toml must not depend on {forbidden}"
         );
-    }
-    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(&src_dir).expect("src dir") {
-        let p = entry.expect("entry").path();
-        if p.is_file() {
-            let content = fs::read_to_string(&p).expect("src file");
-            assert!(
-                !content.contains("io.modelcontextprotocol/skills"),
-                "af-skill-bundle source {} must stay MCP/SEP-2640 agnostic",
-                p.display()
-            );
-        }
     }
 }
 

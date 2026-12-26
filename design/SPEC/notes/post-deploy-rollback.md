@@ -29,7 +29,7 @@
 | `watching`, `reverted` 상태와 전이가 있다 | `server-rs/crates/af-factory-core/src/events.rs:979`, `server-rs/crates/af-factory-core/src/events.rs:1004` |
 | 병합 관측이 `watch_main_ci: false`로 고정돼 `watching`에 들어가지 않는다 | `server-rs/crates/af-desk-server/src/factory/loop_task.rs:1625` |
 | 병합 sha 자리에 병합 커밋이 아니라 **PR head sha**를 넣는다. `gh` 조회 항목에도 `mergeCommit`이 없다 | `server-rs/crates/af-desk-server/src/factory/loop_task.rs:1580`, `server-rs/crates/af-desk-server/src/factory/github_gh.rs:29` |
-| 브랜치와 커밋으로 CI를 읽는 `branch_ci`가 있으나 시험 말고는 부르는 곳이 없다 | `server-rs/crates/af-desk-server/src/factory/github_gh.rs:1199` |
+| 브랜치와 커밋으로 CI를 읽는 `branch_ci`가 있으나 시험 말고는 부르는 곳이 없다 | `server-rs/crates/af-desk-server/src/factory/github_gh.rs` |
 | 정지 사유 `Regression`이 있고 사람이 재개하면 풀린다. 넣는 곳은 없다 | `server-rs/crates/af-factory-core/src/plan.rs:33` |
 | `app.self_update`는 꺼져 있고 `canRollback`은 항상 `false`다 | `server-rs/crates/af-desk-server/src/capability/misc.rs:272`, `server-rs/crates/af-desk-server/src/routes_batch2/providers_secrets.rs:2704` |
 | DB를 열 때 자기가 모르는 마이그레이션이 적용돼 있는지 보지 않는다. 옛 판이 새 DB를 그대로 연다 | `server-rs/crates/af-desk-db/src/migrate.rs:431` |
@@ -53,7 +53,7 @@
 
 | 신호 | 출처 | 기본값 |
 |---|---|---|
-| CI | 병합 커밋의 워크플로 결과(`branch_ci`) | 켜짐 |
+| CI | 병합 커밋의 워크플로 결과(`commit_runs`) | 켜짐 |
 | 배포 | GitHub Deployments에서 병합 커밋의 환경 상태 | 환경 이름을 적은 프로젝트만 |
 | 상태 확인 | 소유자가 등록한 HTTPS 주소의 응답 코드 | 등록한 프로젝트만 |
 

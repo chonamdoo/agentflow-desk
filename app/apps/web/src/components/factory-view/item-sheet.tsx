@@ -17,6 +17,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { NeedActions } from "./need-actions";
@@ -84,6 +85,7 @@ function ExternalButton({ url, children }: { url: string; children: ReactNode })
 }
 
 function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
+  useI18n();
   const { data, error } = useFactoryItem(projectId, card.item.id);
   if (error) return <p className="px-4 text-2xs text-fg3">{error.message}</p>;
   if (!data) return <Skeleton className="mx-4 h-48 rounded-xl" />;
@@ -158,7 +160,7 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
             <CostValue cost={cost} />
           </Fact>
           {cap && <Fact label="Spend cap">{cap}</Fact>}
-          <Fact label="In this step">{ago(card.since)}</Fact>
+          <Fact label="In this step">{ago(card.since, "en")}</Fact>
         </dl>
       </section>
       <section>

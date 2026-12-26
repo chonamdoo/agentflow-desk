@@ -28,7 +28,7 @@ use crate::agent_instructions::discover_agent_skills_with_overrides;
 use crate::model_discovery::ChildDiscoveryEnv;
 use crate::provider_update::{AfActiveRunsState, provider_update_in_progress_response};
 use crate::providers::claude_auth::parse_claude_auth_status;
-use crate::providers::drivers::resolve_account_env_for_spec;
+pub use crate::providers::drivers::resolve_account_env_for_spec;
 use crate::providers::{DiscoveryContext, SupportedProvider};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::setup_status::{
@@ -494,7 +494,7 @@ pub fn unified_decision_rejection_response(
         UnifiedUpdateDecision::SkipEstopActive => Some(json_error_opts(
             StatusCode::FORBIDDEN,
             "estop_active",
-            "Desk emergency stop is active.",
+            "Nara emergency stop is active.",
             csp_host,
             skip_csp,
         )),
@@ -1211,6 +1211,10 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                         }
                     }
                 }
+                #[cfg(feature = "synthetic-provider")]
+                _ => AccountAuthCheckState::CheckFailed {
+                    reason_code: "account_auth_check_unavailable".to_string(),
+                },
             }
         })
     }

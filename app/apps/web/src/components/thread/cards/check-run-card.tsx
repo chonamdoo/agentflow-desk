@@ -30,7 +30,7 @@ const look: Record<CheckStatus, { icon: typeof CircleCheck; tone: string }> = {
 
 /** One check: its status, command and duration; its output opens below it. */
 function CheckRow({ check }: { check: CheckResult }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [open, setOpen] = useState(false);
   const l = look[check.status];
   const output = check.output?.trim();
@@ -58,7 +58,7 @@ function CheckRow({ check }: { check: CheckResult }) {
         {detail && <span className="shrink-0 text-status-failed">{detail}</span>}
         {check.durationMs !== undefined && (
           <span className="shrink-0 tabular-nums text-muted-foreground">
-            {duration(check.durationMs)}
+            {duration(check.durationMs, lang)}
           </span>
         )}
         {output && (
@@ -93,9 +93,10 @@ export function CheckRunCard({
   sessionId: string;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const stop = useMutation({
     mutationFn: () => client.interrupt(sessionId),
-    onError: (e) => toast.error("Couldn't stop the checks", { description: e.message }),
+    onError: (e) => toast.error(t("checkRun.stopError"), { description: e.message }),
   });
   const running = item.status === "in_progress";
   const failed = data.outcome !== undefined && data.outcome !== "passed";
@@ -103,7 +104,7 @@ export function CheckRunCard({
   return (
     <div
       className={cn(
-        "rounded-xl border px-2.5 py-2 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]",
+        "rounded-xl border px-2.5 py-2 shadow-[var(--lift-1)]",
         failed
           ? "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_32%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_6%,var(--s1,var(--card)))]"
           : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]",
@@ -115,7 +116,7 @@ export function CheckRunCard({
         <span className="min-w-0 flex-1 truncate">{item.message}</span>
         {data.round > 0 && (
           <span className="shrink-0 tabular-nums">
-            Round {data.round} of {data.maxRounds}
+            {t("checkRun.round", { round: data.round, max: data.maxRounds })}
           </span>
         )}
         {running && (
@@ -126,7 +127,7 @@ export function CheckRunCard({
             disabled={stop.isPending}
             onClick={() => stop.mutate()}
           >
-            <Square className="size-2.5 fill-current" /> Stop
+            <Square className="size-2.5 fill-current" /> {t("sessionMenu.stop")}
           </Button>
         )}
       </div>

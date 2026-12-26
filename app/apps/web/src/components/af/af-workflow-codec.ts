@@ -1,8 +1,7 @@
-import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
-  type AfCompositionDisposition,
-  type AfCompositionFinding,
-  type AfStartRefusalDiagnostic,
+import type {
+  AfCompositionDisposition,
+  AfCompositionFinding,
+  AfStartRefusalDiagnostic,
 } from "@codeden/contracts";
 
 export const AF_MODEL_PRIORITY_SUMMARY =
@@ -170,10 +169,6 @@ const ROUTE_KEY_LABELS: Readonly<Record<string, string>> = {
 export const AF_OUTCOME_KEY_OPTIONS: readonly { readonly key: string; readonly label: string }[] =
   Object.entries(ROUTE_KEY_LABELS).map(([key, label]) => ({ key, label }));
 
-const BUILTIN_LABEL_MAP: ReadonlyMap<string, string> = new Map(
-  AF_BUILTIN_COMPOSITION_SEEDS.map((seed) => [seed.id, seed.label]),
-);
-
 const STAGE_KIND_OPTION_MAP: ReadonlyMap<string, AfStageKindOption> = new Map(
   AF_STAGE_KIND_OPTIONS.map((opt) => [opt.kind, opt]),
 );
@@ -184,10 +179,6 @@ export function formatStageKindLabel(kind: string): string {
 
 export function formatRouteKeyLabel(key: string): string {
   return ROUTE_KEY_LABELS[key] ?? key;
-}
-
-export function formatBuiltinCompositionLabel(id: string): string {
-  return BUILTIN_LABEL_MAP.get(id) ?? id;
 }
 
 export function formatDispositionLabel(
@@ -575,12 +566,12 @@ function parseYamlBlock(
       } else {
         const colonIdx = findMappingColon(rest);
         if (colonIdx !== -1) {
-          const synthetic: YamlLine = {
+          const headLine: YamlLine = {
             lineNumber: cur.lineNumber,
             indent: expectedIndent + 2,
             text: rest,
           };
-          const combined: YamlLine[] = [synthetic];
+          const combined: YamlLine[] = [headLine];
           let lookahead = cursor + 1;
           while (lookahead < lines.length && (lines[lookahead]?.indent ?? 0) > expectedIndent) {
             combined.push(lines[lookahead] as YamlLine);
@@ -1002,10 +993,70 @@ export interface FormattedStartRefusal {
   readonly findings: readonly FormattedCompositionFinding[];
 }
 
+const START_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
+  [
+    "managed_required",
+    "이 작업 흐름은 관리 모드로만 시작할 수 있습니다. 관리 모드를 쓸 수 없으면 다른 흐름을 골라 주세요.",
+  ],
+  ["unknown_composition", "고른 작업 흐름을 찾지 못했습니다. 작업 흐름을 다시 골라 주세요."],
+  [
+    "dirty_leader",
+    "프로젝트에 커밋하지 않은 변경이 있어 시작하지 않았습니다. 커밋한 뒤 다시 시작해 주세요.",
+  ],
+  ["detached_head", "프로젝트가 브랜치를 쓰고 있지 않습니다. 브랜치로 바꾼 뒤 다시 시작해 주세요."],
+  ["on_hold", "작업이 멈춰 있어 새로 시작할 수 없습니다. 멈춤을 푼 뒤 다시 시작해 주세요."],
+  [
+    "at_capacity",
+    "동시에 실행할 수 있는 작업 수를 모두 쓰고 있습니다. 실행 중인 작업이 끝난 뒤 다시 시작해 주세요.",
+  ],
+]);
+
+interface StartRefusalReport {
+  readonly refused: string;
+  readonly team_pin?: { readonly label?: unknown; readonly routable?: unknown } | null;
+}
+
+function readStartRefusalReport(stdout: string): StartRefusalReport | null {
+  for (const line of stdout.split("\n").reverse()) {
+    let report: unknown;
+    try {
+      report = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (
+      typeof report === "object" &&
+      report !== null &&
+      "refused" in report &&
+      typeof report.refused === "string"
+    ) {
+      return report as StartRefusalReport;
+    }
+  }
+  return null;
+}
+
+export function explainStartRefusal(stdout: string | null | undefined): string | null {
+  const report = readStartRefusalReport(stdout ?? "");
+  if (!report) return null;
+  if (report.refused !== "composition_conflicts_team_pin") {
+    return START_REFUSAL_TEXT.get(report.refused) ?? null;
+  }
+  const pin = report.team_pin;
+  if (pin?.routable === false) {
+    return "팀이 정해 둔 흐름 파일은 아직 실행할 수 없습니다. .agent-flow/team.yaml의 composition을 바꾸거나 지워 주세요.";
+  }
+  if (typeof pin?.label === "string") {
+    return `이 프로젝트는 팀이 ${pin.label} 흐름을 쓰도록 정해 두었습니다. 그 흐름을 고르거나 .agent-flow/team.yaml의 composition을 바꿔 주세요.`;
+  }
+  return "이 프로젝트는 팀이 쓸 흐름을 정해 두었습니다. .agent-flow/team.yaml의 composition을 확인해 주세요.";
+}
+
 export function formatStartRefusal(
   diagnostic: AfStartRefusalDiagnostic | undefined,
   fallbackMessage?: string | null,
   refusalCode?: string | null,
+  stdout?: string | null,
 ): FormattedStartRefusal {
   if (!diagnostic) {
     if (refusalCode === "unsupported_af_coding_provider") {
@@ -1040,17 +1091,20 @@ export function formatStartRefusal(
     }
     if (refusalCode === "managed_cost_unobserved") {
       return {
-        title: "Codex 관리 모드 시작이 거부되었습니다",
+        title: "관리 모드 시작이 거부되었습니다",
         summary:
           fallbackMessage ||
-          "codex 관리 모드 워커는 비용을 관측하지 않아 시작할 수 없습니다. 모델과 관리 모드 없이 codex로 시작해 주세요.",
+          "이 프로바이더의 관리 모드 워커는 비용을 관측하지 않아 시작할 수 없습니다. 모델과 관리 모드 없이 시작해 주세요.",
         actionKind: "none",
         findings: [],
       };
     }
     return {
       title: "작업을 시작하지 못했습니다",
-      summary: fallbackMessage || "실행 조건을 확인한 뒤 다시 시도해 주세요.",
+      summary:
+        explainStartRefusal(stdout) ||
+        fallbackMessage ||
+        "실행 조건을 확인한 뒤 다시 시도해 주세요.",
       actionKind: "none",
       findings: [],
     };

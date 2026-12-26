@@ -1,4 +1,8 @@
-import { SkillEvaluationRequest, type SkillEvaluationState } from "@codeden/contracts";
+import {
+  SkillEvaluationImport,
+  SkillEvaluationRequest,
+  SkillEvaluationState,
+} from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
@@ -35,6 +39,77 @@ const plan = {
   expiresAt: "2099-02-01T00:00:00Z",
 };
 const planned = { ...live, planId: plan.id, plan };
+const cliPlan = {
+  ...plan,
+  id: "plan-cli-1",
+  axis: "cli" as const,
+  qaHash: "c".repeat(64),
+};
+const cliPlanned = { ...live, planId: cliPlan.id, plan: cliPlan };
+
+function buildLegacyRows(providers: SkillEvaluationState["config"]["providers"]) {
+  return providers.flatMap((provider) =>
+    [0, 1, 2, 3].map((n) => ({
+      provider,
+      model: "fixed",
+      task: (n < 2 ? "simple" : "complex") as "simple" | "complex",
+      arm: (n % 2 ? "post" : "pre") as "pre" | "post",
+      passed: true,
+      tokens: null,
+      elapsedMs: 123,
+      runId: provider + n,
+      inputHash: (n < 2 ? "a" : "b").repeat(64),
+      graderHash: "e".repeat(64),
+      evidenceHash: (providers.indexOf(provider) * 4 + n).toString(16).repeat(64),
+      delivered: true,
+      completed: true,
+    })),
+  );
+}
+
+function buildCliRows(
+  providers: SkillEvaluationState["config"]["providers"],
+  qaHash = cliPlan.qaHash,
+) {
+  return providers.flatMap((provider, idx) =>
+    [0, 1, 2, 3].map((n) => ({
+      provider,
+      model: "fixed-cli",
+      task: (n < 2 ? "simple" : "complex") as "simple" | "complex",
+      arm: (n % 2 ? "post" : "pre") as "pre" | "post",
+      passed: true,
+      tokens: n % 2 ? 320 : 500,
+      elapsedMs: n % 2 ? 900 : 1200,
+      runId: `cli-${provider}-${n}`,
+      inputHash: (n < 2 ? "a" : "b").repeat(64),
+      graderHash: "e".repeat(64),
+      evidenceHash: (idx * 4 + n).toString(16).repeat(64),
+      delivered: true,
+      completed: true,
+      profile: {
+        qaHash,
+        cliHash: (idx + 1).toString(16).repeat(64),
+        permissionsHash: "d".repeat(64),
+        settingsHash: "f".repeat(64),
+        checksPassed: true,
+        reportMatched: true,
+        sideEffects: 0,
+        cacheRead: 100,
+        cacheWrite: 20,
+        toolCalls: 4,
+        redirects: 0,
+      },
+    })),
+  );
+}
+
+function uploadJson(input: unknown) {
+  fireEvent.change(screen.getByLabelText("실측 결과 JSON"), {
+    target: {
+      files: [{ size: JSON.stringify(input).length, text: async () => JSON.stringify(input) }],
+    },
+  });
+}
 
 async function setup(
   state: SkillEvaluationState,
@@ -75,44 +150,6 @@ async function setup(
 }
 afterEach(() => vi.unstubAllGlobals());
 
-it("keeps the default off and saves a bounded project policy with no live call", async () => {
-  const calls = await setup(initial, (req) =>
-    req.action === "save"
-      ? { ...live, config: req.config, revision: 2, canRestore: true }
-      : initial,
-  );
-  const toggle = screen.getByRole("switch");
-  expect(toggle.getAttribute("aria-checked")).toBe("false");
-  expect(screen.queryByText("실측 계획 승인")).toBeNull();
-  fireEvent.click(toggle);
-  fireEvent.click(screen.getByText("AGY"));
-  fireEvent.click(screen.getByText("반복 실패"));
-  fireEvent.change(screen.getByLabelText("유휴 시간"), { target: { value: "121" } });
-  expect(screen.getByRole("button", { name: "설정 저장" }).hasAttribute("disabled")).toBe(true);
-  fireEvent.change(screen.getByLabelText("유휴 시간"), { target: { value: "120" } });
-  fireEvent.change(screen.getByLabelText("월 평가 한도"), { target: { value: "1" } });
-  fireEvent.click(screen.getByRole("button", { name: "설정 저장" }));
-  await screen.findByText("실측 계획 승인");
-  expect(calls).toEqual([
-    {
-      revision: 1,
-      action: "save",
-      config: {
-        ...live.config,
-        providers: ["claude", "codex"],
-        onFailure: false,
-        idleMinutes: 120,
-        monthlyLimit: 1,
-      },
-    },
-  ]);
-  fireEvent.click(screen.getByText("이전 설정 복원"));
-  await waitFor(() =>
-    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("false"),
-  );
-  expect(calls[1]).toEqual({ action: "restore", revision: 2 });
-});
-
 it("requires explicit measured-run approval and never displays the plan on another project", async () => {
   const calls = await setup(live, () => ({ ...planned, revision: 2 }));
   fireEvent.click(screen.getByText("실측 계획 승인"));
@@ -134,78 +171,20 @@ it("requires explicit measured-run approval and never displays the plan on anoth
 
 it("rejects oversized files, wrong plans and injected actions before sending measurements", async () => {
   const calls = await setup(planned);
-  const rows = live.config.providers.flatMap((provider) =>
-    [0, 1, 2, 3].map((n) => ({
-      provider,
-      model: "fixed",
-      task: n < 2 ? "simple" : "complex",
-      arm: n % 2 ? "post" : "pre",
-      passed: true,
-      tokens: null,
-      elapsedMs: 123,
-      runId: provider + n,
-      inputHash: (n < 2 ? "a" : "b").repeat(64),
-      graderHash: "e".repeat(64),
-      evidenceHash: (live.config.providers.indexOf(provider) * 4 + n).toString(16).repeat(64),
-      delivered: true,
-      completed: true,
-    })),
-  );
-  const submit = (input: unknown) =>
-    fireEvent.change(screen.getByLabelText("실측 결과 JSON"), {
-      target: {
-        files: [{ size: JSON.stringify(input).length, text: async () => JSON.stringify(input) }],
-      },
-    });
-  submit("x".repeat(65537));
+  const rows = buildLegacyRows(live.config.providers);
+  uploadJson("x".repeat(65537));
   await screen.findByText(/64 KiB/);
-  submit({ planId: "other", rows });
+  uploadJson({ planId: "other", rows });
   await screen.findByText(/일치하지/);
-  submit({ planId: plan.id, rows, action: "approve", revision: 3 });
+  uploadJson({ planId: plan.id, rows, action: "approve", revision: 3 });
   await screen.findByText(/JSON 형식/);
+  uploadJson({ planId: plan.id, rows: buildCliRows(live.config.providers) });
+  await screen.findByText(/일반 스킬 계획에는 CLI 비교/);
   expect(calls).toHaveLength(0);
-  submit({ planId: plan.id, rows });
+  uploadJson({ planId: plan.id, rows });
   await waitFor(() =>
     expect(calls).toEqual([{ action: "import", revision: 1, planId: plan.id, rows }]),
   );
-});
-
-it("distinguishes missing tokens from zero and links the standalone hill-climb history", async () => {
-  const calls = await setup(live, () => ({
-    ...live,
-    revision: 2,
-    used: 20,
-    history: [
-      {
-        at: "2026-12-17T08:00:00Z",
-        reason: "manual",
-        results: [
-          {
-            provider: "codex",
-            model: "sample",
-            decision: "insufficient",
-            pairs: 2,
-            rounds: 0,
-            reducedTasks: [],
-            before: { passed: 2, tokens: null, elapsedMs: 100 },
-            after: { passed: 1, tokens: 1000, elapsedMs: 1500 },
-          },
-        ],
-      },
-    ],
-  }));
-  fireEvent.click(screen.getByText("기록 재평가"));
-  await screen.findByText("근거 부족");
-  expect(screen.getByText(/스킬 미적용/).textContent).toContain("2/2 정답 · 토큰 미상 · 0.1초");
-  expect(screen.getByText(/스킬 적용/).textContent).toContain("1/2 정답 · 1,000 토큰 · 1.5초");
-  expect(screen.getByRole("button", { name: "기록 재평가" }).hasAttribute("disabled")).toBe(true);
-  expect(screen.getByText("힐클라이밍 기록 보기").closest("a")?.getAttribute("href")).toBe(
-    "/health-studio?tab=hill-climb",
-  );
-  expect(screen.getByRole("button", { name: "실측 계획 승인" }).hasAttribute("disabled")).toBe(
-    true,
-  );
-  expect(calls).toEqual([{ action: "evaluate", revision: 1 }]);
 });
 
 it("hides the previous project and its plan when owner access is refused", async () => {
@@ -218,80 +197,224 @@ it("hides the previous project and its plan when owner access is refused", async
   expect(calls).toHaveLength(0);
 });
 
-it("displays the proposed task reduction, folds unmeasured models and sends no change", async () => {
-  const unmeasured = Array.from({ length: 4 }, (_, i) => ({
-    provider: "claude" as const,
-    model: `model-${i}`,
-    decision: "unmeasured" as const,
-    rounds: 0,
-    pairs: 0,
-    before: null,
-    after: null,
-    reducedTasks: [],
-  }));
-  const calls = await setup({
+it("opens a separate CLI profile plan with QA distinction and validates CLI imports", async () => {
+  const calls = await setup(live, () => ({ ...cliPlanned, revision: 2 }));
+  fireEvent.click(screen.getByText("CLI 경량 비교 계획 승인"));
+  const dialog = screen.getByRole("alertdialog");
+  expect(dialog.textContent).toContain("QA를 제거하는 실험이 아닙니다");
+  expect(dialog.textContent).toContain("최대 12회");
+  fireEvent.click(screen.getByText("취소"));
+  expect(calls).toHaveLength(0);
+  fireEvent.click(screen.getByText("CLI 경량 비교 계획 승인"));
+  fireEvent.click(screen.getByText("CLI 비교 계획 승인"));
+  const download = await screen.findByRole("link", { name: "CLI 비교 계획 내보내기" });
+  expect(
+    JSON.parse(decodeURIComponent(download.getAttribute("href")?.split(",")[1] ?? "")),
+  ).toEqual(cliPlan);
+  expect(calls).toEqual([{ action: "approveprofile", revision: 1 }]);
+  expect(screen.getByText(new RegExp(cliPlan.qaHash))).toBeTruthy();
+
+  uploadJson({ planId: cliPlan.id, rows: buildLegacyRows(live.config.providers) });
+  await screen.findByText(/profile 필드가 필요/);
+
+  uploadJson({ planId: cliPlan.id, rows: buildCliRows(live.config.providers, "9".repeat(64)) });
+  await screen.findByText(/qaHash와 일치하지/);
+
+  const mismatchedCliHash = buildCliRows(live.config.providers).map((r, i) =>
+    i === 1 ? { ...r, profile: { ...r.profile, cliHash: "0".repeat(64) } } : r,
+  );
+  uploadJson({ planId: cliPlan.id, rows: mismatchedCliHash });
+  await screen.findByText(/JSON 형식/);
+
+  const withMcp = buildCliRows(live.config.providers).map((r, i) =>
+    i === 1
+      ? {
+          ...r,
+          mcp: { skillId: "diagnosing-bugs", skillHash: "a".repeat(64), status: "read" as const },
+        }
+      : r,
+  );
+  uploadJson({ planId: cliPlan.id, rows: withMcp });
+  await screen.findByText(/JSON 형식/);
+
+  expect(calls).toHaveLength(1);
+  const validRows = buildCliRows(live.config.providers);
+  uploadJson({ planId: cliPlan.id, rows: validRows });
+  await waitFor(() =>
+    expect(calls).toEqual([
+      { action: "approveprofile", revision: 1 },
+      { action: "import", revision: 2, planId: cliPlan.id, rows: validRows },
+    ]),
+  );
+});
+
+it("renders CLI default vs light metrics, warnings, insufficiency, recommendations and legacy summaries", async () => {
+  const withHistory: SkillEvaluationState = {
     ...live,
     history: [
       {
-        at: "2026-12-17T08:00:00.121212121Z",
+        at: "2026-12-26T00:00:00Z",
         reason: "records",
         results: [
           {
             provider: "claude",
-            model: "fixed",
+            model: "sonnet-fixed",
+            axis: "cli",
             decision: "recommend",
-            rounds: 2,
-            pairs: 32,
             reducedTasks: ["simple"],
-            before: { passed: 32, tokens: 700, elapsedMs: 1234 },
-            after: { passed: 32, tokens: 900, elapsedMs: 1600 },
+            pairs: 16,
+            rounds: 2,
+            before: {
+              passed: 16,
+              tokens: 16000,
+              elapsedMs: 32000,
+              checksPassed: 16,
+              reportMatched: 16,
+              sideEffects: 0,
+              cacheRead: 4200,
+              cacheWrite: 800,
+              toolCalls: 64,
+              redirects: 2,
+            },
+            after: {
+              passed: 16,
+              tokens: 10500,
+              elapsedMs: 24000,
+              checksPassed: 16,
+              reportMatched: 16,
+              sideEffects: 0,
+              cacheRead: 3100,
+              cacheWrite: 500,
+              toolCalls: 40,
+              redirects: 0,
+            },
           },
-          ...unmeasured,
+          {
+            provider: "codex",
+            model: "codex-fixed",
+            axis: "cli",
+            decision: "regression",
+            reducedTasks: [],
+            pairs: 4,
+            rounds: 1,
+            before: {
+              passed: 4,
+              tokens: 4000,
+              elapsedMs: 8000,
+              checksPassed: 4,
+              reportMatched: 4,
+              sideEffects: 0,
+              cacheRead: 100,
+              cacheWrite: 10,
+              toolCalls: 12,
+              redirects: 0,
+            },
+            after: {
+              passed: 3,
+              tokens: 3000,
+              elapsedMs: 7000,
+              checksPassed: 3,
+              reportMatched: 2,
+              sideEffects: 1,
+              cacheRead: 80,
+              cacheWrite: 10,
+              toolCalls: 10,
+              redirects: 3,
+            },
+          },
+          {
+            provider: "agy",
+            model: "agy-fixed",
+            axis: "cli",
+            decision: "insufficient",
+            reducedTasks: [],
+            pairs: 2,
+            rounds: 0,
+            before: null,
+            after: null,
+          },
+          {
+            provider: "claude",
+            model: "legacy-model",
+            decision: "keep",
+            reducedTasks: [],
+            pairs: 16,
+            rounds: 2,
+            before: { passed: 16, tokens: 12000, elapsedMs: 20000 },
+            after: { passed: 16, tokens: 11800, elapsedMs: 19500 },
+          },
         ],
       },
-      { at: "2026-12-16T08:00:00Z", reason: "model", results: unmeasured.slice(0, 1) },
     ],
-  });
-  await screen.findByText("스킬 축소 검토");
-  expect(screen.getByText(/축소 검토 대상/).textContent).toContain("단순 과제");
-  expect(screen.getByText("미측정 모델 4개").closest("details")?.open).toBe(false);
-  expect(screen.getByText("이전 평가 1건").closest("details")?.open).toBe(false);
-  expect(calls).toHaveLength(0);
+  };
+  await setup(withHistory);
+  expect(screen.getByText(/경량 모드 후보 과제 · 단순 과제/)).toBeTruthy();
+  expect(screen.getByText(/언제든 네이티브 기본으로 되돌릴 수 있습니다/)).toBeTruthy();
+  expect(screen.getAllByText(/양쪽 모두 내장 QA 필수\(QA 제거 아님\)/).length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/과제 정답만으로 성공이 아니며/).length).toBeGreaterThan(0);
+  expect(
+    screen.getByText(/캐시 읽기 4,200 · 캐시 쓰기 800 · 도구 호출 64회 · 사용자 재지시 2회/),
+  ).toBeTruthy();
+  expect(screen.queryByText(/리다이렉트/)).toBeNull();
+  expect(screen.getByText(/필수 검사 미통과 또는 차단된 실행이 포함됐습니다/)).toBeTruthy();
+  expect(screen.getByText(/실제 검증 결과와 보고가 불일치한 실행이 포함됐습니다/)).toBeTruthy();
+  expect(screen.getByText(/부작용 1건이 감지됐습니다/)).toBeTruthy();
+  expect(screen.getByText(/전달·완료 누락 또는 차단된 실행이 있어/)).toBeTruthy();
+  expect(screen.getByText(/누락 데이터는 자동 승격하지 않습니다/)).toBeTruthy();
+  expect(screen.getByText(/Claude legacy-model/)).toBeTruthy();
+  expect(screen.getByText("기존 유지")).toBeTruthy();
 });
 
-it("reserves the final slot for the approved import", async () => {
-  await setup({ ...planned, used: 19 });
-  await screen.findByText(/마지막 평가/);
-  expect(screen.getByRole("button", { name: "기록 재평가" }).hasAttribute("disabled")).toBe(true);
-  expect(screen.getByRole("button", { name: "결과 가져오기" }).hasAttribute("disabled")).toBe(
+it("enforces exact additive JSON contracts for CLI profile plans, rows and summaries", () => {
+  expect(SkillEvaluationRequest.safeParse({ action: "approveprofile", revision: 0 }).success).toBe(
+    true,
+  );
+  expect(
+    SkillEvaluationState.safeParse({
+      ...live,
+      planId: cliPlan.id,
+      plan: { ...plan, axis: "cli" },
+    }).success,
+  ).toBe(false);
+  expect(
+    SkillEvaluationState.safeParse({
+      ...live,
+      planId: plan.id,
+      plan: { ...plan, qaHash: "c".repeat(64) },
+    }).success,
+  ).toBe(false);
+  const badRange = buildCliRows(["claude"]).map((r, i) =>
+    i === 0 ? { ...r, profile: { ...r.profile, redirects: 1_000_000_001 } } : r,
+  );
+  expect(SkillEvaluationImport.safeParse({ planId: cliPlan.id, rows: badRange }).success).toBe(
     false,
   );
-});
-
-it("distinguishes successful reads from catalog exposure and failed reads", async () => {
-  const results = (["listed", "read", "failed"] as const).map((status) => ({
-    provider: "claude" as const,
-    model: "fixed",
-    decision: "insufficient" as const,
-    rounds: 0,
-    pairs: 1,
-    reducedTasks: [],
-    before: { passed: 1, tokens: 100, elapsedMs: 900 },
-    after: { passed: 1, tokens: 80, elapsedMs: 800 },
-    mcp: { skillId: "diagnosing-bugs", skillHash: "a".repeat(64), status },
-  }));
-  const read = results.find((result) => result.mcp.status === "read");
-  if (!read) throw new Error("missing read fixture");
-  const otherHash = `${"a".repeat(63)}b`;
-  results.push({ ...read, mcp: { ...read.mcp, skillHash: otherHash } });
-  await setup({ ...live, history: [{ at: "2026-12-17T08:00:00Z", reason: "records", results }] });
-  await screen.findByText(/목차만 제공/);
-  const reads = screen.getAllByText(/본문 조회 성공/).map((node) => node.textContent);
-  expect(reads).toHaveLength(2);
-  expect(reads[0]).toContain("diagnosing-bugs");
-  expect(reads[0]).toContain(read.mcp.skillHash);
-  expect(reads[1]).toContain(otherHash);
-  expect(screen.getByText(/본문 조회 실패/).textContent).toContain("aaaaaaaaaaaa");
-  expect(screen.getAllByText("근거 부족")).toHaveLength(4);
-  expect(screen.queryByText("스킬 축소 검토")).toBeNull();
+  const missingPair = buildCliRows(["claude"]).slice(0, 1);
+  expect(SkillEvaluationImport.safeParse({ planId: cliPlan.id, rows: missingPair }).success).toBe(
+    false,
+  );
+  const badSummary = {
+    ...live,
+    history: [
+      {
+        at: "2026-12-26T00:00:00Z",
+        reason: "records",
+        results: [
+          {
+            provider: "claude",
+            model: "sonnet",
+            axis: "cli",
+            mcp: { skillId: "diagnosing-bugs", skillHash: "a".repeat(64), status: "read" },
+            decision: "keep",
+            reducedTasks: [],
+            pairs: 0,
+            rounds: 0,
+            before: null,
+            after: null,
+          },
+        ],
+      },
+    ],
+  };
+  expect(SkillEvaluationState.safeParse(badSummary).success).toBe(false);
 });

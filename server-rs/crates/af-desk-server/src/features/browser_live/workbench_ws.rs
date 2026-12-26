@@ -8,10 +8,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::Role;
 use uuid::Uuid;
 
-use crate::routes_batch1::{parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 
 use super::cdp::ScreencastFrame;
 use super::{LiveBrowserManager, WorkbenchBroadcast, WorkbenchSessionSlot, is_safe_browser_id};
@@ -62,16 +61,16 @@ impl Drop for ViewerRegistrationGuard {
 }
 
 pub async fn serve_workbench_browser_ws(
-    upgraded: Upgraded,
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     owner: bool,
+    project_scope: crate::approved_recall::RecallProjectScope,
     db: Arc<DeskDb>,
     manager: Option<Arc<LiveBrowserManager>>,
     raw_query: Option<String>,
 ) {
-    let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     let Some(manager) = manager else {
         let _ = send_error(
-            &mut ws,
+            ws,
             "browser_unavailable",
             "Live browser manager unavailable",
         )
@@ -86,21 +85,21 @@ pub async fn serve_workbench_browser_ws(
         .filter(|s| is_safe_browser_id(s))
         .map(ToString::to_string)
     else {
-        let _ = send_error(
-            &mut ws,
-            "invalid_session_id",
-            "Missing or invalid sessionId",
-        )
-        .await;
+        let _ = send_error(ws, "invalid_session_id", "Missing or invalid sessionId").await;
         let _ = ws.close(None).await;
         return;
     };
     let sid_check = session_id.clone();
-    if run_db(&db, move |d| d.get_session(&sid_check))
-        .await
-        .is_err()
-    {
-        let _ = send_error(&mut ws, "session_not_found", "Session not found").await;
+    let scope_check = project_scope.clone();
+    let allowed = run_db(&db, move |d| {
+        d.get_session(&sid_check)?;
+        let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+        crate::mobile_project_scope::session_in_scope(d, &aliases, &scope_check, &sid_check)
+    })
+    .await
+    .unwrap_or(false);
+    if !allowed {
+        let _ = send_error(ws, "session_not_found", "Session not found").await;
         let _ = ws.close(None).await;
         return;
     }
@@ -138,13 +137,10 @@ pub async fn serve_workbench_browser_ws(
             .open_workbench_session(&viewer.session_id, None)
             .await
     {
-        let _ = send_error(&mut ws, err.code, &err.message).await;
+        let _ = send_error(ws, err.code, &err.message).await;
     }
 
-    if send_initial_snapshot(&mut ws, &slot, &mut viewer)
-        .await
-        .is_err()
-    {
+    if send_initial_snapshot(ws, &slot, &mut viewer).await.is_err() {
         viewer_guard.armed = false;
         slot.unregister_viewer(&viewer.viewer_id).await;
         return;
@@ -156,12 +152,12 @@ pub async fn serve_workbench_browser_ws(
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
-                            if send_error(&mut ws, "bad_message", "Invalid JSON message").await.is_err() {
+                            if send_error(ws, "bad_message", "Invalid JSON message").await.is_err() {
                                 break;
                             }
                             continue;
                         };
-                        if handle_client_message(&mut ws, &manager, &slot, &mut viewer, &msg).await.is_err() {
+                        if handle_client_message(ws, &manager, &slot, &mut viewer, &msg).await.is_err() {
                             break;
                         }
                     }
@@ -177,7 +173,7 @@ pub async fn serve_workbench_browser_ws(
             ev = rx.recv() => {
                 match ev {
                     Ok(broadcast_ev) => {
-                        if handle_broadcast(&mut ws, &slot, &mut viewer, broadcast_ev).await.is_err() {
+                        if handle_broadcast(ws, &slot, &mut viewer, broadcast_ev).await.is_err() {
                             break;
                         }
                     }

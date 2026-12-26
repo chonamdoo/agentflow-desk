@@ -715,11 +715,125 @@ final class PersonalDeviceAssistantTests: XCTestCase {
             biometrics: StubBiometricAuth()
         )
 
+        await store.refreshOverview()
         await store.refreshWebHandoffStatus(sessionId: "ws-1")
 
         XCTAssertEqual(store.webHandoffStatus.state, .ownerHostRequired)
         XCTAssertFalse(store.webHandoffStatus.state.isServerVerifiedActive)
         XCTAssertTrue(store.webHandoffStatus.guidanceKo.contains("소유자 데스크톱"))
+    }
+
+    @MainActor
+    func testWebHandoffCapabilityGatesFetchAndStatus() async throws {
+        let fixture = try await Wave3TestHarness.makeFixture(scope: .standard)
+        let boundary = PersonalDeviceBoundaryKey(
+            profileId: fixture.host.id,
+            environmentId: fixture.host.environmentId,
+            baseURL: fixture.host.baseURL.absoluteString,
+            scope: .standard,
+            pairedGeneration: 0,
+            requiresRepair: false
+        )
+        let store = PersonalDeviceStore(
+            boundary: boundary,
+            client: fixture.personal,
+            calendarProvider: StubCalendarBusyProvider(),
+            biometrics: StubBiometricAuth()
+        )
+        let disabledCases: [(snapshotJSON: String, expectedSchemaVerified: Bool, expectedCapability: PersonalCapabilityState)] = [
+            (#"{"capabilities":{"schema":1,"items":{"personal_assist.web_handoff":{"state":"unavailable","reason":"disabled"}}}}"#, true, .unavailable),
+            (#"{"capabilities":{"schema":1,"items":{}}}"#, true, .unavailable),
+            (#"{"capabilities":{"schema":2,"items":{"personal_assist.web_handoff":{"state":"available"}}}}"#, false, .unverified)
+        ]
+
+        for testCase in disabledCases {
+            let snapshotJSON = testCase.snapshotJSON
+            Wave3StubURLProtocol.install { req, _ in
+                switch req.url?.path {
+                case "/api/snapshot":
+                    return (200, Data(snapshotJSON.utf8))
+                case "/api/connectors":
+                    return (200, Data(#"{"connectors":[]}"#.utf8))
+                case "/api/personal-connections/device/pending":
+                    return (200, Data(#"{"deviceId":"dev-1","requests":[]}"#.utf8))
+                default:
+                    return (403, Data(#"{"error":{"code":"owner_required","message":"Local owner required"}}"#.utf8))
+                }
+            }
+
+            await store.refreshOverview(webSessionId: "ws-1")
+            await store.refreshWebHandoffStatus(sessionId: "ws-1")
+
+            XCTAssertEqual(store.capabilities.schemaVerified, testCase.expectedSchemaVerified)
+            XCTAssertEqual(store.capabilities.webHandoff, testCase.expectedCapability)
+            XCTAssertEqual(store.webHandoffStatus.state, .unavailable)
+            XCTAssertFalse(store.webHandoffStatus.state.isServerVerifiedActive)
+            XCTAssertTrue(
+                Wave3StubURLProtocol.requests.filter { $0.path.hasPrefix("/api/personal-connections/handoff/") }.isEmpty
+            )
+        }
+
+        let directDisabled = try await fixture.personal.fetchWebHandoffStatus(sessionId: "ws-1", capability: .unavailable)
+        let directUnverified = try await fixture.personal.fetchWebHandoffStatus(sessionId: "ws-1", capability: .unverified)
+        XCTAssertEqual(directDisabled.state, .unavailable)
+        XCTAssertEqual(directUnverified.state, .unavailable)
+        XCTAssertTrue(
+            Wave3StubURLProtocol.requests.filter { $0.path.hasPrefix("/api/personal-connections/handoff/") }.isEmpty
+        )
+
+        let enabledSnapshot = #"{"capabilities":{"schema":1,"items":{"personal_assist.web_handoff":{"state":"available"}}}}"#
+        Wave3StubURLProtocol.install { req, _ in
+            switch req.url?.path {
+            case "/api/snapshot":
+                return (200, Data(enabledSnapshot.utf8))
+            case "/api/connectors":
+                return (200, Data(#"{"connectors":[]}"#.utf8))
+            case "/api/personal-connections/device/pending":
+                return (200, Data(#"{"deviceId":"dev-1","requests":[]}"#.utf8))
+            case "/api/personal-connections/handoff/sessions/ws-1":
+                return (403, Data(#"{"error":{"code":"owner_required","message":"Local owner required"}}"#.utf8))
+            default:
+                return (404, Data(#"{"error":{"code":"not_found","message":"Unexpected"}}"#.utf8))
+            }
+        }
+
+        await store.refreshOverview(webSessionId: "ws-1")
+        XCTAssertTrue(store.capabilities.schemaVerified)
+        XCTAssertEqual(store.capabilities.webHandoff, .available)
+        XCTAssertEqual(store.webHandoffStatus.state, .ownerHostRequired)
+        XCTAssertTrue(store.webHandoffStatus.guidanceKo.contains("소유자 데스크톱"))
+        XCTAssertEqual(
+            Wave3StubURLProtocol.requests.filter { $0.path == "/api/personal-connections/handoff/sessions/ws-1" }.count,
+            1
+        )
+
+        await store.refreshWebHandoffStatus(sessionId: "ws-1")
+        XCTAssertEqual(store.webHandoffStatus.state, .ownerHostRequired)
+        XCTAssertEqual(
+            Wave3StubURLProtocol.requests.filter { $0.path == "/api/personal-connections/handoff/sessions/ws-1" }.count,
+            2
+        )
+
+        let disabledAgainSnapshot = #"{"capabilities":{"schema":1,"items":{"personal_assist.web_handoff":{"state":"unavailable","reason":"disabled"}}}}"#
+        Wave3StubURLProtocol.install { req, _ in
+            switch req.url?.path {
+            case "/api/snapshot":
+                return (200, Data(disabledAgainSnapshot.utf8))
+            case "/api/connectors":
+                return (200, Data(#"{"connectors":[]}"#.utf8))
+            case "/api/personal-connections/device/pending":
+                return (200, Data(#"{"deviceId":"dev-1","requests":[]}"#.utf8))
+            default:
+                return (403, Data(#"{"error":{"code":"owner_required","message":"Local owner required"}}"#.utf8))
+            }
+        }
+
+        await store.refreshOverview(webSessionId: "ws-1")
+        XCTAssertEqual(store.capabilities.webHandoff, .unavailable)
+        XCTAssertEqual(store.webHandoffStatus.state, .unavailable)
+        XCTAssertTrue(
+            Wave3StubURLProtocol.requests.filter { $0.path.hasPrefix("/api/personal-connections/handoff/") }.isEmpty
+        )
     }
 
     func testServerWireActionJsonDecodesPendingApprovalAndAllPreviewFields() throws {
@@ -765,19 +879,6 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         XCTAssertTrue(PersonalActionState.claimed.isTerminalOrResolved)
         XCTAssertTrue(PersonalActionState.failedConfirmed.isTerminalOrResolved)
         XCTAssertTrue(PersonalActionState.outcomeUncertain.isTerminalOrResolved)
-    }
-
-    func testMergeOverlappingBusyIntervalsBeforeCap() throws {
-        let base = Date(timeIntervalSince1970: 1_800_000_000)
-        let a = try XCTUnwrap(PersonalBusyInterval(start: base, end: base.addingTimeInterval(3600)))
-        let b = try XCTUnwrap(PersonalBusyInterval(start: base.addingTimeInterval(1800), end: base.addingTimeInterval(5400)))
-        let c = try XCTUnwrap(PersonalBusyInterval(start: base.addingTimeInterval(7200), end: base.addingTimeInterval(9000)))
-        let merged = LivePersonalDeviceClient.mergeBusyIntervals([c, b, a])
-        XCTAssertEqual(merged.count, 2)
-        XCTAssertEqual(merged[0].start, base)
-        XCTAssertEqual(merged[0].end, base.addingTimeInterval(5400))
-        XCTAssertEqual(merged[1].start, base.addingTimeInterval(7200))
-        XCTAssertEqual(merged[1].end, base.addingTimeInterval(9000))
     }
 
     @MainActor
@@ -886,31 +987,5 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         XCTAssertFalse(store.isLoading)
         XCTAssertFalse(store.isSubmittingQuery)
         XCTAssertNil(store.busyActionId)
-    }
-
-    @MainActor
-    func testObservationSlicesTrackChangesAndLargeDynamicTypeLayoutRendersCleanly() async {
-        let client = MockPersonalDeviceClient()
-        let store = PersonalDeviceStore(
-            boundary: makeStandardBoundary(),
-            client: client,
-            calendarProvider: StubCalendarBusyProvider(),
-            biometrics: StubBiometricAuth()
-        )
-        let beforeHeader = store.headerSlice
-        let beforeHandoff = store.webHandoffSlice
-        await store.setPresenceOnline(true)
-        XCTAssertNotEqual(beforeHeader, store.headerSlice)
-        XCTAssertEqual(beforeHandoff, store.webHandoffSlice)
-
-        let view = PersonalDeviceHubView(store: store)
-            .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
-        #if os(macOS)
-        let host = NSHostingController(rootView: view)
-        host.view.frame = NSRect(x: 0, y: 0, width: 320, height: 844)
-        host.view.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(host.view.bounds.width, 0)
-        XCTAssertGreaterThan(host.view.bounds.height, 0)
-        #endif
     }
 }

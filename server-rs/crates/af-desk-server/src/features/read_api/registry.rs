@@ -18,7 +18,7 @@ fn canonical(path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
-pub(crate) fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), DbError> {
+pub fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), DbError> {
     if projects.is_empty() {
         return Ok(());
     }
@@ -54,7 +54,7 @@ pub(crate) fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), D
 }
 
 #[derive(Default)]
-pub(crate) struct Registry {
+pub struct Registry {
     pub projects: Vec<ProjectRecord>,
     public: HashMap<String, String>,
     storage: HashMap<String, String>,
@@ -83,7 +83,7 @@ impl Registry {
         Ok(registry)
     }
 
-    pub(crate) fn verified_public_id(db: &DeskDb, stored: &str) -> Result<Option<String>, DbError> {
+    pub fn verified_public_id(db: &DeskDb, stored: &str) -> Result<Option<String>, DbError> {
         let Some(dir) = db.data_dir() else {
             return Ok(None);
         };
@@ -206,6 +206,14 @@ impl Registry {
         }
     }
 
+    pub fn storage_ids(&self) -> &HashMap<String, String> {
+        &self.storage
+    }
+
+    pub fn stored_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.storage.get(id).map_or(id, String::as_str)
+    }
+
     pub fn storage_id(&self, id: &mut String) {
         if let Some(stored) = self.storage.get(id) {
             id.clone_from(stored);
@@ -215,6 +223,22 @@ impl Registry {
     pub fn public_id(&self, id: &mut String) {
         if let Some(public) = self.public.get(id) {
             id.clone_from(public);
+        }
+    }
+
+    pub fn public_ids<'a>(&self, ids: impl Iterator<Item = &'a mut String>) {
+        let ids: Vec<_> = ids.collect();
+        let shown: HashSet<String> = ids
+            .iter()
+            .filter(|id| self.storage.contains_key(id.as_str()))
+            .map(|id| id.to_string())
+            .collect();
+        for id in ids {
+            if let Some(public) = self.public.get(id.as_str())
+                && !shown.contains(public)
+            {
+                id.clone_from(public);
+            }
         }
     }
 
@@ -250,8 +274,9 @@ impl Registry {
                 | "factory.loop.updated"
                 | "factory.item.updated"
                 | "factory.lesson.updated"
-                | "factory.digest.created" => "/projectId",
-                "session.created" | "session.updated" => "/session/projectId",
+                | "factory.digest.created"
+                | "session.deleted" => "/projectId",
+                "session.created" | "session.updated" | "session.archived" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
                 _ => continue,
             };
@@ -274,7 +299,11 @@ impl Registry {
                 _ => {}
             }
             if field == "/session/projectId" {
-                for key in ["/session/scope/projectId", "/originalProjectId"] {
+                for key in [
+                    "/projectId",
+                    "/session/scope/projectId",
+                    "/originalProjectId",
+                ] {
                     if let Some(Value::String(id)) = payload.pointer_mut(key) {
                         view.public_id(id);
                     }
@@ -334,6 +363,22 @@ mod tests {
         ));
         assert_eq!(db.get_project("first").unwrap().path, "/first");
         assert_eq!(db.get_project("second").unwrap().path, "/second");
+    }
+
+    #[test]
+    fn a_list_that_already_shows_the_registered_id_keeps_the_stored_one_apart() {
+        let registry = Registry {
+            public: HashMap::from([("stored".to_string(), "registered".to_string())]),
+            storage: HashMap::from([("registered".to_string(), "stored".to_string())]),
+            ..Registry::default()
+        };
+        let shown = |ids: &[&str]| {
+            let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            registry.public_ids(ids.iter_mut());
+            ids
+        };
+        assert_eq!(shown(&["stored", "other"]), ["registered", "other"]);
+        assert_eq!(shown(&["stored", "registered"]), ["stored", "registered"]);
     }
 
     #[test]

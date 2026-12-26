@@ -8,11 +8,10 @@ import { ProviderCliUpdateRow } from "@/components/setup/provider-cli-update-row
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData, useSetupStatus, useSnapshotData } from "@/lib/queries";
 
-const DEFAULT_CLI_PROVIDER_ORDER = ["claude", "codex", "agy"] as const;
-
 export function ProviderCliUpdatePanel() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const providers = useSnapshotData((s) => s.runner.providers, []);
+  const registered = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const setupChecks = useSetupStatus({ staleTime: 60_000 }).data?.checks ?? [];
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
   const autoUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_auto_update");
@@ -28,9 +27,9 @@ export function ProviderCliUpdatePanel() {
     };
   });
 
-  for (const fallbackId of DEFAULT_CLI_PROVIDER_ORDER) {
-    if (rawTargets.some((item) => item.id.toLowerCase() === fallbackId)) continue;
-    const check = checkById.get(fallbackId);
+  for (const { id: fallbackId } of registered) {
+    if (rawTargets.some((item) => item.id.toLowerCase() === fallbackId.toLowerCase())) continue;
+    const check = checkById.get(fallbackId.toLowerCase());
     if (check?.installed) {
       rawTargets.push({
         id: fallbackId,
@@ -47,7 +46,7 @@ export function ProviderCliUpdatePanel() {
     <div data-testid="provider-cli-updates-panel" className="space-y-[var(--s4u)]">
       <SettingsSection
         title="제공자 CLI 업데이트"
-        description="AgentFlow 앱 자체 업데이트와 별도로, 이 컴퓨터에 설치된 제공자 CLI 버전을 확인하고 갱신합니다. 같은 설치 경로에 계정이 여럿 있어도 설정은 하나만 적용됩니다."
+        description="Nara 앱 자체 업데이트와 별도로, 이 컴퓨터에 설치된 제공자 CLI 버전을 확인하고 갱신합니다. 같은 설치 경로에 계정이 여럿 있어도 설정은 하나만 적용됩니다."
         testId="provider-cli-updates-section"
       >
         <div className="space-y-[var(--s2u)] px-[var(--s4u)] py-[var(--s3u)]">

@@ -1,11 +1,7 @@
 import {
-  AF_CANCELLATION_STAGE_LABEL,
-  AF_DIAGNOSIS_VERDICT_LABEL,
   AF_INBOX_READ_ONLY_CODE,
   AfAttachRetryRequest,
   type AfAttachRetryResponse,
-  type AfState,
-  DEFAULT_UI_REFLECT_DEADLINE_MS,
   FeatureStatusResponseSchema,
   type MessageSender,
   Settings,
@@ -13,6 +9,7 @@ import {
   utf8ByteLength,
 } from "@codeden/contracts";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
+import { mockBotBackupsApi } from "../bot-backups-api";
 import type { CodeDenClient } from "../client";
 import { mockDecisionMetricsApi } from "../decision-metrics-api";
 import { mockDiagnosticsApi } from "../diagnostics-api";
@@ -20,6 +17,7 @@ import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
+import { mockSelfImprovementApi } from "../self-improvement-api";
 import { mockStudiosApi } from "../studios-api";
 import { mockAfCompositionsApi } from "./af-compositions";
 import { startAmbient } from "./ambient";
@@ -222,7 +220,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         if (next) runTurn(sessionId, next.input.text);
       });
       running.set(sessionId, script.start());
-      return { status: "compacting" as const };
+      return { status: "idle" as const };
     },
     async respond(sessionId, requestId, response) {
       const script = respond(world, sessionId, requestId, response);
@@ -447,7 +445,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       });
       world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
       const brief = [
-        `You are taking over a coding task from another AgentFlow session, "${source.title ?? source.purpose}". You don't have its conversation: this brief is what it did.`,
+        `You are taking over a coding task from another Nara session, "${source.title ?? source.purpose}". You don't have its conversation: this brief is what it did.`,
         `## The task\n\n${source.purpose}`,
         "## Where it got to\n\nThe server writes this from the session's transcript.",
         req.note
@@ -499,7 +497,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       });
       world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
       const brief = [
-        `You are an independent reviewer. Review the changes another AgentFlow session made, "${source.title ?? source.purpose}". This session is read-only.`,
+        `You are an independent reviewer. Review the changes another Nara session made, "${source.title ?? source.purpose}". This session is read-only.`,
         `## The task\n\n${source.purpose}`,
         req.focus ? `## What to focus on (from the user)\n\n${req.focus}` : "",
         "## Your review\n\nThe verdict (**Approve** or **Request changes**), then the findings, most severe first.",
@@ -555,7 +553,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return delay({ sessionId: id }, 120);
     },
     queue: queue.api({
-      running: (sessionId) => running.has(sessionId),
       steer: (sessionId, input) => client.sendMessage(sessionId, input, "steer"),
     }),
     async archiveSession(sessionId) {
@@ -574,11 +571,29 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         worktree: { status: before.worktreePath ? "removed" : "none", message: null },
       };
     },
+    async getSessionWorkTasks() {
+      return null;
+    },
     async unarchiveSession(sessionId) {
       world.updateSession(sessionId, { archivedAt: null });
       const session = world.snapshot.sessions.find((s) => s.id === sessionId);
       if (!session) throw new Error("Session not found");
       return session;
+    },
+    async deleteSession(sessionId) {
+      running.get(sessionId)?.cancel();
+      const deleted = world.deleteSession(sessionId);
+      if (!deleted) throw new ApiRequestError(404, "session_not_found", "Session not found");
+      return {
+        ok: true,
+        sessionId: deleted.id,
+        purgeQueued: true,
+        worktree: {
+          removed: false,
+          reason: deleted.worktreePath ? "kept_on_delete" : null,
+          path: deleted.worktreePath ?? null,
+        },
+      };
     },
     async getSessionWorktreeRemoval(sessionId) {
       const session = world.snapshot.sessions.find((s) => s.id === sessionId);
@@ -829,78 +844,18 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         restarting: true as const,
       };
     },
-    async getAfState(): Promise<AfState> {
-      return (
-        world.snapshot.af ?? {
-          state_root: null,
-          host_state_root: null,
-          state_root_mismatch: false,
-          state_root_warning: null,
-          hold: null,
-          projects: [],
-          cards: [],
-          runs: [],
-        }
-      );
-    },
-    async getAfDiagnostics() {
-      return {
-        enabled: true,
-        defaultUiDeadlineMs: DEFAULT_UI_REFLECT_DEADLINE_MS,
-        traces: [],
-        drafts: [],
-        summary: { deskDrafts: 0, coreDrafts: 0 as const },
-      };
-    },
-    async compareAfDiagnostics(input) {
-      return {
-        enabled: true,
-        targetKey: `${input.projectId}:mock`,
-        triggerSource: input.triggerSource ?? "terminal",
-        stage: "unknown" as const,
-        stageLabel: AF_CANCELLATION_STAGE_LABEL.unknown,
-        verdict: "insufficient_evidence" as const,
-        verdictLabel: AF_DIAGNOSIS_VERDICT_LABEL.insufficient_evidence,
-        reasonCode: "mock_mode",
-        coreCardState: null,
-        uiCardState: input.uiCardState,
-        timings: {
-          buttonToAfResponseMs: null,
-          afResponseToBoardSnapshotMs: null,
-          watchNotifiedAtObserved: false,
-          watchToBoardSnapshotMs: null,
-          boardSnapshotToUiRenderMs: null,
-          elapsedSinceBoardSnapshotMs: null,
-          observationSource: null,
-        },
-        uiDeadlineMs: input.uiDeadlineMs ?? DEFAULT_UI_REFLECT_DEADLINE_MS,
-        deskDraftsCreated: 0,
-        coreDraftsCreated: 0 as const,
-        draft: null,
-        coreEvidence: {
-          found: false,
-          coreCardState: null,
-          desired: null,
-          intentPending: null,
-          cleanupPendingCount: null,
-          requestState: null,
-        },
-      };
-    },
-    async reportAfRender() {},
-    async toggleAfDiagnostics(enabled) {
-      return { enabled };
-    },
     incidents: mockIncidentsApi(),
     qa: mockQaApi(),
     studios: mockStudiosApi(),
     decisionMetrics: mockDecisionMetricsApi(),
     diagnostics: mockDiagnosticsApi(),
+    botBackups: mockBotBackupsApi(),
+    selfImprovement: mockSelfImprovementApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),
     ...mockOrchestration(world, {
-      sendMessage: (id, input, mode) => client.sendMessage(id, input, mode),
+      sendMessage: (id, input, mode, opts) => client.sendMessage(id, input, mode, opts),
       createSession,
     }),
     providerAccounts: createMockProviderAccountsApi(),

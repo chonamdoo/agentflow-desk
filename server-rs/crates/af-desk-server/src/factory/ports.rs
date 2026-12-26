@@ -6,106 +6,19 @@ use std::pin::Pin;
 
 use af_factory_core::{
     AbortCause, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef, LocalDay, PrRef,
-    RunDesired, Timestamp, WaitingKind,
+    RunDesired, Timestamp, WaitingKind, WorkflowRun,
 };
 #[cfg(test)]
 use af_factory_core::{BoardRunCheck, PrObs};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+
+use crate::factory::deployment_port::DeploymentPort;
+use crate::factory::revert_port::RevertPort;
 
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum PortError {
-    #[error("github CLI binary not found")]
-    GhNotFound,
-    #[error("github CLI is not authenticated: {1}")]
-    GhUnauthenticated(Option<i32>, String),
-    #[error("af executable unavailable ({code}): {message}")]
-    AfUnavailable { code: String, message: String },
-    #[error("command timed out: {0}")]
-    TimedOut(String),
-    #[error("command failed ({code:?}): {message}")]
-    CommandFailed { code: Option<i32>, message: String },
-    #[error("invalid response: {0}")]
-    ParseError(String),
-    #[error("resource not found: {0}")]
-    NotFound(String),
-    #[error("conflict: {0}")]
-    Conflict(String),
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
-    #[error("port io error: {0}")]
-    Io(String),
-    #[error("command could not start: {0}")]
-    SpawnFailed(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RepoRef {
-    pub owner: String,
-    pub name: String,
-}
-
-impl RepoRef {
-    pub fn new(owner: impl Into<String>, name: impl Into<String>) -> Result<Self, PortError> {
-        let candidate = Self {
-            owner: owner.into().trim().to_string(),
-            name: name.into().trim().to_string(),
-        };
-        candidate.validate()?;
-        Ok(candidate)
-    }
-
-    pub fn parse(slug: &str) -> Result<Self, PortError> {
-        let trimmed = slug.trim();
-        let Some((owner, name)) = trimmed.split_once('/') else {
-            return Err(PortError::InvalidInput(format!(
-                "repo slug must be 'owner/name': {trimmed}"
-            )));
-        };
-        if name.contains('/') {
-            return Err(PortError::InvalidInput(format!(
-                "repo slug must have a single '/': {trimmed}"
-            )));
-        }
-        Self::new(owner, name)
-    }
-
-    pub fn validate(&self) -> Result<(), PortError> {
-        validate_repo_segment(&self.owner, "owner")?;
-        validate_repo_segment(&self.name, "name")?;
-        Ok(())
-    }
-
-    pub fn slug(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
-    }
-}
-
-impl fmt::Display for RepoRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.owner, self.name)
-    }
-}
-
-fn validate_repo_segment(value: &str, field: &str) -> Result<(), PortError> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.starts_with('-')
-        || value.contains("..")
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(PortError::InvalidInput(format!(
-            "invalid repo {field}: '{value}'"
-        )));
-    }
-    Ok(())
-}
+pub use crate::github_remote::{PortError, RepoRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRef {
@@ -343,6 +256,8 @@ pub struct BoardRunEntry {
     pub waiting: WaitingKind,
     pub card_state: String,
     pub done_sha: DoneSha,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 impl BoardRunEntry {
@@ -592,7 +507,7 @@ pub struct StartRequest {
     pub origin: String,
     pub title: String,
     pub issue_body: Option<String>,
-    pub provider: Option<String>,
+    pub provider: String,
     pub composition: Option<String>,
     #[serde(default)]
     pub protected_paths: Vec<String>,
@@ -671,12 +586,16 @@ pub trait GithubPort: Send + Sync {
         number: u64,
     ) -> PortFuture<'a, Result<PrSnapshot, PortError>>;
 
-    fn branch_ci<'a>(
+    fn commit_runs<'a>(
         &'a self,
         repo: &'a RepoRef,
-        branch: &'a str,
         sha: &'a str,
-    ) -> PortFuture<'a, Result<CiSnapshot, PortError>>;
+        limit: usize,
+    ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>>;
+
+    fn deployments(&self) -> &dyn DeploymentPort;
+
+    fn reverts(&self) -> &dyn RevertPort;
 }
 
 pub trait AfPort: Send + Sync {
@@ -797,7 +716,7 @@ mod fakes {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
 
-    use af_factory_core::{AbortCause, CiSnapshot, InboxKind, LocalDay, Timestamp};
+    use af_factory_core::{AbortCause, InboxKind, LocalDay, Timestamp, WorkflowRun};
     use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 
     use super::{
@@ -805,6 +724,8 @@ mod fakes {
         InboxNotice, InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef,
         PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest, local_date_start_timestamp,
     };
+    use crate::factory::deployment_port::{DeploymentPort, FakeDeployments};
+    use crate::factory::revert_port::{FakeReverts, RevertPort};
 
     #[derive(Debug, Clone)]
     struct FakeClockState {
@@ -920,10 +841,10 @@ mod fakes {
             repo: RepoRef,
             number: u64,
         },
-        BranchCi {
+        CommitRuns {
             repo: RepoRef,
-            branch: String,
             sha: String,
+            limit: usize,
         },
     }
 
@@ -931,16 +852,18 @@ mod fakes {
         viewer_login: Result<String, PortError>,
         issues: BTreeMap<(String, u64), IssueSnapshot>,
         prs: BTreeMap<(String, u64), PrSnapshot>,
-        branch_ci: BTreeMap<(String, String, String), CiSnapshot>,
+        commit_runs: BTreeMap<(String, String), Vec<WorkflowRun>>,
         list_issues_error: Option<PortError>,
         issue_error: Option<PortError>,
         pr_status_error: Option<PortError>,
-        branch_ci_error: Option<PortError>,
+        commit_runs_error: Option<PortError>,
         calls: Vec<GithubCall>,
     }
 
     pub struct FakeGithub {
         state: Mutex<FakeGithubState>,
+        pub deployment_data: FakeDeployments,
+        pub revert_data: FakeReverts,
     }
 
     impl FakeGithub {
@@ -950,13 +873,15 @@ mod fakes {
                     viewer_login: Ok(viewer_login.into()),
                     issues: BTreeMap::new(),
                     prs: BTreeMap::new(),
-                    branch_ci: BTreeMap::new(),
+                    commit_runs: BTreeMap::new(),
                     list_issues_error: None,
                     issue_error: None,
                     pr_status_error: None,
-                    branch_ci_error: None,
+                    commit_runs_error: None,
                     calls: Vec::new(),
                 }),
+                deployment_data: FakeDeployments::default(),
+                revert_data: FakeReverts::default(),
             }
         }
 
@@ -990,20 +915,17 @@ mod fakes {
             guard.prs.insert((repo.slug(), pr.number), pr);
         }
 
-        pub fn set_branch_ci(
+        pub fn set_commit_runs(
             &self,
             repo: &RepoRef,
-            branch: impl Into<String>,
             sha: impl Into<String>,
-            ci: CiSnapshot,
+            runs: Vec<WorkflowRun>,
         ) {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .branch_ci
-                .insert((repo.slug(), branch.into(), sha.into()), ci);
+            guard.commit_runs.insert((repo.slug(), sha.into()), runs);
         }
 
         pub fn set_list_issues_error(&self, err: Option<PortError>) {
@@ -1030,12 +952,12 @@ mod fakes {
             guard.pr_status_error = err;
         }
 
-        pub fn set_branch_ci_error(&self, err: Option<PortError>) {
+        pub fn set_commit_runs_error(&self, err: Option<PortError>) {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.branch_ci_error = err;
+            guard.commit_runs_error = err;
         }
 
         pub fn calls(&self) -> Vec<GithubCall> {
@@ -1151,32 +1073,40 @@ mod fakes {
             })
         }
 
-        fn branch_ci<'a>(
+        fn commit_runs<'a>(
             &'a self,
             repo: &'a RepoRef,
-            branch: &'a str,
             sha: &'a str,
-        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
+            limit: usize,
+        ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             Box::pin(async move {
                 repo.validate()?;
                 let mut guard = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.calls.push(GithubCall::BranchCi {
+                guard.calls.push(GithubCall::CommitRuns {
                     repo: repo.clone(),
-                    branch: branch.to_string(),
                     sha: sha.to_string(),
+                    limit,
                 });
-                if let Some(err) = &guard.branch_ci_error {
+                if let Some(err) = &guard.commit_runs_error {
                     return Err(err.clone());
                 }
                 Ok(guard
-                    .branch_ci
-                    .get(&(repo.slug(), branch.to_string(), sha.to_string()))
+                    .commit_runs
+                    .get(&(repo.slug(), sha.to_string()))
                     .cloned()
                     .unwrap_or_default())
             })
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            &self.deployment_data
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            &self.revert_data
         }
     }
 

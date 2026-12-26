@@ -11,7 +11,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
-import { evaluateMcpInstallState, MCP_PROVIDER_LABELS } from "./mcp-install-state";
+import { useProviderChoices } from "@/lib/provider-choices";
+import { evaluateMcpInstallState } from "./mcp-install-state";
 
 export interface BotOptionItem {
   readonly botId: string;
@@ -26,12 +27,6 @@ export interface McpInstallDrawerProps {
   readonly onClose: () => void;
   readonly onInstalled: (install: McpMarketplaceInstallView) => void;
 }
-
-const PROVIDERS: readonly { id: McpMarketplaceProviderTarget; label: string }[] = [
-  { id: "claude", label: MCP_PROVIDER_LABELS.claude },
-  { id: "codex", label: MCP_PROVIDER_LABELS.codex },
-  { id: "agy", label: MCP_PROVIDER_LABELS.agy },
-];
 
 function buildDefaultConfigValues(entry: McpCatalogEntry | null): Record<string, string> {
   if (!entry) return {};
@@ -68,6 +63,7 @@ export function McpInstallDrawer({
   onInstalled,
 }: McpInstallDrawerProps) {
   const client = useClient();
+  const providerChoices = useProviderChoices({});
   const titleId = useId();
   const drawerSessionKey = entry
     ? `${entry.id}:${existingInstall?.installId ?? "new"}:${existingInstall?.updatedAt ?? 0}`
@@ -78,8 +74,12 @@ export function McpInstallDrawer({
     buildDefaultConfigValues(entry),
   );
   const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const [targetProviders, setTargetProviders] = useState<McpMarketplaceProviderTarget[]>(
-    () => existingInstall?.targetProviders ?? ["claude"],
+  const [pickedProviders, setPickedProviders] = useState<McpMarketplaceProviderTarget[] | null>(
+    () => existingInstall?.targetProviders ?? null,
+  );
+  const targetProviders = useMemo(
+    () => pickedProviders ?? [providerChoices.first],
+    [pickedProviders, providerChoices.first],
   );
   const [targetBotIds, setTargetBotIds] = useState<string[]>(
     () => existingInstall?.targetBotIds ?? [],
@@ -100,7 +100,7 @@ export function McpInstallDrawer({
     setSyncedSessionKey(drawerSessionKey);
     setConfigValues(buildDefaultConfigValues(entry));
     setSecrets({});
-    setTargetProviders(existingInstall?.targetProviders ?? ["claude"]);
+    setPickedProviders(existingInstall?.targetProviders ?? null);
     setTargetBotIds(existingInstall?.targetBotIds ?? []);
     setSyncNativeFiles(true);
     setPreview(null);
@@ -169,6 +169,7 @@ export function McpInstallDrawer({
       return;
     }
     const gen = sessionGenRef.current;
+    setPickedProviders(targetProviders);
     setBusyPreview(true);
     setError(null);
     try {
@@ -414,13 +415,13 @@ export function McpInstallDrawer({
             <div className="flex flex-col gap-2">
               <span className="text-xs font-semibold text-fg2">연결할 코딩 에이전트</span>
               <div className="flex flex-wrap gap-2">
-                {PROVIDERS.map((provider) => {
-                  const active = targetProviders.includes(provider.id);
+                {[...new Set([...providerChoices.ids, ...targetProviders])].map((id) => {
+                  const active = targetProviders.includes(id);
                   return (
                     <button
-                      key={provider.id}
+                      key={id}
                       type="button"
-                      data-testid={`mcp-provider-toggle-${provider.id}`}
+                      data-testid={`mcp-provider-toggle-${id}`}
                       aria-pressed={active}
                       className={
                         active
@@ -429,14 +430,14 @@ export function McpInstallDrawer({
                       }
                       onClick={() => {
                         invalidateApprovalState();
-                        setTargetProviders((prev) =>
-                          prev.includes(provider.id)
-                            ? prev.filter((p) => p !== provider.id)
-                            : [...prev, provider.id],
+                        setPickedProviders(
+                          active
+                            ? targetProviders.filter((p) => p !== id)
+                            : [...targetProviders, id],
                         );
                       }}
                     >
-                      {provider.label}
+                      {providerChoices.label(id)}
                     </button>
                   );
                 })}
@@ -485,7 +486,7 @@ export function McpInstallDrawer({
                   setSyncNativeFiles(e.target.checked);
                 }}
               />
-              <span>네이티브 설정 파일 동기화 (Claude / Codex / AGY)</span>
+              <span>네이티브 설정 파일 동기화 (Claude / Codex / Antigravity)</span>
             </label>
           </div>
         ) : (
@@ -506,8 +507,8 @@ export function McpInstallDrawer({
                 </pre>
                 <div className="text-2xs text-fg2">
                   설치본 ID: <code data-testid="mcp-preview-install-id">{preview.installId}</code> ·
-                  제공자: {preview.targetProviders.map((p) => MCP_PROVIDER_LABELS[p]).join(", ")} ·
-                  고정 버전: <code>{preview.pinnedVersion}</code> · 허용 작업:{" "}
+                  제공자: {preview.targetProviders.map(providerChoices.label).join(", ")} · 고정
+                  버전: <code>{preview.pinnedVersion}</code> · 허용 작업:{" "}
                   {preview.defaultActionClasses.join(", ")}
                 </div>
                 {!preview.hostCompatible ? (

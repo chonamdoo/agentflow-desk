@@ -50,6 +50,30 @@ class BuildChecks(unittest.TestCase):
         memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         self.assertEqual(API["LANE_SLOTS"]["rust"], API["rust_slots"](os.cpu_count(), memory))
 
+    def test_adaptive_cargo_build_jobs_caps_parallel_and_preserves_override(self):
+        for parallel, cpus, slots, expected in [
+            (False, 18, 4, "6"),
+            (True, 18, 4, "4"),
+            (True, 32, 4, "6"),
+            (True, 32, 8, "4"),
+            (True, 12, 3, "4"),
+            (True, 4, 2, "2"),
+            (True, 2, 2, "2"),
+            (True, 1, 2, "2"),
+        ]:
+            with self.subTest(parallel=parallel, cpus=cpus, slots=slots):
+                self.assertEqual(API["cargo_build_jobs"](parallel, cpus=cpus, slots=slots), expected)
+        child = "import os, sys; sys.exit(0 if os.environ.get('CARGO_BUILD_JOBS') == sys.argv[1] else 9)"
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", child])}
+        with patch.dict(API, TASKS=tasks, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), \
+                patch.object(API["os"], "cpu_count", return_value=18), contextlib.redirect_stderr(io.StringIO()):
+            with patch.dict(os.environ):
+                os.environ.pop("CARGO_BUILD_JOBS", None)
+                self.assertEqual(RUN("trial", ["4"], 0, True, self.folder), 0)
+                self.assertEqual(RUN("trial", ["6"], 0, False, self.folder), 0)
+            with patch.dict(os.environ, CARGO_BUILD_JOBS="3"):
+                self.assertEqual(RUN("trial", ["3"], 0, True, self.folder), 0)
+
     def test_every_rust_slot_admits_one_run_and_blocks_serial_runs(self):
         with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), contextlib.ExitStack() as held:
             for _ in range(4):
@@ -67,7 +91,7 @@ class BuildChecks(unittest.TestCase):
                 fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_two_lanes_exclude_duplicates_and_serial_runs(self):
-        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2):
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2, client=1):
             with contextlib.ExitStack() as first:
                 self.assertEqual(self.enter(first, "rust"), (1, True))
                 with contextlib.ExitStack() as other:
@@ -133,6 +157,40 @@ class BuildChecks(unittest.TestCase):
             with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
                 API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", time.monotonic() + 5)
 
+    def test_client_lane_allows_two_with_rust_and_serializes_same_worktree_platform(self):
+        self.assertEqual(API["LANE_SLOTS"]["client"], 2)
+        self.assertEqual(API["client_platform"]("web"), API["client_platform"]("web-shared"))
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2):
+            with contextlib.ExitStack() as held:
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0), (1, True))
+                self.assertEqual(API["admit"](held, self.folder, "client", True, 0, scope=("/wt1", "web")), (1, True))
+                with contextlib.ExitStack() as dup, self.assertRaisesRegex(TimeoutError, "^client-web$"):
+                    API["admit"](dup, self.folder, "client", True, 0, scope=("/wt1", "web"))
+                self.assertEqual(API["admit"](held, self.folder, "client", True, 0, scope=("/wt1", "android")), (1, True))
+                with contextlib.ExitStack() as third, self.assertRaisesRegex(TimeoutError, "^client$"):
+                    API["admit"](third, self.folder, "client", True, 0, scope=("/wt2", "ios"))
+                with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "^af-heavy$"):
+                    API["admit"](serial, self.folder, "rust", False, 0)
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as held:
+            self.assertEqual(API["admit"](held, self.folder, "client", True, 0, scope=("/wt1", "web")), (1, True))
+            with contextlib.ExitStack() as other:
+                self.assertEqual(API["admit"](other, self.folder, "client", True, 0, scope=("/wt2", "web")), (1, True))
+            with patch.dict(API, pressure=lambda: 2), contextlib.ExitStack() as other:
+                with self.assertRaisesRegex(TimeoutError, "af-heavy"):
+                    API["admit"](other, self.folder, "client", True, 0, scope=("/wt3", "ios"))
+
+    def test_ios_runs_of_two_worktrees_take_turns_because_they_share_user_defaults(self):
+        def scope(root, task):
+            with patch.dict(API, ROOT=Path(root)):
+                return API["client_scope"](task)
+
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as held:
+            API["admit"](held, self.folder, "client", True, 0, scope=scope("/wt1", "ios"))
+            with contextlib.ExitStack() as other, self.assertRaisesRegex(TimeoutError, "^client-ios$"):
+                API["admit"](other, self.folder, "client", True, 0, scope=scope("/wt2", "ios"))
+            self.assertEqual(
+                API["admit"](held, self.folder, "client", True, 0, scope=scope("/wt2", "android")), (1, True))
+
     def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
         for level in (None, 2, 4):
             with self.subTest(level=level), patch.dict(API, pressure=lambda: level):
@@ -151,11 +209,48 @@ class BuildChecks(unittest.TestCase):
                     self.assertEqual(API["main"](), (task, args, 1800, False, False))
 
     def test_full_server_suite_cannot_enter_parallel_lane(self):
-        for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--all-targets", "--lib"], ["--", "--test"]]:
-            with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
+        for task, args in [
+            ("server", []),
+            ("server", ["--workspace", "--lib"]),
+            ("server", ["--all", "--test", "a"]),
+            ("server", ["--all-targets", "--lib"]),
+            ("server", ["--lib", "--tests"]),
+            ("server", ["--lib", "--bins"]),
+            ("server", ["--lib", "--examples"]),
+            ("server", ["--lib", "--benches"]),
+            ("server", ["--test", "*"]),
+            ("server", ["--test=foo?"]),
+            ("server", ["--test", "a[0]"]),
+            ("server", ["--", "--test"]),
+            ("server-check", []),
+            ("server-check", ["--workspace"]),
+            ("server-check", ["-p", "*"]),
+            ("server-check", ["--package=af-*"]),
+            ("build", []),
+            ("android", ["connectedDebugAndroidTest"]),
+            ("android", [":app:cAT"]),
+            ("android", ["deviceCheck"]),
+            ("android", ["allDevicesCheck"]),
+            ("android", ["installDebug"]),
+            ("android", ["uninstallDebug"]),
+        ]:
+            with self.subTest(task=task, args=args), \
+                    patch.object(sys, "argv", ["dev-check", "--parallel", task, *args]):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                     API["main"]()
                 self.assertEqual(error.exception.code, 2)
+
+    def test_parallel_rust_runs_serialize_same_target_dir_and_parallelize_distinct_target_dirs(self):
+        shared = self.folder / "target-shared"
+        other = self.folder / "target-other"
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4):
+            shared_scope = API["rust_target_scope"]("server", {"CARGO_TARGET_DIR": str(shared)})
+            other_scope = API["rust_target_scope"]("server", {"CARGO_TARGET_DIR": str(other)})
+            with contextlib.ExitStack() as held:
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=shared_scope), (1, True))
+                with contextlib.ExitStack() as dup, self.assertRaisesRegex(TimeoutError, "^rust-target$"):
+                    API["admit"](dup, self.folder, "rust", True, 0, scope=shared_scope)
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=other_scope), (1, True))
 
     def test_parallel_named_test_argument(self):
         args = ["--test=room_summary_e2e", "--", "--nocapture"]
@@ -364,16 +459,19 @@ class ChangeSelection(unittest.TestCase):
 
         output = io.StringIO()
         files = ["mobile/android/x.kt", "app/x.ts"]
-        with patch.object(sys, "argv", ["dev-check", "--wait", "9", "changed", "main"]):
+        with patch.object(sys, "argv", ["dev-check", "--wait", "9", "changed", "base-ref"]):
             with patch.dict(API, run=fake, changed_files=lambda base: files), contextlib.redirect_stderr(output):
                 self.assertEqual(API["main"](), 3)
         android = API["CHANGED_ARGS"]["android"]
-        self.assertEqual(calls, [("web", [], 9, False, False), ("web-shared", [], 9, False, False),
-                                 ("android", android, 9, False, False)])
+        self.assertEqual(calls, [("web", [], 9, True, False), ("web-shared", [], 9, True, False),
+                                 ("android", android, 9, True, False)])
         plan = json.loads(output.getvalue().splitlines()[0])
-        self.assertEqual(plan["tasks"], ["web", "web-shared", "android", "server"])
+        self.assertEqual(plan["tasks"], ["web", "web-shared", "android"])
+        self.assertEqual(plan["scope"], "targeted")
+        self.assertTrue(plan["skipped_full_server"])
+        self.assertEqual(plan["merge_command"], "python3 tools/dev-check.py changed-full")
         self.assertEqual(plan["files"], 2)
-        self.assertNotIn("main", output.getvalue())
+        self.assertNotIn("base-ref", output.getvalue())
 
     def test_changed_mode_outside_git_fails_without_running(self):
         output = io.StringIO()
@@ -403,7 +501,509 @@ class ChangeSelection(unittest.TestCase):
             with patch.dict(API, run=fake, changed_files=lambda base: ["design/x"]):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(API["main"](), 0)
-        self.assertEqual(waits, [10, 6, 2, 0, 0, 0])
+        self.assertEqual(waits, [10, 6, 2, 0, 0])
+
+    def test_changed_selects_targeted_server_and_real_client_reads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/af-desk-db", "crates/af-desk-server"]\n'
+            )
+            db = root / "server-rs/crates/af-desk-db"
+            (db / "src").mkdir(parents=True)
+            (db / "tests/suite").mkdir(parents=True)
+            (db / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-db"\nautotests = false\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\n'
+                '[[test]]\nname = "explicit_only"\npath = "tests/explicit_only.rs"\n'
+            )
+            (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod work_items;\n")
+            (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
+            (db / "src/work_items.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n")
+            (db / "tests/suite/all.rs").write_text('#[path = "../bot_templates_db.rs"]\nmod bot_templates_db;\n')
+            (db / "tests/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/explicit_only.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/unlisted_orphan.rs").write_text("#[test]\nfn ok() {}\n")
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src/routes_batch3").mkdir(parents=True)
+            (srv / "tests/suite").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-server"\n'
+                '[dependencies]\naf-desk-db = { path = "../af-desk-db" }\n'
+                '[[test]]\nname = "skills_sync_e2e"\nrequired-features = ["skills-sync"]\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+            )
+            (srv / "src/lib.rs").write_text("pub mod routes_batch3;\n")
+            (srv / "src/routes_batch3/room_summary.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n")
+            (srv / "src/routes_batch3/helper.rs").write_text("pub fn h() {}\n")
+            (srv / "src/routes_batch3/bot_templates_catalog.json").write_text("{}")
+            (srv / "tests/suite/all.rs").write_text(
+                '#[path = "../room_summary_e2e.rs"]\nmod room_summary_e2e;\n'
+                '#[path = "../bot_templates_g15_e2e.rs"]\nmod bot_templates_g15_e2e;\n'
+            )
+            (srv / "tests/room_summary_e2e.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "tests/bot_templates_g15_e2e.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "tests/skills_sync_e2e.rs").write_text("#[test]\nfn ok() {}\n")
+            with patch.dict(API, ROOT=root):
+                web_steps, web_srv = API["select_changed"](["app/apps/web/src/main.tsx"])
+                self.assertEqual(web_steps, [("web", []), ("web-shared", [])])
+                self.assertFalse(web_srv["check_only"])
+
+                route_steps, route_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-server/src/routes_batch3/room_summary.rs"]
+                )
+                self.assertEqual(route_steps, [
+                    ("server-check", ["-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--", "routes_batch3::room_summary::"]),
+                    ("server", ["-p", "af-desk-server", "--test", "all", "--", "room_summary_e2e::"]),
+                ])
+                self.assertFalse(route_srv["check_only"])
+
+                db_steps, _ = API["select_changed"](["server-rs/crates/af-desk-db/src/bot_templates.rs"])
+                self.assertEqual(db_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-db", "--test", "all", "--", "bot_templates_db::"]),
+                    ("server", ["-p", "af-desk-server", "--test", "all", "--", "bot_templates_g15_e2e::"]),
+                ])
+
+                explicit_steps, explicit_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/explicit_only.rs"]
+                )
+                self.assertEqual(explicit_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-db", "--test", "explicit_only"]),
+                ])
+                self.assertEqual(explicit_srv["unmatched"], [])
+
+                orphan_steps, orphan_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/unlisted_orphan.rs"]
+                )
+                self.assertEqual(orphan_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                ])
+                self.assertEqual(
+                    orphan_srv["unmatched"],
+                    ["server-rs/crates/af-desk-db/tests/unlisted_orphan.rs"],
+                )
+
+                feat_steps, _ = API["select_changed"](["server-rs/crates/af-desk-server/tests/skills_sync_e2e.rs"])
+                self.assertEqual(feat_steps, [
+                    ("server-check", ["-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-server", "--test", "skills_sync_e2e", "--features", "skills-sync"]),
+                ])
+
+                cat_steps, cat_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"]
+                )
+                self.assertEqual(cat_steps, [
+                    ("ios", []),
+                    ("server-check", ["-p", "af-desk-server"]),
+                ])
+                self.assertTrue(cat_srv["check_only"])
+                self.assertEqual(cat_srv["unmatched"],
+                                 ["server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"])
+
+                lock_steps, lock_srv = API["select_changed"](["server-rs/Cargo.lock"])
+                self.assertEqual(lock_steps, [("server-check", ["--workspace"])])
+                self.assertTrue(lock_srv["check_only"])
+                self.assertEqual(lock_srv["full_reasons"], ["server-rs/Cargo.lock"])
+
+                mig_steps, mig_srv = API["select_changed"](["server-rs/crates/af-desk-db/migrations/0001_init.sql"])
+                self.assertEqual(mig_steps, [("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"])])
+                self.assertTrue(mig_srv["check_only"])
+                self.assertEqual(mig_srv["full_reasons"], ["server-rs/crates/af-desk-db/migrations/0001_init.sql"])
+
+                calls = []
+                output = io.StringIO()
+                with patch.object(sys, "argv", ["dev-check", "changed-full"]), \
+                        patch.dict(API, run=lambda task, args, *rest, **kw: calls.append((task, args)) or 0,
+                                   changed_files=lambda base: ["app/apps/web/src/main.tsx"]), \
+                        contextlib.redirect_stderr(output):
+                    self.assertEqual(API["main"](), 0)
+                self.assertEqual(calls, [("web", []), ("web-shared", []), ("server", [])])
+                full_plan = json.loads(output.getvalue().splitlines()[0])
+                self.assertEqual(full_plan["scope"], "full")
+                self.assertFalse(full_plan["skipped_full_server"])
+
+    def test_changed_matches_sub_binary_modules_and_sibling_src_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/af-desk-db-bots", "crates/af-desk-db"]\n'
+            )
+            bots = root / "server-rs/crates/af-desk-db-bots"
+            (bots / "src").mkdir(parents=True)
+            (bots / "Cargo.toml").write_text('[package]\nname = "af-desk-db-bots"\n')
+            (bots / "src/lib.rs").write_text(
+                "pub mod bot_policy;\n#[cfg(test)]\nmod bot_policy_tests;\n"
+            )
+            (bots / "src/bot_policy.rs").write_text("pub fn decide() {}\n")
+            (bots / "src/bot_policy_tests.rs").write_text("#[test]\nfn ok() {}\n")
+
+            db = root / "server-rs/crates/af-desk-db"
+            (db / "src").mkdir(parents=True)
+            (db / "tests/suite").mkdir(parents=True)
+            (db / "tests/db_bots").mkdir(parents=True)
+            (db / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-db"\nautotests = false\n'
+                '[dependencies]\naf-desk-db-bots = { path = "../af-desk-db-bots" }\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\n'
+                '[[test]]\nname = "db_bots"\npath = "tests/db_bots/main.rs"\n'
+            )
+            (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod write_bots;\n")
+            (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
+            (db / "src/write_bots.rs").write_text("pub fn save() {}\n")
+            (db / "tests/suite/all.rs").write_text("")
+            (db / "tests/db_bots/main.rs").write_text(
+                "mod bot_templates_db;\nmod write_bots_tests;\n"
+            )
+            (db / "tests/db_bots/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/db_bots/write_bots_tests.rs").write_text("#[test]\nfn ok() {}\n")
+
+            with patch.dict(API, ROOT=root):
+                policy_steps, policy_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db-bots/src/bot_policy.rs"]
+                )
+                self.assertEqual(policy_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-db-bots"]),
+                    ("server", ["-p", "af-desk-db-bots", "--lib", "--", "bot_policy_tests::"]),
+                ])
+                self.assertEqual(policy_srv["unmatched"], [])
+
+                tpl_steps, tpl_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/src/bot_templates.rs"]
+                )
+                self.assertEqual(tpl_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots", "--", "bot_templates_db::"]),
+                ])
+                self.assertEqual(tpl_srv["unmatched"], [])
+
+                wb_steps, wb_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/src/write_bots.rs"]
+                )
+                self.assertEqual(wb_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots", "--", "write_bots_tests::"]),
+                ])
+                self.assertEqual(wb_srv["unmatched"], [])
+
+                mod_steps, mod_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/db_bots/bot_templates_db.rs"]
+                )
+                self.assertEqual(mod_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots"]),
+                ])
+                self.assertEqual(mod_srv["unmatched"], [])
+
+                main_steps, main_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/db_bots/main.rs"]
+                )
+                self.assertEqual(main_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots"]),
+                ])
+                self.assertEqual(main_srv["unmatched"], [])
+
+    def test_changed_client_only_enables_parallel_and_mixed_keeps_serial(self):
+        for files, server_steps, expected in [
+            (["app/apps/web/src/main.tsx"], [], [("web", True), ("web-shared", True)]),
+            (["mobile/android/x.kt"], [], [("android", True)]),
+            (["mobile/ios/Foo.swift"], [], [("ios", True)]),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"],
+             [("server-check", ["-p", "af-protocol"])],
+             [("web", True), ("web-shared", True), ("server-check", True)]),
+            (["app/apps/web/src/main.tsx", "server-rs/Cargo.toml"],
+             [("server-check", ["--workspace"])],
+             [("web", True), ("web-shared", True), ("server-check", False)]),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"],
+             [("server", ["-p", "af-protocol", "--lib", "--", "a::"]),
+              ("server", ["-p", "af-desk-server", "--test", "all", "--", "b::"]),
+              ("server", [])],
+             [("web", True), ("web-shared", True), ("server", True), ("server", False), ("server", False)]),
+            (["experiments/desk-gpui/src/main.rs"], [], [("gpui", False)]),
+        ]:
+            calls = []
+
+            def fake(task, args, wait, parallel, force, spent, require_passed=False):
+                calls.append((task, parallel))
+                return 0
+
+            with self.subTest(files=files, server_steps=server_steps), \
+                    patch.object(sys, "argv", ["dev-check", "changed"]), \
+                    patch.dict(API, run=fake, changed_files=lambda base, f=files: f), \
+                    patch.dict(API, select_server_steps=lambda f, s=server_steps: {
+                        "steps": s, "check_only": False, "unmatched": [], "full_reasons": []
+                    }), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(API["main"](), 0)
+            self.assertEqual(calls, expected)
+        self.assertFalse(API["parallel_eligible"]("android", ["connectedDebugAndroidTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", ["testDebugUnitTest", "--tests", "*InstallTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", API["CHANGED_ARGS"]["android"]))
+        self.assertFalse(API["parallel_eligible"]("build", []))
+
+    def test_changed_marks_unclassified_files_and_rejects_empty_non_doc_runs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tools").mkdir()
+            (root / "tools/dev-check.py").write_text("")
+            (root / "tools/test-dev-check.py").write_text("")
+            with patch.dict(API, ROOT=root):
+                out = io.StringIO()
+                with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                        patch.dict(API, changed_files=lambda base: ["tools/dev-check.py"]), \
+                        contextlib.redirect_stderr(out):
+                    self.assertEqual(API["main"](), 1)
+                plan = json.loads(out.getvalue().splitlines()[0])
+                self.assertEqual(plan["tasks"], [])
+                self.assertTrue(plan["full_test_needed"])
+                self.assertEqual(plan["full_test_reasons"], ["tools/dev-check.py"])
+                self.assertEqual(plan["tool_tests"], ["tools/test-dev-check.py"])
+                self.assertIn("확인한 것이 없음", out.getvalue())
+
+                for path in (".agent-flow/arch-rules.toml", "new-top-dir/foo.rs"):
+                    err = io.StringIO()
+                    with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                            patch.dict(API, changed_files=lambda base, p=path: [p]), \
+                            contextlib.redirect_stderr(err):
+                        self.assertEqual(API["main"](), 1)
+                    self.assertEqual(json.loads(err.getvalue().splitlines()[0])["full_test_reasons"], [path])
+
+                doc_err = io.StringIO()
+                with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                        patch.dict(API, changed_files=lambda base: ["README.md"]), \
+                        contextlib.redirect_stderr(doc_err):
+                    self.assertEqual(API["main"](), 0)
+                self.assertEqual(json.loads(doc_err.getvalue().splitlines()[0])["tasks"], [])
+
+                shared_steps, shared_info = API["select_changed"](["design/tokens/colors.json"])
+                self.assertNotIn("server", [task for task, _ in shared_steps])
+                self.assertEqual(shared_info["full_reasons"], ["design/tokens/colors.json"])
+
+    def test_changed_resolves_path_mounted_modules_and_skips_non_test_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-desk-server"]\n')
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src").mkdir(parents=True)
+            (srv / "tests/suite").mkdir(parents=True)
+            (srv / "tests/common").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-server"\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+            )
+            (srv / "src/lib.rs").write_text("pub mod setup_status;\npub mod rejection;\n")
+            (srv / "src/setup_status.rs").write_text(
+                '#[cfg(test)]\n#[path = "setup_status_broken_tests.rs"]\nmod broken_tests;\n'
+            )
+            (srv / "src/setup_status_broken_tests.rs").write_text("#[test]\nfn broken_ok() {}\n")
+            (srv / "src/rejection.rs").write_text('pub fn msg() -> &\'static str { "need #[cfg(test)]" }\n')
+            (srv / "tests/suite/all.rs").write_text('#[path = "../common/codemode.rs"]\nmod support;\n')
+            (srv / "tests/common/codemode.rs").write_text("pub fn helper() {}\n")
+            with patch.dict(API, ROOT=root):
+                steps, info = API["select_changed"](
+                    ["server-rs/crates/af-desk-server/src/setup_status_broken_tests.rs"]
+                )
+                self.assertEqual(steps, [
+                    ("server-check", ["-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--", "setup_status::broken_tests::"]),
+                ])
+                self.assertFalse(info["check_only"])
+
+                for non_test in (
+                    "server-rs/crates/af-desk-server/src/rejection.rs",
+                    "server-rs/crates/af-desk-server/tests/common/codemode.rs",
+                ):
+                    nt_steps, nt_info = API["select_changed"]([non_test])
+                    self.assertEqual(nt_steps, [("server-check", ["-p", "af-desk-server"])])
+                    self.assertTrue(nt_info["check_only"])
+                    self.assertEqual(nt_info["unmatched"], [non_test])
+
+    def test_changed_server_step_fails_when_zero_tests_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            zero = [sys.executable, "-c", "print('test result: ok. 0 passed; 0 failed; 0 ignored;')"]
+            two = [sys.executable, "-c", "print('test result: ok. 2 passed; 0 failed; 0 ignored;')"]
+            for command, expected in ((zero, 1), (two, 0)):
+                out, err = io.StringIO(), io.StringIO()
+                with patch.dict(API, TASKS={"server": ("rust", None, command)}, READS={}, pressure=lambda: 1), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(RUN("server", [], 0, False, folder, require_passed=True), expected)
+                if expected:
+                    self.assertIn("passed 0 tests", err.getvalue())
+
+    def test_changed_discovers_multifile_integration_tests_and_handoff_commands(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-skills-mcp"]\n')
+            crate = root / "server-rs/crates/af-skills-mcp"
+            (crate / "src").mkdir(parents=True)
+            (crate / "tests/store").mkdir(parents=True)
+            (crate / "tests/combo").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text('[package]\nname = "af-skills-mcp"\n')
+            (crate / "src/lib.rs").write_text("")
+            (crate / "tests/store/main.rs").write_text("mod admin;\n")
+            (crate / "tests/store/admin.rs").write_text("#[test]\nfn admin_ok() {}\n")
+            (crate / "tests/combo.rs").write_text('#[path = "combo/sub.rs"]\nmod sub;\n')
+            (crate / "tests/combo/sub.rs").write_text("#[test]\nfn combo_ok() {}\n")
+            with patch.dict(API, ROOT=root):
+                for path, target in (
+                    ("server-rs/crates/af-skills-mcp/tests/store/main.rs", "store"),
+                    ("server-rs/crates/af-skills-mcp/tests/store/admin.rs", "store"),
+                    ("server-rs/crates/af-skills-mcp/tests/combo/sub.rs", "combo"),
+                ):
+                    steps, info = API["select_changed"]([path])
+                    self.assertEqual(steps, [
+                        ("server-check", ["-p", "af-skills-mcp"]),
+                        ("server", ["-p", "af-skills-mcp", "--test", target]),
+                    ])
+                    self.assertFalse(info["check_only"])
+        for doc in ("docs/handoff/2006/ISSUES.md", "docs/handoff/2006/DESIGN.md"):
+            text = (ROOT / doc).read_text()
+            self.assertNotIn("tools/dev-check.py changed main", text)
+            self.assertIn("tools/dev-check.py changed-full main", text)
+
+    def test_changed_tracks_module_features_and_checks_each_filter(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = Path(temp) / "locks"
+            folder.mkdir()
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-desk-server"]\n')
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src/gated_parent").mkdir(parents=True)
+            (srv / "tests").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text('[package]\nname = "af-desk-server"\n')
+            (srv / "src/lib.rs").write_text(
+                'pub mod setup_status;\n'
+                '#[cfg(feature = "skills-sync")]\npub mod skills_sync;\n'
+                '#[cfg(all(test, feature = "alpha"))]\npub mod gated_parent;\n'
+                '#[cfg(any(test, feature = "test-support"))]\npub mod ambiguous;\n'
+            )
+            (srv / "src/setup_status.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "src/skills_sync.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "src/gated_parent/mod.rs").write_text("pub mod child;\n")
+            (srv / "src/gated_parent/child.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "src/ambiguous.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "tests/beta_it.rs").write_text('#![cfg(feature = "beta")]\n#[test]\nfn ok() {}\n')
+            (srv / "tests/macos_only.rs").write_text('#![cfg(target_os = "macos")]\n#[test]\nfn ok() {}\n')
+            with patch.dict(API, ROOT=root):
+                steps, _ = API["select_changed"]([
+                    "server-rs/crates/af-desk-server/src/setup_status.rs",
+                    "server-rs/crates/af-desk-server/src/skills_sync.rs",
+                    "server-rs/crates/af-desk-server/src/gated_parent/child.rs",
+                    "server-rs/crates/af-desk-server/tests/beta_it.rs",
+                ])
+                self.assertEqual(steps, [
+                    ("server-check", ["-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--", "setup_status::"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--features", "alpha", "--", "gated_parent::child::"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--features", "skills-sync", "--", "skills_sync::"]),
+                    ("server", ["-p", "af-desk-server", "--test", "beta_it", "--features", "beta"]),
+                ])
+                amb_files = [
+                    "server-rs/crates/af-desk-server/src/ambiguous.rs",
+                    "server-rs/crates/af-desk-server/tests/macos_only.rs",
+                ]
+                amb_steps, amb_info = API["select_changed"](amb_files)
+                self.assertEqual(amb_steps, [("server-check", ["-p", "af-desk-server"])])
+                self.assertEqual(amb_info["unmatched"], amb_files)
+                self.assertEqual(amb_info["full_reasons"], amb_files)
+            partial = [
+                sys.executable, "-c",
+                "print('test setup_status::ok ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;')",
+            ]
+            both = [
+                sys.executable, "-c",
+                "print('test setup_status::ok ... ok\\ntest skills_sync::ok ... ok\\n"
+                "test result: ok. 2 passed; 0 failed; 0 ignored;')",
+            ]
+            flt_args = ["-p", "af-desk-server", "--lib", "--", "setup_status::", "skills_sync::"]
+            for command, expected in ((partial, 1), (both, 0)):
+                out, err = io.StringIO(), io.StringIO()
+                with patch.dict(API, TASKS={"server": ("rust", None, command)}, READS={}, pressure=lambda: 1), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(RUN("server", flt_args, 0, False, folder, require_passed=True), expected)
+                if expected:
+                    self.assertIn("skills_sync::", err.getvalue())
+
+    def test_changed_maps_suite_submodules_and_keeps_shared_unmatched(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-desk-server"]\n')
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src").mkdir(parents=True)
+            (srv / "tests/suite").mkdir(parents=True)
+            (srv / "tests/property").mkdir(parents=True)
+            (srv / "tests/root_instruction_fallback").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-server"\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+            )
+            (srv / "src/lib.rs").write_text("")
+            (srv / "tests/suite/all.rs").write_text(
+                '#[path = "../property_suite.rs"]\nmod property_suite;\n'
+                '#[path = "../provider_conformance.rs"]\nmod provider_conformance;\n'
+                '#[path = "../c48_e2e.rs"]\nmod c48_e2e;\n'
+            )
+            (srv / "tests/property_suite.rs").write_text(
+                '#[path = "property/cache.rs"]\nmod cache;\n#[path = "property/shared.rs"]\nmod shared;\n'
+            )
+            (srv / "tests/provider_conformance.rs").write_text(
+                '#[path = "property/routes.rs"]\nmod routes;\n#[path = "property/shared.rs"]\nmod shared;\n'
+            )
+            (srv / "tests/c48_e2e.rs").write_text("mod root_instruction_fallback;\n")
+            for rel in (
+                "tests/property/cache.rs",
+                "tests/property/routes.rs",
+                "tests/property/shared.rs",
+                "tests/root_instruction_fallback/mod.rs",
+            ):
+                (srv / rel).write_text("#[test]\nfn ok() {}\n")
+            with patch.dict(API, ROOT=root):
+                for rel, flt in (
+                    ("tests/property/cache.rs", "property_suite::"),
+                    ("tests/property/routes.rs", "provider_conformance::"),
+                    ("tests/root_instruction_fallback/mod.rs", "c48_e2e::"),
+                ):
+                    steps, info = API["select_changed"]([f"server-rs/crates/af-desk-server/{rel}"])
+                    self.assertEqual(steps, [
+                        ("server-check", ["-p", "af-desk-server"]),
+                        ("server", ["-p", "af-desk-server", "--test", "all", "--", flt]),
+                    ])
+                    self.assertFalse(info["check_only"])
+                shared_path = "server-rs/crates/af-desk-server/tests/property/shared.rs"
+                sh_steps, sh_info = API["select_changed"]([shared_path])
+                self.assertEqual(sh_steps, [("server-check", ["-p", "af-desk-server"])])
+                self.assertTrue(sh_info["check_only"])
+                self.assertEqual(sh_info["unmatched"], [shared_path])
+
+    def test_relay_output_drains_large_child_when_stdout_pipe_breaks(self):
+        writes = []
+
+        class BrokenStdout:
+            def write(self, data):
+                writes.append(data)
+                raise BrokenPipeError()
+
+            def flush(self):
+                pass
+
+        child = (
+            "for _ in range(5000): print('x' * 100)\n"
+            "print('test m::ok ... ok')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored;')\n"
+        )
+        with patch.object(sys, "stdout", BrokenStdout()):
+            code, _, _, out = API["execute"]([sys.executable, "-c", child], None, dict(os.environ), capture_stdout=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(API["passed_test_count"](out), 1)
+        self.assertEqual(API["missing_passed_filters"](out, ["--", "m::"]), [])
 
     def test_changed_mode_rejects_option_like_base(self):
         for argv in [["changed", "--force"], ["changed", "-x"]]:
@@ -429,7 +1029,10 @@ def literal_inputs(folder, tests=True):
         parts = source.relative_to(ROOT).parts
         if "target" in parts or (not tests and "tests" in parts):
             continue
-        for match in pattern.finditer(source.read_text(errors="ignore")):
+        text = source.read_text(errors="ignore")
+        if not tests:
+            text = text.split("#[cfg(test)]\nmod tests {")[0]
+        for match in pattern.finditer(text):
             relative = match.group(1) or match.group(2)
             if "{" in relative:
                 continue
@@ -590,12 +1193,47 @@ class SameContentRuns(unittest.TestCase):
     def test_whole_environment_is_keyed_except_volatile_names(self):
         self.check()
         for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
-                     "WINDOWID", "CARGO_INCREMENTAL"):
+                     "WINDOWID", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
+                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
+                     "CODEX_THREAD_ID", "T3_ACP_MCP_ENDPOINT", "T3CODE_THREAD_ID",
+                     "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                     "OTEL_EXPORTER_OTLP_ENDPOINT", "VSCODE_PID", "ITERM_SESSION_ID", "XPC_SERVICE_NAME"):
             with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertTrue(self.check()[1]["cached"])
-        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
+        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME",
+                     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN",
+                     "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CODEX_API_KEY", "CLAUDE_BIN", "CODEX_BIN",
+                     "RUSTFLAGS", "CARGO_FEATURES", "AF_TEST_FLAG", "NODE_ENV"):
             with self.subTest(keyed=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertFalse(self.check()[1]["cached"])
+
+    def test_direct_git_resolution_caches_and_respects_path_override(self):
+        real_git = self.folder / "real-git"
+        real_git.write_text("#!/bin/sh\nexit 0\n")
+        real_git.chmod(0o755)
+        fake_xcrun = subprocess.CompletedProcess([API["XCRUN_BIN"], "-f", "git"], 0, stdout=f"{real_git}\n")
+        with patch.dict(API, _DIRECT_GIT=API["_DIRECT_GIT_UNSET"]), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value="/usr/bin/git"), \
+                patch.object(API["os"], "access", return_value=True), \
+                patch.object(API["subprocess"], "run", return_value=fake_xcrun) as run_mock:
+            self.assertEqual(API["resolve_git"](), str(real_git))
+            self.assertEqual(API["resolve_git"](), str(real_git))
+            self.assertEqual(run_mock.call_count, 1)
+        stub_git = self.folder / "stub-git"
+        stub_git.write_text("#!/bin/sh\nexit 0\n")
+        stub_git.chmod(0o755)
+        with patch.dict(API, _DIRECT_GIT=str(real_git)), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value=str(stub_git)), \
+                patch.object(API["subprocess"], "run") as run_mock:
+            self.assertEqual(API["resolve_git"](), "git")
+            run_mock.assert_not_called()
+        with patch.dict(API, _DIRECT_GIT=API["_DIRECT_GIT_UNSET"]), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value="/usr/bin/git"), \
+                patch.object(API["os"], "access", return_value=False):
+            self.assertEqual(API["resolve_git"](), "git")
 
     def test_binaries_named_by_environment_are_keyed_by_size_and_time(self):
         binary = self.folder / "server-bin"
@@ -847,6 +1485,12 @@ class SameContentRuns(unittest.TestCase):
         self.assertEqual(self.check()[0], 4)
         self.assertEqual(self.runs(), 5)
 
+    def test_narrowed_pass_is_not_reused_for_full_run(self):
+        self.assertEqual(self.check("-p", "af-desk-server", "--lib", "--", "room_summary::")[0], 0)
+        code, record = self.check()
+        self.assertEqual((code, record["cached"]), (0, False))
+        self.assertEqual(self.runs(), 2)
+
 
     def test_run_reports_cpu_time(self):
         record = self.check()[1]
@@ -1023,11 +1667,17 @@ class BuildFolders(unittest.TestCase):
 
     def test_release_and_gallery_profiles_are_cleaned_on_their_own(self):
         root = self.worktree("mixed", 100, "server-rs/target/release")
+        self.fill(root, 100, "server-rs/target/dist")
         gallery = root / "experiments/desk-gpui/target/gallery/observe-target/debug"
         self.fill(root, 100, str(gallery.relative_to(root)))
         (gallery / "deps/new").touch()
         self.sweep()
-        self.assertEqual(((root / "server-rs/target/release/deps").exists(), (gallery / "deps").exists()), (False, True))
+        self.assertEqual(
+            ((root / "server-rs/target/release/deps").exists(),
+             (root / "server-rs/target/dist/deps").exists(),
+             (gallery / "deps").exists()),
+            (False, False, True),
+        )
 
     def test_folder_without_a_cargo_lock_is_kept(self):
         root = self.worktree("plain", 100)
@@ -1256,6 +1906,311 @@ class IncrementalBuilds(unittest.TestCase):
                 self.assertEqual(RUN("trial", [], 0, False, Path(temp)), 0)
 
 
+class SccacheWrapper(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.repo = self.base / "repo"
+        self.locks = self.base / "locks"
+        self.home = self.base / "home"
+        self.sccache_dir = self.base / "sccache-cache"
+        self.bin_dir = self.base / "bin"
+        self.empty_bin = self.base / "empty-bin"
+        for directory in (self.repo / "server-rs", self.repo / "experiments" / "desk-gpui",
+                          self.locks, self.home, self.sccache_dir, self.bin_dir, self.empty_bin):
+            directory.mkdir(parents=True)
+        (self.repo / "server-rs" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base")
+        self.sccache = self.bin_dir / "sccache"
+        self.sccache.write_text("#!/bin/sh\nexit 0\n")
+        self.sccache.chmod(0o755)
+        self.env_log = self.base / "env.json"
+        self.probe_code = (
+            "import json, os, pathlib, sys; "
+            "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'CARGO_BUILD_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', "
+            "'CARGO_PROFILE_DEV_INCREMENTAL', 'CARGO_PROFILE_TEST_INCREMENTAL', "
+            "'CARGO_PROFILE_DEV_CODEGEN_UNITS', 'CARGO_PROFILE_TEST_CODEGEN_UNITS', "
+            "'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR'); "
+            "data = {k: os.environ[k] for k in keys if k in os.environ}; "
+            "data['_argv'] = sys.argv[1:]; "
+            "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text(json.dumps(data))"
+        )
+        self.tasks = {
+            "server": ("rust", "server-rs", [sys.executable, "-c", self.probe_code]),
+            "server-check": ("rust", "server-rs", [sys.executable, "-c", self.probe_code]),
+            "gpui": ("rust", "experiments/desk-gpui", [sys.executable, "-c", self.probe_code]),
+            "build": ("rust", None, [sys.executable, "-c", self.probe_code]),
+        }
+        self.clean_env = {
+            "PATH": os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]),
+            "HOME": str(self.home),
+            "SCCACHE_DIR": str(self.sccache_dir),
+            "AF_TEST_ENV_LOG": str(self.env_log),
+        }
+        self.env_patch = patch.dict(os.environ, self.clean_env)
+        self.api_patch = patch.dict(API, ROOT=self.repo, TASKS=self.tasks, READS={},
+                                    TOOLCHAINS={}, pressure=lambda: 1,
+                                    gpui_observe_required=lambda *_: False)
+        self.env_patch.start()
+        self.api_patch.start()
+        for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "SCCACHE_ALLOW_INCREMENTAL",
+                    "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
+                    "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
+                    "AF_LEAF_INCREMENTAL", "AF_RUST_NIGHTLY", "AF_RUST_NIGHTLY_TOOLCHAIN",
+                    "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                    "CARGO_TARGET_DIR", "AF_SCCACHE_OFF", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
+            os.environ.pop(key, None)
+        self.addCleanup(self.api_patch.stop)
+        self.addCleanup(self.env_patch.stop)
+
+    def run_task(self, task, args=()):
+        if self.env_log.exists():
+            self.env_log.unlink()
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = RUN(task, list(args), 0, False, self.locks)
+        self.assertEqual(code, 0)
+        return json.loads(self.env_log.read_text()), json.loads(output.getvalue())
+
+    def test_sccache_enabled_sets_profile_flags_and_respects_disables(self):
+        expected = str(self.sccache)
+        for task in ("server", "server-check", "gpui", "build"):
+            with self.subTest(task=task), patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}):
+                env, rec = self.run_task(task)
+                self.assertEqual(env["RUSTC_WRAPPER"], expected)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+                self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "false")
+                self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
+                self.assertEqual(env["CARGO_PROFILE_DEV_CODEGEN_UNITS"], "256")
+                self.assertEqual(env["CARGO_PROFILE_TEST_CODEGEN_UNITS"], "256")
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_TARGET_DIR", env)
+                self.assertTrue(rec["sccache"])
+        with patch.dict(os.environ, {"CARGO_PROFILE_DEV_INCREMENTAL": "true",
+                                     "CARGO_PROFILE_TEST_CODEGEN_UNITS": "16"}):
+            env, rec = self.run_task("server")
+            self.assertEqual(env["RUSTC_WRAPPER"], expected)
+            self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "true")
+            self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
+            self.assertEqual(env["CARGO_PROFILE_DEV_CODEGEN_UNITS"], "256")
+            self.assertEqual(env["CARGO_PROFILE_TEST_CODEGEN_UNITS"], "16")
+            self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertTrue(rec["sccache"])
+        for toggle in ({"AF_SCCACHE_OFF": "1"}, {API["CLASS_B_ENV"]: "1"}, {API["CLASS_B_ALT_ENV"]: "1"}):
+            with self.subTest(toggle=toggle), patch.dict(os.environ, toggle):
+                env, rec = self.run_task("server")
+                self.assertEqual(env["RUSTC_WRAPPER"], "")
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+                self.assertNotIn("CARGO_PROFILE_DEV_INCREMENTAL", env)
+                self.assertNotIn("CARGO_PROFILE_TEST_INCREMENTAL", env)
+                self.assertNotIn("CARGO_PROFILE_DEV_CODEGEN_UNITS", env)
+                self.assertNotIn("CARGO_PROFILE_TEST_CODEGEN_UNITS", env)
+                self.assertFalse(rec["sccache"])
+        with patch.dict(os.environ, {"AF_SCCACHE_OFF": "1", "RUSTC_WRAPPER": "/custom/rustc-wrapper"}):
+            env, rec = self.run_task("server")
+            self.assertEqual(env["RUSTC_WRAPPER"], "/custom/rustc-wrapper")
+            self.assertFalse(rec["sccache"])
+        for wrapper in ("/custom/rustc-wrapper", ""):
+            with self.subTest(wrapper=wrapper), patch.dict(os.environ, {"RUSTC_WRAPPER": wrapper}):
+                env, rec = self.run_task("server")
+                self.assertEqual(env["RUSTC_WRAPPER"], wrapper)
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+                self.assertFalse(rec["sccache"])
+        with patch.dict(os.environ, {"PATH": str(self.empty_bin)}):
+            env, rec = self.run_task("server")
+            self.assertNotIn("RUSTC_WRAPPER", env)
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+            self.assertFalse(rec["sccache"])
+
+    def test_leaf_incremental_injects_quoted_config_for_explicit_packages(self):
+        with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "1", "CARGO_INCREMENTAL": "0", "CARGO_BUILD_INCREMENTAL": "1"}):
+            env, _ = self.run_task("server-check", ["-p", "af-policy", "--package=af-redact@0.1.0", "--", "-p", "ignored"])
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertNotIn("CARGO_BUILD_INCREMENTAL", env)
+            self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "false")
+            self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
+            self.assertEqual(env["_argv"], [
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "--config", 'profile.dev.package."af-redact".incremental=true',
+                "--config", 'profile.test.package."af-redact".incremental=true',
+                "-p", "af-policy", "--package=af-redact@0.1.0", "--", "-p", "ignored",
+            ])
+            env_eq, _ = self.run_task("server-check", ["-p=af-policy", "-p", "af-redact:0.1.0"])
+            self.assertEqual(env_eq["_argv"], [
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "--config", 'profile.dev.package."af-redact".incremental=true',
+                "--config", 'profile.test.package."af-redact".incremental=true',
+                "-p=af-policy", "-p", "af-redact:0.1.0",
+            ])
+            env_glob, _ = self.run_task("server-check", ["-p", "af-*", "--package", "https://example.com/p#foo"])
+            self.assertEqual(env_glob["_argv"], [
+                "--features", "af-desk-server/test-support",
+                "-p", "af-*", "--package", "https://example.com/p#foo",
+            ])
+            env_build, _ = self.run_task("build", ["-p", "af-policy"])
+            self.assertEqual(env_build["_argv"], ["-p", "af-policy"])
+        with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "0"}):
+            env_off, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(env_off["_argv"], ["-p", "af-policy"])
+
+    def test_rust_nightly_fail_closed_and_inserts_toolchain_and_threads(self):
+        rustup = self.bin_dir / "rustup"
+        rustc = self.bin_dir / "rustc"
+        rustc.write_text("#!/bin/sh\necho 'host: aarch64-apple-darwin'\n")
+        rustc.chmod(0o755)
+        rustup.write_text("#!/bin/sh\necho 'stable-aarch64-apple-darwin (active, default)'\necho 'nightly-2026-01-15-aarch64-apple-darwin'\n")
+        rustup.chmod(0o755)
+        with patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly"):
+                self.run_task("server-check", ["-p", "af-policy"])
+            with self.assertRaisesRegex(ValueError, r"\+toolchain"):
+                self.run_task("server-check", ["+stable", "-p", "af-policy"])
+            with patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "stable"}), \
+                    self.assertRaisesRegex(ValueError, "RUSTUP_TOOLCHAIN"):
+                self.run_task("server-check", ["-p", "af-policy"])
+            env_rel, _ = self.run_task("server-check", ["--release", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_rel)
+            env_short_rel, _ = self.run_task("server-check", ["-r", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_short_rel)
+            env_dist, _ = self.run_task("server-check", ["--profile", "dist", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_dist)
+        rustup.write_text(
+            "#!/bin/sh\n"
+            "echo 'stable-aarch64-apple-darwin (active, default)'\n"
+            "echo 'nightly-aarch64-apple-darwin'\n"
+            "echo 'nightly-2026-01-15-aarch64-apple-darwin'\n"
+        )
+        rustup.chmod(0o755)
+        fake_cargo = self.bin_dir / "cargo"
+        fake_cargo.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "if len(sys.argv) >= 2 and sys.argv[1].startswith('+') and sys.argv[-1] == '-V':\n"
+            "    print(f'cargo 1.0 ({sys.argv[1]})')\n"
+            "    sys.exit(0)\n"
+            "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text("
+            "json.dumps({'argv': sys.argv[1:], 'rustflags': os.environ.get('RUSTFLAGS', ''), "
+            "'encoded': os.environ.get('CARGO_ENCODED_RUSTFLAGS'), "
+            "'wrapper': os.environ.get('RUSTC_WRAPPER')}))\n"
+        )
+        fake_cargo.chmod(0o755)
+        nightly_tasks = {"server-check": ("rust", "server-rs", [str(fake_cargo), "check", "--locked", "--tests"])}
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_LEAF_INCREMENTAL": "1", "CARGO_BUILD_JOBS": "12"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["argv"], [
+                "+nightly", "check", "--locked", "--tests",
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "-p", "af-policy",
+            ])
+            self.assertEqual(data["rustflags"], "-Zthreads=8")
+            self.assertIsNone(data["encoded"])
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_RUST_NIGHTLY_TOOLCHAIN": "nightly-2026-01-15",
+                                        "CARGO_BUILD_JOBS": "4", "RUSTFLAGS": "-Dwarnings"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["argv"], ["+nightly-2026-01-15", "check", "--locked", "--tests", "-p", "af-policy"])
+            self.assertEqual(data["rustflags"], "-Dwarnings -Zthreads=4")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "RUSTFLAGS": "-Dwarnings -Zthreads=2"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["rustflags"], "-Dwarnings -Zthreads=2")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "CARGO_ENCODED_RUSTFLAGS": "-Dwarnings"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["encoded"], "-Dwarnings\x1f-Zthreads=4")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "CARGO_ENCODED_RUSTFLAGS": "-Dwarnings\x1f-Zthreads=2"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["encoded"], "-Dwarnings\x1f-Zthreads=2")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_RUST_NIGHTLY_TOOLCHAIN": "nightly-2026-02-01"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly-2026-02-01"):
+                self.run_task("server-check", ["-p", "af-policy"])
+        rustc.write_text("#!/bin/sh\nexit 1\n")
+        rustc.chmod(0o755)
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly"):
+                self.run_task("server-check", ["-p", "af-policy"])
+
+    def test_nightly_toolchain_version_change_invalidates_pass_cache(self):
+        repo = self.base / "nightly-fp-repo"
+        (repo / "server-rs").mkdir(parents=True)
+        (repo / "server-rs" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        ver_file = self.base / "nightly-version"
+        ver_file.write_text("rustc 1.98.0-nightly (aaa)\n")
+        rustc = self.bin_dir / "rustc"
+        rustc.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = '+nightly' ]; then\n"
+            f"  cat {ver_file}\n"
+            "else\n"
+            "  echo 'rustc 1.94.1 (stable)'\n"
+            "fi\n"
+        )
+        rustc.chmod(0o755)
+        cargo = self.bin_dir / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = '+nightly' ]; then\n"
+            f"  echo \"cargo $(cat {ver_file})\"\n"
+            "else\n"
+            "  echo 'cargo 1.94.1 (stable)'\n"
+            "fi\n"
+        )
+        cargo.chmod(0o755)
+        with patch.dict(API, ROOT=repo, READS={"server": ("server-rs",)},
+                        TOOLCHAINS={"server": [["rustc", "-vV"], ["cargo", "-V"]]},
+                        TASKS={"server": ("rust", "server-rs", ["cargo", "test", "--locked"])}):
+            with patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+                key_a = API["fingerprint"]("server", [])
+                ver_file.write_text("rustc 1.98.0-nightly (bbb)\n")
+                key_b = API["fingerprint"]("server", [])
+                self.assertNotEqual(key_a, key_b)
+
+    def test_volatile_env_narrowed_and_sccache_toggle_invalidates_pass_cache(self):
+        repo = self.base / "fp-repo"
+        (repo / "app").mkdir(parents=True)
+        (repo / "app" / "a.ts").write_text("a")
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        with patch.dict(API, ROOT=repo, READS={"trial": ("app",)},
+                        TASKS={"trial": ("client", None, ["true"])}):
+            base_key = API["fingerprint"]("trial", [])
+            for name in ("SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                         "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT",
+                         "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
+                         "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL"):
+                with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
+                    self.assertEqual(API["fingerprint"]("trial", []), base_key)
+            for name in ("RUSTC_WRAPPER", "AF_SCCACHE_OFF", "AF_RUST_NIGHTLY",
+                         "AF_RUST_NIGHTLY_TOOLCHAIN", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
+                with self.subTest(keyed=name), patch.dict(os.environ, {name: "1"}):
+                    self.assertNotEqual(API["fingerprint"]("trial", []), base_key)
+            out1, out2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(out1):
+                self.assertEqual(RUN("trial", [], 0, False, self.locks), 0)
+            self.assertFalse(json.loads(out1.getvalue())["cached"])
+            with patch.dict(os.environ, {"AF_SCCACHE_OFF": "1"}), contextlib.redirect_stderr(out2):
+                self.assertEqual(RUN("trial", [], 0, False, self.locks), 0)
+            self.assertFalse(json.loads(out2.getvalue())["cached"])
+
+
 class GpuiObserveGate(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1354,6 +2309,64 @@ class GpuiObserveGate(unittest.TestCase):
                 self.assertEqual(RUN("server", args, 0, False, self.folder), 0)
                 self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *extra, *args])
 
+    def test_select_server_steps_maps_custom_lib_path_crates_and_roots(self):
+        ws = self.root / "server-rs"
+        core_dir = ws / "crates/af-desk-core"
+        routes_dir = ws / "crates/af-desk-routes"
+        server_dir = ws / "crates/af-desk-server"
+        for d in (core_dir, routes_dir, server_dir / "src/features/af_cli", server_dir / "src/routes_batch3"):
+            d.mkdir(parents=True)
+        (ws / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/af-desk-core", "crates/af-desk-routes", "crates/af-desk-server"]\n'
+        )
+        (core_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-core"\n[lib]\nname = "af_desk_core"\npath = "../af-desk-server/src/core_root.rs"\n'
+        )
+        (routes_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-routes"\n[lib]\nname = "af_desk_routes"\npath = "../af-desk-server/src/routes3_root.rs"\n'
+            '[dependencies]\naf-desk-core = { path = "../af-desk-core" }\n'
+        )
+        (server_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-server"\n[dependencies]\naf-desk-routes = { path = "../af-desk-routes" }\n'
+        )
+        (server_dir / "src/core_root.rs").write_text("pub mod auth;\n")
+        (server_dir / "src/auth.rs").write_text("#[test]\nfn checks_auth() {}\n")
+        (server_dir / "src/routes3_root.rs").write_text(
+            "pub use af_desk_core::auth;\npub mod features {\n    pub mod af_cli;\n}\npub mod routes_batch3;\n"
+        )
+        (server_dir / "src/features/af_cli/mod.rs").write_text("#[test]\nfn runs_cli() {}\n")
+        (server_dir / "src/routes_batch3/mod.rs").write_text("pub mod room_summary;\n")
+        (server_dir / "src/routes_batch3/room_summary.rs").write_text("#[test]\nfn summarizes() {}\n")
+        (server_dir / "src/lib.rs").write_text("pub use af_desk_routes::auth;\n")
+
+        auth_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/auth.rs"])
+        self.assertEqual(auth_sel["unmatched"], [])
+        self.assertEqual(
+            auth_sel["steps"][0],
+            ("server-check", ["-p", "af-desk-core", "-p", "af-desk-routes", "-p", "af-desk-server"]),
+        )
+        self.assertIn(("server", ["-p", "af-desk-core", "--lib", "--", "auth::"]), auth_sel["steps"])
+
+        route_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/routes_batch3/room_summary.rs"])
+        self.assertEqual(route_sel["unmatched"], [])
+        self.assertEqual(route_sel["steps"][0], ("server-check", ["-p", "af-desk-routes", "-p", "af-desk-server"]))
+        self.assertIn(
+            ("server", ["-p", "af-desk-routes", "--lib", "--", "routes_batch3::room_summary::"]),
+            route_sel["steps"],
+        )
+
+        cli_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/features/af_cli/mod.rs"])
+        self.assertEqual(cli_sel["unmatched"], [])
+        self.assertIn(("server", ["-p", "af-desk-routes", "--lib", "--", "features::af_cli::"]), cli_sel["steps"])
+
+        root_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/core_root.rs"])
+        self.assertEqual(root_sel["unmatched"], [])
+        self.assertIn("server-rs/crates/af-desk-server/src/core_root.rs", root_sel["full_reasons"])
+        self.assertEqual(
+            root_sel["steps"][0],
+            ("server-check", ["-p", "af-desk-core", "-p", "af-desk-routes", "-p", "af-desk-server"]),
+        )
+
     def run_gpui(self, args, platform="darwin"):
         for log in (self.patch_log, self.cargo_log):
             if log.exists():
@@ -1374,18 +2387,83 @@ class GpuiObserveGate(unittest.TestCase):
                 self.assertEqual(self.run_gpui(args), 0)
                 patched = self.patch_log.read_text().splitlines()
                 self.assertEqual(len(patched), 1)
-                dest = patched[0]
-                self.assertTrue(os.path.isabs(dest))
                 recorded = json.loads(self.cargo_log.read_text())
                 argv = recorded["args"]
                 flags = argv[:argv.index("--")] if "--" in argv else argv
                 self.assertEqual(argv[:2], ["test", "--locked"])
                 self.assertEqual(flags[flags.index("--features") + 1], "desk-gpui/gallery-observe")
-                self.assertEqual(flags[flags.index("--config") + 1], f"paths=[{json.dumps(dest)}]")
+                dest = json.loads(flags[flags.index("--config") + 1][len("paths="):])[0]
+                expected_dest = Path(os.path.realpath(self.root)) / "experiments/desk-gpui/target/dev-check-gpui-observe"
+                self.assertEqual(dest, str(expected_dest))
                 if args:
                     self.assertEqual(argv[-len(args):], args)
                 self.assertEqual(recorded["paths_exists"], {dest: True})
-                self.assertFalse(Path(dest).exists())
+                self.assertTrue(Path(dest).exists())
+
+    def test_gpui_observe_fixed_path_reuses_and_rebuilds_on_change_or_corruption(self):
+        self.patch_script.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            'PATCH=${GPUI_OBSERVE_PATCH:-"$SCRIPT_DIR/gpui-observe.patch"}\n'
+            '[ -f "$PATCH" ] || { echo "missing patch" >&2; exit 2; }\n'
+            'mkdir -p "$1/src"\n'
+            'printf \'[package]\\nname = "gpui"\\n\' > "$1/Cargo.toml"\n'
+            'cp "$PATCH" "$1/src/lib.rs"\n'
+            'ln -s Cargo.toml "$1/link"\n'
+            'printf \'%s\\n\' "$1" >> "$FAKE_PATCH_LOG"\n'
+        )
+        self.patch_script.chmod(0o755)
+        args = ["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run"]
+        dest = Path(os.path.realpath(self.root)) / "experiments/desk-gpui/target/dev-check-gpui-observe"
+        toml, lib, link = dest / "Cargo.toml", dest / "src" / "lib.rs", dest / "link"
+        pin = 1_000_000_000
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(lib.read_text(), "dummy\n")
+        os.utime(toml, ns=(pin, pin))
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(toml.stat().st_mtime_ns, pin)
+        self.assertEqual([p.name for p in dest.parent.glob(f".{dest.name}.tmp-*")], [])
+        self.patch_file.write_text("v2\n")
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(lib.read_text(), "v2\n")
+        self.assertNotEqual(toml.stat().st_mtime_ns, pin)
+        os.utime(toml, ns=(pin, pin))
+        link.unlink()
+        link.symlink_to("other")
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(os.readlink(link), "Cargo.toml")
+        self.assertNotEqual(toml.stat().st_mtime_ns, pin)
+        os.utime(toml, ns=(pin, pin))
+        toml.unlink()
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertTrue(toml.is_file())
+        self.assertNotEqual(toml.stat().st_mtime_ns, pin)
+        os.utime(toml, ns=(pin, pin))
+        self.patch_file.unlink()
+        with self.assertRaises(ValueError):
+            self.run_gpui(args)
+        self.assertFalse(self.cargo_log.exists())
+        self.assertEqual(toml.stat().st_mtime_ns, pin)
+        self.assertEqual(lib.read_text(), "v2\n")
+        self.patch_file.write_text("v2\n")
+        with lock_handle(dest.with_name(f"{dest.name}.lock")) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            err = io.StringIO()
+            with patch.object(API["sys"], "platform", "darwin"), contextlib.redirect_stderr(err):
+                with patch.dict(API, admit=lambda *_, **__: self.fail("took a Rust slot while waiting")):
+                    self.assertEqual(RUN("gpui", args, 0, False, self.folder), 75)
+        self.assertEqual(json.loads(err.getvalue())["waiting_for"], "gpui-observe")
+        self.assertFalse(self.cargo_log.exists())
+        elsewhere = self.root.parent / "elsewhere"
+        elsewhere.mkdir()
+        shutil.rmtree(dest)
+        dest.symlink_to(elsewhere)
+        with self.assertRaises(ValueError):
+            self.run_gpui(args)
+        self.assertFalse(self.cargo_log.exists())
+        self.assertTrue(dest.is_symlink())
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_missing_patch_fails_closed_without_running_cargo(self):
         self.patch_file.unlink()

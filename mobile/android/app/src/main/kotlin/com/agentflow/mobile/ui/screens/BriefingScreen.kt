@@ -81,7 +81,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
@@ -94,6 +93,9 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -174,6 +176,7 @@ fun BriefingScreen(
     onOpenBots: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>> = { Result.success(emptyList()) },
     onSelectModel: (ChatModelOption?) -> Unit = {},
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     projects: List<RegisteredProject> = emptyList(),
     onSelectProjectTarget: (String?) -> Unit = {},
     onConfirmProjectCandidate: (HomeProjectCandidate) -> Unit = {},
@@ -196,6 +199,8 @@ fun BriefingScreen(
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
+    onReadMaterialResult: (suspend (HostProfile, String) -> Result<RecentProjectMaterial?>)? = null,
+    onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -366,7 +371,7 @@ fun BriefingScreen(
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
-            title = "AgentFlow",
+            title = "Nara",
             statusPill = topStatusPill.takeUnless { showConnectionGuide },
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
@@ -416,6 +421,8 @@ fun BriefingScreen(
                     canReadMaterials = !hostOffline && contentState is HomeContentState.Loaded && home.snapshot?.projectMaterialsAvailable == true,
                     snapshotTime = home.snapshot?.generatedAt,
                     onReadMaterial = onReadMaterial,
+                    onReadMaterialResult = onReadMaterialResult,
+                    onCachedMaterial = onCachedMaterial,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -478,7 +485,13 @@ fun BriefingScreen(
         } else {
             emptyList()
         }
-        if (showConnectionGuide) {
+        if (home.authExpired) {
+            NaraReconnectionNote(
+                draftCleared = true,
+                onReconnect = onOpenPairing,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+        } else if (showConnectionGuide) {
             Text(
                 text = if (state.input.isNotEmpty() || state.attachments.isNotEmpty()) {
                     "연결 전에는 보낼 수 없어요. 기기를 연결하면 작성 중인 내용이 지워져요."
@@ -550,6 +563,7 @@ fun BriefingScreen(
             modelEnabled = canSelectModel && !state.isSending && !sessionId.isNullOrBlank(),
             onLoadModels = onLoadModels,
             onSelectModel = onSelectModel,
+            onRefreshModels = onRefreshModels.takeIf { canSelectModel },
             voiceContext = listOf(sessionId, state.selectedProjectId, pickedBotId, activeScope),
             attachments = state.attachments,
             onRemoveAttachment = onRemoveAttachment,
@@ -880,7 +894,7 @@ private fun FloatingConnectionStatusPill(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
+                Box(Modifier.size(AgentFlowLegacySpacing.dp7).clip(CircleShape).background(toneColor, CircleShape))
                 Text(
                     text = pill.label,
                     style = MaterialTheme.typography.labelLarge,
@@ -915,6 +929,8 @@ private fun HomeIdleCanvas(
     canReadMaterials: Boolean,
     snapshotTime: String?,
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial?,
+    onReadMaterialResult: (suspend (HostProfile, String) -> Result<RecentProjectMaterial?>)? = null,
+    onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -986,17 +1002,15 @@ private fun HomeIdleCanvas(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 BrandLogo(
-                    size = 40.dp,
-                    withTileBackground = false,
-                    tint = tokens.ember.copy(alpha = 0.90f),
+                    size = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u,
                 )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        strokeWidth = AgentFlowBorder.thick,
                         color = tokens.fg3,
                     )
                     Text(
@@ -1151,23 +1165,42 @@ private fun HomeIdleCanvas(
                         imageVector = DsIcons.Chevron,
                         contentDescription = null,
                         tint = tokens.fg3,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                 }
             }
 
             val projectId = selectedProject?.projectId
             val canLoad = activeHost != null && projectId != null && canReadMaterials
-            val recent = remember(activeHost, projectId, canLoad) {
-                mutableStateOf<RecentProjectMaterial?>(null)
+            val initialMaterial = remember(activeHost, projectId, canLoad) {
+                if (canLoad) onCachedMaterial(activeHost!!, projectId!!) else null
             }
-            var awaitingMaterial by remember(recent, snapshotTime) { mutableStateOf(canLoad) }
+            val recent = remember(activeHost, projectId, canLoad) {
+                mutableStateOf(initialMaterial)
+            }
+            var awaitingMaterial by remember(recent) {
+                mutableStateOf(canLoad && initialMaterial == null)
+            }
             val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
+            val latestOnReadMaterialResult by rememberUpdatedState(onReadMaterialResult)
+            val latestOnCachedMaterial by rememberUpdatedState(onCachedMaterial)
             LaunchedEffect(recent, snapshotTime) {
                 if (activeHost != null && projectId != null && canReadMaterials) {
-                    val material = latestOnReadMaterial(activeHost, projectId)
+                    val cached = latestOnCachedMaterial(activeHost, projectId)
+                    if (recent.value == null && cached != null) {
+                        recent.value = cached
+                        awaitingMaterial = false
+                    }
+                    val reader = latestOnReadMaterialResult
+                    val readResult = if (reader != null) {
+                        reader(activeHost, projectId)
+                    } else {
+                        Result.success(latestOnReadMaterial(activeHost, projectId))
+                    }
                     ensureActive()
-                    recent.value = material
+                    readResult.onSuccess { material ->
+                        recent.value = material
+                    }
                     awaitingMaterial = false
                 }
             }
@@ -1207,7 +1240,7 @@ private fun ProjectWelcome(name: String, stacked: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             Text("안녕하세요! ${name} 프로젝트의", modifier = lineHeight, style = titleStyle, color = colors.fg)
-            Text("AgentFlow PM이에요.", modifier = lineHeight, style = titleStyle, color = colors.fg)
+            Text("Nara PM이에요.", modifier = lineHeight, style = titleStyle, color = colors.fg)
         }
         Text("할 일을 말해 주세요. 예를 들면 이런 걸 도와드려요.", style = body, color = colors.fg2)
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
@@ -1390,7 +1423,7 @@ private fun HomeStarterUndoBanner(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = "되돌리기 안내 닫기",
                 tint = tokens.fg3,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             )
         }
     }
@@ -1561,7 +1594,7 @@ private fun HeroActionPill(
             imageVector = DsIcons.Chevron,
             contentDescription = null,
             tint = textColor,
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(AgentFlowSpacing.s3_5u),
         )
     }
 }
@@ -1627,10 +1660,16 @@ private fun HomeConversationStream(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
+                    val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {
+                        partitionInlineReportBlocks(message.genuiBlocks)
+                    }
+                    if (reportBlocks.isNotEmpty()) {
+                        NaraInlineReportGroup(blocks = reportBlocks)
+                    }
                     if (message.displayText.isNotBlank() || message.genuiBlocks.isEmpty()) {
                         HomeAssistantProse(text = message.displayText)
                     }
-                    message.genuiBlocks.forEach { block ->
+                    otherBlocks.forEach { block ->
                         SessionChoiceBlock(
                             block = block,
                             onSubmit = if (index == messages.lastIndex && canSubmitChoice) onChoiceSelected else null,
@@ -1662,7 +1701,7 @@ private fun HomeUserBubble(text: String) {
     ) {
         Box(
             modifier = Modifier
-                .widthIn(max = 312.dp)
+                .widthIn(max = AgentFlowComponentSize.composerPanel)
                 .clip(bubbleShape)
                 .background(tokens.s2, bubbleShape)
                 .innerTopHighlight(
@@ -1690,9 +1729,7 @@ private fun HomeAssistantProse(text: String) {
         verticalAlignment = Alignment.Top,
     ) {
         BrandLogo(
-            size = 18.dp,
-            withTileBackground = false,
-            tint = tokens.ember,
+            size = AgentFlowLegacySpacing.dp18,
             modifier = Modifier.padding(top = AgentFlowSpacing.s0_5u),
         )
         MarkdownText(
@@ -1712,8 +1749,8 @@ private fun HomeSendingIndicator(isSending: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CircularProgressIndicator(
-            modifier = Modifier.size(16.dp),
-            strokeWidth = 2.dp,
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            strokeWidth = AgentFlowBorder.thick,
             color = tokens.ember,
         )
         Text(
@@ -1745,7 +1782,7 @@ private fun HomeAttentionSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = AgentFlowComponentSize.controlMd)
                 .clickable(role = Role.Button) { expanded = !expanded }
                 .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1769,7 +1806,7 @@ private fun HomeAttentionSection(
                 imageVector = if (expanded) DsIcons.ChevronUp else DsIcons.ChevronDown,
                 contentDescription = if (expanded) "접기" else "펼치기",
                 tint = tokens.fg3,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
             )
         }
 
@@ -1782,7 +1819,7 @@ private fun HomeAttentionSection(
                 modifier = Modifier.fillMaxWidth().padding(start = AgentFlowSpacing.s3_5u, end = AgentFlowSpacing.s3_5u, bottom = AgentFlowSpacing.s3_5u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             ) {
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 model.summaryLines.forEach { line ->
                     Text(line, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
                 }
@@ -1924,9 +1961,9 @@ internal fun MobileQuickMenuSheet(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                BrandLogo(size = AgentFlowComponentSize.avatarMd)
+                BrandLogo(size = AgentFlowComponentSize.avatarSm)
                 Text(
-                    "AgentFlow",
+                    "Nara",
                     modifier = Modifier.weight(1f).testTag("home-drawer-heading"),
                     style = MaterialTheme.typography.headlineSmall,
                     color = tokens.fg,
@@ -1981,17 +2018,17 @@ internal fun MobileQuickMenuSheet(
             MobileActionRow("운영 점검", DsIcons.Operations) { onDismiss(); actions.onOperations() }
             MobileActionRow("새 작업", DsIcons.Task) { onDismiss(); actions.onProjectTool(ProjectStart.TASK) }
         }
+        MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         var more by rememberSaveable { mutableStateOf(false) }
         MobileActionRow(
             "추가 작업",
             DsIcons.Dots,
             modifier = Modifier.semantics { stateDescription = if (more) "펼쳐짐" else "접힘" },
-            hint = if (estopActive) "정지 중" else null,
+            hint = null,
         ) { more = !more }
         if (!more) return@MobileMenuDrawer
         MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
         MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
-        MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
         if (projects.isNotEmpty()) SearchInput("목록 필터", query, { query = it })
         projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
@@ -2015,7 +2052,7 @@ private fun QuickMenuSheetRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = AgentFlowLegacySpacing.dp56)
             .clip(rowShape)
             .background(tokens.s2, rowShape)
             .border(AgentFlowBorder.hairline, tokens.line, rowShape)
@@ -2024,7 +2061,7 @@ private fun QuickMenuSheetRow(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp1)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             Text(subtitle, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
@@ -2032,7 +2069,7 @@ private fun QuickMenuSheetRow(
         if (badgeText != null) {
             StatusPill(text = badgeText, tone = badgeTone)
         } else {
-            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
         }
     }
 }
@@ -2209,7 +2246,7 @@ private fun HomeComposerContextRow(
                                 imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
                                 contentDescription = null,
                                 tint = tokens.accent,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
                             )
                             Text(
                                 text = permissionMode.label,
@@ -2281,8 +2318,8 @@ private fun HomeProjectRequestCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    strokeWidth = AgentFlowBorder.thick,
                     color = tokens.running,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
@@ -2344,7 +2381,7 @@ private fun HomeProjectRequestCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(AgentFlowComponentSize.controlMd)
                             .clip(CircleShape)
                             .clickable(enabled = !busy, role = Role.Button, onClickLabel = "선택 취소", onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -2353,7 +2390,7 @@ private fun HomeProjectRequestCard(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "선택 취소",
                             tint = tokens.fg3,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         )
                     }
                 }
@@ -2369,7 +2406,7 @@ private fun HomeProjectRequestCard(
                             val btnShape = RoundedCornerShape(AgentFlowRadius.md)
                             Row(
                                 modifier = Modifier
-                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .defaultMinSize(minWidth = AgentFlowComponentSize.controlMd, minHeight = AgentFlowComponentSize.controlMd)
                                     .clip(btnShape)
                                     .background(tokens.s2, btnShape)
                                     .border(AgentFlowBorder.hairline, tokens.line2, btnShape)
@@ -2383,8 +2420,8 @@ private fun HomeProjectRequestCard(
                             ) {
                                 if (isSelected) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(12.dp),
-                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(AgentFlowSpacing.s3u),
+                                        strokeWidth = AgentFlowBorder.thick,
                                         color = tokens.fg,
                                     )
                                 }
@@ -2452,7 +2489,7 @@ private fun HomeProjectRequestCard(
                     val actionShape = RoundedCornerShape(AgentFlowRadius.md)
                     Box(
                         modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .defaultMinSize(minWidth = AgentFlowComponentSize.controlMd, minHeight = AgentFlowComponentSize.controlMd)
                             .clip(actionShape)
                             .background(tokens.s2, actionShape)
                             .border(AgentFlowBorder.hairline, tokens.line, actionShape)
@@ -2471,7 +2508,7 @@ private fun HomeProjectRequestCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(AgentFlowComponentSize.controlMd)
                             .clip(CircleShape)
                             .clickable(role = Role.Button, onClickLabel = "결과 닫기", onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -2480,7 +2517,7 @@ private fun HomeProjectRequestCard(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "결과 닫기",
                             tint = tokens.fg3,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         )
                     }
                 }
@@ -2516,7 +2553,7 @@ private fun HomeProjectRequestCard(
                 }
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(AgentFlowComponentSize.controlMd)
                         .clip(CircleShape)
                         .clickable(role = Role.Button, onClickLabel = "오류 닫기", onClick = onDismiss),
                     contentAlignment = Alignment.Center,
@@ -2525,7 +2562,7 @@ private fun HomeProjectRequestCard(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "오류 닫기",
                         tint = tokens.fg3,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                 }
             }

@@ -3,6 +3,7 @@ import {
   type AfAttachRetryCleared,
   afActionChoiceKey,
   type InboxItem,
+  isKnownInboxItemKind,
   type Snapshot,
 } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
@@ -23,6 +24,7 @@ import { Badge, type DsStatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import {
   extractAttachRetryTarget,
@@ -51,36 +53,10 @@ function kindTone(kind: string): DsStatusTone {
   }
 }
 
-function kindLabel(kind: string): string {
-  switch (kind) {
-    case "approval":
-      return "승인 요청";
-    case "question":
-      return "질문 / 결정";
-    case "spec_approval":
-      return "규격 승인";
-    case "run_failed":
-      return "실행 실패";
-    case "pr_review":
-      return "PR 준비됨";
-    case "cleanup_failed":
-      return "정리 실패";
-    case "setup_change":
-      return "설정 변경";
-    case "attach_failed":
-      return "세션 연결 실패";
-    case "attach_stalled":
-      return "워커 연결 멈춤";
-    case "conflict":
-      return "파일 충돌";
-    default:
-      return kind;
-  }
-}
-
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const afState = useSnapshotData((s) => s.af, undefined);
   const [busy, setBusy] = useState(false);
   const [bestEffortNotice, setBestEffortNotice] = useState(false);
@@ -101,8 +77,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       ? afState?.projects.find((p) => p.id === item.projectId)?.scope?.grade
       : undefined) ?? afState?.scope?.grade;
   const conflictFiles =
-    item.kind === "conflict" && Array.isArray(afPayload?.files)
-      ? afPayload.files.filter((f): f is string => typeof f === "string")
+    item.kind === "conflict" && Array.isArray(afPayload?.overlappingPaths)
+      ? afPayload.overlappingPaths.filter((f): f is string => typeof f === "string")
       : [];
 
   const handleAction = async (overrideBody?: Record<string, unknown>) => {
@@ -179,14 +155,22 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         ? afPayload.cardKey
         : null;
 
-  const tone = kindTone(item.kind);
+  const known = isKnownInboxItemKind(item.kind);
+  const tone = known ? kindTone(item.kind) : "idle";
+  const kindName = isKnownInboxItemKind(item.kind)
+    ? t(`inbox.kindName.${item.kind}`)
+    : t("inbox.badgeNotice");
   const summaryItems: KeyValueItem[] = [
-    { key: "kind", label: "Kind", value: <span className="mono">{item.kind}</span> },
+    {
+      key: "kind",
+      label: t("inbox.afKind"),
+      value: kindName,
+    },
     ...(op
       ? [
           {
             key: "op",
-            label: "Action",
+            label: t("inbox.afAction"),
             value: (
               <span className="mono">
                 {op}
@@ -200,16 +184,22 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       ? [
           {
             key: "grade",
-            label: "Scope",
-            value: <span className="mono">Grade {projectGrade}</span>,
+            label: t("inbox.afScope"),
+            value: <span className="mono">{t("inbox.afScopeGrade", { grade: projectGrade })}</span>,
           },
         ]
       : []),
     ...(runSummary
-      ? [{ key: "run", label: "Run", value: <span className="mono">{runSummary}</span> }]
+      ? [{ key: "run", label: t("inbox.afRun"), value: <span className="mono">{runSummary}</span> }]
       : []),
     ...(cardSummary
-      ? [{ key: "card", label: "Card", value: <span className="mono">{cardSummary}</span> }]
+      ? [
+          {
+            key: "card",
+            label: t("inbox.afCard"),
+            value: <span className="mono">{cardSummary}</span>,
+          },
+        ]
       : []),
   ];
 
@@ -230,7 +220,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       }
     >
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone={tone}>{kindLabel(item.kind)}</Badge>
+        <Badge tone={tone}>{kindName}</Badge>
         <h3 className="min-w-0 flex-1 text-sm font-semibold text-[var(--fg,var(--foreground))]">
           {item.title}
         </h3>
@@ -243,7 +233,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         </span>
       </div>
 
-      <AuthoritySummary heading="AgentFlow 검증 요약" items={summaryItems}>
+      <AuthoritySummary heading="Nara 검증 요약" items={summaryItems}>
         {conflictFiles.length > 0 && (
           <div
             data-testid="af-inbox-conflict-files"
@@ -264,7 +254,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
 
       {item.body && (
         <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
-          <span className="bh">Bot text (reference only · not verified input)</span>
+          <span className="bh">{t("inbox.afBotText")}</span>
           <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
         </div>
       )}

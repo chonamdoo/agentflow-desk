@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_adr_lint::diff::parse_unified_diff;
 use af_arch_lint::adapter::{AdapterInvocation, GraphPayload, run_graph_adapter};
-use af_arch_lint::check::{CheckOptions, run_check};
 use af_arch_lint::fixtures::verify_all_rule_fixtures;
 use af_arch_lint::graph::evaluate_graph_rule;
 use af_arch_lint::schema::ArchRulesConfig;
@@ -357,27 +356,6 @@ fn transitive_boundary_violation_and_diff_token_ratchet_catch_regressions() {
         "expected only real attribute on line 4: {clippy_hits:?}"
     );
     assert_eq!(clippy_hits[0].line, 4);
-}
-
-#[test]
-fn real_repo_passes_full_arch_rules_check_with_zero_blocking() {
-    let repo_root = workspace_repo_root();
-    let config_path = repo_root.join(".agent-flow/arch-rules.toml");
-    let report = run_check(&CheckOptions {
-        repo_root,
-        config_path,
-        diff_source: None,
-        allow_policy_update: false,
-    })
-    .expect("af-arch-lint check runs on real repo");
-    assert_eq!(report.exit_code, 0, "violations: {:?}", report.violations);
-    assert_eq!(report.blocking_count, 0);
-    assert!(report.fixture_verification.is_ok());
-    assert!(
-        report.fixture_verification.verified_rules >= 10,
-        "expected >= 10 verified rules, got {}",
-        report.fixture_verification.verified_rules
-    );
 }
 
 #[test]

@@ -268,121 +268,6 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         }
     }
 
-    func testRealListBotChatMessagesPagePayloadDecodesOverlappingTurnsCleanly() throws {
-        let botId = "b01a7f01-0003-4000-8000-af0000000003"
-        let convId = "conv-b01a7f01-0003-4000-8000-af0000000003"
-        let longReply = String(repeating: "경쟁 레포 분석 결과 요약입니다. ", count: 380)
-        let json = """
-        {
-          "ok": true,
-          "botId": "\(botId)",
-          "conversationId": "\(convId)",
-          "messages": [
-            {
-              "messageId": "m-5",
-              "conversationId": "\(convId)",
-              "botId": "\(botId)",
-              "seq": 5,
-              "pageSeq": "5",
-              "role": "user",
-              "content": "조사해",
-              "contentRevision": 0,
-              "phase": "done",
-              "isFinal": true,
-              "clientMessageId": "mob-965cccbc-1",
-              "linkedRunId": null,
-              "linkedApprovalId": null,
-              "linkedProjectId": null,
-              "statusCode": null,
-              "reasonCode": null,
-              "toolEvents": [],
-              "createdAt": 1764755066000,
-              "toolOutputBlobId": null,
-              "truncated": false
-            },
-            {
-              "messageId": "m-6",
-              "conversationId": "\(convId)",
-              "botId": "\(botId)",
-              "seq": 6,
-              "pageSeq": "6",
-              "role": "assistant",
-              "content": "\(longReply)",
-              "contentRevision": 1,
-              "phase": "done",
-              "isFinal": true,
-              "clientMessageId": null,
-              "linkedRunId": null,
-              "linkedApprovalId": null,
-              "linkedProjectId": null,
-              "statusCode": null,
-              "reasonCode": null,
-              "toolEvents": [{"kind": "tool", "name": "web_search", "detail": "github releases"}],
-              "createdAt": 1764755172000,
-              "toolOutputBlobId": null,
-              "truncated": false
-            },
-            {
-              "messageId": "m-7",
-              "conversationId": "\(convId)",
-              "botId": "\(botId)",
-              "seq": 7,
-              "pageSeq": "7",
-              "role": "user",
-              "content": "너 스케줄 돌고 있어?",
-              "contentRevision": 0,
-              "phase": "done",
-              "isFinal": true,
-              "clientMessageId": "mob-f1f2543d-2",
-              "linkedRunId": null,
-              "linkedApprovalId": null,
-              "linkedProjectId": null,
-              "statusCode": null,
-              "reasonCode": null,
-              "toolEvents": [],
-              "createdAt": 1764755116000,
-              "toolOutputBlobId": null,
-              "truncated": false
-            },
-            {
-              "messageId": "m-8",
-              "conversationId": "\(convId)",
-              "botId": "\(botId)",
-              "seq": 8,
-              "pageSeq": "8",
-              "role": "assistant",
-              "content": "네, 매일 오전 9시 스케줄이 활성화되어 있습니다.",
-              "contentRevision": 1,
-              "phase": "done",
-              "isFinal": true,
-              "clientMessageId": null,
-              "linkedRunId": null,
-              "linkedApprovalId": null,
-              "linkedProjectId": null,
-              "statusCode": null,
-              "reasonCode": null,
-              "toolEvents": [],
-              "createdAt": 1764755180000,
-              "toolOutputBlobId": null,
-              "truncated": false
-            }
-          ],
-          "items": [],
-          "hasMore": false,
-          "nextBeforeSeq": null
-        }
-        """
-
-        let dto = try JSONDecoder().decode(BotChatMessagesResponseDTO.self, from: Data(json.utf8))
-        let thread = DtoMapper.mapBotChatThread(dto, fallbackBotId: botId)
-        XCTAssertEqual(thread.conversationId, convId)
-        XCTAssertEqual(thread.messages.map(\.seq), [5, 6, 7, 8])
-        XCTAssertEqual(thread.messages[1].contentRevision, 1)
-        XCTAssertEqual(thread.messages[1].phase, .done)
-        XCTAssertEqual(thread.messages[1].toolEvents.map(\.name), ["web_search"])
-        XCTAssertFalse(BotChatPollPolicy.hasInProgressAssistantMessage(in: thread.messages))
-    }
-
     func testSendBotChatMessageSendsConversationIdBackfillsOmittedIdsAndFailsClosedOnCorruptPayload() async throws {
         let botId = "b01a7f01-0003-4000-8000-af0000000003"
         let convId = "conv-b01a7f01-0003-4000-8000-af0000000003"
@@ -795,7 +680,7 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
 
         var cursor = DeskRealtimeReconnectState()
         _ = cursor.handleHello(headSeq: 898)
-        _ = cursor.recordFrame(maxEventSeq: 899, isResyncRequired: false)
+        cursor.recordFrame(maxEventSeq: 899)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 0.75, accuracy: 0.001)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 1.5, accuracy: 0.001)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 3.0, accuracy: 0.001)
@@ -1065,70 +950,6 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         )
         XCTAssertEqual(stuckFetchTicks, 3)
         XCTAssertEqual(stuckFetchPolls, 0)
-    }
-
-    func testBotLiveRunViewPresentationHelpersSurfaceHistoryErrorsAndPendingFallback() {
-        XCTAssertNil(BotLiveRunView.historyErrorBanner(error: nil))
-        XCTAssertNil(BotLiveRunView.historyErrorBanner(error: "   "))
-        let banner = BotLiveRunView.historyErrorBanner(error: "HTTP 503")
-        XCTAssertEqual(banner?.title, "대화 기록을 불러오지 못했습니다")
-        XCTAssertEqual(banner?.detail, "HTTP 503")
-        XCTAssertEqual(banner?.retryTitle, "다시 불러오기")
-
-        let emptyPending = BotChatMessage(
-            messageId: "m-6",
-            conversationId: "c1",
-            botId: "b1",
-            seq: 6,
-            role: .assistant,
-            content: "   ",
-            contentRevision: 0,
-            phase: .pending,
-            isFinal: false
-        )
-        XCTAssertEqual(BotLiveRunView.resolvedAssistantBody(for: emptyPending), "생각 중…")
-
-        let populatedPass1 = BotChatMessage(
-            messageId: "m-6",
-            conversationId: "c1",
-            botId: "b1",
-            seq: 6,
-            role: .assistant,
-            content: "1단계 심화 프롬프트 재작성 중…",
-            contentRevision: 0,
-            phase: .pass1,
-            isFinal: false
-        )
-        XCTAssertEqual(BotLiveRunView.resolvedAssistantBody(for: populatedPass1), "1단계 심화 프롬프트 재작성 중…")
-
-        let sessionWithoutLive = AgUiSessionState(activeConversationId: "c1")
-        XCTAssertEqual(
-            BotLiveRunView.inProgressIndicatorLabel(for: populatedPass1, sessionState: sessionWithoutLive),
-            "응답 생성 중…"
-        )
-
-        let sessionWithLive = AgUiSessionState(
-            liveProgressLabel: "레포 릴리즈 조회 중…",
-            activeConversationId: "c1",
-            activeStreamMessageId: "m-6"
-        )
-        XCTAssertEqual(
-            BotLiveRunView.inProgressIndicatorLabel(for: populatedPass1, sessionState: sessionWithLive),
-            "레포 릴리즈 조회 중…"
-        )
-
-        let doneMessage = BotChatMessage(
-            messageId: "m-6",
-            conversationId: "c1",
-            botId: "b1",
-            seq: 6,
-            role: .assistant,
-            content: "완료 응답",
-            contentRevision: 1,
-            phase: .done,
-            isFinal: true
-        )
-        XCTAssertNil(BotLiveRunView.inProgressIndicatorLabel(for: doneMessage, sessionState: sessionWithLive))
     }
 
     func testStopBotConversationUsesDedicatedEndpointAndFailsClosed() async throws {

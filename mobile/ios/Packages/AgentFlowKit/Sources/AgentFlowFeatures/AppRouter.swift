@@ -20,7 +20,6 @@ public enum AppRoute: Hashable, Sendable {
     case qaList
     case qaDetail(afRun: String, requestId: String, platform: QaPlatform?, attempt: Int?)
     case hostModeResume
-    case stopHandoff(runId: String, exitCode: Int?)
     case notifications
     case settings
     case workflowSettings
@@ -52,6 +51,11 @@ public enum AppRoute: Hashable, Sendable {
     }
 }
 
+public enum HostStartupRestoreState: Equatable, Sendable {
+    case pending
+    case completed
+}
+
 @MainActor
 @Observable
 public final class AppRouter {
@@ -77,10 +81,163 @@ public final class AppRouter {
     public var botsPath: [AppRoute] = [] {
         didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
     }
-    public var isPairingPresented: Bool = false
-    public var pendingDeepLinkURI: String?
+    public let sheetCoordinator = NaraSheetCoordinator()
+    private var hostStartupRestoreStates: [String: HostStartupRestoreState] = [:]
+    private var hostProjectsLoaded: Set<String> = []
+    private var pendingColdStartSession: (hostId: String, sessionId: String)?
+    private let lastSessionDefaults: UserDefaults
+    public var activeHostId: String?
 
-    public init() {}
+    private var _isPairingPresented: Bool = false
+    public var isPairingPresented: Bool {
+        get { _isPairingPresented }
+        set {
+            if newValue {
+                guard !_isPairingPresented else { return }
+                guard sheetCoordinator.presentSheet(id: "pairing") else { return }
+                _isPairingPresented = true
+            } else {
+                _isPairingPresented = false
+                sheetCoordinator.dismissSheet(id: "pairing")
+            }
+        }
+    }
+    public var linkNavigationEpoch: UInt64 = 0
+    public var pendingDeepLinkURI: String?
+    public private(set) var pendingAppLink: AppLink?
+    public private(set) var appLinkRequests = 0
+    public var linkNotice: String?
+
+    public init(lastSessionDefaults: UserDefaults = .standard) {
+        self.lastSessionDefaults = lastSessionDefaults
+    }
+
+    public var isWithinPhoneDepthLimit: Bool {
+        NaraShellDepth.isAllowed(self[keyPath: selectedPath].count)
+    }
+
+    public func recordLastProjectSession(hostId: String?, projectId: String, sessionId: String) {
+        guard let hostId, !hostId.isEmpty, !projectId.isEmpty, !sessionId.isEmpty else { return }
+        lastSessionDefaults.set(["projectId": projectId, "sessionId": sessionId], forKey: Self.lastSessionKey(hostId: hostId))
+    }
+
+    public func lastProjectSession(hostId: String?) -> (projectId: String, sessionId: String)? {
+        guard let hostId, !hostId.isEmpty,
+              let stored = lastSessionDefaults.dictionary(forKey: Self.lastSessionKey(hostId: hostId)),
+              let projectId = stored["projectId"] as? String, !projectId.isEmpty,
+              let sessionId = stored["sessionId"] as? String, !sessionId.isEmpty else {
+            return nil
+        }
+        return (projectId, sessionId)
+    }
+
+    public func resolveStartupSession(hostId: String?, projects: [ProjectSummary]) -> AppRoute? {
+        let activeSessionsByProject: [(ProjectSummary, ProjectSessionSummary)] = projects
+            .flatMap { project in
+                project.sessions
+                    .filter { !$0.isArchived && ($0.projectId.isEmpty || $0.projectId == project.id) }
+                    .map { (project, $0) }
+            }
+            .sorted {
+                ($0.1.updatedAt ?? .distantPast) > ($1.1.updatedAt ?? .distantPast)
+            }
+        if let saved = lastProjectSession(hostId: hostId) {
+            if let match = activeSessionsByProject.first(where: { $0.0.id == saved.projectId && $0.1.id == saved.sessionId }) {
+                return .projectSession(
+                    projectId: match.0.id,
+                    sessionId: match.1.id,
+                    projectName: match.0.name,
+                    initialTitle: match.1.title
+                )
+            }
+            if let latestInProject = activeSessionsByProject.first(where: { $0.0.id == saved.projectId }) {
+                return .projectSession(
+                    projectId: latestInProject.0.id,
+                    sessionId: latestInProject.1.id,
+                    projectName: latestInProject.0.name,
+                    initialTitle: latestInProject.1.title
+                )
+            }
+        }
+        if let latest = activeSessionsByProject.first {
+            return .projectSession(
+                projectId: latest.0.id,
+                sessionId: latest.1.id,
+                projectName: latest.0.name,
+                initialTitle: latest.1.title
+            )
+        }
+        return nil
+    }
+
+    public func startupRestoreState(for hostId: String?) -> HostStartupRestoreState {
+        guard let hostId, !hostId.isEmpty else { return .completed }
+        return hostStartupRestoreStates[hostId, default: .pending]
+    }
+
+    @discardableResult
+    public func markHostProjectsLoaded(hostId: String?, projects: [ProjectSummary]) -> Bool {
+        guard let hostId, !hostId.isEmpty else { return false }
+        hostProjectsLoaded.insert(hostId)
+        if let pending = pendingColdStartSession, pending.hostId == hostId {
+            for project in projects {
+                if let session = project.sessions.first(where: { $0.id == pending.sessionId && !$0.isArchived && $0.projectId == project.id }) {
+                    recordLastProjectSession(hostId: hostId, projectId: project.id, sessionId: session.id)
+                    pendingColdStartSession = nil
+                    break
+                }
+            }
+        }
+        return openLastProjectSessionIfNeeded(hostId: hostId, projects: projects, didFinishInitialLoad: true)
+    }
+
+    @discardableResult
+    public func openLastProjectSessionIfNeeded(
+        hostId: String?,
+        projects: [ProjectSummary],
+        didFinishInitialLoad: Bool = false
+    ) -> Bool {
+        guard let hostId, !hostId.isEmpty,
+              hostStartupRestoreStates[hostId, default: .pending] == .pending else {
+            return false
+        }
+        if didFinishInitialLoad {
+            hostProjectsLoaded.insert(hostId)
+        }
+        guard selectedTab == .home,
+              homePath.isEmpty,
+              pendingAppLink == nil,
+              !isPairingPresented else {
+            return false
+        }
+        guard hostProjectsLoaded.contains(hostId) else {
+            return false
+        }
+        hostStartupRestoreStates[hostId] = .completed
+        guard let route = resolveStartupSession(hostId: hostId, projects: projects) else {
+            return false
+        }
+        homePath.append(route)
+        return true
+    }
+
+    public func markStartupRestoreHandled(for hostId: String?) {
+        guard let hostId, !hostId.isEmpty else { return }
+        hostStartupRestoreStates[hostId] = .completed
+    }
+
+    public func resetStartupRestore(for hostId: String?) {
+        guard let hostId, !hostId.isEmpty else { return }
+        hostStartupRestoreStates[hostId] = .pending
+        hostProjectsLoaded.remove(hostId)
+        if pendingColdStartSession?.hostId != hostId {
+            pendingColdStartSession = nil
+        }
+    }
+
+    private static func lastSessionKey(hostId: String) -> String {
+        "nara.lastSession.\(hostId)"
+    }
 
     private var selectedPath: ReferenceWritableKeyPath<AppRouter, [AppRoute]> {
         switch selectedTab {
@@ -126,6 +283,14 @@ public final class AppRouter {
         }
     }
 
+    func leavePreviousComputer() {
+        projectDetailId = nil
+        homePath.removeAll { !$0.isSettings }
+        confirmationsPath.removeAll { !$0.isSettings }
+        projectsPath.removeAll { !$0.isSettings }
+        botsPath.removeAll { !$0.isSettings }
+    }
+
     func reconcileProjects(_ ids: Set<String>) {
         if let projectDetailId, !ids.contains(projectDetailId) {
             self.projectDetailId = nil
@@ -138,8 +303,10 @@ public final class AppRouter {
         var include = true
         return path.filter { route in
             switch route {
-            case .projectWork(let id), .newProjectSession(let id, _), .projectSession(let id, _, _, _):
+            case .projectWork(let id), .newProjectSession(let id, _):
                 include = ids.contains(id)
+            case .projectSession(let id, _, _, _):
+                include = id.isEmpty || ids.contains(id)
             default:
                 break
             }
@@ -148,13 +315,35 @@ public final class AppRouter {
     }
 
     public func push(_ route: AppRoute) {
+        if selectedTab == .home, !isPairingPresented {
+            markStartupRestoreHandled(for: activeHostId)
+        }
+        if case .projectSession(let projectId, let sessionId, _, _) = route {
+            if !projectId.isEmpty {
+                recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+                pendingColdStartSession = nil
+            } else if let activeHostId, !activeHostId.isEmpty {
+                pendingColdStartSession = (hostId: activeHostId, sessionId: sessionId)
+            }
+        }
         self[keyPath: selectedPath].append(route)
     }
 
     func replace(_ expected: AppRoute, with route: AppRoute) {
         guard self[keyPath: selectedPath].last == expected else { return }
+        if case .projectSession(let projectId, let sessionId, _, _) = route {
+            if !projectId.isEmpty {
+                recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+                pendingColdStartSession = nil
+            }
+        }
         let index = self[keyPath: selectedPath].count - 1
         self[keyPath: selectedPath][index] = route
+    }
+
+    func follow(from expected: AppRoute, to route: AppRoute) {
+        guard self[keyPath: selectedPath].last == expected else { return }
+        push(route)
     }
 
     func pop() {
@@ -181,6 +370,10 @@ public final class AppRouter {
     }
 
     public func openQaAnchor(_ anchor: QaResumeAnchor) {
+        isPairingPresented = false
+        sheetCoordinator.reset()
+        markStartupRestoreHandled(for: activeHostId)
+        linkNavigationEpoch &+= 1
         selectedTab = .projects
         let target = AppRoute.qaDetail(
             afRun: anchor.afRun,
@@ -200,8 +393,113 @@ public final class AppRouter {
         }
         let scheme = url.scheme?.lowercased()
         guard scheme == "agentflow" || scheme == "afdesk-pair" else { return }
-        pendingDeepLinkURI = url.absoluteString
-        isPairingPresented = true
+        if AppLink.isPairing(url) {
+            pendingDeepLinkURI = url.absoluteString
+            isPairingPresented = true
+        } else if let link = AppLink.parse(url) {
+            receive(link)
+        } else {
+            linkNotice = "링크 주소가 올바르지 않아 화면을 열지 않았습니다."
+        }
+    }
+
+    func handleNotificationTap(_ tap: NotificationTap) {
+        switch tap {
+        case .qa(let payload): handleQaPushPayload(payload)
+        case .approval(let link): receive(link)
+        }
+    }
+
+    func receive(_ link: AppLink) {
+        linkNotice = nil
+        pendingAppLink = link
+        appLinkRequests += 1
+    }
+
+    func openPendingAppLink(connection: ConnectionState, bots: [BotSummary], projects: [ProjectSummary]) {
+        guard let link = pendingAppLink else { return }
+        guard let profile = connection.activeProfile else {
+            if connection.hasLoadedProfiles {
+                linkNotice = "연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 이 링크를 엽니다."
+            }
+            return
+        }
+        let currentDeviceId = connection.devices.first(where: \.isCurrent)?.id
+        let needsDevice = link.deviceId != nil && currentDeviceId == nil
+            && link.isAddressed(to: profile, deviceId: link.deviceId)
+        if needsDevice, !connection.hasCheckedDevices { return }
+        pendingAppLink = nil
+        linkNotice = nil
+        if needsDevice {
+            linkNotice = "이 휴대폰에서 열 링크인지 확인하지 못했습니다. 연결 상태를 확인한 뒤 다시 열어 주세요."
+            markStartupRestoreHandled(for: profile.id)
+            return
+        }
+        guard link.isAddressed(to: profile, deviceId: currentDeviceId) else {
+            linkNotice = "지금 연결된 컴퓨터의 링크가 아닙니다. 설정에서 해당 컴퓨터로 전환한 뒤 다시 열어 주세요."
+            markStartupRestoreHandled(for: profile.id)
+            return
+        }
+        isPairingPresented = false
+        sheetCoordinator.reset()
+        activeHostId = profile.id
+        markStartupRestoreHandled(for: profile.id)
+        linkNavigationEpoch &+= 1
+        switch link.target {
+        case .approval(let id):
+            open(.approval(approvalId: id))
+        case .bot(let id):
+            open(Self.botRoute(id: id, bots: bots))
+        case .session(let id, let projectName):
+            open(Self.sessionRoute(id: id, projectName: projectName, projects: projects))
+        case .room(let id):
+            open(.roomDetail(roomId: id, roomName: "그룹 대화"))
+        case .notifications:
+            open(.notifications)
+        }
+    }
+
+    func openNotification(_ item: NotificationItem, bots: [BotSummary], projects: [ProjectSummary]) {
+        if item.isApproval {
+            open(.approval(approvalId: item.id))
+        } else if let sessionId = item.sessionId {
+            if let bot = bots.first(where: { $0.id == sessionId || $0.activeRunId == sessionId }) {
+                open(Self.botRoute(id: bot.id, bots: bots))
+            } else {
+                open(Self.sessionRoute(id: sessionId, projectId: item.projectId, title: item.title, projects: projects))
+            }
+        } else {
+            selectedTab = .confirmations
+            confirmationsPath = []
+        }
+    }
+
+    private func open(_ route: AppRoute) {
+        guard self[keyPath: selectedPath].last != route else { return }
+        push(route)
+    }
+
+    private static func botRoute(id: String, bots: [BotSummary]) -> AppRoute {
+        let bot = bots.first { $0.id == id }
+        return .botThread(botId: id, botName: bot?.displayName ?? "봇 대화", runId: bot?.activeRunId)
+    }
+
+    private static func sessionRoute(
+        id: String,
+        projectId: String? = nil,
+        projectName: String = "",
+        title: String = "대화",
+        projects: [ProjectSummary]
+    ) -> AppRoute {
+        let project = projects.first { project in project.sessions.contains { $0.id == id } }
+            ?? projects.first { $0.id == projectId }
+        let session = project?.sessions.first { $0.id == id }
+        return .projectSession(
+            projectId: project?.id ?? "",
+            sessionId: id,
+            projectName: project?.name ?? projectName,
+            initialTitle: session?.title ?? title
+        )
     }
 }
 
@@ -320,7 +618,7 @@ public final class BotLiveStreamViewModel {
             guard let self else { return }
             guard let profile = await self.profileStore.activeProfile(),
                   let url = profile.agUiStreamURL(botId: botId, runId: runId) else {
-                self.sessionState.connectionStatus = .failed("연결된 Desk 호스트가 없습니다.")
+                self.sessionState.connectionStatus = .failed("연결된 Nara 호스트가 없습니다.")
                 return
             }
             let thread = GenUiThread(hostId: profile.id, botId: botId)

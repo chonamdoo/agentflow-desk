@@ -256,6 +256,7 @@ fn claude_isolation_args_separate_session_bot_and_af_worker() {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -298,6 +299,7 @@ fn claude_isolation_args_separate_session_bot_and_af_worker() {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -351,6 +353,7 @@ fn claude_isolation_args_separate_session_bot_and_af_worker() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -425,6 +428,7 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -458,6 +462,18 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
                 deny_read.iter().any(|v| v.as_str() == Some(pat)),
                 "missing denyRead pattern {pat} in {deny_read:?}"
             );
+        }
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .filter(|provider| *provider != SupportedProvider::Claude)
+        {
+            for dir in provider.descriptor().settings_dirs() {
+                let pat = format!("~/{dir}");
+                assert!(
+                    deny_read.iter().any(|v| v.as_str() == Some(pat.as_str())),
+                    "missing denyRead pattern {pat} in {deny_read:?}"
+                );
+            }
         }
         let canon_fake_home = fs::canonicalize(&fake_home).expect("canon fake home");
         let expected_synth_ssh = canon_fake_home.join(".ssh").display().to_string();
@@ -573,6 +589,7 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[SavedChatAttachment {
@@ -704,6 +721,7 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -762,6 +780,7 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -839,6 +858,7 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[SavedChatAttachment {

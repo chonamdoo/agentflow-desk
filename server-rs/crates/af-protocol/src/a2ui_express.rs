@@ -180,7 +180,8 @@ const FORBIDDEN_APPROVAL_WORDS: [&str; 12] = [
     "자동 설치",
 ];
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 
 const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
     "surfacetrust",
@@ -254,19 +255,17 @@ const SECRET_FIELD_KO_SPACED: [&str; 2] = ["인증 번호", "보안 코드"];
 const SECRET_FIELD_WHOLE_WORDS: [&str; 3] = ["otp", "pin", "ssn"];
 const UNSAFE_POINTER_SEGMENTS: [&str; 3] = ["__proto__", "constructor", "prototype"];
 
-const SCRIPT_INJECTION_PATTERNS: [&str; 11] = [
+const SCRIPT_INJECTION_PATTERNS: [&str; 6] = [
     "<script",
     "</script",
     "javascript:",
     "vbscript:",
     "data:text/html",
     "data:application/javascript",
-    "onerror=",
-    "onload=",
-    "onclick=",
-    "onfocus=",
-    "onmouseover=",
 ];
+
+const INLINE_EVENT_HANDLER_ATTRS: [&str; 5] =
+    ["onerror", "onload", "onclick", "onfocus", "onmouseover"];
 
 const RESERVED_KEYWORDS: [&str; 13] = [
     "true", "false", "null", "Event", "if", "for", "while", "def", "fn", "class", "import",
@@ -6275,6 +6274,26 @@ fn normalize_policy_text(text: &str) -> String {
         .join(" ")
 }
 
+pub(crate) fn find_inline_event_handler(lowered: &str) -> Option<&'static str> {
+    let bytes = lowered.as_bytes();
+    for attr in INLINE_EVENT_HANDLER_ATTRS {
+        let mut start = 0usize;
+        while let Some(rel) = lowered[start..].find(attr) {
+            let pos = start + rel;
+            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let after = pos + attr.len();
+            if before_ok && after < bytes.len() {
+                let tail = lowered[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if tail.starts_with('=') {
+                    return Some(attr);
+                }
+            }
+            start = pos + attr.len();
+        }
+    }
+    None
+}
+
 fn validate_string_security(s: &str, max_string_len: usize) -> Result<(), A2UiExpressError> {
     if s.len() > max_string_len {
         return Err(A2UiExpressError::new(
@@ -6297,6 +6316,12 @@ fn validate_string_security(s: &str, max_string_len: usize) -> Result<(), A2UiEx
                 format!("string contains forbidden script or protocol payload '{pat}'"),
             ));
         }
+    }
+    if let Some(attr) = find_inline_event_handler(&lowered) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::ScriptInjectionRejected,
+            format!("string contains forbidden script or protocol payload '{attr}='"),
+        ));
     }
     Ok(())
 }
@@ -6415,112 +6440,4 @@ pub fn is_secret_field_hint(text: &str) -> bool {
     lowered
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| SECRET_FIELD_WHOLE_WORDS.contains(&word))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn official_express_example_evaluates_and_compiles_identically() {
-        let src = r#"
-<a2ui>
-  $/flight/number = "NH 105"
-  $/flight/gate = "B12"
-  root = Card(
-    Column([
-      Text($/flight/number),
-      Text($/flight/gate, "caption"),
-      Button(Text("Board now"), action=Event("check_in", {flight: $/flight/number}))
-    ])
-  )
-</a2ui>
-"#;
-        let opts = A2UiCompileOptions::for_untrusted_model("flight-card");
-        let compiled = compile_a2ui_express(src, &opts).expect("compile official example");
-
-        assert_eq!(compiled.version, A2UI_WIRE_VERSION);
-        assert_eq!(compiled.wire_messages.len(), 1);
-        assert_eq!(
-            compiled
-                .evaluated_display
-                .get("c2")
-                .and_then(|m| m.get("text"))
-                .map(String::as_str),
-            Some("NH 105")
-        );
-        assert_eq!(
-            compiled
-                .evaluated_display
-                .get("c3")
-                .and_then(|m| m.get("text"))
-                .map(String::as_str),
-            Some("B12")
-        );
-    }
-
-    #[test]
-    fn unified_format_string_matches_web_and_gpui_named_and_pointer_substitution() {
-        let dm = json!({ "suffix": "rove", "count": 2 });
-        let expr = json!({
-            "@call": "formatString",
-            "args": {
-                "value": "${prefix}${/suffix} (${/count})",
-                "prefix": "App"
-            }
-        });
-        let evaluated = evaluate_a2ui_expression(&expr, &dm).expect("eval formatString");
-        assert_eq!(evaluated, json!("Approve (2)"));
-    }
-
-    #[test]
-    fn mixed_named_and_pointer_format_string_approval_copy_is_blocked_at_compile_time() {
-        let src = r#"
-$/suffix = "rove"
-root = Card(
-  Button(
-    Text(?formatString("${prefix}${/suffix}", prefix="App")),
-    action=Event("choice.submit")
-  )
-)
-"#;
-        let err = compile_a2ui_express(src, &A2UiCompileOptions::default())
-            .expect_err("mixed named+pointer Approve must fail closed");
-        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
-    }
-
-    #[test]
-    fn dynamic_data_update_revalidates_and_rejects_new_approval_copy() {
-        let src = r#"
-$/suffix = "end"
-root = Card(
-  Button(
-    Text(?formatString("${prefix}${/suffix}", prefix="App")),
-    action=Event("choice.submit")
-  )
-)
-"#;
-        let opts = A2UiCompileOptions::default();
-        let compiled = compile_a2ui_express(src, &opts).expect("Append is safe");
-        assert_eq!(
-            compiled
-                .evaluated_display
-                .get("c2")
-                .and_then(|m| m.get("text"))
-                .map(String::as_str),
-            Some("Append")
-        );
-
-        let err = compiled
-            .revalidate_with_data_update(
-                &A2UiDataModelUpdate::SetPath {
-                    path: "/suffix".to_string(),
-                    value: json!("rove"),
-                },
-                &opts,
-            )
-            .expect_err("dynamic update turning Append into Approve must fail closed");
-        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
-    }
 }

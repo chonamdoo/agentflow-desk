@@ -1,6 +1,5 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Stdio;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,7 +9,6 @@ use http::{HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -299,6 +297,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 }
 
 const SUPERVISED_CLAUDE: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 kind=unexpected
 case " $* " in
     " --version " | " auth status ") kind=discovery ;;
@@ -342,46 +341,6 @@ else
 fi
 exit 0
 "#;
-
-#[tokio::test]
-async fn supervised_claude_fixture_reaps_its_stdin_writer_while_stdin_stays_open() {
-    let server = TestServer::start("subagent-claude-open-stdin").await;
-    let cli = server.root.join("fake-claude");
-    fs::write(&cli, SUPERVISED_CLAUDE).unwrap();
-    fs::write(server.root.join("release"), "").unwrap();
-    let mut process = tokio::process::Command::new("/bin/sh")
-        .arg(&cli)
-        .args([
-            "--input-format",
-            "stream-json",
-            "--permission-prompt-tool",
-            "stdio",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut held_stdin = process.stdin.take().unwrap();
-    held_stdin.write_all(b"held\n").await.unwrap();
-    held_stdin.flush().await.unwrap();
-    let output = tokio::time::timeout(Duration::from_secs(10), process.wait_with_output())
-        .await
-        .expect("fixture and its stdin writer must exit while stdin is open")
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        fs::read_to_string(cli.with_extension("capture")).unwrap(),
-        "open\n"
-    );
-    assert_eq!(
-        fs::read_to_string(cli.with_extension("stdin")).unwrap(),
-        "held\n"
-    );
-    drop(held_stdin);
-    server.stop().await;
-}
 
 #[tokio::test]
 async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {

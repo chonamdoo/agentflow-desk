@@ -164,7 +164,7 @@ const StudioSessionWireSchema = z
     model: z.string().default(""),
     provider: z.string().default(""),
     effort: z.string().default("medium"),
-    contextUsedPct: z.number().default(0),
+    contextUsedPct: z.number().nullable().optional(),
     activeCount: z.number().int().min(0).default(0),
     createdAt: z.string().optional(),
     updatedAt: z.string().default(""),

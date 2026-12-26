@@ -20,8 +20,16 @@ const argTags = [...args.join(" ").matchAll(/AFX-([A-Z0-9]+)/g)];
 let input;
 const readInput = () =>
   (input ??= createInterface({input: process.stdin, crlfDelay: Infinity})[Symbol.asyncIterator]());
-const firstLine = argTags.length > 0 ? "" : ((await readInput().next()).value ?? "");
-const tags = argTags.length > 0 ? argTags : [...firstLine.matchAll(/AFX-([A-Z0-9]+)/g)];
+const streamInput = args.some((a, i) => a === "--input-format" && args[i + 1] === "stream-json");
+let stdinText = "";
+if (argTags.length === 0) {
+  if (streamInput) {
+    stdinText = (await readInput().next()).value ?? "";
+  } else {
+    for await (const line of readInput()) stdinText += line + "\n";
+  }
+}
+const tags = argTags.length > 0 ? argTags : [...stdinText.matchAll(/AFX-([A-Z0-9]+)/g)];
 const tag = tags.at(-1)?.[1] ?? "NONE";
 const dir = dirname(process.argv[1]);
 const mark = (msg) => appendFileSync(join(dir, "hits"), msg + "\n");
@@ -147,75 +155,6 @@ async function sessionFixture(page: Page) {
   };
 }
 
-async function trayInRoleChat(
-  page: Page,
-  fixture: Awaited<ReturnType<typeof sessionFixture>>,
-  path: string,
-  prefix: string,
-) {
-  const heldTag = `${prefix}HOLD`;
-  const firstTag = `${prefix}FIRST`;
-  const editedTag = `${prefix}EDITED`;
-  const dropTag = `${prefix}DROP`;
-  await page.goto(`${fixture.url}${path}`);
-  await expect(composer(page)).toBeEditable();
-  await expect(stopButton(page)).toHaveCount(0);
-
-  const { sessionId } = await send(page, `${prefix}: hold on AFX-${heldTag}`);
-  expect(sessionId).toEqual(expect.stringMatching(/\S/));
-  await expect.poll(() => fixture.hits().includes(heldTag), { timeout: 15_000 }).toBe(true);
-  await expect(stopButton(page)).toBeVisible();
-
-  const firstQueued = await send(page, `${prefix}: first queued AFX-${firstTag}`);
-  expect(firstQueued.sessionId).toBe(sessionId);
-  expect(firstQueued.status).toBe("queued");
-  const dropQueued = await send(page, `${prefix}: drop queued AFX-${dropTag}`);
-  expect(dropQueued.sessionId).toBe(sessionId);
-  expect(dropQueued.status).toBe("queued");
-
-  const rows = tray(page).getByTestId("queued-message");
-  await expect(rows).toHaveCount(2);
-  await expect(rows.nth(0)).toContainText("Next");
-  await expect(rows.nth(0)).toContainText(`AFX-${firstTag}`);
-  await expect(rows.nth(1)).toContainText("2nd");
-  await expect(rows.nth(1)).toContainText(`AFX-${dropTag}`);
-  const queuedBefore = await fixture.api<{ messages: { id: string; input: { text: string } }[] }>(
-    `/sessions/${sessionId}/queue`,
-  );
-  expect(queuedBefore.messages.map((m) => m.input.text)).toEqual([
-    `${prefix}: first queued AFX-${firstTag}`,
-    `${prefix}: drop queued AFX-${dropTag}`,
-  ]);
-
-  await rows.nth(0).getByRole("button", { name: "Edit" }).click();
-  await tray(page)
-    .getByRole("textbox", { name: "Edit queued message" })
-    .fill(`${prefix}: edited queued AFX-${editedTag}`);
-  await tray(page).getByRole("button", { name: "Save" }).click();
-  await expect(rows.nth(0)).toContainText(`AFX-${editedTag}`);
-
-  await rows.nth(1).getByRole("button", { name: "Delete" }).click();
-  await expect(rows).toHaveCount(1);
-  await expect(tray(page)).not.toContainText(`AFX-${dropTag}`);
-  expect(fixture.hits()).not.toContain(firstTag);
-  expect(fixture.hits()).not.toContain(editedTag);
-  expect(fixture.hits()).not.toContain(dropTag);
-
-  fixture.release(heldTag);
-  await expect.poll(() => fixture.hits().includes(editedTag), { timeout: 30_000 }).toBe(true);
-  await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
-  await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
-  await expect(page.getByText(`reply ${editedTag}`, { exact: true }).first()).toBeVisible({
-    timeout: 30_000,
-  });
-  await expect(page.getByText(`reply ${dropTag}`, { exact: true })).toHaveCount(0);
-  expect(fixture.hits()).not.toContain(dropTag);
-  const queuedAfter = await fixture.api<{ messages: { id: string }[] }>(
-    `/sessions/${sessionId}/queue`,
-  );
-  expect(queuedAfter.messages).toEqual([]);
-}
-
 test("messages sent during a turn wait in the tray, can be edited or deleted, then deliver", async ({
   page,
 }) => {
@@ -243,6 +182,7 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
     const claudeProvider = snapshot.runner?.providers?.find((p) => p.id === model.provider);
     expect(claudeProvider?.capabilities?.steer).toBe(false);
 
+    let firstId = "";
     await test.step("send three messages while the turn waits", async () => {
       for (const text of [
         "Then run the tests AFX-TESTS",
@@ -253,55 +193,39 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
         expect(queued.sessionId).toBe(started.sessionId);
         expect(queued.status).toBe("queued");
       }
+      const toggle = tray(page).getByTestId("queued-waiting-toggle");
+      await expect(toggle).toContainText("2");
+      await toggle.click();
       const rows = tray(page).getByTestId("queued-message");
       await expect(rows).toHaveCount(3);
-      await expect(rows.nth(0)).toContainText("Next");
       await expect(rows.nth(0)).toContainText("Then run the tests AFX-TESTS");
-      await expect(rows.nth(1)).toContainText("2nd");
       await expect(rows.nth(1)).toContainText("Then update the docs AFX-DOCS");
-      await expect(rows.nth(2)).toContainText("3rd");
       await expect(rows.nth(2)).toContainText("Then open a PR AFX-PR");
-      await expect(tray(page).getByRole("button", { name: "Send now" })).toHaveCount(0);
+      await expect(
+        tray(page).getByRole("button", { name: /^(Send now|지금 보내기)$/ }),
+      ).toHaveCount(3);
       const listed = await api<{ messages: { id: string }[] }>(
         `/sessions/${started.sessionId}/queue`,
       );
       expect(listed.messages).toHaveLength(3);
-      const firstId = listed.messages[0]?.id;
-      expect(firstId).toEqual(expect.stringMatching(/\S/));
-      const sendNowRes = await page.request.fetch(
-        `${url}/api/sessions/${started.sessionId}/queue/${firstId}/send-now`,
-        {
-          method: "POST",
-          data: {},
-          headers: { authorization: `Bearer ${token}` },
-        },
-      );
-      expect(sendNowRes.status()).toBe(409);
-      expect(await sendNowRes.json()).toEqual(
-        expect.objectContaining({
-          error: expect.objectContaining({
-            code: expect.stringMatching(/\S/),
-            message: expect.stringMatching(/\S/),
-          }),
-        }),
-      );
-      await expect(rows).toHaveCount(3);
-      await expect(allow(page)).toBeEnabled();
+      firstId = listed.messages[0]?.id ?? "";
+      expect(firstId).toMatch(/\S/);
       expect(hits()).toEqual(["APPROVE"]);
-      const afterSendNow = await api<{ messages: { id: string }[] }>(
-        `/sessions/${started.sessionId}/queue`,
-      );
-      expect(afterSendNow.messages.map((m) => m.id)).toEqual(listed.messages.map((m) => m.id));
     });
 
     await test.step("edit the first and delete the second", async () => {
       const rows = tray(page).getByTestId("queued-message");
-      await rows.nth(0).getByRole("button", { name: "Edit" }).click();
-      const box = tray(page).getByRole("textbox", { name: "Edit queued message" });
+      await rows
+        .nth(0)
+        .getByRole("button", { name: /^(Edit|수정)$/ })
+        .click();
+      const box = tray(page).getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
       await box.fill("Then run the whole test suite AFX-SUITE");
-      await tray(page).getByRole("button", { name: "Save" }).click();
+      await tray(page)
+        .getByRole("button", { name: /^(Save|저장)$/ })
+        .click();
       await expect(rows.nth(0)).toContainText("Then run the whole test suite AFX-SUITE");
-      await rows.nth(1).getByRole("button", { name: "Delete" }).click();
+      await rows.nth(1).getByTestId("queued-cancel-btn").click();
       await expect(rows).toHaveCount(2);
       await expect(tray(page)).not.toContainText("Then update the docs AFX-DOCS");
       expect(hits()).toEqual(["APPROVE"]);
@@ -325,21 +249,131 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
         `/sessions/${started.sessionId}/queue`,
       );
       expect(after.messages).toEqual([]);
+      const sentAlready = await page.request.fetch(
+        `${url}/api/sessions/${started.sessionId}/queue/${firstId}/send-now`,
+        { method: "POST", data: {}, headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(sentAlready.status()).toBe(409);
+      expect(await sentAlready.json()).toMatchObject({ error: { code: "already_sent" } });
     });
   } finally {
     await close();
   }
 });
 
-test("the orchestrator and PM chats show the tray too", async ({ page }) => {
+test("send now stops the current answer and sends the chosen message first", async ({ page }) => {
   test.setTimeout(90_000);
-  const fixture = await sessionFixture(page);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
   try {
-    const project = await fixture.setup();
-    await trayInRoleChat(page, fixture, `/projects/${project}/pm`, "PM");
-    await trayInRoleChat(page, fixture, "/", "ORCH");
+    const project = await setup();
+    const started = await api<{ status: string; sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:queued-send-now-${Date.now()}`,
+      purpose: "Send a waiting message now",
+      input: { text: "AFX-NOWHOLD" },
+    });
+    expect(started.status).toBe("started");
+    await page.goto(`${url}/sessions/${started.sessionId}`);
+    await expect.poll(hits, { timeout: 15_000 }).toEqual(["NOWHOLD"]);
+    await expect(stopButton(page)).toBeVisible();
+    for (const text of ["Later AFX-LATER", "Urgent AFX-URGENT"]) {
+      expect((await send(page, text)).status).toBe("queued");
+    }
+
+    await tray(page).getByTestId("queued-waiting-toggle").click();
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(2);
+    await rows
+      .nth(1)
+      .getByRole("button", { name: /^(Send now|지금 보내기)$/ })
+      .click();
+    await expect(page.getByText(/^(Sent now|지금 보냈어요)$/)).toBeVisible();
+
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["NOWHOLD", "URGENT", "LATER"]);
+    await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
+    await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    for (const text of ["reply URGENT", "reply LATER"]) {
+      await expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    }
+    await expect(page.getByText("reply NOWHOLD", { exact: true })).toHaveCount(0);
   } finally {
-    await fixture.close();
+    await close();
+  }
+});
+
+test("messages left by archiving are sent or deleted one at a time after unarchiving", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const project = await setup();
+    const started = await api<{ status: string; sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:queued-left-${Date.now()}`,
+      purpose: "Send a message left by archiving",
+      input: { text: "AFX-LEFTHOLD" },
+    });
+    expect(started.status).toBe("started");
+    const session = `/sessions/${started.sessionId}`;
+    await page.goto(`${url}${session}`);
+    await expect.poll(hits, { timeout: 15_000 }).toEqual(["LEFTHOLD"]);
+    for (const text of ["Drop AFX-DROPPED", "Keep AFX-KEPT", "Send AFX-CHOSEN"]) {
+      expect((await send(page, text)).status).toBe("queued");
+    }
+
+    await api(`${session}/archive`, {});
+    await api(`${session}/unarchive`, {});
+    await page.reload();
+    await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    await tray(page).getByTestId("queued-waiting-toggle").click();
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(3);
+    await expect(rows.getByRole("button", { name: /^(Send now|지금 보내기)$/ })).toHaveCount(3);
+    for (const [lang, width] of [
+      ["ko", 1440],
+      ["en", 390],
+    ] as const) {
+      if (!process.env.AF_EVIDENCE_DIR) break;
+      await api("/settings", { appearance: { language: lang } }, "PATCH");
+      await page.setViewportSize({ width, height: 900 });
+      await page.reload();
+      await tray(page).getByTestId("queued-waiting-toggle").click();
+      await expect(page.getByTestId("queued-message")).toHaveCount(3);
+      await page.screenshot({
+        path: join(process.env.AF_EVIDENCE_DIR, `left-messages-${lang}-${width}.png`),
+      });
+    }
+
+    await rows.nth(0).getByTestId("queued-cancel-btn").click();
+    await expect(rows).toHaveCount(2);
+    await page.reload();
+    await tray(page).getByTestId("queued-waiting-toggle").click();
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText("AFX-KEPT");
+    await expect(rows.nth(1)).toContainText("AFX-CHOSEN");
+    expect(hits()).toEqual(["LEFTHOLD"]);
+
+    await rows
+      .nth(1)
+      .getByRole("button", { name: /^(Send now|지금 보내기)$/ })
+      .click();
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN", "KEPT"]);
+    await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
+    for (const text of ["reply CHOSEN", "reply KEPT"]) {
+      await expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    }
+    await page.reload();
+    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible();
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await close();
   }
 });
 

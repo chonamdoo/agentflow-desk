@@ -210,6 +210,7 @@ public struct SettingsView: View {
     private let connectorsError: String?
     private let onOpenQa: (() -> Void)?
     private let onOpenHealthStudio: (() -> Void)?
+    private let onQuietHoursChanged: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
     private let onOpenCapabilities: () -> Void
@@ -250,6 +251,7 @@ public struct SettingsView: View {
         connectorsError: String? = nil,
         onOpenQa: (() -> Void)? = nil,
         onOpenHealthStudio: (() -> Void)? = nil,
+        onQuietHoursChanged: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -269,6 +271,7 @@ public struct SettingsView: View {
         self.connectorsError = connectorsError
         self.onOpenQa = onOpenQa
         self.onOpenHealthStudio = onOpenHealthStudio
+        self.onQuietHoursChanged = onQuietHoursChanged
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -279,6 +282,7 @@ public struct SettingsView: View {
             initialValue: SettingsActionRelay(
                 onOpenQa: onOpenQa,
                 onOpenHealthStudio: onOpenHealthStudio,
+                onQuietHoursChanged: onQuietHoursChanged,
                 onOpenUsage: onOpenUsage,
                 onOpenIncidents: onOpenIncidents,
                 onOpenCapabilities: onOpenCapabilities,
@@ -306,6 +310,7 @@ public struct SettingsView: View {
         let _ = {
             actionRelay.onOpenQa = onOpenQa
             actionRelay.onOpenHealthStudio = onOpenHealthStudio
+            actionRelay.onQuietHoursChanged = onQuietHoursChanged
             actionRelay.onOpenUsage = onOpenUsage
             actionRelay.onOpenIncidents = onOpenIncidents
             actionRelay.onOpenCapabilities = onOpenCapabilities
@@ -321,12 +326,17 @@ public struct SettingsView: View {
                 if page == .general, connection.state.canEditWorkspace, let client = connection.state.workspace {
                     ReplyStyleSettingsView(client: client).id(DirectoryScope(connection.state))
                 }
+                if page == .general {
+                    IdleCompactionSettingsSectionView(connection: connection)
+                        .id(DirectoryScope(connection.state))
+                }
                 if page == nil || page == .notifications {
-                    SettingsThisDeviceContainer(connection: connection)
+                    SettingsThisDeviceContainer(connection: connection, actions: actionRelay)
                 }
                 if page == nil || page == .device {
                     SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
                     SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
+                    RegisteredHostsSection(connection: connection)
                     SettingsDeviceListGate(connection: connection)
                     if page == .device {
                         HostSetupStatusSectionView(connection: connection).id(DirectoryScope(connection.state))
@@ -425,6 +435,7 @@ public struct SettingsView: View {
 private final class SettingsActionRelay {
     var onOpenQa: (() -> Void)?
     var onOpenHealthStudio: (() -> Void)?
+    var onQuietHoursChanged: (() -> Void)?
     var onOpenUsage: () -> Void
     var onOpenIncidents: () -> Void
     var onOpenCapabilities: () -> Void
@@ -435,6 +446,7 @@ private final class SettingsActionRelay {
     init(
         onOpenQa: (() -> Void)?,
         onOpenHealthStudio: (() -> Void)?,
+        onQuietHoursChanged: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -444,6 +456,7 @@ private final class SettingsActionRelay {
     ) {
         self.onOpenQa = onOpenQa
         self.onOpenHealthStudio = onOpenHealthStudio
+        self.onQuietHoursChanged = onQuietHoursChanged
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -455,9 +468,10 @@ private final class SettingsActionRelay {
 
 private struct SettingsThisDeviceContainer: View {
     let connection: ConnectionStore
+    let actions: SettingsActionRelay
 
     var body: some View {
-        SettingsThisDeviceSectionView(slice: SettingsThisDeviceSlice(state: connection.state))
+        SettingsThisDeviceSectionView(slice: SettingsThisDeviceSlice(state: connection.state), actions: actions)
             .equatable()
             .id("settings-this-device")
     }
@@ -465,22 +479,25 @@ private struct SettingsThisDeviceContainer: View {
 
 private struct SettingsThisDeviceSectionView: View, Equatable {
     let slice: SettingsThisDeviceSlice
+    let actions: SettingsActionRelay
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice
+        lhs.slice == rhs.slice && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
     }
 
     var body: some View {
-        SettingsThisDeviceSectionContent(slice: slice)
+        SettingsThisDeviceSectionContent(slice: slice, actions: actions)
     }
 }
 
 private struct SettingsThisDeviceSectionContent: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     #if DEBUG
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
     let slice: SettingsThisDeviceSlice
+    let actions: SettingsActionRelay
     @State private var notificationsAuthorized: Bool?
     @State private var faceIdAvailable = false
     @AppStorage(DevicePreferences.readAloudKey) private var readAloud = false
@@ -488,6 +505,7 @@ private struct SettingsThisDeviceSectionContent: View {
     @AppStorage(DevicePreferences.quietStartKey) private var quietStart = QuietHours.defaultStartMinute
     @AppStorage(DevicePreferences.quietEndKey) private var quietEnd = QuietHours.defaultEndMinute
     @State private var editingQuietHours = false
+    @State private var quietHoursDirtyInSheet = false
 
     var body: some View {
         #if DEBUG
@@ -522,19 +540,24 @@ private struct SettingsThisDeviceSectionContent: View {
                         Text("턴이 끝나면 마지막 메시지를 읽습니다").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                     }
                 }
-                .tint(palette.ember)
-                .frame(minHeight: 52)
+                .tint(palette.fg2)
+                .frame(minHeight: AgentFlowComponentSize.controlLg)
                 .accessibilityIdentifier("read-aloud-toggle")
                 .padding(.horizontal, AgentFlowSpace.u3)
+                if readAloud { ReadAloudScopeSetting() }
                 Rectangle().fill(palette.line).frame(height: 1)
                 HStack {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text("조용한 시간").font(AgentFlowFont.ui).foregroundStyle(palette.fg)
-                        Button { editingQuietHours = true } label: {
+                        Button {
+                            if NaraSheetSlotHelper.acquire(id: "settings-quiet-hours", coordinator: sheetCoordinator) {
+                                editingQuietHours = true
+                            }
+                        } label: {
                             Text(QuietHours(startMinute: quietStart, endMinute: quietEnd).summary)
                                 .font(AgentFlowFont.monoSmall)
                                 .foregroundStyle(palette.fg3)
-                                .frame(minHeight: 28, alignment: .leading)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -544,14 +567,43 @@ private struct SettingsThisDeviceSectionContent: View {
                     Spacer(minLength: 0)
                     Toggle("조용한 시간", isOn: $quietEnabled)
                         .labelsHidden()
-                        .tint(palette.ember)
+                        .tint(palette.fg2)
                 }
-                .frame(minHeight: 52)
+                .frame(minHeight: AgentFlowComponentSize.controlLg)
                 .padding(.horizontal, AgentFlowSpace.u3)
             }
             .agentFlowCard()
         }
-        .sheet(isPresented: $editingQuietHours) { quietHoursSheet }
+        .sheet(
+            isPresented: $editingQuietHours,
+            onDismiss: { NaraSheetSlotHelper.release(id: "settings-quiet-hours", coordinator: sheetCoordinator) }
+        ) { quietHoursSheet }
+        .onDisappear {
+            NaraSheetSlotHelper.release(id: "settings-quiet-hours", coordinator: sheetCoordinator)
+        }
+        .onChange(of: quietEnabled) { _, _ in
+            actions.onQuietHoursChanged?()
+        }
+        .onChange(of: quietStart) { _, _ in
+            if editingQuietHours {
+                quietHoursDirtyInSheet = true
+            } else {
+                actions.onQuietHoursChanged?()
+            }
+        }
+        .onChange(of: quietEnd) { _, _ in
+            if editingQuietHours {
+                quietHoursDirtyInSheet = true
+            } else {
+                actions.onQuietHoursChanged?()
+            }
+        }
+        .onChange(of: editingQuietHours) { wasEditing, isEditing in
+            if wasEditing, !isEditing, quietHoursDirtyInSheet {
+                quietHoursDirtyInSheet = false
+                actions.onQuietHoursChanged?()
+            }
+        }
         .task {
             if Bundle.main.bundleURL.pathExtension == "app" {
                 notificationsAuthorized = await NotificationPermission.isAuthorized()
@@ -578,29 +630,39 @@ private struct SettingsThisDeviceSectionContent: View {
     }
 
     private var quietHoursSheet: some View {
-        NavigationStack {
-            Form {
-                Toggle("조용한 시간 사용", isOn: $quietEnabled)
-                DatePicker("시작", selection: timeBinding($quietStart), displayedComponents: .hourAndMinute)
-                    .disabled(!quietEnabled)
-                DatePicker("끝", selection: timeBinding($quietEnd), displayedComponents: .hourAndMinute)
-                    .disabled(!quietEnabled)
-                Section(footer: Text("이 시간에 생긴 승인 요청은 알림을 울리지 않고 대기함에만 쌓입니다.")) { EmptyView() }
+        NaraSheet(
+            title: "조용한 시간",
+            onClose: {
+                NaraSheetSlotHelper.release(id: "settings-quiet-hours", coordinator: sheetCoordinator)
+                editingQuietHours = false
+            },
+            footerTitle: "완료",
+            onFooterAction: {
+                NaraSheetSlotHelper.release(id: "settings-quiet-hours", coordinator: sheetCoordinator)
+                editingQuietHours = false
             }
-            .contentMargins(.bottom, AgentFlowSpace.u6, for: .scrollContent)
-            .navigationTitle("조용한 시간")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("완료") { editingQuietHours = false }
+        ) {
+            NaraForm(
+                summaryLine: "이 시간에 생긴 승인 요청은 알림을 울리지 않고 대기함에만 쌓입니다.",
+                saveTitle: nil
+            ) {
+                NaraFormRow(label: "조용한 시간 사용") {
+                    Toggle("조용한 시간 사용", isOn: $quietEnabled)
+                        .labelsHidden()
+                }
+                NaraFormRow(label: "시작") {
+                    DatePicker("시작", selection: timeBinding($quietStart), displayedComponents: .hourAndMinute)
+                        .labelsHidden()
+                        .disabled(!quietEnabled)
+                }
+                NaraFormRow(label: "끝") {
+                    DatePicker("끝", selection: timeBinding($quietEnd), displayedComponents: .hourAndMinute)
+                        .labelsHidden()
+                        .disabled(!quietEnabled)
                 }
             }
         }
         .presentationDetents([.medium])
-        .presentationContentInteraction(.scrolls)
-        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 }
 
@@ -671,7 +733,7 @@ private struct SettingsConnectionStatusContent: View {
             .agentFlowCard()
         } else {
             EmptyStateCard(
-                title: "연결된 Desk가 없습니다",
+                title: "연결된 Nara가 없습니다",
                 detail: "기기를 연결하면 호스트와 권한이 여기에 나옵니다.",
                 actionTitle: "기기 연결",
                 action: { actions.onPair() }
@@ -708,8 +770,14 @@ struct SettingsDisconnectGate: View {
     let connection: ConnectionStore
 
     var body: some View {
-        if connection.state.activeProfile != nil {
-            SettingsDisconnectGateView(connection: connection)
+        let state = connection.state
+        if state.activeProfile != nil {
+            SettingsDisconnectGateView(
+                connection: connection,
+                isDisconnecting: state.isDisconnecting,
+                canDisconnect: state.canChangeProfiles,
+                disconnectError: state.disconnectError
+            )
                 .equatable()
                 .id("settings-disconnect-gate")
         }
@@ -718,33 +786,73 @@ struct SettingsDisconnectGate: View {
 
 private struct SettingsDisconnectGateView: View, Equatable {
     let connection: ConnectionStore
+    let isDisconnecting: Bool
+    let canDisconnect: Bool
+    let disconnectError: String?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         ObjectIdentifier(lhs.connection) == ObjectIdentifier(rhs.connection)
+            && lhs.isDisconnecting == rhs.isDisconnecting
+            && lhs.canDisconnect == rhs.canDisconnect
+            && lhs.disconnectError == rhs.disconnectError
     }
 
     var body: some View {
-        SettingsDisconnectContent(onDisconnect: { connection.send(.disconnectThisDevice) })
+        SettingsDisconnectContent(
+            isDisconnecting: isDisconnecting,
+            canDisconnect: canDisconnect,
+            disconnectError: disconnectError,
+            onDisconnect: { connection.send(.disconnectThisDevice) }
+        )
     }
 }
 
 private struct SettingsDisconnectContent: View {
     @Environment(\.colorScheme) private var colorScheme
+    let isDisconnecting: Bool
+    let canDisconnect: Bool
+    let disconnectError: String?
     let onDisconnect: () -> Void
     @State private var confirmingDisconnect = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Button("연결 해제") { confirmingDisconnect = true }
+            if let disconnectError {
+                RefusalNoticeBanner(title: "연결을 해제하지 못했습니다", detail: disconnectError)
+                    .accessibilityIdentifier("settings-disconnect-error")
+            }
+            Button {
+                confirmingDisconnect = true
+            } label: {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if isDisconnecting { ProgressView() }
+                    Text(isDisconnecting ? "연결 해제 중…" : "연결 해제")
+                }
+            }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(!canDisconnect || isDisconnecting)
+                .accessibilityIdentifier("settings-disconnect-button")
             Text("이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
-        .confirmationDialog("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
-            Button("연결 해제", role: .destructive, action: onDisconnect)
-            Button("취소", role: .cancel) {}
-        }
+        .naraManagedAlert(
+            model: confirmingDisconnect ? NaraAlertModel(
+                id: "settings-disconnect-confirm",
+                title: "이 기기를 연결 해제할까요?",
+                message: "이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.",
+                primaryLabel: "연결 해제",
+                secondaryLabel: "취소",
+                isDestructive: true
+            ) : nil,
+            onPrimary: {
+                confirmingDisconnect = false
+                onDisconnect()
+            },
+            onSecondary: {
+                confirmingDisconnect = false
+            }
+        )
     }
 }
 
@@ -1255,7 +1363,7 @@ private struct SettingsAboutSectionContent: View {
             SectionHeading(text: "정보")
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
-                    Text("AgentFlow Mobile")
+                    Text("Nara")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Spacer(minLength: 0)
@@ -1288,6 +1396,7 @@ private struct SettingsValueRow: View {
                 Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                 if let detail { Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
             }
+            .padding(.vertical, AgentFlowSpace.u1_5)
             Spacer(minLength: 0)
             if let tone {
                 let tint = palette.color(for: tone)

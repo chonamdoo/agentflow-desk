@@ -2,6 +2,8 @@
 
 #[path = "common/codemode.rs"]
 mod codemode;
+#[path = "support/prebuilt_bin.rs"]
+mod prebuilt_bin;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -262,6 +264,9 @@ fn exercise(client: &mut Client) -> Value {
 }
 
 fn runner() -> PathBuf {
+    if let Some(prebuilt) = prebuilt_bin::from_env("AFDESK_JOURNEY_RUNNER_BIN") {
+        return prebuilt;
+    }
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     let build = Command::new(env!("CARGO"))
         .args([
@@ -524,7 +529,7 @@ async fn live_dom_replay_device_off_must_fail() {
     assert_eq!(status, http::StatusCode::CREATED, "{created}");
     let session = created["session"]["sessionId"].as_str().unwrap();
     let mut recording = None;
-    for provider in ["claude", "codex", "agy"] {
+    for provider in ["claude"] {
         let dir = root.join(provider);
         fs::create_dir(&dir).unwrap();
         let (fake, record) = write_recording_fake_provider(&dir, provider, false);

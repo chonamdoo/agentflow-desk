@@ -27,9 +27,9 @@ const MAX_SLUG = `a${"b".repeat(62)}`;
 const TOO_LONG_SLUG = `a${"b".repeat(63)}`;
 
 describe("remote HTTP provider bindings (openai-compat & http-media)", () => {
-  it("exposes openai-compat and http-media in HarnessIdSchema", () => {
-    expect(HarnessIdSchema.options).toContain("openai-compat");
-    expect(HarnessIdSchema.options).toContain("http-media");
+  it("accepts openai-compat and http-media in HarnessIdSchema", () => {
+    expect(HarnessIdSchema.parse("openai-compat")).toBe("openai-compat");
+    expect(HarnessIdSchema.parse("http-media")).toBe("http-media");
   });
 
   it("accepts valid non-loopback HTTPS openai-compat and http-media bindings", () => {
@@ -428,6 +428,9 @@ describe("provider secret keys and SecretsStatus", () => {
         providerKeys: [{ key: "openai.apiKey", set: true }],
       }).success,
     ).toBe(false);
+
+    expect(SecretsStatus.parse({ backend: "file", keys: [] }).backend).toBe("file");
+    expect(SecretsStatus.parse({ backend: "future-vault", keys: [] }).backend).toBe("future-vault");
   });
 });
 

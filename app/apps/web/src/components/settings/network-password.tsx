@@ -1,4 +1,4 @@
-import { PASSWORD_RULE_TEXT, passwordProblem } from "@codeden/contracts";
+import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, passwordProblem } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, KeyRound, Sparkles } from "lucide-react";
 import { type FormEvent, useState } from "react";
@@ -7,19 +7,29 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 
 export const NETWORK_KEY = ["network"] as const;
 
+const PROBLEM_KEYS: readonly (readonly [string, MessageKey])[] = [
+  ["Use at least", "settings.network.pw.tooShort"],
+  ["Use at most", "settings.network.pw.tooLong"],
+  ["That repeats", "settings.network.pw.repeats"],
+  ["That is a simple sequence", "settings.network.pw.sequence"],
+  ["That is too close", "settings.network.pw.common"],
+];
+
 /** A generated passphrase, shown once with a copy button. */
 function GeneratedPassword({ value, onDone }: { value: string; onDone: () => void }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   return (
     <div
-      className="rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+      className="rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] p-3.5 shadow-[var(--lift-1)]"
       data-testid="generated-password"
     >
       <div className="text-2xs font-medium text-[var(--ember,var(--primary))]">
-        Your new password (shown once)
+        {t("settings.network.pw.yours")}
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-2">
         <code className="min-w-0 flex-1 font-mono text-[15px] break-all select-all">{value}</code>
@@ -27,17 +37,19 @@ function GeneratedPassword({ value, onDone }: { value: string; onDone: () => voi
           size="sm"
           variant="outline"
           onClick={() =>
-            void copyWithFeedback(value, "Password copied").then((ok) => setCopied(ok))
+            void copyWithFeedback(value, t("settings.network.pw.copiedToast")).then((ok) =>
+              setCopied(ok),
+            )
           }
         >
-          {copied ? <Check /> : <Copy />} {copied ? "Copied" : "Copy"}
+          {copied ? <Check /> : <Copy />}{" "}
+          {t(copied ? "settings.network.pw.copied" : "settings.network.pw.copy")}
         </Button>
       </div>
       <p className="mt-2 text-2xs text-muted-foreground">
-        Save it in your password manager now: AgentFlow keeps only a scrambled copy and can't show
-        it again.{" "}
+        {t("settings.network.pw.saveNow")}{" "}
         <button type="button" className="underline underline-offset-2" onClick={onDone}>
-          I've saved it
+          {t("settings.network.pw.saved")}
         </button>
       </p>
     </div>
@@ -45,12 +57,21 @@ function GeneratedPassword({ value, onDone }: { value: string; onDone: () => voi
 }
 
 /** Set or generate the network access password (this computer only). */
-export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
+export function NetworkPassword({
+  passwordSet,
+  off = false,
+}: {
+  passwordSet: boolean;
+  off?: boolean;
+}) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const [password, setPassword] = useState("");
   const [generated, setGenerated] = useState<string | null>(null);
   const problem = password ? passwordProblem(password) : null;
+  const problemKey = problem && PROBLEM_KEYS.find(([start]) => problem.startsWith(start))?.[1];
+  const limits = { min: PASSWORD_MIN_LENGTH, max: PASSWORD_MAX_LENGTH, count: password.length };
 
   const save = useMutation({
     mutationFn: (input: { password: string } | { generate: true }) =>
@@ -59,14 +80,16 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
       queryClient.setQueryData(NETWORK_KEY, res.status);
       setPassword("");
       setGenerated(res.generated);
-      toast.success(passwordSet ? "Password changed, every device signed out" : "Password set");
+      toast.success(
+        t(passwordSet ? "settings.network.pw.changedToast" : "settings.network.pw.setToast"),
+      );
     },
-    onError: (e) => toast.error("Password not saved", { description: e.message }),
+    onError: (e) => toast.error(t("settings.network.pw.failed"), { description: e.message }),
   });
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    if (!password || problem) return;
+    if (off || !password || problem) return;
     save.mutate({ password });
   }
 
@@ -77,10 +100,11 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
         <Input
           type="password"
           autoComplete="new-password"
-          placeholder={passwordSet ? "New password" : "Choose a password"}
+          disabled={off}
+          placeholder={t(passwordSet ? "settings.network.pw.new" : "settings.network.pw.choose")}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
-          aria-label="Network access password"
+          aria-label={t("settings.network.pw.title")}
           aria-invalid={problem ? true : undefined}
           className="sm:flex-1"
           data-testid="network-password-input"
@@ -89,28 +113,34 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
           <Button
             type="submit"
             className="flex-1 sm:flex-none"
-            disabled={!password || Boolean(problem) || save.isPending}
+            disabled={off || !password || Boolean(problem) || save.isPending}
           >
-            <KeyRound /> {passwordSet ? "Change" : "Set password"}
+            <KeyRound /> {t(passwordSet ? "settings.network.pw.change" : "settings.network.pw.set")}
           </Button>
           <Button
             type="button"
             variant="outline"
             className="flex-1 sm:flex-none"
-            disabled={save.isPending}
+            disabled={off || save.isPending}
             onClick={() => save.mutate({ generate: true })}
           >
-            <Sparkles /> Generate
+            <Sparkles /> {t("settings.network.pw.generate")}
           </Button>
         </div>
       </form>
-      <p
-        className={problem ? "text-2xs text-destructive" : "text-2xs text-muted-foreground"}
-        role={problem ? "alert" : undefined}
-      >
-        {problem ?? PASSWORD_RULE_TEXT}
-        {!problem && passwordSet && " Changing it signs out every phone and tablet."}
-      </p>
+      {!off && (
+        <p
+          className={problem ? "text-2xs text-destructive" : "text-2xs text-muted-foreground"}
+          role={problem ? "alert" : undefined}
+        >
+          {problem
+            ? problemKey
+              ? t(problemKey, limits)
+              : problem
+            : t("settings.network.pw.rule", limits)}
+          {!problem && passwordSet && ` ${t("settings.network.pw.signsOut")}`}
+        </p>
+      )}
     </div>
   );
 }

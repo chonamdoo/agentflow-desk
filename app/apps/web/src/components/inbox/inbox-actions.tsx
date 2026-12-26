@@ -1,4 +1,10 @@
-import { githubPrId, type InboxItem, type Snapshot } from "@codeden/contracts";
+import {
+  type GithubPrDetails,
+  githubPrId,
+  type InboxItem,
+  isKnownInboxItemKind,
+  type Snapshot,
+} from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -14,15 +20,18 @@ import { toast } from "sonner";
 import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import {
   canReviewPreservedWorktree,
   describeWorktreePreservationReason,
 } from "@/lib/worktree-preservation";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { RunFailedActions } from "./run-failed-actions";
@@ -81,7 +90,14 @@ export function InboxActions({ item }: { item: InboxItem }) {
   const navigate = useNavigate();
   const openTab = useLayoutStore((s) => s.openRightTab);
   const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+  const mergeBlockedReason = viewOnly
+    ? VIEW_ONLY_CHANGE_REASON
+    : disconnected
+      ? offlineActionErrorMessage(lang)
+      : null;
   const prId = prIdOf(item);
   const fail = (e: Error) => toast.error("Couldn't update the item", { description: e.message });
   const settleItem = (status: "resolved" | "dismissed") => {
@@ -115,14 +131,43 @@ export function InboxActions({ item }: { item: InboxItem }) {
   const merge = useMutation({
     mutationFn: async () => {
       if (!prId) throw new Error("This item has no pull request");
-      const res = await client.github.merge(prId, { method: "squash" });
+      const cached = queryClient.getQueryData<GithubPrDetails>(["github", "pr", prId]);
+      const pr = cached?.headSha?.trim() ? cached : await client.github.pr(prId);
+      const headSha = pr.headSha?.trim();
+      if (!headSha) throw new Error("Couldn't verify the pull request head commit");
+      const res = await client.github.merge(prId, {
+        method: "squash",
+        sha: headSha,
+      });
       if (!res.merged) throw new Error("GitHub did not merge the pull request");
-      return res;
+      let resolveError: Error | null = null;
+      try {
+        await client.resolveInbox(item.id, { status: "resolved" });
+      } catch (err) {
+        resolveError = err instanceof Error ? err : new Error(String(err));
+      }
+      return { res, resolveError };
     },
-    onError: (e) => toast.error("Couldn't merge", { description: e.message }),
-    onSuccess: () => {
-      settleItem("resolved");
-      toast.success(`Merged #${item.pr?.number}`);
+    onError: (e) => {
+      toast.error("Couldn't merge", { description: e.message });
+      if (
+        prId &&
+        e instanceof ApiRequestError &&
+        (e.code === "head_sha_mismatch" || e.code === "missing_head_sha")
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["github", "pr", prId] });
+      }
+    },
+    onSuccess: ({ resolveError }) => {
+      if (resolveError) {
+        toast.warning(`Merged #${item.pr?.number}, but couldn't resolve the inbox item`, {
+          description: resolveError.message,
+        });
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      } else {
+        settleItem("resolved");
+        toast.success(`Merged #${item.pr?.number}`);
+      }
       void queryClient.invalidateQueries({ queryKey: ["github"] });
     },
   });
@@ -197,7 +242,8 @@ export function InboxActions({ item }: { item: InboxItem }) {
               size="sm"
               className="bg-foreground text-background hover:bg-foreground/90"
               onClick={() => merge.mutate()}
-              disabled={busy}
+              disabled={busy || Boolean(mergeBlockedReason)}
+              title={mergeBlockedReason ?? undefined}
             >
               <GitMerge /> {merge.isPending ? "Merging…" : "Merge"}
             </Button>
@@ -215,6 +261,15 @@ export function InboxActions({ item }: { item: InboxItem }) {
             >
               <ExternalLink /> GitHub
             </Button>
+          )}
+          {prId && mergeBlockedReason && (
+            <span
+              role="status"
+              data-testid="inbox-merge-blocked-reason"
+              className="w-full text-2xs text-muted-foreground"
+            >
+              {mergeBlockedReason}
+            </span>
           )}
         </>
       );
@@ -288,6 +343,6 @@ export function InboxActions({ item }: { item: InboxItem }) {
     case "message":
       return dismissButton;
     default:
-      return null;
+      return isKnownInboxItemKind(item.kind) ? null : dismissButton;
   }
 }

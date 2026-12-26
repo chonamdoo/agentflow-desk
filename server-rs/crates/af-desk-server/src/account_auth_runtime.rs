@@ -183,16 +183,16 @@ impl AccountFailureClass {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.as_str() == raw)
+    }
+
     pub const fn requires_relogin(self) -> bool {
         matches!(self, Self::CliAuthExpired)
     }
 
     pub const fn is_transient_recheckable(self) -> bool {
         matches!(self, Self::AuthCheckDelayed | Self::NetworkError)
-    }
-
-    pub const fn preserves_login(self) -> bool {
-        !matches!(self, Self::CliAuthExpired)
     }
 }
 

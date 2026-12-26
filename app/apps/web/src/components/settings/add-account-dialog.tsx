@@ -1,9 +1,10 @@
-import type {
-  AccountAuthMode,
-  HostDeploymentKind,
-  ProviderAccountWithStatus,
-  ProviderInfo,
-  ProviderKind,
+import {
+  type AccountAuthMode,
+  type HostDeploymentKind,
+  type ProviderAccountWithStatus,
+  type ProviderInfo,
+  type ProviderKind,
+  supportsProviderMultiAccount,
 } from "@codeden/contracts";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -23,12 +24,13 @@ import {
   normalizeAccountFailoverProvider,
   validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
+import { useI18n } from "@/lib/i18n";
 import { formatProviderAccountMutationError } from "./provider-accounts";
 
 const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude" },
-  { value: "agy", label: "AGY" },
+  { value: "agy", label: "Antigravity" },
   { value: "opencode", label: "OpenCode" },
   { value: "gemini", label: "Gemini CLI" },
   { value: "ollama", label: "Ollama (로컬)" },
@@ -56,6 +58,7 @@ export function AddAccountDialog({
   readonly onCreated: (created?: ProviderAccountWithStatus) => void;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const [providerKind, setProviderKind] = useState<ProviderKind>(initialProvider ?? "codex");
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
@@ -78,10 +81,10 @@ export function AddAccountDialog({
   );
   const multiProfileSupported =
     (multiAccountLoginAvailable &&
-      (descriptor === undefined ? true : descriptor.capabilities.isolatedMultiProfile === true)) ||
+      (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
     sameProviderAccounts.length === 0;
   const officialLoginSupported =
-    descriptor === undefined ? true : descriptor.capabilities.officialLogin !== false;
+    descriptor === undefined ? false : descriptor.capabilities.officialLogin === true;
   const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
   const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
@@ -129,7 +132,7 @@ export function AddAccountDialog({
           : "프로바이더 계정이 추가되었습니다.",
       );
     } catch (error) {
-      toast.error(formatProviderAccountMutationError(error, "계정을 추가하지 못했습니다."));
+      toast.error(formatProviderAccountMutationError(error, t("providers.addFailed")));
     } finally {
       setBusy(false);
     }

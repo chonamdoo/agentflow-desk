@@ -13,7 +13,7 @@ import {
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { PanelLoading, ReloadPrompt } from "@/components/common/lazy-component";
-import { FactoryGuideSheet } from "@/components/factory/factory-guide";
+import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
 import { AppShell } from "@/components/shell/app-shell";
 import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
@@ -56,6 +56,10 @@ const HealthStudioPage = lazyRouteComponent(
 );
 const InboxPage = lazyRouteComponent(() => import("@/routes/inbox"), "InboxPage");
 const IncidentsPage = lazyRouteComponent(() => import("@/routes/incidents"), "IncidentsPage");
+const LastConversationPage = lazyRouteComponent(
+  () => import("@/routes/last-conversation"),
+  "LastConversationPage",
+);
 const NewSessionPage = lazyRouteComponent(() => import("@/routes/new-session"), "NewSessionPage");
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
@@ -96,7 +100,7 @@ function Root() {
     <>
       <Outlet />
       <AppToaster />
-      <FactoryGuideSheet />
+      <FactoryGuideHost />
     </>
   );
 }
@@ -375,7 +379,7 @@ const botDetailRoute = createRoute({
   path: "/bots/$botId",
   component: withPage(BotsPage, function BotDetail() {
     const { botId } = botDetailRoute.useParams();
-    return <BotsPage key={botId} routeBotId={botId} />;
+    return <BotsPage routeBotId={botId} />;
   }),
 });
 
@@ -405,7 +409,8 @@ const healthStudioRoute = createRoute({
 
 const routeTree = rootRoute.addChildren([
   shell.addChildren([
-    createRoute({ getParentRoute: () => shell, path: "/", component: HomePage }),
+    createRoute({ getParentRoute: () => shell, path: "/", component: LastConversationPage }),
+    createRoute({ getParentRoute: () => shell, path: "/home", component: HomePage }),
     inboxRoute,
     createRoute({ getParentRoute: () => shell, path: "/think", component: ThinkPage }),
     createRoute({ getParentRoute: () => shell, path: "/incidents", component: IncidentsPage }),

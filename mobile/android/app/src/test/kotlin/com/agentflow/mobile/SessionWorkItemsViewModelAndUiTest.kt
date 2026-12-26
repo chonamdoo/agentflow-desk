@@ -3,16 +3,22 @@ package com.agentflow.mobile
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -27,6 +33,9 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ReportedTodoEntry
+import com.agentflow.mobile.core.model.ReportedTodoList
+import com.agentflow.mobile.core.model.ReportedTodoStatus
 import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemConflictException
 import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
@@ -66,6 +75,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -714,11 +724,201 @@ class SessionWorkItemsViewModelAndUiTest {
                 )
             }
         }
-        composeRule.onNodeWithText("세션 작업 체크리스트").assertIsDisplayed()
+        composeRule.onNodeWithText("할 일").assertIsDisplayed()
         composeRule.onNodeWithText("완료 판정(run.done) · 보고 TODO · 봇 B2 체크리스트와 분리됨").assertIsDisplayed()
         composeRule.onNodeWithText("읽기 전용 확인 항목").assertIsDisplayed()
         composeRule.onNodeWithTag("work_items_lock_notice").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithTag("work_items_open_add_btn").fetchSemanticsNodes().size)
         assertEquals(0, composeRule.onAllNodesWithTag("work_item_verify_wi-ro-1").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun reopenTerminalWorkItemsSendsAllowReopenAndUpdatesState() = runTest(testDispatcher) {
+        val host = testHost()
+        val wiRepo = FakeWorkItemsRepo().apply {
+            currentItems += listOf(
+                SessionWorkItem(
+                    id = "wi-done",
+                    sessionId = "sess-reopen",
+                    title = "끝난 항목",
+                    status = SessionWorkItemStatus.VERIFIED_DONE,
+                    evidenceRef = "proof-1",
+                    revision = 2L,
+                ),
+                SessionWorkItem(
+                    id = "wi-drop",
+                    sessionId = "sess-reopen",
+                    title = "뺀 항목",
+                    status = SessionWorkItemStatus.DROPPED_BY_USER,
+                    revision = 3L,
+                ),
+                SessionWorkItem(
+                    id = "wi-open",
+                    sessionId = "sess-reopen",
+                    title = "열린 항목",
+                    status = SessionWorkItemStatus.OPEN,
+                    revision = 1L,
+                ),
+            )
+        }
+        val vm = ProjectSessionViewModel(
+            repository = FakeSessionRepo(),
+            realtimeRepository = null,
+            workItemsRepository = wiRepo,
+            hostRepository = FakeHostRepo(host),
+            sessionExpiry = SessionExpiry(),
+            idlePollIntervalMs = 60_000L,
+        )
+
+        vm.openSession("sess-reopen", "Project")
+        runCurrent()
+
+        vm.transitionWorkItem("wi-done", SessionWorkItemStatus.OPEN, null)
+        runCurrent()
+        val doneReq = wiRepo.capturedTransitions.last()
+        assertEquals(SessionWorkItemStatus.OPEN, doneReq.status)
+        assertEquals(2L, doneReq.expectedRevision)
+        assertEquals(true, doneReq.allowReopen)
+        assertNull(doneReq.evidenceRef)
+        assertTrue(!doneReq.idempotencyKey.isNullOrBlank())
+        val reopenedDone = vm.state.value.workItems.items.first { it.id == "wi-done" }
+        assertEquals(SessionWorkItemStatus.OPEN, reopenedDone.status)
+        assertEquals(3L, reopenedDone.revision)
+        assertNull(reopenedDone.evidenceRef)
+
+        vm.transitionWorkItem("wi-drop", SessionWorkItemStatus.OPEN, null)
+        runCurrent()
+        val dropReq = wiRepo.capturedTransitions.last()
+        assertEquals(SessionWorkItemStatus.OPEN, dropReq.status)
+        assertEquals(3L, dropReq.expectedRevision)
+        assertEquals(true, dropReq.allowReopen)
+        val reopenedDrop = vm.state.value.workItems.items.first { it.id == "wi-drop" }
+        assertEquals(SessionWorkItemStatus.OPEN, reopenedDrop.status)
+        assertEquals(4L, reopenedDrop.revision)
+
+        vm.transitionWorkItem("wi-open", SessionWorkItemStatus.IN_PROGRESS, null)
+        runCurrent()
+        assertNull(wiRepo.capturedTransitions.last().allowReopen)
+
+        vm.closeSession("sess-reopen")
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun reopenButtonShowsOnlyWhenEditableAndSheetUsesSingleTodoTitle() {
+        val doneItem = SessionWorkItem(
+            id = "wi-done",
+            sessionId = "sess-reopen-ui",
+            title = "끝난 항목",
+            status = SessionWorkItemStatus.VERIFIED_DONE,
+            evidenceRef = "proof-1",
+            revision = 2L,
+        )
+        val droppedItem = SessionWorkItem(
+            id = "wi-drop",
+            sessionId = "sess-reopen-ui",
+            title = "뺀 항목",
+            status = SessionWorkItemStatus.DROPPED_BY_USER,
+            revision = 3L,
+        )
+        val reportedTodo = ReportedTodoList(
+            itemId = "todo:r1",
+            todos = persistentListOf(ReportedTodoEntry("AI 작업", ReportedTodoStatus.IN_PROGRESS)),
+        )
+        val recordedTransitions = mutableListOf<Triple<String, SessionWorkItemStatus, String?>>()
+        var currentScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var uiState by mutableStateOf(
+            ProjectSessionUiState(
+                sessionId = "sess-reopen-ui",
+                projectName = "Project UI",
+                session = ProjectSessionSummary(
+                    sessionId = "sess-reopen-ui",
+                    projectId = "proj-ui",
+                    title = "다시 열기 세션",
+                    status = "idle",
+                    updatedAtEpochMs = 1_000L,
+                ),
+                workItems = SessionWorkItemsUiState(
+                    items = persistentListOf(doneItem, droppedItem),
+                    isLoadedOnce = true,
+                ),
+                reportedTodo = reportedTodo,
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ProjectSessionScreen(
+                    state = uiState,
+                    scope = currentScope,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    workItemsActions = SessionWorkItemsActions(
+                        onTransitionItem = { id, status, evidence ->
+                            recordedTransitions += Triple(id, status, evidence)
+                        },
+                    ),
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("work_item_reopen_wi-done").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("work_item_reopen_wi-drop").performScrollTo().assertIsDisplayed().performClick()
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("reported_todo_card"))
+        composeRule.onNodeWithTag("reported_todo_open_list").performScrollTo().performClick()
+        composeRule.onNodeWithText("할 일").assertIsDisplayed()
+        composeRule.onNodeWithText("1/1").assertIsDisplayed()
+        composeRule.onAllNodesWithText("할 일 1/1").assertCountEquals(0)
+        composeRule.onNodeWithTag("session_todo_source_note").performScrollTo()
+            .assertTextEquals("직접 관리하는 목록이에요. 대화에 보이는 AI의 할 일과 따로 저장돼요.")
+
+        composeRule.onNodeWithTag("session_todo_row_wi-done").performScrollTo().performClick()
+        composeRule.onNodeWithTag("session_todo_reopen_wi-done").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("session_todo_row_wi-drop").performScrollTo().performClick()
+        composeRule.onNodeWithTag("session_todo_reopen_wi-drop").performScrollTo().assertIsDisplayed().performClick()
+
+        assertEquals(
+            listOf<Triple<String, SessionWorkItemStatus, String?>>(
+                Triple("wi-done", SessionWorkItemStatus.OPEN, null),
+                Triple("wi-drop", SessionWorkItemStatus.OPEN, null),
+                Triple("wi-done", SessionWorkItemStatus.OPEN, null),
+                Triple("wi-drop", SessionWorkItemStatus.OPEN, null),
+            ),
+            recordedTransitions,
+        )
+
+        composeRule.onNodeWithTag("session_todo_close").performClick()
+
+        currentScope = MobileScope.MOBILE_READONLY.wire
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("session_work_items_card"))
+        composeRule.onAllNodesWithTag("work_item_reopen_wi-done").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("work_item_reopen_wi-drop").assertCountEquals(0)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("reported_todo_card"))
+        composeRule.onNodeWithTag("reported_todo_open_list").performScrollTo().performClick()
+        composeRule.onNodeWithTag("session_todo_row_wi-done").performScrollTo().performClick()
+        composeRule.onAllNodesWithTag("session_todo_reopen_wi-done").assertCountEquals(0)
+        composeRule.onNodeWithTag("session_todo_row_wi-drop").performScrollTo().performClick()
+        composeRule.onAllNodesWithTag("session_todo_reopen_wi-drop").assertCountEquals(0)
+        composeRule.onNodeWithTag("session_todo_close").performClick()
+
+        currentScope = MobileScope.MOBILE_STANDARD.wire
+        uiState = uiState.copy(session = uiState.session?.copy(status = "archived"))
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("session_work_items_card"))
+        composeRule.onAllNodesWithTag("work_item_reopen_wi-done").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("work_item_reopen_wi-drop").assertCountEquals(0)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("reported_todo_card"))
+        composeRule.onNodeWithTag("reported_todo_open_list").performScrollTo().performClick()
+        composeRule.onNodeWithTag("session_todo_row_wi-done").performScrollTo().performClick()
+        composeRule.onAllNodesWithTag("session_todo_reopen_wi-done").assertCountEquals(0)
+        composeRule.onNodeWithTag("session_todo_row_wi-drop").performScrollTo().performClick()
+        composeRule.onAllNodesWithTag("session_todo_reopen_wi-drop").assertCountEquals(0)
     }
 }

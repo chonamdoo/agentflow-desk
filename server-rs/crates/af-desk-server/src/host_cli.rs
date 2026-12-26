@@ -8,6 +8,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::DbError;
+use af_desk_db::migrate::refuse_unknown_migrations;
+use af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS;
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
@@ -44,7 +47,7 @@ const HOSTCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ROOT_HELP: &str = "\
 Usage:
-  af-desk-host host <status|resume|adopt|restore> [options]
+  af-desk-host host <status|resume|adopt|restore|check-db> [options]
   af-desk-host session issue [options]
 
 Run \"af-desk-host host help\" or \"af-desk-host session help\" for details.
@@ -57,15 +60,17 @@ Usage:
   af-desk-host host adopt --original-retired <instanceId> [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host adopt --commit [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host restore --backup <fileName|path> [--json] [--home <dir>] [--lock-home <dir>]
+  af-desk-host host check-db --migrations-dir <dir> [--home <dir>]
 
 Options:
   --json                         Print JSON output
   --commit                       Finalize adoption (sanitize DB, reissue tokens, transition to boot-hold)
   --original-retired <id>        Record retired original instance ID before entering adopting mode
   --backup <fileName|path>       Backup file name under <home>/backups or explicit SQLite backup path
+  --migrations-dir <dir>         Migrations of the release to compare with <home>/agentflow.db (exit 78 when the database is newer)
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
-  --url <baseUrl>                Override local loopback AgentFlow server URL
+  --url <baseUrl>                Override local loopback Nara server URL
   --token-file <path>            Read local install token from file instead of <home>/install-token
   --lock-home <dir>              Override server lock directory (default AFDESK_LOCK_HOME or --home)
   --home <dir>                   Data directory
@@ -202,6 +207,7 @@ struct ParsedArgs {
     commit: bool,
     original_retired: Option<String>,
     backup: Option<String>,
+    migrations_dir: Option<PathBuf>,
     mode_file: Option<PathBuf>,
     hostctl_bin: Option<String>,
     url: Option<String>,
@@ -278,6 +284,13 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     return Err("Missing value for --backup.".to_string());
                 }
                 parsed.backup = Some(raw);
+            }
+            "--migrations-dir" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                if raw.trim().is_empty() {
+                    return Err("Missing value for --migrations-dir.".to_string());
+                }
+                parsed.migrations_dir = Some(PathBuf::from(raw));
             }
             "--mode-file" => {
                 parsed.mode_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
@@ -741,6 +754,7 @@ async fn handle_host_command(
         "resume" => host_resume_command(home, parsed, deps).await,
         "adopt" => host_adopt_command(home, parsed, deps).await,
         "restore" => host_restore_command(home, parsed, deps).await,
+        "check-db" => host_check_db_command(home, parsed),
         other => CliOutput::err(
             2,
             format!("Unknown host subcommand \"{other}\".\n\n{HOST_HELP}"),
@@ -838,7 +852,7 @@ async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -
                 return CliOutput::err(
                     1,
                     format!(
-                        "Local AgentFlow server at {} is running but /api/host/status failed ({status_label}): {detail}",
+                        "Local Nara server at {} is running but /api/host/status failed ({status_label}): {detail}",
                         t.origin
                     ),
                 );
@@ -847,7 +861,7 @@ async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -
                 return CliOutput::err(
                     1,
                     format!(
-                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        "Failed to reach local Nara server at {}: {detail}",
                         t.origin
                     ),
                 );
@@ -1079,13 +1093,13 @@ fn check_exclusive_lock_in_dir(dir: &Path) -> Option<String> {
     if let Some(owner_pid) = parse_exclusive_lock_pid(&raw) {
         if is_pid_alive(owner_pid) {
             return Some(format!(
-                "Desk server lock \"{}\" is held by live pid {owner_pid}.",
+                "Nara server lock \"{}\" is held by live pid {owner_pid}.",
                 exclusive_lock_path.display()
             ));
         }
     } else if !raw.trim().is_empty() {
         return Some(format!(
-            "Desk server lock \"{}\" is held.",
+            "Nara server lock \"{}\" is held.",
             exclusive_lock_path.display()
         ));
     }
@@ -1106,7 +1120,7 @@ async fn find_active_server_for_adopt(
         for dir in &dirs {
             if let Some((target, pid)) = probe_running_server_from_lock(dir).await {
                 return Some(format!(
-                    "Desk server is currently running (pid {pid}, port {}).",
+                    "Nara server is currently running (pid {pid}, port {}).",
                     target.port
                 ));
             }
@@ -1129,7 +1143,7 @@ async fn find_active_server_for_adopt(
                 && is_pid_alive(pid)
             {
                 return Some(format!(
-                    "Desk server lock \"{}\" references live pid {pid}.",
+                    "Nara server lock \"{}\" references live pid {pid}.",
                     server_json_path.display()
                 ));
             }
@@ -1209,7 +1223,7 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
     if let Some(running_reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
-            format!("Refusing host adopt: {running_reason} Stop the Desk server first."),
+            format!("Refusing host adopt: {running_reason} Stop the Nara server first."),
         );
     }
 
@@ -1403,6 +1417,41 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
     CliOutput::ok(out)
 }
 
+fn host_check_db_command(home: &Path, parsed: &ParsedArgs) -> CliOutput {
+    let Some(migrations_dir) = parsed.migrations_dir.as_deref() else {
+        return CliOutput::err(
+            2,
+            format!("Missing required --migrations-dir <dir> option.\n\n{HOST_HELP}"),
+        );
+    };
+    if !migrations_dir.is_dir() {
+        return CliOutput::err(
+            1,
+            format!(
+                "Migrations directory \"{}\" does not exist.",
+                migrations_dir.display()
+            ),
+        );
+    }
+    let db_path = home.join("agentflow.db");
+    if !db_path.is_file() {
+        return CliOutput::err(
+            1,
+            format!("Database \"{}\" does not exist.", db_path.display()),
+        );
+    }
+    match refuse_unknown_migrations(&db_path, Some(migrations_dir)) {
+        Ok(()) => CliOutput::ok(format!(
+            "Every migration in \"{}\" is known.\n",
+            db_path.display()
+        )),
+        Err(err @ DbError::UnknownMigrations { .. }) => {
+            CliOutput::err(i32::from(EXIT_UNKNOWN_MIGRATIONS), err.to_string())
+        }
+        Err(err) => CliOutput::err(1, format!("Cannot check the database: {err}")),
+    }
+}
+
 async fn host_restore_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {
     let Some(raw_backup) = parsed
         .backup
@@ -1419,7 +1468,7 @@ async fn host_restore_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) 
     if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
-            format!("Cannot restore backup while Desk server is active: {reason}"),
+            format!("Cannot restore backup while Nara server is active: {reason}"),
         );
     }
 
@@ -1569,7 +1618,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
             return CliOutput::err(
                 1,
                 format!(
-                    "Local install token not found at \"{}\". Start or initialize the AgentFlow server first.",
+                    "Local install token not found at \"{}\". Start or initialize the Nara server first.",
                     path.display()
                 ),
             );
@@ -1604,7 +1653,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
                 1,
                 scrub_secret(
                     &format!(
-                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        "Failed to reach local Nara server at {}: {detail}",
                         target.origin
                     ),
                     Some(&install_token),
@@ -1625,7 +1674,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
     let Some(issued) = parse_valid_device_issue_response(&reply.body) else {
         return CliOutput::err(
             1,
-            "Local AgentFlow server returned an invalid device issue response.",
+            "Local Nara server returned an invalid device issue response.",
         );
     };
 

@@ -37,6 +37,8 @@
 - `post_merge_watch_output.txt`: `post_merge_watch_model`의 출력이다.
 - `src/bin/server_release_model.rs`: Desk 서버의 판 전환과 자동 복귀 상태 기계다(#2575, `SPEC/CONTRACTS.md` §23.1).
 - `server_release_output.txt`: `server_release_model`의 출력이다.
+- `src/bin/pm_work_tasks_model.rs`: PM 작업 세션과 승인한 계획의 시작 근거 모델이다(#2631, `SPEC/CONTRACTS.md` §54).
+- `pm_work_tasks_output.txt`: `pm_work_tasks_model`의 출력이다.
 - `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
@@ -66,6 +68,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predi
 cargo run --release --manifest-path design/model/Cargo.toml --bin completion_check_model | diff -u - design/model/completion_check_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin post_merge_watch_model | diff -u - design/model/post_merge_watch_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model | diff -u - design/model/server_release_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model | diff -u - design/model/pm_work_tasks_output.txt && echo SAME
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -157,9 +160,9 @@ diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
 
 - 설계(모든 장치 켬): 480 상태·1,401 전이, 반례 0, 순환 0.
 - #1462: 노드는 취소·임대 중단을 받으면 자식을 끝내고 기기를 반납한 뒤 `CancelAcking`을 저널에 적고 cancel-ack를 보낸다. 200이나 409를 받을 때까지 재시작 뒤에도 다시 보낸다(`runner.rs` `finish_cancel`·`recover_stale_journals`). 변이 `qa_cancel_ack_before_reap`(Q3)와 `qa_cancel_ack_drop_unsettled`(Q4)가 이 순서와 정착 조건을 고정한다. 증거 없는 PASS·FAIL 보고는 409 `evidence_missing`이고 노드는 `Reporting`을 유지한다. 시작 직후 임대 확인에서 임대를 잃으면(`stale_lease`·401·403) 자식을 끝내고 기기를 반납한 뒤 저널을 `Completed(lease_lost)`로 닫고 보고도 cancel-ack도 보내지 않는다. attempt는 `unknown`에 남아 사람의 다시 실행을 기다린다(#1540). 예전 동작(이 경우에 `BLOCKED(interrupted)`를 보고)은 서버가 재시작 회복과 구분하지 못해 만료 뒤 결과로 기록하므로 변이 `qa_gate_loss_reports_interrupted`(Q6)로 남긴다. 서버는 보고 커밋 시점에 임대 만료를 다시 확인하고 미확인으로 쓴 뒤 409 `stale_lease`를 돌려준다.
-- 커밋 시점 만료와 회복 보고(#1435, 소유자 결정 (가)): 회복 보고 `BLOCKED(interrupted)`가 아직 `running`인 attempt에 닿았는데 커밋 시점에 임대가 만료됐으면, 서버는 같은 트랜잭션 안에서 attempt를 `unknown`으로 내리고 회복 예외를 적용해 `reported`로 기록한다(`server-rs/crates/af-desk-db/src/qa_nodes_leases.rs` `report_qa_attempt_with_evidence_impl`의 `expired_running_recovery`). 같은 임대·같은 노드·취소 요청 없음·증거 없음일 때만이며, 그 밖의 보고는 지금처럼 `409 stale_lease`다. 노드는 바뀌지 않는다(`stale_lease`는 여전히 끝 거절). 모델에서는 가드 `expiry_boundary_atomic`(기본 켬)이 이 전이를 맡는다. 끄면 변이 `qa_expiry_boundary_rejects_recovery`(Q4, #1435 전 코드)가, 회복이 아닌 결과까지 받으면 변이 `qa_expiry_boundary_accepts_any`(Q6)가 반례를 낸다. 다른 임대·다른 노드의 보고는 모델 밖(노드 하나·임대 하나)이며 서버 시험 `server-rs/crates/af-desk-db/tests/qa_cancel_ack_db.rs`의 `foreign_lease_or_node_recovery_at_the_expiry_boundary_is_rejected_without_demotion`이 맡는다.
+- 커밋 시점 만료와 회복 보고(#1435, 소유자 결정 (가)): 회복 보고 `BLOCKED(interrupted)`가 아직 `running`인 attempt에 닿았는데 커밋 시점에 임대가 만료됐으면, 서버는 같은 트랜잭션 안에서 attempt를 `unknown`으로 내리고 회복 예외를 적용해 `reported`로 기록한다(`server-rs/crates/af-desk-db-delivery/src/qa_nodes_leases.rs` `report_qa_attempt_with_evidence_impl`의 `expired_running_recovery`). 같은 임대·같은 노드·취소 요청 없음·증거 없음일 때만이며, 그 밖의 보고는 지금처럼 `409 stale_lease`다. 노드는 바뀌지 않는다(`stale_lease`는 여전히 끝 거절). 모델에서는 가드 `expiry_boundary_atomic`(기본 켬)이 이 전이를 맡는다. 끄면 변이 `qa_expiry_boundary_rejects_recovery`(Q4, #1435 전 코드)가, 회복이 아닌 결과까지 받으면 변이 `qa_expiry_boundary_accepts_any`(Q6)가 반례를 낸다. 다른 임대·다른 노드의 보고는 모델 밖(노드 하나·임대 하나)이며 서버 시험 `server-rs/crates/af-desk-db/tests/qa_cancel_ack_db.rs`의 `foreign_lease_or_node_recovery_at_the_expiry_boundary_is_rejected_without_demotion`이 맡는다.
 - #1508(`90c0d645b`): `qa_request_not_active`는 끝 거절(409) 목록에 들어갔다. 노드에서는 모델의 끝 거절 전이와 같은 효과(저널을 닫음)를 낸다. 모델 13에는 요청 단위 활성 상태가 없어서 따로 넣지 않는다. `RECOVERY_REPORT_4XX_MAX_ATTEMPTS = 3`은 전이 하나로 넣었다: `evidence_missing`을 받은 PASS·FAIL 보고는 `report_rejected_4xx`로 저널을 닫을 수 있고, 그 뒤 임대 만료로 `unknown`(사람의 다시 실행 대기)에 닿는다. 회복 보고는 모델에서 200 또는 끝 거절만 받으므로 이 상한에 닿지 않는다. 만료 경계도 서버가 한 번에 판정하므로 회복이 재전송에 기대지 않는다.
-- `Q4`(#799): 노드와 연결이 살아 있는 끝 상태는 결과 기록됨·취소 완료, 또는 기기를 반납하고 저널을 닫은 `unknown`(사람의 다시 실행 대기)이다. 단, 취소 요청 없는 재시작 회복 `BLOCKED(interrupted)`를 가진 `unknown`은 대기로 인정하지 않는다(회복은 반드시 `reported`에 닿아야 한다). `Q6`(#799): 임대가 만료된 뒤의 결과는 기록되지 않는다. 예외는 같은 임대·취소 요청 없음인 재시작 회복 `BLOCKED(interrupted)`다. `Q6` 검사는 수락 조건과 따로 적은 식으로 판정하고, 기록 전이는 그대로 둔다. 옛 규칙(같은 임대면 만료 뒤에도 받음)은 변이 `qa_accept_late_result`(Q6)로, 회복 거절은 `qa_reject_recovery`(Q4)로, 취소 요청을 무시한 회복은 `qa_recovery_ignores_cancel`(Q6)로 남긴다. 회복 보고에 증거가 없어야 한다는 조건은 모델 밖이며 서버 가드 `server-rs/crates/af-desk-db/src/qa_nodes_leases.rs:2768`가 맡는다. 음성 시험은 `server-rs/crates/af-desk-db/tests/qa_lease_and_room_db.rs`의 `interrupted_recovery_rejects_evidence_metadata_with_stale_lease`다(`43f0f78be`, #1434). `Q4`의 회복 보장은 노드가 회복 보고를 ack나 끝 거절 때까지 저널에 두고 다시 보낸다는 설계 가정에 기댄다. `af-qa-node`는 회복 보고를 `Reporting` 저널에 적은 뒤 보내 이 가정을 지킨다(`server-rs/crates/af-qa-node/src/runner.rs:453`, #1433).
+- `Q4`(#799): 노드와 연결이 살아 있는 끝 상태는 결과 기록됨·취소 완료, 또는 기기를 반납하고 저널을 닫은 `unknown`(사람의 다시 실행 대기)이다. 단, 취소 요청 없는 재시작 회복 `BLOCKED(interrupted)`를 가진 `unknown`은 대기로 인정하지 않는다(회복은 반드시 `reported`에 닿아야 한다). `Q6`(#799): 임대가 만료된 뒤의 결과는 기록되지 않는다. 예외는 같은 임대·취소 요청 없음인 재시작 회복 `BLOCKED(interrupted)`다. `Q6` 검사는 수락 조건과 따로 적은 식으로 판정하고, 기록 전이는 그대로 둔다. 옛 규칙(같은 임대면 만료 뒤에도 받음)은 변이 `qa_accept_late_result`(Q6)로, 회복 거절은 `qa_reject_recovery`(Q4)로, 취소 요청을 무시한 회복은 `qa_recovery_ignores_cancel`(Q6)로 남긴다. 회복 보고에 증거가 없어야 한다는 조건은 모델 밖이며 서버 가드 `server-rs/crates/af-desk-db-delivery/src/qa_nodes_leases.rs:2768`가 맡는다. 음성 시험은 `server-rs/crates/af-desk-db/tests/qa_lease_and_room_db.rs`의 `interrupted_recovery_rejects_evidence_metadata_with_stale_lease`다(`43f0f78be`, #1434). `Q4`의 회복 보장은 노드가 회복 보고를 ack나 끝 거절 때까지 저널에 두고 다시 보낸다는 설계 가정에 기댄다. `af-qa-node`는 회복 보고를 `Reporting` 저널에 적은 뒤 보내 이 가정을 지킨다(`server-rs/crates/af-qa-node/src/runner.rs:453`, #1433).
 - 겹침 확인: 시계 점프 조기 만료(487 상태, 반례 0), 노드 저널 배타 예약 끔(480 상태, 반례 0 — 서버가 실행 중 만료를 되돌리지 않으므로 거절 가지에 닿지 않는다).
 - #1460: 취소 요청된 attempt 의 결과 보고가 `409 stale_lease`를 받으면 서버는 같은 임대이고 `stop_requested_at`이 있을 때만 본문에 `cancelRequested: true`를 싣는다. 노드는 그때 저널을 `CancelAcking`으로 바꾸고 cancel-ack를 보내 attempt를 `cancelled`로 끝낸다. 취소 요청 없는 늦은 보고는 지금처럼 `unknown`에 남는다. 상태 `sc`는 취소 요청을 알고도 저널을 닫은 경우를 표시하며, `Q4`는 이 `unknown`을 사람의 다시 실행 대기로 인정하지 않는다. 예전 동작(cancel-ack 없이 저널을 닫음)은 변이 `qa_stale_report_drops_cancel`(Q4)로 남긴다.
 - 변이 17개 모두 지정한 기대 성질이 나오는지(그리고 `qa_requeue_running`에서 Q1은 나오지 않는지) 검사한다. `qa_overwrite`는 그림자 변수 `res0`으로 덮어쓴 상태를 실제로 검사한다(624 상태·1,913 전이, Q2).
@@ -368,7 +371,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 ## 스웜 보드 모델 (`src/bin/swarm_board_model.rs`, PM 스웜 WP-S1)
 
-프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장(`orchestration/fleet_runtime.rs`)·범위 코어(`swarm_scope_core.rs`)·정원 검사(`orchestration/fair_limits.rs`의 `check_attach`)도 구현됐다. 다만 `G1`·`G2`·`FL-L1`·`G3`과 `G5`의 drain 확인은 제품에서 지켜지지 않는다(#2579). 이유는 아래 "제품에서 지켜지지 않는 규칙" 표에 있다.
+프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장(`orchestration/fleet_runtime.rs`)·범위 코어(`swarm_scope_core.rs`)·정원 검사(`orchestration/fair_limits.rs`의 `check_attach`)도 구현됐다. 다만 `G1`은 일부만, `G2`·`FL-L1`과 `G5`의 drain 확인은 제품에서 지켜지지 않는다(#2579). 이유는 아래 "제품에서 지켜지지 않는 규칙" 표에 있다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
@@ -557,6 +560,42 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 - **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
 - **구현 동기화 상태**: `sync_commit`은 구현 전 기준점이다. `#2576` 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
+## PM 작업 세션 모델 (`pm_work_tasks_model`, #2631)
+
+`CONTRACTS.md` §54를 검사한다. 하위 모델은 둘이다. 하나는 작업 세션 둘(뒤 작업은 앞 작업을 기다린다)의 승인, 시작, 턴, 요청, 답, 발송, 멈춤, 정지, 재시작, 끄기를 본다. 다른 하나는 작업 하나의 시작 근거를 본다. 프로바이더의 무인 시작 지원 여부와 코어가 승인 근거를 읽는지 여부를 모두 탐색한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model -- --trace
+```
+
+| 성질 | 뜻 | 변이 |
+|---|---|---|
+| `W1` | 사람이 승인하기 전에는 시작하지 않는다 | `StartBeforeApproval`, `PmApprovesPlan` |
+| `W2` | 사람만 완료로 만든다 | `SelfReportCompletes`, `SubmitCompletes`, `TurnEndCompletes`, `AgentAnswersOwnRequest` |
+| `W3` | 앞 작업이 완료된 뒤 시작한다 | `IgnoreDependency`, `DependencyOnSubmit` |
+| `W4` | 정지 중에는 시작과 새 턴이 없다 | `StartDuringStop`, `CreateAfterStop`, `DeliverDuringStop`, `MessageDuringStop` |
+| `W5` | 정지로 풀린 승인은 아무것도 시작하지 않는다 | `StaleApprovalStarts`, `StaleApprovalDelivers` |
+| `W6` | 자리 수를 넘지 않는다 | `StartIgnoresCapacity`, `DeliverIgnoresCapacity` |
+| `W7`, `W8` | 멈춘 작업은 턴을 받지 않고, 나머지는 계속한다 | `StartWhilePaused`, `DeliverWhilePaused`, `PauseStopsOthers`, `FailureWithdrawsOthers` |
+| `W9`, `W10`, `W11` | 재시작해도 세션은 하나이고, 대기는 남고, 스스로 다시 돌지 않는다 | `SecondSessionAfterRestart`, `WithdrawWaitingOnRestart`, `WithdrawWhenFull`, `RestartResumesTurn` |
+| `W12`, `W13` | 발송마다 승인이 따로 있고 한 번만 보낸다 | `SendWithoutAnswer`, `ApprovalReused`, `ResendAfterUnknown` |
+| `W14`, `W16` | 답 하나로 두 곳이 닫히고, 답이 작업에 닿는다 | `AnswerClosesOnlyInbox`, `SupersedeLeavesInbox`, `AnswerNotDelivered` |
+| `W15`, `W17` | 끄면 시작이 없고, 다른 프로젝트의 부모를 받지 않는다 | `OffStarts`, `OffDelivers`, `ForeignParentAccepted` |
+| `W18` | 승인 없이 사람이 시작한 것으로 보지 않는다 | `UnapprovedCountsAsPerson` |
+| `W19` | 정지 뒤 옛 승인으로 시작하지 않는다 | `OldEpochCountsAsPerson`, `StopAfterClaimIgnored` |
+| `W20` | 바뀐 계획을 옛 승인으로 시작하지 않는다 | `RevisedPlanKeepsApproval` |
+| `W21` | 승인 한 번으로 두 번 시작하지 않는다 | `ApprovalStartsTwice` |
+| `W22` | 작업자는 사람 주체가 되지 않는다 | `MarkerInsteadOfAuthority` |
+| `W23` | 승인한 시작이 무인이라는 이유로 거절되지 않는다 | `ApprovedStaysUnattended` |
+| `W24` | 승인 없는 시작은 프로바이더가 허용할 때만 된다 | `UnattendedIgnoresProvider`, `OldCoreGetsAuthority` |
+| `W25` | 흐름 파일이 바뀌어 닫은 작업은 기다리는 작업도 함께 닫는다 | `RefusalKeepsDependents` |
+
+- **#2631이 요구한 변이 4개**: `UnapprovedCountsAsPerson`, `OldEpochCountsAsPerson`, `ApprovalStartsTwice`, `RevisedPlanKeepsApproval`. 바꾸기 전 계약의 반례는 `ApprovedStaysUnattended`로 남겼다.
+- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 687,088상태·3,295,812전이, 도달 17/17, 변이 34/34. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **`swarm_board_model`과의 관계**: 17a의 승인 결속, 정지 재확인, `run` 하나 규칙은 그대로 쓴다. 17a는 이미 재기동 뒤 `APPROVED`를 남긴다. 그래서 17a의 전이를 바꾸지 않았다.
+- **모델이 말하지 않는 것**: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈, 커넥터 상대편의 중복 처리, 자리 계산의 정확성(17b, #2579), `checks` 작업의 진행과 완료, 화면.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 등록된 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
@@ -579,9 +618,8 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 | 모델 | 규칙 | 상태 | 제품에서 일어나는 일 |
 |---|---|---|---|
-| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품은 `check_attach`에서 보류와, 마지막 조회 때의 실행 수로 센 정원만 검사한다(#2579). |
-| `swarm_board_model` | `G3` | 없음 | `capacity_snapshots_from_fleet`가 사람을 기다리는 run도 `attached: true`로 넣고 `check_attach`는 이 수만 센다. 그래서 기다리는 run이 자리를 차지한다. 변이 `waiting_human_holds_slot`과 같다. `WaitingKind::occupies_capacity`가 정한 값은 시험 전용 `select_next_admission`만 읽는다(#2579). |
-| `swarm_board_model` | `G1` | 일부 | `check_attach`는 마지막 조회 때의 실행 수를 정원과 비교할 뿐, 정원을 보장하지 않는다. (1) 조회 뒤에 시작한 run을 세지 않는다. 이를 메울 `in_flight_reservations`는 시험 전용 `select_next_admission`만 채워 제품에서는 늘 비어 있다. 쉬는 프로젝트의 조회 간격은 15–120초라, 그 사이 이어진 시작이 전역·프로바이더 정원을 넘을 수 있다. (2) 아직 한 번도 조회하지 않은 프로젝트도 정상으로 보고 0으로 센다. (3) 읽지 못한(stale) 프로젝트는 `host_live_children`으로 세야 하지만 제품 코드가 이 값을 채우지 않아 0으로 센다. 변이 `stale_counts_as_zero`와 같다(#2579). |
+| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품의 PM 시작은 `reserve_pm_start`에서 보류와 정원만 검사하고, 어느 프로젝트를 먼저 시작할지는 정하지 않는다. 정원을 세는 방법은 아래 `G1` 줄에 있다(#2579). |
+| `swarm_board_model` | `G1` | 일부 | PM 시작은 `reserve_pm_start`가 마지막 조회 때의 실행 수와 아직 조회에 나타나지 않은 PM 시작을 더해 전역·프로바이더 정원과 비교한다. 다음은 지켜지지 않는다. (1) 워커 붙이기는 정원을 보지 않는다. 답을 받은 run은 바로 이어지므로 그동안 정원을 넘을 수 있다. 정원 때문에 붙이기를 미루지 않는 것이 `5e0e359c5`의 동작이다. (2) 아직 한 번도 조회하지 않은 프로젝트도 정상으로 보고 0으로 센다. (3) 읽지 못한(stale) 프로젝트는 `host_live_children`으로 세야 하지만 제품 코드가 이 값을 채우지 않아 0으로 센다. 변이 `stale_counts_as_zero`와 같다. (2)와 (3)을 막으면 되던 시작이 거절되므로 그대로 둔다(#2579). |
 | `swarm_board_model` | `G5` | 일부 | 전체 정지로 생긴 보류 중에는 `admit_pm_slice`가 `hold_gate_denial`로 PM 슬라이스 입장을 거절한다. drain 확인 뒤 해제는 실행되지 않는다. `HoldMode::Cancel`을 만드는 곳과 `mark_project_drained`·`clear_global_hold`가 시험 전용이다. 제품은 전체 정지를 따라가는 일시정지 보류만 쓰고, drain 확인 없이 푼다(#2579). |
 | `review_gate_model` | `I3`, `I9` | 없음 | 실제 검토 경로(`tools/local-verification/verify.mjs` → `verify_change` → `review_pair`)는 `judge`에 빈 `RoundState`를 넘긴다. 이전 라운드의 반려 횟수와 지적을 보지 못한다. `apply_round_event`는 `af-review-gate` CLI에서만 불리고, 이 하위 명령을 부르는 서버·스크립트·CI가 없다(#2597). |
 | `review_gate_model` | `I6`, `I7`, `I8` | 없음 | `classify_tier_with_policy_sha`·`evaluate_eligibility`·`parse_principal`·`evaluate_breaker`도 `af-review-gate` CLI에서만 불린다. 부르는 서버·스크립트·CI가 없다(#2597). |
@@ -594,7 +632,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `policy_model` | `P10` | 없음 | 사람이 따르는 절차라 제품 코드가 없다. |
 | `policy_model` | `P11`·`P13`의 직접 API 부분, `P14`–`P16`, `P18`, `P20`, `P21` | 꺼짐 | `evaluate_pre_binding`·`verify_turn_pin`·`evaluate_selection_conflict`는 `DirectApiCallExecutor`만 부르고, 이 실행기는 제품 호출처가 없다(`#2421` 미병합). 지금은 `direct_api_selection_gate`가 봇의 직접 API 선택을 거절한다(#2597). |
 | `policy_model` | `P22` 연결 저장 | 꺼짐 | `owner_authorization`·`validate_owner_actor`·`upsert_verified_direct_api_binding`은 시험만 부른다. 제품의 저장 경로 `upsert_provider_binding_as`는 직접 API 연결을 `unsupported_harness`로 모두 거절한다(#2597). |
-| `worktree_retirement_model` | `T1` 열린 PR 제외 | 없음 | `has_open_pull_request`는 `sessions.pr`을 읽지만 이 열을 쓰는 제품 코드가 없다(시험만 쓴다). 열린 PR이 있는 작업 폴더도 보관하고 기한이 지나면 자동 정리 대상이 된다. 변이 `ttl_drop_pr`과 같다(#2596). |
+| `worktree_retirement_model` | `T1` 열린 PR 제외 | 일부 | 보관과 자동 정리는 지우기 직전에 `ensure_published`로 GitHub에 열린 PR을 묻는다. 열려 있거나 확인하지 못하면 폴더를 남긴다. 포크에서 연 PR은 원래 저장소가 리모트나 연결된 PR 기록에 없으면 보지 못한다. 이때도 커밋은 포크에 푸시된 상태다(#2596). |
 | `direct_api_call_model` | 호출 전체 | 꺼짐 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
 | `completion_check_model` | 전체 | 없음 | `#2526` 미병합이라 구현 전이다. |
 | `server_release_model` | 전체 | 없음 | `#2576` 미병합이라 구현 전이다. |
@@ -622,8 +660,18 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `0fd53b98f` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
 | `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
 | `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
-| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
+| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. #2568이 `branch_ci`를 `commit_runs`로 바꾸고 감시와 정지를 연결해 새 파일 3개와 심볼 9개를 `coverage.tsv`에 더했다. #2569가 되돌리기 초안의 생성, 확인, 관측을 연결해 새 파일 3개와 심볼 13개를 더하고 `handle_watch_needs_human`을 `change_failed_watch`로 바꿨다. #2570이 배포 결과와 상태 확인 주소 읽기를 연결해 새 파일 3개와 심볼 9개를 더했다. `sync_commit`은 #2570 병합 뒤에 갱신한다. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
 | `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
+
+## D22 대표 PM 자율 위임·Class B 격리 형식 검증 (Option A)
+
+| 호스트 모델 | D22 하위 모듈 | 출력 스냅샷 | 탐색 규모 | 기준 설계 | 도달 가능성 | 변이 검출 |
+|---|---|---|---|---|---|---|
+| `abort_model` | `abort_model/d22_orchestration.rs` | `output.txt` | 상태 `965`, 전이 `2,028` | 반례 `0`, 순환 `0` | `6 / 6` | `12 / 12` (`D22A1`–`D22A9`, `L_D22A`) |
+| `gates_model` | `gates_model/d22_gates.rs` | `gates_output.txt` | 상태 `254`, 전이 `465` | 반례 `0`, 순환 `0` | `5 / 5` | `10 / 10` (`D22G1`–`D22G7`) |
+| `policy_model` | `policy_model/d22_policy.rs` | `policy_output.txt` | 입력 `368,640` | 반례 `0` | — | `12 / 12`, 성질 `8 / 8` (`D22P1`–`D22P8`) |
+| `swarm_board_model` | `swarm_board_model/d22_board.rs` | `swarm_board_output.txt` | 상태 `840`, 전이 `3,338` | 반례 `0`, 순환 `0` | `6 / 6` | `9 / 9` (`D22S1`–`D22S7`) |
+| `pm_work_tasks_model` | `pm_work_tasks_model/d22_work_tasks.rs` | `pm_work_tasks_output.txt` | 상태 `1,541`, 전이 `3,711` | 반례 `0`, 순환 `0` | `6 / 6` | `10 / 10` (`D22W1`–`D22W9`) |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

@@ -24,6 +24,10 @@ desk-gpui = { path = ".", features = ["test-support"] }
 
 [dependencies]
 desk-protocol = { path = "../desk-protocol" }
+desk-ui-kit = { path = "../desk-ui-kit" }
+desk-pane-chat = { path = "../desk-pane-chat" }
+desk-pane-bots = { path = "../desk-pane-bots" }
+desk-pane-ops = { path = "../desk-pane-ops" }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 anyhow = "1"
@@ -82,11 +86,6 @@ harness = false
 [[test]]
 name = "search_reports_layout"
 path = "tests/entrypoints/run_search_reports_layout.rs"
-harness = false
-
-[[test]]
-name = "ops_workbench_layout"
-path = "tests/entrypoints/run_ops_workbench_layout.rs"
 harness = false
 
 [[test]]
@@ -205,16 +204,6 @@ path = "tests/entrypoints/run_c58_context_compaction_real_server_journey.rs"
 harness = false
 
 [[test]]
-name = "ds3_spacing_real_server_journey"
-path = "tests/entrypoints/run_ds3_spacing_real_server_journey.rs"
-harness = false
-
-[[test]]
-name = "ds6_common_tokens_real_server_journey"
-path = "tests/entrypoints/run_ds6_common_tokens_real_server_journey.rs"
-harness = false
-
-[[test]]
 name = "global_search_real_server_journey"
 path = "tests/entrypoints/run_global_search_real_server_journey.rs"
 harness = false
@@ -272,4 +261,9 @@ harness = false
 [[test]]
 name = "model_defaults_source_real_server_journey"
 path = "tests/entrypoints/run_model_defaults_source_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "inline_report_real_server_journey"
+path = "tests/entrypoints/run_inline_report_real_server_journey.rs"
 harness = false

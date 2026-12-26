@@ -78,6 +78,7 @@ data class BotDto(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
 )
 
 @Serializable
@@ -96,8 +97,11 @@ data class BotsStatusDto(
     val estop: Boolean = false,
     val estopEpoch: Int = 0,
     val policyEpoch: Int = 1,
-    val guaranteeGrade: String = "D · seatbelt",
-)
+    @SerialName("guaranteeGrade")
+    val rawGuaranteeGrade: JsonElement? = null,
+) {
+    val guaranteeGrade: String? get() = (rawGuaranteeGrade as? JsonPrimitive)?.takeIf { it.isString }?.content
+}
 
 @Serializable
 data class ApprovalAmountDto(
@@ -120,6 +124,22 @@ data class ApprovalSummaryDto(
 )
 
 @Serializable
+data class SkillScriptFileDto(
+    val relPath: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
+)
+
+@Serializable
+data class SkillScriptApprovalDto(
+    val skillId: String = "",
+    val skillName: String = "",
+    val treeSha256: String = "",
+    val files: List<SkillScriptFileDto> = emptyList(),
+    val keptUntil: String = "",
+)
+
+@Serializable
 data class BotApprovalDto(
     val approvalId: String,
     val cardId: String = "",
@@ -138,7 +158,9 @@ data class BotApprovalDto(
     val expiresAt: JsonPrimitive? = null,
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
 )
 
@@ -160,8 +182,18 @@ data class NeedsYouCardDto(
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
+    val source: String = "",
+    val status: String = "",
+    val actionId: String = "",
+    val actionClass: String = "write_external",
+    val reversible: Boolean = true,
+    val tainted: Boolean = false,
+    val createdAt: JsonPrimitive? = null,
+    val expiresAt: JsonPrimitive? = null,
 )
 
 @Serializable
@@ -289,6 +321,25 @@ data class ProjectDto(
 )
 
 @Serializable
+data class SessionForkedFromDto(
+    val sessionId: String = "",
+    val kind: String = "",
+)
+
+@Serializable
+data class SideChatRequestDto(
+    val question: String,
+    val turnId: String? = null,
+)
+
+@Serializable
+data class SideChatResponseDto(
+    val sessionId: String = "",
+    val session: SessionDto? = null,
+    val seq: Long = 0L,
+)
+
+@Serializable
 data class SessionDto(
     val id: String,
     val projectId: String? = null,
@@ -304,6 +355,7 @@ data class SessionDto(
     @SerialName("af_run") val afRun: String? = null,
     @SerialName("afRun") val afRunCamel: String? = null,
     val effort: String? = null,
+    val forkedFrom: SessionForkedFromDto? = null,
 )
 
 @Serializable
@@ -329,10 +381,53 @@ data class SessionThreadDto(
 )
 
 @Serializable
+data class QueuedMessageDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val input: JsonElement? = null,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
+
+@Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val status: String = "",
+    val stopReason: String? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+    val queuedMessages: List<QueuedMessageDto> = emptyList(),
+    val activeTodoPlan: JsonElement? = null,
+)
+
+@Serializable
+data class SessionFocusedTurnDto(
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+)
+
+@Serializable
+data class SessionWindowResponseDto(
+    val session: SessionDto? = null,
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+    val focused: SessionFocusedTurnDto? = null,
+    val earlierTurns: Int = 0,
+    val hasMoreTurns: Boolean = false,
+)
+
+@Serializable
+data class SessionQueueResponseDto(
+    val messages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
@@ -350,6 +445,18 @@ data class StopSubagentResponseDto(
 data class OrchestratorSessionResponseDto(
     val session: SessionDto? = null,
     val seq: Long = 0L,
+)
+
+@Serializable
+data class DismissInboxRequestDto(
+    val ids: List<String>,
+)
+
+@Serializable
+data class DismissInboxResponseDto(
+    val ok: Boolean = false,
+    val updated: Int = 0,
+    val skippedAfIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -371,13 +478,6 @@ data class AfWaitingDto(
     val since: Long? = null,
     @SerialName("retry_at") val retryAt: Long? = null,
     val retries: Int? = null,
-)
-
-@Serializable
-data class AfActionDto(
-    val op: String = "",
-    val label: String? = null,
-    val decision: String? = null,
 )
 
 @Serializable
@@ -421,7 +521,7 @@ data class AfRunDto(
     val desired: String? = null,
     @SerialName("card_state") val cardState: String = "IDLE",
     val attempt: AfAttemptDto? = null,
-    val actions: List<AfActionDto> = emptyList(),
+    val actions: List<JsonElement> = emptyList(),
     val waiting: AfWaitingDto? = null,
     val review: AfBoardRunReviewDto? = null,
 )
@@ -460,9 +560,25 @@ data class AfProjectStateDto(
 )
 
 @Serializable
+data class AfAttachBlockedDto(
+    val project: String? = null,
+    val card: String? = null,
+    val run: String? = null,
+    val code: String? = null,
+    val until: String? = null,
+    val count: Int? = null,
+)
+
+@Serializable
+data class AfAttachDto(
+    val blocked: List<AfAttachBlockedDto> = emptyList(),
+)
+
+@Serializable
 data class AfStateDto(
     val projects: List<AfProjectStateDto> = emptyList(),
     val runs: List<AfRunDto> = emptyList(),
+    val attach: AfAttachDto? = null,
 )
 
 @Serializable
@@ -487,9 +603,30 @@ data class MobileSettingsDto(
 )
 
 @Serializable
+data class ResponseStyleSettingsDto(
+    val preset: String? = null,
+    val customText: String = "",
+)
+
+@Serializable
+data class CompactionSettingsDto(
+    val autoCompactThresholdPercent: Int? = null,
+)
+
+@Serializable
+data class FollowupsSettingsDto(
+    val enabled: Boolean = true,
+    val sendOnClick: Boolean = false,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
+    val responseStyle: ResponseStyleSettingsDto? = null,
+    val compaction: CompactionSettingsDto? = null,
+    val autoCompactThresholdPercent: Int? = null,
+    val followups: FollowupsSettingsDto = FollowupsSettingsDto(),
 )
 
 @Serializable
@@ -569,6 +706,15 @@ data class CapabilitiesSnapshotDto(
 )
 
 @Serializable
+data class ProviderDescriptorDto(
+    val id: String = "",
+    val displayName: String = "",
+    val aliases: List<String> = emptyList(),
+    val loginCommand: String? = null,
+    val capabilities: ProviderAccountCapabilitiesDto = ProviderAccountCapabilitiesDto(),
+)
+
+@Serializable
 data class SnapshotResponseDto(
     val seq: Long = 0L,
     val serverVersion: String = "",
@@ -581,6 +727,7 @@ data class SnapshotResponseDto(
     val af: AfStateDto? = null,
     val hostMode: String? = null,
     val capabilities: CapabilitiesSnapshotDto? = null,
+    val providers: List<ProviderDescriptorDto> = emptyList(),
 )
 
 @Serializable
@@ -1099,6 +1246,10 @@ data class AfActRequestDto(
     val run: String,
     val op: String,
     val index: Int,
+    @SerialName("action_key") val actionKey: String,
+    val choice: String? = null,
+    @SerialName("choice_key") val choiceKey: String? = null,
+    val text: String? = null,
 )
 
 @Serializable
@@ -1116,7 +1267,7 @@ data class AfOperationRequestDto(
 
 @Serializable
 data class AfOperationResponseDto(
-    val code: Int = 0,
+    val code: Int? = null,
     val stdout: String = "",
     val stderr: String = "",
     val timedOut: Boolean = false,
@@ -1173,9 +1324,18 @@ data class RevokeDeviceResponseDto(
 )
 
 @Serializable
+data class PushQuietHoursDto(
+    val enabled: Boolean,
+    val start: String,
+    val end: String,
+    val timezone: String,
+)
+
+@Serializable
 data class PushTokenRequestDto(
     val platform: String,
     val token: String,
+    val quietHours: PushQuietHoursDto? = null,
 )
 
 @Serializable
@@ -1275,6 +1435,8 @@ data class HostStatusDto(
     val canResume: Boolean = false,
     val instanceId: String = "",
     val desktopConnected: Boolean? = null,
+    val hostResources: HostResourcesSnapshotDto? = null,
+    val servers: List<HostLocalServerDto>? = null,
 )
 
 @Serializable
@@ -1424,6 +1586,8 @@ data class OutboundSendPreviewDto(
     val attachmentSha256s: List<String> = emptyList(),
     val threadId: String? = null,
     val payloadSha256: String = "",
+    @SerialName(OUTBOUND_SEND_PREVIEW_WIRE_KEY)
+    val wire: JsonObject? = null,
 )
 
 @Serializable

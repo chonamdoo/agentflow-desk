@@ -67,7 +67,7 @@ final class Adr0005AlignmentTests: XCTestCase {
     @MainActor
     func testAppTabAndRouterFollowAdr0005FourNounMentalModel() {
         XCTAssertEqual(AppTab.allCases, [.home, .confirmations, .projects, .bots])
-        XCTAssertEqual(AppTab.allCases.map(\.title), ["홈", "확인", "프로젝트", "봇"])
+        XCTAssertEqual(AppTab.allCases.map(\.title), ["대화", "확인", "프로젝트", "봇"])
 
         let router = AppRouter()
         XCTAssertEqual(router.selectedTab, .home)
@@ -228,15 +228,6 @@ final class Adr0005AlignmentTests: XCTestCase {
             [card.primaryCategoryLabelKo, card.localizedKindLabelKo ?? ""],
             context: "BoardCard primary labels"
         )
-    }
-
-    func testVisualSystemPurpleAccentPrimaryCtaAndAmberReservedForNeedsYou() {
-        for palette in [AgentFlowPalette.dark, AgentFlowPalette.light] {
-            XCTAssertNotEqual(palette.action, palette.actionInk)
-            XCTAssertNotEqual(palette.action, palette.needs)
-            XCTAssertNotEqual(palette.action, palette.ember)
-            XCTAssertNotEqual(palette.accentTint, palette.accentTintInk)
-        }
     }
 
     func testDecisionCardPresentationHasZeroForbiddenInternalJargonOrExternalBrands() {

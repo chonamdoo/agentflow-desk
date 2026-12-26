@@ -169,6 +169,11 @@ private actor StubRecallClient: ConversationRecallClientProtocol {
     var approveCalls: [ApproveRecallMemoryRequest] = []
     var revokeCalls: [String] = []
     var listMemoriesCalls: [(projectId: String?, excludeMemoryIds: [String])] = []
+    var onFetchItemSource: (@Sendable (String, String) async -> Void)?
+
+    func setOnFetchItemSource(_ next: (@Sendable (String, String) async -> Void)?) {
+        onFetchItemSource = next
+    }
 
     func setCapabilities(_ next: Result<ConversationRecallCapabilities, Error>) {
         capabilitiesResult = next
@@ -217,6 +222,7 @@ private actor StubRecallClient: ConversationRecallClientProtocol {
 
     func fetchItemSource(sessionId: String, itemId: String) async throws -> OwnerItemSource {
         sourceCalls.append((sessionId, itemId))
+        await onFetchItemSource?(sessionId, itemId)
         guard let result = sourceResults["\(sessionId)::\(itemId)"] else {
             throw ConversationRecallApiError(
                 statusCode: 404,
@@ -251,6 +257,47 @@ private actor StubRecallClient: ConversationRecallClientProtocol {
 
     func listAudit(limit: Int) async throws -> RecallAuditListResponse {
         try auditResult.get()
+    }
+}
+
+private actor QuoteVerifyTestGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func pause() async {
+        entered = true
+        enterWaiter?.resume()
+        enterWaiter = nil
+        if released { return }
+        await withCheckedContinuation { continuation in
+            if released {
+                continuation.resume()
+            } else {
+                releaseWaiters.append(continuation)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            if entered {
+                continuation.resume()
+            } else {
+                enterWaiter = continuation
+            }
+        }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters = []
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 }
 
@@ -1047,6 +1094,13 @@ final class ConversationRecallTests: XCTestCase {
         XCTAssertEqual(failedState.attachedQuotes.count, 7)
         XCTAssertEqual(failedState.recallSendRefusal, .sourceRevisionMismatch)
 
+        let retryResult = reducer.reduce(state: failedState, intent: .sendMessage)
+        guard case .postMessageWithRecall(_, _, _, _, _, _, _, let retryCmid) = retryResult.effects.first else {
+            XCTFail("Expected retry postMessageWithRecall effect")
+            return
+        }
+        XCTAssertEqual(retryCmid, cmid)
+
         let sentState = reducer.reduce(
             state: state,
             intent: .messageSent(sessionId: "sess-target", sentText: text, sendToken: sendToken)
@@ -1109,70 +1163,6 @@ final class ConversationRecallTests: XCTestCase {
         XCTAssertEqual(vm.memories.first?.status, .revoked)
         let revokeCalls = await stub.revokeCalls
         XCTAssertEqual(revokeCalls, ["mem-42"])
-    }
-
-    func testRecallSendPreservesMaterialRefusalDomainErrorWhileClassifyingRecallErrors() async throws {
-        let server = RecallServerStub()
-        await server.setRoute(
-            method: "POST",
-            path: "/api/sessions/sess-1/messages",
-            status: 409,
-            json: #"{"error":{"code":"material_version_mismatch","message":"Material version changed"}}"#
-        )
-        let harness = try await Self.makeLiveHarness(server: server, scope: .standard)
-        let repo = LiveAgentFlowRepository(
-            apiClient: harness.api,
-            profileStore: harness.profileStore,
-            signer: RecallNoopBiometricSigner()
-        )
-        let materialRef = MaterialRef(
-            id: "mat-1",
-            projectId: "proj-1",
-            sha256: Self.sampleSha,
-            kind: .notes
-        )
-        do {
-            _ = try await repo.sendSessionMessage(
-                sessionId: "sess-1",
-                text: "자료와 인용 함께 전송",
-                model: nil,
-                attachments: [],
-                materialRef: materialRef,
-                quoteRefs: [sampleSource().quoteRef],
-                excludeMemoryIds: [],
-                clientMessageId: "cmid-mat-1"
-            )
-            XCTFail("Expected material_version_mismatch refusal")
-        } catch let domainError as DomainError {
-            XCTAssertEqual(MaterialSendRefusalKind.parse(error: domainError), .versionMismatch)
-        } catch {
-            XCTFail("Expected DomainError.serverRefused, got \(error)")
-        }
-
-        await server.setRoute(
-            method: "POST",
-            path: "/api/sessions/sess-1/messages",
-            status: 409,
-            json: #"{"error":{"code":"source_revision_mismatch","message":"Quote revision mismatch"}}"#
-        )
-        do {
-            _ = try await repo.sendSessionMessage(
-                sessionId: "sess-1",
-                text: "인용 전송",
-                model: nil,
-                attachments: [],
-                materialRef: nil,
-                quoteRefs: [sampleSource().quoteRef],
-                excludeMemoryIds: [],
-                clientMessageId: "cmid-quote-1"
-            )
-            XCTFail("Expected source_revision_mismatch recall error")
-        } catch let recallError as ConversationRecallApiError {
-            XCTAssertEqual(recallError.code, "source_revision_mismatch")
-            XCTAssertEqual(ConversationRecallPolicy.classifyError(recallError), .sourceRevisionMismatch)
-        } catch {
-            XCTFail("Expected ConversationRecallApiError, got \(error)")
-        }
     }
 
     func testSendMessageWithVerifiedQuotesUsesSnapshotOnlyAndIgnoresLateUnverifiedQuotes() {
@@ -1239,12 +1229,13 @@ final class ConversationRecallTests: XCTestCase {
             state: allRemovedState,
             intent: .sendMessageWithVerifiedQuotes([verifiedSource.quoteRef, secondVerifiedSource.quoteRef])
         )
-        guard case .postMessage(let plainSessionId, let plainText, _, _, _) = plainSend.effects.first else {
+        guard case .postMessage(let plainSessionId, let plainText, _, _, _, let plainClientMessageId) = plainSend.effects.first else {
             XCTFail("Expected plain postMessage when all quotes were removed mid-verification")
             return
         }
         XCTAssertEqual(plainSessionId, "sess-target")
         XCTAssertEqual(plainText, "철회된 인용 제외")
+        XCTAssertFalse(plainClientMessageId.isEmpty)
     }
 
     @MainActor
@@ -1345,28 +1336,20 @@ final class ConversationRecallTests: XCTestCase {
     }
 
     @MainActor
-    func testRecallViewsRenderInLightDarkAndAccessibilityDynamicType() async {
+    func testParallelQuoteVerificationBlocksOnSingleFailureAndStopsWhenVerifySeqChanges() async {
         let stub = StubRecallClient()
-        let memory = sampleMemory(memoryId: "mem-1", pinned: true)
+        let first = sampleSource(sessionId: "sess-1", itemId: "item-1", revision: 1, sha256: Self.sampleSha)
+        let second = sampleSource(sessionId: "sess-1", itemId: "item-2", revision: 1, sha256: Self.sampleSha)
+        let changedSecond = sampleSource(sessionId: "sess-1", itemId: "item-2", revision: 2, sha256: Self.updatedSha)
         await stub.setCapabilities(.success(.allAvailable))
-        await stub.setListMemoriesResult(
-            .success(
-                RecallMemoryListResponse(
-                    items: [memory],
-                    nextSession: RecallNextSessionPlan(memoryIds: ["mem-1"], skipped: [], totalBytes: 128)
-                )
-            )
-        )
-        let vm = ApprovedMemoriesViewModel(canEditWorkspace: true)
-        await vm.loadInitial(
-            projectId: "proj-1",
-            isConnected: true,
-            requiresRepair: false,
-            scope: .standard,
-            client: stub
-        )
+        await stub.setSource(sessionId: "sess-1", itemId: "item-1", result: .success(first))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-2", result: .success(changedSecond))
+
         let controller = NewSessionRecallController()
-        await controller.loadForNewSession(
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: first, hostId: "desk-a")))
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: second, hostId: "desk-a")))
+
+        let failedResult = await controller.verifyBeforeSend(
             projectId: "proj-1",
             hostId: "desk-a",
             isConnected: true,
@@ -1374,63 +1357,82 @@ final class ConversationRecallTests: XCTestCase {
             scope: .standard,
             client: stub
         )
-        _ = controller.attachQuote(AttachedQuoteDraft(source: sampleSource(), hostId: "desk-a"))
+        if case .failure(let reason) = failedResult {
+            XCTAssertEqual(reason, .revisionChanged)
+        } else {
+            XCTFail("Expected revisionChanged failure when one quote fails")
+        }
+        XCTAssertEqual(controller.quoteVerificationError, .revisionChanged)
 
-        let projects = [
-            ProjectSummary(id: "proj-1", name: "Alpha", path: "/alpha", activeSessions: 1, needsYouCount: 0, cardState: .idle)
-        ]
-
-        XCTAssertEqual(DeskPreference.matches("승인한 기억"), [.approvedMemory])
-        XCTAssertEqual(DeskPreference.matches("철회"), [.approvedMemory])
-
-        #if os(macOS)
-        for scheme in [ColorScheme.light, ColorScheme.dark] {
-            for size in [DynamicTypeSize.medium, DynamicTypeSize.accessibility3] {
-                let settingsView = ApprovedMemoriesSettingsView(
-                    viewModel: vm,
-                    projects: projects,
-                    isConnected: true,
-                    requiresRepair: false,
-                    scope: .standard,
-                    client: stub
-                )
-                .environment(\.colorScheme, scheme)
-                .environment(\.dynamicTypeSize, size)
-                .frame(width: 390)
-                let settingsHost = NSHostingController(rootView: settingsView)
-                let settingsSize = settingsHost.sizeThatFits(in: CGSize(width: 390, height: 2400))
-                XCTAssertGreaterThan(settingsSize.height, 100)
-                XCTAssertLessThanOrEqual(settingsSize.width, 390.5)
-
-                let banner = AttachedQuotesBannerView(
-                    quotes: controller.attachedQuotes,
-                    refusal: nil,
-                    isVerifying: false,
-                    onRemoveQuote: { _, _ in },
-                    onDismissRefusal: {}
-                )
-                .environment(\.colorScheme, scheme)
-                .environment(\.dynamicTypeSize, size)
-                .frame(width: 390)
-                let bannerHost = NSHostingController(rootView: banner)
-                let bannerSize = bannerHost.sizeThatFits(in: CGSize(width: 390, height: 1200))
-                XCTAssertGreaterThan(bannerSize.height, 40)
-                XCTAssertLessThanOrEqual(bannerSize.width, 390.5)
-
-                let card = NewSessionApprovedMemoriesCard(
-                    controller: controller,
-                    client: stub,
-                    onManageMemories: {}
-                )
-                .environment(\.colorScheme, scheme)
-                .environment(\.dynamicTypeSize, size)
-                .frame(width: 390)
-                let cardHost = NSHostingController(rootView: card)
-                let cardSize = cardHost.sizeThatFits(in: CGSize(width: 390, height: 1600))
-                XCTAssertGreaterThan(cardSize.height, 40)
-                XCTAssertLessThanOrEqual(cardSize.width, 390.5)
+        await stub.setSource(sessionId: "sess-1", itemId: "item-2", result: .success(second))
+        let gate = QuoteVerifyTestGate()
+        await stub.setOnFetchItemSource { _, itemId in
+            if itemId == "item-1" {
+                await gate.pause()
             }
         }
-        #endif
+
+        let inFlight = Task { @MainActor in
+            await controller.verifyBeforeSend(
+                projectId: "proj-1",
+                hostId: "desk-a",
+                isConnected: true,
+                requiresRepair: false,
+                scope: .standard,
+                client: stub
+            )
+        }
+        await gate.waitUntilEntered()
+        controller.resetForConnectionChange(hostId: "desk-b", projectId: "proj-2")
+        await gate.release()
+
+        let cancelledResult = await inFlight.value
+        if case .failure(let reason) = cancelledResult {
+            XCTAssertEqual(reason, .hostContextChanged)
+        } else {
+            XCTFail("Expected hostContextChanged when verifySeq changes mid-flight")
+        }
+        XCTAssertNil(controller.quoteVerificationError)
+        XCTAssertFalse(controller.isVerifyingQuotes)
+    }
+
+    @MainActor
+    func testParallelQuoteVerificationPreservesInputOrderOnOutOfOrderReplies() async {
+        let first = sampleSource(sessionId: "sess-1", itemId: "item-1", revision: 1, sha256: Self.sampleSha)
+        let second = sampleSource(sessionId: "sess-1", itemId: "item-2", revision: 1, sha256: Self.updatedSha)
+        let stub = StubRecallClient()
+        await stub.setCapabilities(.success(.allAvailable))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-1", result: .success(first))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-2", result: .success(second))
+
+        let gate = QuoteVerifyTestGate()
+        await stub.setOnFetchItemSource { _, itemId in
+            if itemId == "item-1" {
+                await gate.pause()
+            }
+        }
+
+        let controller = NewSessionRecallController()
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: first, hostId: "desk-a")))
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: second, hostId: "desk-a")))
+
+        let inFlight = Task { @MainActor in
+            await controller.verifyBeforeSend(
+                projectId: "proj-1",
+                hostId: "desk-a",
+                isConnected: true,
+                requiresRepair: false,
+                scope: .standard,
+                client: stub
+            )
+        }
+        await gate.waitUntilEntered()
+        await gate.release()
+
+        let result = await inFlight.value
+        guard case .success(let verified) = result else {
+            return XCTFail("Expected quote verification success, got \(result)")
+        }
+        XCTAssertEqual(verified.quoteRefs.map(\.itemId), ["item-1", "item-2"])
     }
 }

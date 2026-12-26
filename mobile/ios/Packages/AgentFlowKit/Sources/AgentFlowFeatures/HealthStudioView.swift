@@ -3,6 +3,16 @@ import AgentFlowDomain
 import SwiftUI
 
 public struct HealthStudioView: View {
+    private enum ReproField: Hashable {
+        case title
+        case baseline
+        case target
+        case route
+        case url
+        case summary
+        case log
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     private let store: HealthStudioStore
     private let connection: ConnectionStore
@@ -18,6 +28,7 @@ public struct HealthStudioView: View {
     @State private var draftTargetUrl = ""
     @State private var draftValidationError: String?
     @State private var healthDiagnosticsExpanded = false
+    @FocusState private var focusedReproField: ReproField?
 
     public init(
         store: HealthStudioStore,
@@ -42,7 +53,7 @@ public struct HealthStudioView: View {
 
                 if !isConnected {
                     EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
+                        title: "연결된 Nara가 없습니다",
                         detail: "기기를 연결하면 봇·스킬 실행 상태, 문제 재현, 스킬 자동 개선 기록을 확인할 수 있습니다.",
                         actionTitle: "기기 연결",
                         action: onPair
@@ -133,11 +144,10 @@ public struct HealthStudioView: View {
 
     @ViewBuilder
     private func botHealthSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
-        InlineNotice(
-            tone: .idle,
-            icon: "info.circle",
-            title: "봇·스킬 상태 안내",
-            detail: "최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다."
+        NaraNote(
+            message: "봇·스킬 상태 안내",
+            reason: "최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다.",
+            tone: .neutral
         )
         .accessibilityIdentifier("health-studio-bot-intro")
 
@@ -156,7 +166,7 @@ public struct HealthStudioView: View {
         }
 
         if let error = state.healthError {
-            RefusalNoticeBanner(title: "봇·스킬 상태 정보를 불러오지 못했습니다", detail: error)
+            NaraNote(message: "봇·스킬 상태 정보를 불러오지 못했습니다", reason: error, tone: .failed)
                 .accessibilityIdentifier("health-studio-health-error")
         }
 
@@ -382,36 +392,33 @@ public struct HealthStudioView: View {
 
     @ViewBuilder
     private func oncallReproSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
-        InlineNotice(
-            tone: .needs,
-            icon: "lock.shield",
-            title: "승인·거절은 Mac Desk 소유자 세션에서만 가능합니다",
-            detail: "앱이나 서비스에 문제가 생겼을 때, 최근 변경 전후를 비교해 문제를 다시 확인하는 점검 계획을 미리 만들어 둡니다. 모바일에서는 초안 작성과 상태 조회만 지원하며 코드나 실행 기록을 자동으로 바꾸지 않습니다. 민감한 정보는 저장 전에 가려지며, 재현 결과가 완료 판정이나 코드 병합 승인을 대신하지 않습니다."
+        NaraNote(
+            message: "승인·거절은 Mac Nara 소유자 세션에서만 가능합니다",
+            reason: "앱이나 서비스에 문제가 생겼을 때, 최근 변경 전후를 비교해 문제를 다시 확인하는 점검 계획을 미리 만들어 둡니다. 모바일에서는 초안 작성과 상태 조회만 지원하며 코드나 실행 기록을 자동으로 바꾸지 않습니다. 민감한 정보는 저장 전에 가려지며, 재현 결과가 완료 판정이나 코드 병합 승인을 대신하지 않습니다.",
+            tone: .neutral
         )
         .accessibilityIdentifier("oncall-repro-desktop-owner-notice")
 
         if state.reproCapabilityUnavailable {
-            InlineNotice(
-                tone: .failed,
-                icon: "exclamationmark.octagon",
-                title: "문제 재현 기능이 비활성화되어 있습니다",
-                detail: "현재 데스크톱 확장 기능이 꺼져 있어 문제 재현을 사용할 수 없습니다. 데스크톱 설정에서 확장 기능을 켠 뒤 새로고침해 주세요."
+            NaraNote(
+                message: "문제 재현 기능이 비활성화되어 있습니다",
+                reason: "현재 데스크톱 확장 기능이 꺼져 있어 문제 재현을 사용할 수 없습니다. 데스크톱 설정에서 확장 기능을 켠 뒤 새로고침해 주세요.",
+                tone: .failed
             )
             .accessibilityIdentifier("oncall-repro-capability-unavailable-notice")
         }
 
         if state.isReadonlySession || state.reproCreateReadonlyBlocked {
-            InlineNotice(
-                tone: .idle,
-                icon: "eye",
-                title: "보기 전용 권한으로 연결되어 있습니다",
-                detail: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다. 기존 계획과 증거 조회만 가능합니다."
+            NaraNote(
+                message: "보기 전용 권한으로 연결되어 있습니다",
+                reason: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다. 기존 계획과 증거 조회만 가능합니다.",
+                tone: .neutral
             )
             .accessibilityIdentifier("oncall-repro-readonly-notice")
         }
 
         if let error = state.reproError, !state.reproCapabilityUnavailable {
-            RefusalNoticeBanner(title: "점검 계획 목록을 불러오지 못했습니다", detail: error)
+            NaraNote(message: "점검 계획 목록을 불러오지 못했습니다", reason: error, tone: .failed)
                 .accessibilityIdentifier("oncall-repro-load-error")
         }
 
@@ -493,6 +500,7 @@ public struct HealthStudioView: View {
                 placeholder: "예: 봇 대화 화면에서 503 오류 발생",
                 text: $draftTitle,
                 mono: false,
+                field: .title,
                 disabled: formDisabled,
                 identifier: "oncall-repro-title-field",
                 palette: palette
@@ -504,6 +512,7 @@ public struct HealthStudioView: View {
                     placeholder: HealthStudioConstants.defaultBaselineRef,
                     text: $draftBaselineRef,
                     mono: true,
+                    field: .baseline,
                     disabled: formDisabled,
                     identifier: "oncall-repro-baseline-field",
                     palette: palette
@@ -513,6 +522,7 @@ public struct HealthStudioView: View {
                     placeholder: HealthStudioConstants.defaultTargetRef,
                     text: $draftTargetRef,
                     mono: true,
+                    field: .target,
                     disabled: formDisabled,
                     identifier: "oncall-repro-target-field",
                     palette: palette
@@ -524,6 +534,7 @@ public struct HealthStudioView: View {
                 placeholder: "/bots 또는 /api/bots/health-summary",
                 text: $draftAffectedRoute,
                 mono: true,
+                field: .route,
                 disabled: formDisabled,
                 identifier: "oncall-repro-route-field",
                 palette: palette
@@ -534,6 +545,7 @@ public struct HealthStudioView: View {
                 placeholder: "https://example.com/bots",
                 text: $draftTargetUrl,
                 mono: true,
+                field: .url,
                 disabled: formDisabled,
                 identifier: "oncall-repro-url-field",
                 palette: palette
@@ -545,6 +557,7 @@ public struct HealthStudioView: View {
                 text: $draftSummary,
                 mono: false,
                 axis: .vertical,
+                field: .summary,
                 disabled: formDisabled,
                 identifier: "oncall-repro-summary-field",
                 palette: palette
@@ -556,6 +569,7 @@ public struct HealthStudioView: View {
                 text: $draftErrorLog,
                 mono: true,
                 axis: .vertical,
+                field: .log,
                 disabled: formDisabled,
                 identifier: "oncall-repro-log-field",
                 palette: palette
@@ -574,7 +588,7 @@ public struct HealthStudioView: View {
                     tone: .done,
                     icon: "checkmark.circle",
                     title: "재현 계획 초안이 저장되었습니다",
-                    detail: "새 재현 계획 초안이 승인 대기 목록에 추가되었습니다. Mac Desk에서 검토 후 승인할 수 있습니다."
+                    detail: "새 재현 계획 초안이 승인 대기 목록에 추가되었습니다. Mac Nara에서 검토 후 승인할 수 있습니다."
                 )
                 .accessibilityIdentifier("oncall-repro-form-success")
             }
@@ -607,10 +621,16 @@ public struct HealthStudioView: View {
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
+        .onChange(of: formDisabled, initial: true) { _, locked in
+            if SafeTextInput.shouldClearFocus(isLocked: locked) {
+                focusedReproField = nil
+            }
+        }
         .accessibilityIdentifier("oncall-repro-form-card")
     }
 
     private func submitReproDraft() {
+        focusedReproField = nil
         let draft = CreateOncallReproPlanInput(
             title: draftTitle,
             incidentSummary: draftSummary,
@@ -634,16 +654,15 @@ public struct HealthStudioView: View {
     private func hillClimbSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
         let cap = state.hillClimbRuns?.hardMaxRoundsCap ?? HealthStudioConstants.maxHillClimbRounds
 
-        InlineNotice(
-            tone: .running,
-            icon: "lock.shield",
-            title: "최대 \(cap)회 오프라인 시험, 실제 적용은 Mac Desk 승인 필요",
-            detail: "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 \(cap)회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 Mac Desk에서 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다."
+        NaraNote(
+            message: "최대 \(cap)회 오프라인 시험, 실제 적용은 Mac Nara 승인 필요",
+            reason: "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 \(cap)회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 Mac Nara에서 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다.",
+            tone: .neutral
         )
         .accessibilityIdentifier("hill-climb-policy-notice")
 
         if let error = state.hillClimbError {
-            RefusalNoticeBanner(title: "스킬 자동 개선 시험 기록을 불러오지 못했습니다", detail: error)
+            NaraNote(message: "스킬 자동 개선 시험 기록을 불러오지 못했습니다", reason: error, tone: .failed)
                 .accessibilityIdentifier("hill-climb-load-error")
         }
 
@@ -695,28 +714,27 @@ public struct HealthStudioView: View {
         tone: StatusTone?,
         palette: AgentFlowPalette
     ) -> some View {
-        let isDark = colorScheme == .dark
-        let valueColor: Color = tone.map { palette.badgeTextColor(for: $0, isDark: isDark) } ?? palette.fg
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-            Text(label)
-                .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.fg3)
-                .lineLimit(1)
-            Text(value)
-                .font(AgentFlowFont.h2)
-                .foregroundStyle(valueColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            if let detail {
-                Text(detail)
-                    .font(AgentFlowFont.xxxs)
-                    .foregroundStyle(palette.fg4)
-                    .lineLimit(1)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        return NaraNum(
+            label: label,
+            value: value,
+            comparison: detail,
+            failed: false
+        )
+        .overlay {
+            if let tone {
+                shape.strokeBorder(palette.color(for: tone).opacity(0.45), lineWidth: AgentFlowBorder.hairline)
             }
         }
-        .padding(AgentFlowSpace.u3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
+        .overlay(alignment: .topTrailing) {
+            if let tone {
+                Circle()
+                    .fill(palette.color(for: tone))
+                    .frame(width: AgentFlowSpace.u1_5, height: AgentFlowSpace.u1_5)
+                    .padding(AgentFlowSpace.u2_5)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private func meterRow(
@@ -778,29 +796,39 @@ public struct HealthStudioView: View {
         text: Binding<String>,
         mono: Bool,
         axis: Axis = .horizontal,
+        field: ReproField,
         disabled: Bool,
         identifier: String,
         palette: AgentFlowPalette
     ) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             fieldLabel(label, palette: palette)
-            TextField(placeholder, text: text, axis: axis)
-                .font(mono ? AgentFlowFont.monoSmall : AgentFlowFont.body)
-                .foregroundStyle(palette.fg)
-                .lineLimit(axis == .vertical ? 2...5 : 1...1)
-                .urlInputTraits()
-                .environment(\.isEnabled, !disabled)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u2_5)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .fill(palette.s2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
-                )
-                .accessibilityIdentifier(identifier)
+            TextField(
+                placeholder,
+                text: SafeTextInput.binding(text, isLocked: disabled),
+                axis: axis
+            )
+            .font(mono ? AgentFlowFont.monoSmall : AgentFlowFont.body)
+            .foregroundStyle(palette.fg)
+            .lineLimit(axis == .vertical ? 2...5 : 1...1)
+            .urlInputTraits()
+            .focused($focusedReproField, equals: field)
+            .safeTextInputLocked(disabled, isFocused: focusedReproField == field) {
+                if focusedReproField == field {
+                    focusedReproField = nil
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u2_5)
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(palette.s2)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+            )
+            .accessibilityIdentifier(identifier)
         }
     }
 }
@@ -872,7 +900,7 @@ private struct OncallReproPlanCard: View {
                             .fill(palette.s2)
                     )
                 } else if plan.approvalStatus == .awaitingOwnerApproval {
-                    Text("승인·거절은 Mac Desk 소유자 세션에서만 처리할 수 있습니다.")
+                    Text("승인·거절은 Mac Nara 소유자 세션에서만 처리할 수 있습니다.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
@@ -998,7 +1026,7 @@ private struct HillClimbRunCard: View {
                 )
                 KindTag("블라인드 A/B · \(run.blindAbWinnerLabelKo)")
                 if run.requiresOwnerApprovalToSwapPin {
-                    KindTag("배포 변경: Mac Desk 승인 필요")
+                    KindTag("배포 변경: Mac Nara 승인 필요")
                 }
             }
 

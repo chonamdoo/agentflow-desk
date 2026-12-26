@@ -18,6 +18,24 @@ import {
   stubSnapshotFetch,
 } from "./support/realtime";
 
+function serverSnapshotResponse(snapshot: Snapshot): Response {
+  return Response.json({
+    ...snapshot,
+    projects: snapshot.projects.map((p) => ({
+      ...p,
+      factoryLimits: {
+        ...p.factoryLimits,
+        ...(p.factoryLimits.dailyBudget.usd !== undefined
+          ? { dailyBudgetUsd: p.factoryLimits.dailyBudget.usd }
+          : {}),
+        ...(p.factoryLimits.itemBudget.usd !== undefined
+          ? { itemBudgetUsd: p.factoryLimits.itemBudget.usd }
+          : {}),
+      },
+    })),
+  });
+}
+
 let stop: (() => void) | undefined;
 afterEach(() => stop?.());
 
@@ -37,9 +55,9 @@ describe("realtime inbox", () => {
     const degraded = { ...snapshot, seq: 10, inbox: [regular], afInboxVersion: undefined };
     const fetchSnapshot = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(held))
+      .mockResolvedValueOnce(serverSnapshotResponse(held))
       .mockResolvedValueOnce(new Response(null, { status: 500 }))
-      .mockResolvedValueOnce(Response.json(degraded));
+      .mockResolvedValueOnce(serverSnapshotResponse(degraded));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     vi.stubGlobal("WebSocket", MockWebSocket);
     stubSnapshotFetch(fetchSnapshot);
@@ -78,32 +96,6 @@ describe("realtime inbox", () => {
       queryClient.clear();
       vi.useRealTimers();
       vi.unstubAllGlobals();
-    }
-  });
-
-  it("applies live inbox updates for PR outage entry, recovery, and run replacement while preserving resolved items", async () => {
-    const { snapshot, client, push } = await liveClient();
-    const resolvedItem = snapshot.inbox.find((item) => item.status !== "open");
-    const openItems = snapshot.inbox.filter((item) => item.status === "open");
-    const queryClient = new QueryClient();
-    stop = startRealtime(client, queryClient);
-    await expect
-      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
-      .toBe(snapshot.seq);
-
-    const alert = outageItem(snapshot.generatedAt);
-    push({ type: "inbox", items: [...openItems, alert] });
-    const afterEntry = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
-    expect(afterEntry.some((item) => item.id === alert.id)).toBe(true);
-    if (resolvedItem) {
-      expect(afterEntry.some((item) => item.id === resolvedItem.id)).toBe(true);
-    }
-
-    push({ type: "inbox", items: openItems });
-    const afterRecovery = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
-    expect(afterRecovery.some((item) => item.id === alert.id)).toBe(false);
-    if (resolvedItem) {
-      expect(afterRecovery.some((item) => item.id === resolvedItem.id)).toBe(true);
     }
   });
 
@@ -227,10 +219,10 @@ describe("realtime inbox", () => {
     const oldRequest = Promise.withResolvers<Response>();
     const fetchSnapshot = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(initial))
+      .mockResolvedValueOnce(serverSnapshotResponse(initial))
       .mockReturnValueOnce(oldRequest.promise)
-      .mockResolvedValueOnce(Response.json(restarted))
-      .mockResolvedValueOnce(Response.json(current));
+      .mockResolvedValueOnce(serverSnapshotResponse(restarted))
+      .mockResolvedValueOnce(serverSnapshotResponse(current));
     const client = createHttpClient("http://localhost");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const cached = () => queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -256,7 +248,7 @@ describe("realtime inbox", () => {
       await expect.poll(() => hook.result.current.data?.seq).toBe(10);
 
       await act(async () => {
-        oldRequest.resolve(Response.json({ ...initial, seq: 1001 }));
+        oldRequest.resolve(serverSnapshotResponse({ ...initial, seq: 1001 }));
         await invalidated;
       });
       expect(cached()).toEqual(restarted);

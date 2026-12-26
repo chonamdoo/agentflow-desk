@@ -4,11 +4,12 @@ import {
   type ErrorInfo,
   type Item,
   type ItemDelta,
+  type LimitResume,
   OUTPUT_PREVIEW_CHARS,
   type SessionSnapshot,
-  type TurnKind,
   type TurnStatus,
   type Usage,
+  type WireTurnKind,
 } from "@codeden/contracts";
 import { sanitizeSubagentItem } from "./subagent-control";
 
@@ -23,7 +24,7 @@ export interface TurnState {
   /** Set when the conversation can be forked through this turn ("Fork from here", §9). */
   forkPoint?: string | null;
   /** `compact` for a compaction ("Compact now"); absent or null: a work turn. */
-  kind?: TurnKind | null;
+  kind?: WireTurnKind | null;
 }
 
 export interface ThreadState {
@@ -65,6 +66,7 @@ export interface TranscriptState {
    */
   earlierTurns: number;
   hasMoreTurns?: boolean;
+  limitResume?: LimitResume | null;
 }
 
 export function emptyTranscript(sessionId: string): TranscriptState {
@@ -91,6 +93,7 @@ export function transcriptFromSnapshot(snap: SessionSnapshot): TranscriptState {
   state.model = snap.session.model;
   state.earlierTurns = snap.earlierTurns;
   state.hasMoreTurns = snap.hasMoreTurns;
+  if (snap.session.limitResume !== undefined) state.limitResume = snap.session.limitResume;
   for (const t of snap.threads) {
     state.threads[t.id] = {
       id: t.id,
@@ -194,35 +197,54 @@ export function applyAgentEvent(
   event: AgentEvent,
   meta: { seq?: number; ts?: string } = {},
 ): TranscriptState {
-  const state: TranscriptState = {
-    ...prev,
-    threads: { ...prev.threads },
-    turns: { ...prev.turns },
-    items: { ...prev.items },
-  };
-  if (meta.seq !== undefined) state.seq = Math.max(prev.seq, meta.seq);
+  let threads = prev.threads;
+  let turns = prev.turns;
+  let items = prev.items;
+  let rootThreadId = prev.rootThreadId;
+  let usage = prev.usage;
+  let title = prev.title;
+  let model = prev.model;
+  const nextSeq = meta.seq !== undefined ? Math.max(prev.seq, meta.seq) : prev.seq;
   const ts = meta.ts ?? new Date().toISOString();
 
-  const touchThread = (id: string): ThreadState => {
-    const existing = state.threads[id];
-    const copy: ThreadState = existing
-      ? { ...existing, itemIds: [...existing.itemIds], turnIds: [...existing.turnIds] }
-      : {
-          id,
-          parentThreadId: null,
-          parentItemId: null,
-          title: null,
-          agentType: null,
-          itemIds: [],
-          turnIds: [],
-        };
-    state.threads[id] = copy;
-    return copy;
+  const mutableThreads = (): Record<string, ThreadState> => {
+    if (threads === prev.threads) threads = { ...prev.threads };
+    return threads;
+  };
+  const mutableTurns = (): Record<string, TurnState> => {
+    if (turns === prev.turns) turns = { ...prev.turns };
+    return turns;
+  };
+  const mutableItems = (): Record<string, ItemEntry> => {
+    if (items === prev.items) items = { ...prev.items };
+    return items;
+  };
+  const emptyThread = (id: string): ThreadState => ({
+    id,
+    parentThreadId: null,
+    parentItemId: null,
+    title: null,
+    agentType: null,
+    itemIds: [],
+    turnIds: [],
+  });
+  const appendThreadTurnId = (threadId: string, turnId: string) => {
+    const existing = threads[threadId];
+    if (existing?.turnIds.includes(turnId)) return;
+    mutableThreads()[threadId] = existing
+      ? { ...existing, turnIds: [...existing.turnIds, turnId] }
+      : { ...emptyThread(threadId), turnIds: [turnId] };
+  };
+  const appendThreadItemId = (threadId: string, itemId: string) => {
+    const existing = threads[threadId];
+    mutableThreads()[threadId] = existing
+      ? { ...existing, itemIds: [...existing.itemIds, itemId] }
+      : { ...emptyThread(threadId), itemIds: [itemId] };
   };
 
   const upsertItem = (threadId: string, turnId: string, item: Item) => {
-    const ownerTurn = state.turns[turnId];
-    const existing = state.items[item.id];
+    const ownerTurn = turns[turnId];
+    const existing = items[item.id];
     if (ownerTurn?.status === "interrupted") {
       if (!existing || existing.item.status === "cancelled" || item.status !== "cancelled") {
         return;
@@ -242,37 +264,48 @@ export function applyAgentEvent(
       existing.item.text.trim().length > 0
         ? { ...item, text: existing.item.text }
         : item;
-    state.items[item.id] = {
+    mutableItems()[item.id] = {
       item: sanitizeSubagentItem(nextItem),
       threadId,
       turnId,
       ...(existing?.position !== undefined ? { position: existing.position } : {}),
       createdAt: existing?.createdAt ?? ts,
     };
-    if (!existing) touchThread(threadId).itemIds.push(item.id);
+    if (!existing) appendThreadItemId(threadId, item.id);
   };
 
   switch (event.type) {
     case "session.updated":
-      if (event.title !== undefined) state.title = event.title;
-      if (event.model !== undefined) state.model = event.model;
+      if (event.title !== undefined) title = event.title;
+      if (event.model !== undefined) model = event.model;
       break;
     case "thread.started": {
-      const t = touchThread(event.thread.id);
-      t.parentThreadId = event.thread.parentThreadId ?? null;
-      t.parentItemId = event.thread.parentItemId ?? null;
-      t.title = event.thread.title ?? null;
-      t.agentType = event.thread.agentType ?? null;
-      if (!t.parentThreadId && !state.rootThreadId) state.rootThreadId = t.id;
+      const existing = threads[event.thread.id];
+      const nextThread: ThreadState = existing
+        ? {
+            ...existing,
+            parentThreadId: event.thread.parentThreadId ?? null,
+            parentItemId: event.thread.parentItemId ?? null,
+            title: event.thread.title ?? null,
+            agentType: event.thread.agentType ?? null,
+          }
+        : {
+            ...emptyThread(event.thread.id),
+            parentThreadId: event.thread.parentThreadId ?? null,
+            parentItemId: event.thread.parentItemId ?? null,
+            title: event.thread.title ?? null,
+            agentType: event.thread.agentType ?? null,
+          };
+      mutableThreads()[event.thread.id] = nextThread;
+      if (!nextThread.parentThreadId && !rootThreadId) rootThreadId = nextThread.id;
       break;
     }
     case "turn.started": {
-      if (isTerminalTurnStatus(state.turns[event.turnId]?.status)) {
+      if (isTerminalTurnStatus(turns[event.turnId]?.status)) {
         break;
       }
-      const t = touchThread(event.threadId);
-      if (!t.turnIds.includes(event.turnId)) t.turnIds.push(event.turnId);
-      state.turns[event.turnId] = {
+      appendThreadTurnId(event.threadId, event.turnId);
+      mutableTurns()[event.turnId] = {
         id: event.turnId,
         threadId: event.threadId,
         status: "running",
@@ -281,13 +314,13 @@ export function applyAgentEvent(
         error: null,
         kind: event.kind ?? null,
       };
-      if (!state.rootThreadId) state.rootThreadId = event.threadId;
+      if (!rootThreadId) rootThreadId = event.threadId;
       break;
     }
     case "turn.completed":
     case "turn.failed":
     case "turn.interrupted": {
-      const turn = state.turns[event.turnId];
+      const turn = turns[event.turnId];
       const status: TurnStatus =
         event.type === "turn.completed"
           ? "completed"
@@ -300,9 +333,8 @@ export function applyAgentEvent(
       if (turn?.status === "failed" && status === "completed") {
         break;
       }
-      const t = touchThread(event.threadId);
-      if (!t.turnIds.includes(event.turnId)) t.turnIds.push(event.turnId);
-      state.turns[event.turnId] = {
+      appendThreadTurnId(event.threadId, event.turnId);
+      mutableTurns()[event.turnId] = {
         id: event.turnId,
         threadId: event.threadId,
         startedAt: turn?.startedAt ?? ts,
@@ -313,9 +345,9 @@ export function applyAgentEvent(
         kind: turn?.kind ?? null,
       };
       if (status === "interrupted") {
-        for (const [itemId, entry] of Object.entries(state.items)) {
+        for (const [itemId, entry] of Object.entries(items)) {
           if (entry.turnId === event.turnId && entry.item.status === "in_progress") {
-            state.items[itemId] = {
+            mutableItems()[itemId] = {
               ...entry,
               item: sanitizeSubagentItem({ ...entry.item, status: "cancelled" }),
             };
@@ -330,21 +362,45 @@ export function applyAgentEvent(
       upsertItem(event.threadId, event.turnId, event.item);
       break;
     case "item.delta": {
-      const entry = state.items[event.itemId];
+      const entry = items[event.itemId];
       if (!entry) break;
       if (event.turnId && event.turnId !== entry.turnId) break;
-      const ownerTurn = state.turns[entry.turnId];
+      const ownerTurn = turns[entry.turnId];
       if (isTerminalTurnStatus(ownerTurn?.status) || isTerminalItemStatus(entry.item.status)) {
         break;
       }
-      state.items[event.itemId] = { ...entry, item: applyDelta(entry.item, event.delta) };
+      const nextItem = applyDelta(entry.item, event.delta);
+      if (nextItem === entry.item) break;
+      mutableItems()[event.itemId] = { ...entry, item: nextItem };
       break;
     }
     case "usage.updated":
-      state.usage = { ...(state.usage ?? {}), ...event.usage };
+      usage = { ...(usage ?? {}), ...event.usage };
       break;
   }
-  return state;
+  if (
+    nextSeq === prev.seq &&
+    threads === prev.threads &&
+    turns === prev.turns &&
+    items === prev.items &&
+    rootThreadId === prev.rootThreadId &&
+    usage === prev.usage &&
+    title === prev.title &&
+    model === prev.model
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    seq: nextSeq,
+    rootThreadId,
+    threads,
+    turns,
+    items,
+    usage,
+    title,
+    model,
+  };
 }
 
 /** Items of a thread in order. */

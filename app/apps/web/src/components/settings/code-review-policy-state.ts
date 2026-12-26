@@ -50,22 +50,38 @@ export interface FormattedReviewPolicyError {
   readonly isKitTooOld: boolean;
 }
 
-export function normalizeProvider(raw: string): string {
+export interface ProviderAliasDescriptor {
+  readonly id: string;
+  readonly aliases?: readonly string[];
+}
+
+export function normalizeProvider(
+  raw: string,
+  descriptors?: readonly ProviderAliasDescriptor[],
+): string {
   const lower = raw.trim().toLowerCase();
-  if (lower === "claude-code") return "claude";
-  if (lower === "antigravity") return "agy";
+  if (!descriptors || descriptors.length === 0) return lower;
+  for (const descriptor of descriptors) {
+    if (descriptor.id.trim().toLowerCase() === lower) {
+      return descriptor.id.trim().toLowerCase();
+    }
+    if (descriptor.aliases?.some((alias) => alias.trim().toLowerCase() === lower)) {
+      return descriptor.id.trim().toLowerCase();
+    }
+  }
   return lower;
 }
 
 export function getUnitAccountOptions(
   unit: AfReviewUnit | undefined,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): ReviewAccountOption[] {
   if (!unit) return [{ id: "default", label: "default" }];
-  const provider = normalizeProvider(unit.provider);
+  const provider = normalizeProvider(unit.provider, descriptors);
   const labelById = new Map<string, string>();
   for (const item of dbAccounts) {
-    if (normalizeProvider(item.account.providerKind) !== provider) continue;
+    if (normalizeProvider(item.account.providerKind, descriptors) !== provider) continue;
     if (!item.account.enabled || item.account.archivedAt !== null) continue;
     labelById.set(item.account.id, item.account.label);
   }
@@ -84,8 +100,9 @@ export function getUnitAccountOptions(
 export function getModelsForProvider(
   status: AfReviewStatusResponse,
   provider: string,
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): readonly AfReviewModelOption[] {
-  const key = normalizeProvider(provider);
+  const key = normalizeProvider(provider, descriptors);
   return status.availableModels[key] ?? status.availableModels[provider] ?? [];
 }
 
@@ -93,11 +110,12 @@ export function getEffortsForModel(
   status: AfReviewStatusResponse,
   provider: string,
   modelId: string | null | undefined,
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): readonly string[] {
-  const key = normalizeProvider(provider);
+  const key = normalizeProvider(provider, descriptors);
   const supportsEffort = status.supportsEffort[key] ?? status.supportsEffort[provider] ?? false;
   if (!supportsEffort) return [];
-  const models = getModelsForProvider(status, key);
+  const models = getModelsForProvider(status, key, descriptors);
   const found = modelId ? models.find((m) => m.id === modelId) : models[0];
   if (found) return found.efforts;
   return ["low", "medium", "high"];
@@ -108,19 +126,20 @@ function defaultCandidateForProvider(
   provider: string,
   dbAccounts: readonly ProviderAccountWithStatus[],
   preferredAccountId?: string,
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): AfReviewPolicyCandidate {
   const unit = status.units.find(
-    (u) => normalizeProvider(u.provider) === normalizeProvider(provider),
+    (u) => normalizeProvider(u.provider, descriptors) === normalizeProvider(provider, descriptors),
   );
-  const accountOptions = getUnitAccountOptions(unit, dbAccounts);
+  const accountOptions = getUnitAccountOptions(unit, dbAccounts, descriptors);
   const hasExplicitEmptyAllowlist = unit?.accountIds !== undefined && unit.accountIds.length === 0;
   const accountId =
     preferredAccountId && accountOptions.some((a) => a.id === preferredAccountId)
       ? preferredAccountId
       : (accountOptions[0]?.id ?? (hasExplicitEmptyAllowlist ? "" : "default"));
-  const models = getModelsForProvider(status, provider);
+  const models = getModelsForProvider(status, provider, descriptors);
   const firstModel = models[0];
-  const efforts = getEffortsForModel(status, provider, firstModel?.id);
+  const efforts = getEffortsForModel(status, provider, firstModel?.id, descriptors);
   const defaultEffort =
     firstModel?.defaultEffort && efforts.includes(firstModel.defaultEffort)
       ? firstModel.defaultEffort
@@ -136,12 +155,15 @@ function defaultCandidateForProvider(
 function defaultProviderForNewSlot(
   status: AfReviewStatusResponse,
   existingSlots: readonly AfReviewPolicySlot[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): string {
   const usable = status.units.filter((u) => u.usable);
   const pool = usable.length > 0 ? usable : status.units;
-  const usedProviders = new Set(existingSlots.map((s) => normalizeProvider(s.primary.provider)));
-  const unused = pool.find((u) => !usedProviders.has(normalizeProvider(u.provider)));
-  return unused?.provider ?? pool[0]?.provider ?? "claude";
+  const usedProviders = new Set(
+    existingSlots.map((s) => normalizeProvider(s.primary.provider, descriptors)),
+  );
+  const unused = pool.find((u) => !usedProviders.has(normalizeProvider(u.provider, descriptors)));
+  return unused?.provider ?? pool[0]?.provider ?? "";
 }
 
 function nextSlotId(existingSlots: readonly AfReviewPolicySlot[]): string {
@@ -156,6 +178,7 @@ function nextSlotId(existingSlots: readonly AfReviewPolicySlot[]): string {
 export function draftFromReviewStatus(
   status: AfReviewStatusResponse,
   dbAccounts: readonly ProviderAccountWithStatus[] = [],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): CodeReviewPolicyDraft {
   const minCap = status.minRoundsCap ?? 1;
   const maxCap = status.maxRoundsCap ?? 3;
@@ -175,9 +198,11 @@ export function draftFromReviewStatus(
   if (status.declared.slots.length > 0) {
     const slots: AfReviewPolicySlot[] = status.declared.slots.map((declared, idx) => {
       const unit = status.units.find(
-        (u) => normalizeProvider(u.provider) === normalizeProvider(declared.provider),
+        (u) =>
+          normalizeProvider(u.provider, descriptors) ===
+          normalizeProvider(declared.provider, descriptors),
       );
-      const accounts = getUnitAccountOptions(unit, dbAccounts);
+      const accounts = getUnitAccountOptions(unit, dbAccounts, descriptors);
       return {
         id: `slot-${idx + 1}`,
         primary: {
@@ -196,7 +221,7 @@ export function draftFromReviewStatus(
       slots,
     };
   }
-  const provider = defaultProviderForNewSlot(status, []);
+  const provider = defaultProviderForNewSlot(status, [], descriptors);
   return {
     revision: status.revision ?? null,
     parallel: false,
@@ -204,7 +229,7 @@ export function draftFromReviewStatus(
     slots: [
       {
         id: "slot-1",
-        primary: defaultCandidateForProvider(status, provider, dbAccounts),
+        primary: defaultCandidateForProvider(status, provider, dbAccounts, undefined, descriptors),
         backups: [],
       },
     ],
@@ -225,11 +250,14 @@ function cleanCandidate(candidate: AfReviewPolicyCandidate): AfReviewPolicyCandi
 export function getDraftAccountBlockers(
   draft: CodeReviewPolicyDraft,
   status: AfReviewStatusResponse,
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): string[] {
   const blockers: string[] = [];
   const checkCandidate = (label: string, candidate: AfReviewPolicyCandidate) => {
     const unit = status.units.find(
-      (u) => normalizeProvider(u.provider) === normalizeProvider(candidate.provider),
+      (u) =>
+        normalizeProvider(u.provider, descriptors) ===
+        normalizeProvider(candidate.provider, descriptors),
     );
     const explicitlyEmpty = unit?.accountIds !== undefined && unit.accountIds.length === 0;
     if (explicitlyEmpty || !candidate.account_id.trim()) {
@@ -274,19 +302,28 @@ export function addReviewerSlot(
   draft: CodeReviewPolicyDraft,
   status: AfReviewStatusResponse,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): CodeReviewPolicyDraft {
-  const provider = defaultProviderForNewSlot(status, draft.slots);
+  const provider = defaultProviderForNewSlot(status, draft.slots, descriptors);
   const unit = status.units.find(
-    (u) => normalizeProvider(u.provider) === normalizeProvider(provider),
+    (u) => normalizeProvider(u.provider, descriptors) === normalizeProvider(provider, descriptors),
   );
-  const accountOptions = getUnitAccountOptions(unit, dbAccounts);
+  const accountOptions = getUnitAccountOptions(unit, dbAccounts, descriptors);
   const usedKeys = new Set(
-    draft.slots.map((s) => `${normalizeProvider(s.primary.provider)}:${s.primary.account_id}`),
+    draft.slots.map(
+      (s) => `${normalizeProvider(s.primary.provider, descriptors)}:${s.primary.account_id}`,
+    ),
   );
   const unusedAccount = accountOptions.find(
-    (acc) => !usedKeys.has(`${normalizeProvider(provider)}:${acc.id}`),
+    (acc) => !usedKeys.has(`${normalizeProvider(provider, descriptors)}:${acc.id}`),
   );
-  const primary = defaultCandidateForProvider(status, provider, dbAccounts, unusedAccount?.id);
+  const primary = defaultCandidateForProvider(
+    status,
+    provider,
+    dbAccounts,
+    unusedAccount?.id,
+    descriptors,
+  );
   return {
     ...draft,
     slots: [
@@ -317,15 +354,18 @@ function patchCandidate(
   patch: Partial<AfReviewPolicyCandidate>,
   status: AfReviewStatusResponse,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): AfReviewPolicyCandidate {
   const nextProvider = patch.provider ?? current.provider;
-  const providerChanged = normalizeProvider(nextProvider) !== normalizeProvider(current.provider);
+  const providerChanged =
+    normalizeProvider(nextProvider, descriptors) !==
+    normalizeProvider(current.provider, descriptors);
   if (providerChanged) {
-    return defaultCandidateForProvider(status, nextProvider, dbAccounts);
+    return defaultCandidateForProvider(status, nextProvider, dbAccounts, undefined, descriptors);
   }
   const nextModel =
     patch.model !== undefined ? patch.model || undefined : current.model || undefined;
-  const validEfforts = getEffortsForModel(status, nextProvider, nextModel);
+  const validEfforts = getEffortsForModel(status, nextProvider, nextModel, descriptors);
   const rawEffort =
     patch.effort !== undefined ? patch.effort || undefined : current.effort || undefined;
   const nextEffort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : undefined;
@@ -343,12 +383,13 @@ export function updateSlotPrimary(
   patch: Partial<AfReviewPolicyCandidate>,
   status: AfReviewStatusResponse,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): CodeReviewPolicyDraft {
   return {
     ...draft,
     slots: draft.slots.map((slot, idx) =>
       idx === slotIndex
-        ? { ...slot, primary: patchCandidate(slot.primary, patch, status, dbAccounts) }
+        ? { ...slot, primary: patchCandidate(slot.primary, patch, status, dbAccounts, descriptors) }
         : slot,
     ),
   };
@@ -359,21 +400,28 @@ export function addSlotBackup(
   slotIndex: number,
   status: AfReviewStatusResponse,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): CodeReviewPolicyDraft {
   const target = draft.slots[slotIndex];
   if (!target) return draft;
   const existingKeys = new Set([
-    `${normalizeProvider(target.primary.provider)}:${target.primary.account_id}`,
-    ...target.backups.map((b) => `${normalizeProvider(b.provider)}:${b.account_id}`),
+    `${normalizeProvider(target.primary.provider, descriptors)}:${target.primary.account_id}`,
+    ...target.backups.map((b) => `${normalizeProvider(b.provider, descriptors)}:${b.account_id}`),
   ]);
   const usable = status.units.filter((u) => u.usable);
   const pool = usable.length > 0 ? usable : status.units;
   let chosen: AfReviewPolicyCandidate | null = null;
   for (const unit of pool) {
-    for (const acc of getUnitAccountOptions(unit, dbAccounts)) {
-      const key = `${normalizeProvider(unit.provider)}:${acc.id}`;
+    for (const acc of getUnitAccountOptions(unit, dbAccounts, descriptors)) {
+      const key = `${normalizeProvider(unit.provider, descriptors)}:${acc.id}`;
       if (!existingKeys.has(key)) {
-        chosen = defaultCandidateForProvider(status, unit.provider, dbAccounts, acc.id);
+        chosen = defaultCandidateForProvider(
+          status,
+          unit.provider,
+          dbAccounts,
+          acc.id,
+          descriptors,
+        );
         break;
       }
     }
@@ -381,7 +429,13 @@ export function addSlotBackup(
   }
   if (!chosen) {
     const fallbackProvider = pool[0]?.provider ?? target.primary.provider;
-    chosen = defaultCandidateForProvider(status, fallbackProvider, dbAccounts);
+    chosen = defaultCandidateForProvider(
+      status,
+      fallbackProvider,
+      dbAccounts,
+      undefined,
+      descriptors,
+    );
   }
   return {
     ...draft,
@@ -398,6 +452,7 @@ export function updateSlotBackup(
   patch: Partial<AfReviewPolicyCandidate>,
   status: AfReviewStatusResponse,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): CodeReviewPolicyDraft {
   return {
     ...draft,
@@ -406,7 +461,7 @@ export function updateSlotBackup(
         ? {
             ...slot,
             backups: slot.backups.map((b, bIdx) =>
-              bIdx === backupIndex ? patchCandidate(b, patch, status, dbAccounts) : b,
+              bIdx === backupIndex ? patchCandidate(b, patch, status, dbAccounts, descriptors) : b,
             ),
           }
         : slot,
@@ -529,15 +584,16 @@ export function classifyUnitLifecycleBadges(params: {
   readonly windows: readonly RateLimitWindow[];
   readonly projectHeld: boolean;
   readonly activeRunReviews: readonly AfBoardRunReview[];
+  readonly descriptors?: readonly ProviderAliasDescriptor[];
 }): ReviewLifecycleBadge[] {
-  const { unit, accounts, windows, projectHeld, activeRunReviews } = params;
-  const provider = normalizeProvider(unit.provider);
+  const { unit, accounts, windows, projectHeld, activeRunReviews, descriptors } = params;
+  const provider = normalizeProvider(unit.provider, descriptors);
   const badges: ReviewLifecycleBadge[] = [];
   const matchingAccounts = accounts.filter(
-    (a) => normalizeProvider(a.account.providerKind) === provider,
+    (a) => normalizeProvider(a.account.providerKind, descriptors) === provider,
   );
   const matchingWindows = [
-    ...windows.filter((w) => normalizeProvider(w.provider) === provider),
+    ...windows.filter((w) => normalizeProvider(w.provider, descriptors) === provider),
     ...matchingAccounts.flatMap((a) => a.status.quotaSnapshot.windows),
   ];
 
@@ -589,7 +645,7 @@ export function classifyUnitLifecycleBadges(params: {
 
   for (const rev of activeRunReviews) {
     for (const slot of rev.slots) {
-      if (normalizeProvider(slot.reviewer) !== provider) continue;
+      if (normalizeProvider(slot.reviewer, descriptors) !== provider) continue;
       const verdict = (slot.verdict ?? "").toLowerCase();
       if (verdict.includes("fallback") || verdict.includes("failover")) {
         if (!seenKinds.has("failing_over")) {

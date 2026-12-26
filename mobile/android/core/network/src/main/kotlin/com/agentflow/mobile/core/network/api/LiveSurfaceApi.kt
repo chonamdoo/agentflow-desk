@@ -1,0 +1,77 @@
+package com.agentflow.mobile.core.network.api
+
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import kotlinx.serialization.Serializable
+import retrofit2.Response
+import retrofit2.http.Body
+import retrofit2.http.GET
+import retrofit2.http.POST
+import retrofit2.http.Path
+
+@Serializable
+data class LiveSurfaceActionCapabilitiesDto(
+    val tap: Boolean = false,
+    val swipe: Boolean = false,
+    val unicodeText: Boolean = false,
+    val home: Boolean = false,
+    val back: Boolean = false,
+    val enter: Boolean = false,
+)
+
+@Serializable
+data class LiveSurfaceGeometryDto(
+    val width: Int = 0,
+    val height: Int = 0,
+    val rotationDeg: Int = 0,
+)
+
+@Serializable
+data class LiveSurfaceSummaryDto(
+    val surfaceId: String = "",
+    val sessionId: String = "",
+    val kind: String = "unknown",
+    val state: String = "unknown",
+    val displayName: String = "",
+    val subtitle: String? = null,
+    val actions: LiveSurfaceActionCapabilitiesDto = LiveSurfaceActionCapabilitiesDto(),
+    val controlEpoch: Long = 0L,
+    val controlOwner: String = "none",
+    val controlOwnerLabel: String? = null,
+    val canControl: Boolean = false,
+    val geometry: LiveSurfaceGeometryDto? = null,
+    val lastFrameAt: String? = null,
+    val activeViewers: Int = 0,
+    val generation: Long = 0L,
+    val reasonCode: String? = null,
+    val message: String? = null,
+)
+
+@Serializable
+data class LiveSurfaceListResponseDto(
+    val surfaces: List<LiveSurfaceSummaryDto> = emptyList(),
+    val mobileSingleSurfaceEnforced: Boolean = true,
+)
+
+@Serializable
+data class LiveSurfaceTicketResponseDto(
+    val surfaceId: String = "",
+    val ticket: String = "",
+    val wsPath: String = "",
+    val expiresAt: String = "",
+    val ttlSecs: Long = 0L,
+    val ticketScope: String = "",
+    val canControl: Boolean = false,
+)
+
+interface LiveSurfaceApi {
+    @GET("/api/sessions/{sessionId}/live-surfaces")
+    suspend fun listSurfaces(
+        @Path("sessionId") sessionId: String,
+    ): Response<LiveSurfaceListResponseDto>
+
+    @POST("/api/live-surfaces/{surfaceId}/ticket")
+    suspend fun issueTicket(
+        @Path("surfaceId") surfaceId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<LiveSurfaceTicketResponseDto>
+}

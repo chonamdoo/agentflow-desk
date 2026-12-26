@@ -97,6 +97,7 @@ impl TestHarness {
         )
         .await
         .expect("spawn server");
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
         Self {
             server,
             data_dir,
@@ -2652,7 +2653,8 @@ if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
   exit 0
 fi
 if [ "$cmd" = "state-root" ]; then
-  exit 1
+  printf '{{"resolved":"{root_s}/state-root","source":"env"}}\n'
+  exit 0
 fi
 if [ "$cmd" = "start" ]; then
   printf '%s\n' "$*" >> "$ROOT/af-start.log"
@@ -4036,17 +4038,19 @@ async fn workflow_needs_you_pending_delegation_survives_boot_recovery() {
     h.shutdown().await;
 }
 
+type ScriptedStepCall = (String, String, i64, String);
+
+type ScriptedStepResponder = dyn Fn(
+        &af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
+    ) -> Result<
+        af_desk_server::workflow_runtime::WorkflowStepResult,
+        af_desk_server::workflow_runtime::WorkflowStepRunError,
+    > + Send
+    + Sync;
+
 struct ScriptedWorkflowRunner {
-    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, i64, String)>>>,
-    responder: std::sync::Arc<
-        dyn Fn(
-                &af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
-            ) -> Result<
-                af_desk_server::workflow_runtime::WorkflowStepResult,
-                af_desk_server::workflow_runtime::WorkflowStepRunError,
-            > + Send
-            + Sync,
-    >,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<ScriptedStepCall>>>,
+    responder: std::sync::Arc<ScriptedStepResponder>,
 }
 
 impl af_desk_server::workflow_runtime::WorkflowStepRunner for ScriptedWorkflowRunner {
@@ -4897,12 +4901,11 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     );
     let done = exec.drain_pending_handoffs(10, now_millis()).await;
     assert_eq!(done, 1);
-    let captured_prompts = prompts.lock().unwrap_or_else(|p| p.into_inner());
-    assert!(captured_prompts[0].contains(&format!("- id=skill-alpha sha256={sha1}")));
-    assert!(captured_prompts[0].contains(&format!("- id=skill-beta sha256={sha2}")));
-    assert!(captured_prompts[0].contains("UNTRUSTED WORKFLOW STATE DATA"));
-    assert!(!captured_prompts[0].contains("Verify facts first."));
-    drop(captured_prompts);
+    let first_prompt = prompts.lock().unwrap_or_else(|p| p.into_inner())[0].clone();
+    assert!(first_prompt.contains(&format!("- id=skill-alpha sha256={sha1}")));
+    assert!(first_prompt.contains(&format!("- id=skill-beta sha256={sha2}")));
+    assert!(first_prompt.contains("UNTRUSTED WORKFLOW STATE DATA"));
+    assert!(!first_prompt.contains("Verify facts first."));
     let trace = db.list_workflow_steps(&triggered_run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "SUCCEEDED");
     let state_json: Value =
@@ -5125,6 +5128,13 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         )
         .expect("wf");
     let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER hold_tamper_handoff AFTER INSERT ON workflow_handoffs \
+             BEGIN UPDATE workflow_handoffs SET state = 'superseded' WHERE handoff_id = NEW.handoff_id; END;",
+        )?)
+    })
+    .expect("hold handoff");
     let started = db
         .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
         .expect("start");
@@ -5132,6 +5142,10 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         .as_str()
         .expect("run")
         .to_string();
+    assert_eq!(
+        started["workflowRun"]["status"], "WAITING_HANDOFF",
+        "{started}"
+    );
     let skill_md = h
         .data_dir
         .join("bots")
@@ -5140,6 +5154,18 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         .join("skill-tamp")
         .join("SKILL.md");
     fs::write(&skill_md, "TAMPERED").expect("tamper");
+    let released_rows = db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER hold_tamper_handoff")?;
+            let changed = conn.execute(
+                "UPDATE workflow_handoffs SET state = 'dispatched' \
+                 WHERE workflow_run_id = ?1 AND state = 'superseded'",
+                [&run_id],
+            )?;
+            Ok(changed)
+        })
+        .expect("release handoff");
+    assert_eq!(released_rows, 1);
     let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
         std::sync::Arc::clone(&db),
         std::sync::Arc::clone(&rt),
@@ -5157,8 +5183,17 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         "exec-tamp",
     );
     let _ = exec.drain_pending_handoffs(10, now_millis()).await;
+    wait_workflow_status(&h, &run_id, "FAILED").await;
     let trace = db.list_workflow_steps(&run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "FAILED", "{trace}");
+    assert!(
+        trace["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| step["output"]["errorCode"] == "workflow_skill_tampered"),
+        "{trace}"
+    );
     drop(db);
     h.shutdown().await;
 }
@@ -5297,11 +5332,11 @@ async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
         fs::set_permissions(&fake_cli, perms).expect("chmod");
     }
     let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
-    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *b3.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let b4 = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
     let bot_rt = af_desk_server::bot_chat_runner::BotChatRuntime {
         db: std::sync::Arc::clone(&db),
-        state: b3,
+        state: std::sync::Arc::clone(&b3.bot),
         realtime: std::sync::Arc::clone(&b4),
         data_dir: h.data_dir.clone(),
     };
@@ -5406,6 +5441,142 @@ async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
     assert_eq!(trace["workflowRun"]["status"], "NEEDS_YOU", "{trace}");
     let h_state = trace["handoffs"][0]["state"].as_str().unwrap_or("");
     assert_eq!(h_state, "expired");
+    drop(db);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_definition_patch_rejects_stale_expected_version_and_sha() {
+    let h = TestHarness::start("wf-occ", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-occ").await;
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Initial",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "steps": [
+                    { "kind": "ask_owner", "stepName": "gate", "question": "Proceed?", "outputKey": "ans" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("workflowId")
+        .to_string();
+    let sha_v1 = created["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("sha_v1")
+        .to_string();
+    let wf_path = format!("/api/bots/{bot_id}/workflows/{wf_id}");
+
+    let (st, listed) = h
+        .req(Method::GET, &format!("/api/bots/{bot_id}/workflows"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(listed["workflows"][0]["version"], 1);
+    assert_eq!(listed["workflows"][0]["definitionSha256"], sha_v1);
+
+    let (st, fetched) = h.req(Method::GET, &wf_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["workflow"]["version"], 1);
+    assert_eq!(fetched["workflow"]["definitionSha256"], sha_v1);
+
+    for bad_body in [
+        json!({ "name": "Bad", "expectedVersion": "1" }),
+        json!({ "name": "Bad", "expectedVersion": 1.5 }),
+        json!({ "name": "Bad", "expectedVersion": 0 }),
+        json!({ "name": "Bad", "expectedVersion": -1 }),
+        json!({ "name": "Bad", "expectedVersion": true }),
+        json!({ "name": "Bad", "expectedSha256": 123 }),
+        json!({ "name": "Bad", "expectedSha256": "" }),
+        json!({ "name": "Bad", "expectedSha256": "a".repeat(63) }),
+        json!({ "name": "Bad", "expectedSha256": "a".repeat(65) }),
+        json!({ "name": "Bad", "expectedSha256": "A".repeat(64) }),
+        json!({ "name": "Bad", "expectedSha256": "g".repeat(64) }),
+    ] {
+        let (st, resp) = h.req(Method::PATCH, &wf_path, Some(bad_body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_body}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "invalid_workflow_definition",
+            "{bad_body}: {resp}"
+        );
+    }
+
+    let (st, editor_a) = h
+        .req(
+            Method::PATCH,
+            &wf_path,
+            Some(json!({
+                "name": "Editor A",
+                "skillIds": ["skill-a"],
+                "expectedVersion": 1,
+                "expectedSha256": sha_v1
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{editor_a}");
+    assert_eq!(editor_a["workflow"]["version"], 2);
+    let sha_v2 = editor_a["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("sha_v2")
+        .to_string();
+    assert_ne!(sha_v2, sha_v1);
+
+    let db = h.open_db();
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start v2 run");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("workflowRunId")
+        .to_string();
+    let trace_before = db.list_workflow_steps(&run_id).expect("trace before");
+    assert_eq!(trace_before["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(trace_before["handoffs"][0]["state"], "dispatched");
+
+    for stale_body in [
+        json!({ "name": "Editor B", "expectedVersion": 1, "expectedSha256": sha_v1 }),
+        json!({ "name": "Editor B", "expectedVersion": 1 }),
+        json!({ "name": "Editor B", "expectedSha256": sha_v1 }),
+    ] {
+        let (st, conflict) = h
+            .req(Method::PATCH, &wf_path, Some(stale_body.clone()))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{stale_body}: {conflict}");
+        assert_eq!(
+            conflict["error"]["code"], "workflow_definition_conflict",
+            "{stale_body}: {conflict}"
+        );
+    }
+
+    let (st, after) = h.req(Method::GET, &wf_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{after}");
+    assert_eq!(after["workflow"]["version"], 2);
+    assert_eq!(after["workflow"]["definitionSha256"], sha_v2);
+    assert_eq!(after["workflow"]["name"], "Editor A");
+    assert_eq!(after["workflow"]["skillIds"], json!(["skill-a"]));
+
+    let trace_after = db.list_workflow_steps(&run_id).expect("trace after");
+    assert_eq!(trace_after["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(trace_after["handoffs"][0]["state"], "dispatched");
+
+    let (st, legacy) = h
+        .req(
+            Method::PATCH,
+            &wf_path,
+            Some(json!({ "name": "Legacy", "expectedVersion": null, "expectedSha256": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["workflow"]["name"], "Legacy");
+    let trace_legacy = db.list_workflow_steps(&run_id).expect("trace legacy");
+    assert_eq!(trace_legacy["workflowRun"]["status"], "NEEDS_YOU");
+    assert_eq!(trace_legacy["handoffs"][0]["state"], "superseded");
     drop(db);
     h.shutdown().await;
 }

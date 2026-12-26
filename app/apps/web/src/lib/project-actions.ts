@@ -1,8 +1,13 @@
-import type { Project, ProjectExecutionBackend, Snapshot } from "@codeden/contracts";
+import {
+  extractWorkTasksNotStoppedCount,
+  type Project,
+  type ProjectExecutionBackend,
+  type Snapshot,
+} from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { toast } from "sonner";
-import { useClient } from "./api";
+import { ApiRequestError, useClient } from "./api";
 import { moveWithinGroup, restoreOrder, withOrder, withPinned } from "./project-order";
 import { snapshotKey } from "./queries";
 
@@ -123,17 +128,38 @@ export function useProjectActions() {
        * projects go through `POST /api/af/project-remove`, legacy projects through
        * `DELETE /api/projects/:id`. Adding its folder again restores it.
        */
-      archive: async (project: Project, opts?: { isAfProject?: boolean }) => {
+      archive: async (
+        project: Project,
+        opts?: {
+          isAfProject?: boolean;
+          workTasks?: "stop";
+          onWorkTasksNotStopped?: (openCount: number | null) => void;
+        },
+      ) => {
         const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
         const isAfProject =
           opts?.isAfProject ?? Boolean(snapshot?.af?.projects.some((p) => p.id === project.id));
         try {
           if (isAfProject) {
-            await client.afOp("project-remove", { id: project.id });
+            await client.afOp("project-remove", {
+              id: project.id,
+              ...(opts?.workTasks ? { workTasks: opts.workTasks } : {}),
+            });
           } else {
-            await client.archiveProject(project.id);
+            await (opts?.workTasks
+              ? client.archiveProject(project.id, { workTasks: opts.workTasks })
+              : client.archiveProject(project.id));
           }
         } catch (error) {
+          if (
+            opts?.onWorkTasksNotStopped &&
+            error instanceof ApiRequestError &&
+            error.status === 409 &&
+            error.code === "work_tasks_not_stopped"
+          ) {
+            opts.onWorkTasksNotStopped(extractWorkTasksNotStoppedCount(error.conflictBody));
+            return false;
+          }
           toast.error(`${project.name} 프로젝트를 삭제하지 못했습니다`, {
             description: message(error),
           });

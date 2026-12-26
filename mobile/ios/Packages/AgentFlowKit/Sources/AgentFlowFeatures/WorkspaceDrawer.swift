@@ -1,3 +1,4 @@
+import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
@@ -38,9 +39,15 @@ struct WorkspaceDrawer: ViewModifier {
         var id: Self { self }
     }
 
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.projectWorkspaceContext) private var workspaceContext
     @State private var choosingFor: ProjectAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
+    @State private var recentFilter: ProjectConversationFilter = .all
+    @State private var recentQuery = ""
+    @State private var recentNeedsExpanded = false
+    @State private var recentRunningExpanded = false
 
     func body(content: Content) -> some View {
         let state = orchestrator.state
@@ -77,50 +84,181 @@ struct WorkspaceDrawer: ViewModifier {
                     workspaceAvailable: connection.state.activeProfile != nil && projects != nil
                 )
             }
-            .sheet(item: $choosingFor) { action in
+            .sheet(
+                item: Binding(
+                    get: { choosingFor },
+                    set: { next in
+                        if let next {
+                            guard sheetCoordinator?.presentSheet(id: "drawer-project-\(next)") ?? true else { return }
+                            choosingFor = next
+                        } else {
+                            if let current = choosingFor {
+                                sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
+                            }
+                            choosingFor = nil
+                        }
+                    }
+                ),
+                onDismiss: {
+                    if let current = choosingFor {
+                        sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
+                    }
+                    choosingFor = nil
+                }
+            ) { action in
                 if let projects {
                     ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
                         if let project { open(action, for: project) }
                     }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-project-\(action)")
+                    }
                 }
             }
-            .sheet(isPresented: $showingRecent) {
+            .sheet(
+                isPresented: Binding(
+                    get: { showingRecent },
+                    set: { next in
+                        if next {
+                            guard sheetCoordinator?.presentSheet(id: "drawer-recent") ?? true else { return }
+                            showingRecent = true
+                        } else {
+                            sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                            showingRecent = false
+                        }
+                    }
+                ),
+                onDismiss: {
+                    sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                    showingRecent = false
+                }
+            ) {
                 if let projects {
-                    NavigationStack {
-                        let recent = WorkspaceMatches.recentConversations(projects.state.projects)
-                        List {
-                            if recent.isEmpty { Text("최근 대화가 없습니다.") }
-                            ForEach(recent) { conversation in
-                                let project = conversation.project
-                                let session = conversation.session
-                                Button {
-                                    showingRecent = false
-                                    onOpenProjectSession(project.id, project.name, session.id)
-                                } label: {
-                                    NavRowLabel(title: session.title, subtitle: project.name)
+                    let projection = ProjectSessionProjection.build(
+                        projects: projects.state.projects,
+                        notifications: workspaceContext.notifications,
+                        approvals: workspaceContext.approvals,
+                        query: recentQuery,
+                        filter: recentFilter,
+                        readNotificationIds: workspaceContext.readNotificationIds,
+                        lastReadAt: workspaceContext.lastReadAt
+                    )
+                    NaraSheet(
+                        title: "최근 대화",
+                        onClose: {
+                            sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                            showingRecent = false
+                        }
+                    ) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                            let hasActiveFilter = recentFilter != .all || !recentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            NaraConversationFilterCapsules(
+                                selected: $recentFilter,
+                                counts: projection.counts
+                            )
+                            WorkspaceSearchField(text: $recentQuery, prompt: "대화 또는 승인 제목 검색") {}
+                            if projection.items.isEmpty && !hasActiveFilter {
+                                NaraNote(message: "최근 대화가 없어요.", tone: .neutral)
+                            } else {
+                                NaraPrioritySessionGroupsView(
+                                    projection: projection,
+                                    needsYouExpanded: $recentNeedsExpanded,
+                                    runningExpanded: $recentRunningExpanded,
+                                    onOpen: { session, project in
+                                        sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                                        showingRecent = false
+                                        onOpenProjectSession(project.id, project.name, session.id)
+                                    },
+                                    onResetFilter: hasActiveFilter ? {
+                                        recentFilter = .all
+                                        recentQuery = ""
+                                    } : nil
+                                )
+                            }
+                            let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
+                            if !regularItems.isEmpty {
+                                ForEach(regularItems) { entry in
+                                    NaraRow(
+                                        title: entry.session.title,
+                                        subtitle: entry.project.name,
+                                        trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                                        state: entry.session.statusTone == .done ? .done : .normal,
+                                        action: {
+                                            sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                                            showingRecent = false
+                                            onOpenProjectSession(entry.project.id, entry.project.name, entry.session.id)
+                                        }
+                                    ) {
+                                        Image(systemName: "bubble.left")
+                                    }
                                 }
                             }
                         }
-                        .navigationTitle("최근 대화")
+                    }
+                    .onChange(of: recentQuery) { _, _ in
+                        if projection.needsYou.count <= ProjectSessionProjection.priorityGroupLimit {
+                            recentNeedsExpanded = false
+                        }
+                        if projection.running.count <= ProjectSessionProjection.priorityGroupLimit {
+                            recentRunningExpanded = false
+                        }
+                    }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-recent")
                     }
                 }
             }
-            .sheet(isPresented: $searching) {
+            .sheet(
+                isPresented: Binding(
+                    get: { searching },
+                    set: { next in
+                        if next {
+                            guard sheetCoordinator?.presentSheet(id: "drawer-search") ?? true else { return }
+                            searching = true
+                        } else {
+                            sheetCoordinator?.dismissSheet(id: "drawer-search")
+                            searching = false
+                        }
+                    }
+                ),
+                onDismiss: {
+                    sheetCoordinator?.dismissSheet(id: "drawer-search")
+                    searching = false
+                }
+            ) {
                 if let projects {
                     TranscriptSearch(store: projects, connection: connection) { session, project in
+                        sheetCoordinator?.dismissSheet(id: "drawer-search")
                         searching = false
                         onOpenProjectSession(project.id, project.name, session.id)
                     }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-search")
+                    }
                 }
             }
-            .onChange(of: DirectoryScope(connection.state)) { _, _ in
-                quickAccessPresented = false
-                pendingQuickAccessAction = nil
-                pendingOpenUpdatesAfterQuickAccess = false
-                choosingFor = nil
-                showingRecent = false
-                searching = false
+            .onChange(of: HostDraftScope(connection.state)) { _, _ in
+                releaseDrawerSheets()
             }
+            .onDisappear {
+                releaseDrawerSheets()
+            }
+    }
+
+    private func releaseDrawerSheets() {
+        if let current = choosingFor {
+            sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
+        }
+        sheetCoordinator?.dismissSheet(id: "drawer-project-work")
+        sheetCoordinator?.dismissSheet(id: "drawer-project-newSession")
+        sheetCoordinator?.dismissSheet(id: "drawer-recent")
+        sheetCoordinator?.dismissSheet(id: "drawer-search")
+        quickAccessPresented = false
+        pendingQuickAccessAction = nil
+        pendingOpenUpdatesAfterQuickAccess = false
+        choosingFor = nil
+        showingRecent = false
+        searching = false
     }
 
     private func open(_ action: ProjectAction, for project: ProjectSummary) {
@@ -141,7 +279,11 @@ struct WorkspaceDrawer: ViewModifier {
         switch action {
         case .recent:
             if connection.state.activeProfile == nil { onPair() }
-            else if projects != nil { showingRecent = true }
+            else if projects != nil {
+                if sheetCoordinator?.presentSheet(id: "drawer-recent") ?? true {
+                    showingRecent = true
+                }
+            }
             else { onOpenProjects() }
         case .workflow:
             onOpenWorkflow()
@@ -155,11 +297,13 @@ struct WorkspaceDrawer: ViewModifier {
             let intent: ProjectAction = action == .changes ? .work : .newSession
             if usesHomeTarget, let project = projects.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
                 open(intent, for: project)
-            } else {
+            } else if sheetCoordinator?.presentSheet(id: "drawer-project-\(intent)") ?? true {
                 choosingFor = intent
             }
         case .search:
-            searching = true
+            if sheetCoordinator?.presentSheet(id: "drawer-search") ?? true {
+                searching = true
+            }
         case .bots:
             onOpenBots()
         case .approvals:

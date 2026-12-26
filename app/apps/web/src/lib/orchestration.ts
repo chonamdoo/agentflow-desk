@@ -1,6 +1,5 @@
 import {
   isSideChatSession,
-  type ProjectStatus,
   type Session,
   type Snapshot,
   type WorkSummary,
@@ -9,8 +8,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import { isActive } from "./format";
 import { useSnapshotData } from "./queries";
+import { isWorkSession } from "./session-filter";
 
-/** Query key of a project's status digest (`/api/orchestration/projects/:id/status`). */
 export const projectStatusKey = (projectId: string) => ["project-status", projectId] as const;
 
 /** A session as a `WorkSummary` (the same shape the status digest uses). */
@@ -30,40 +29,31 @@ export function sessionWork(s: Session): WorkSummary {
   };
 }
 
-/** Running and queued agent work from the live snapshot (fallback while the digest loads). */
-export function snapshotWork(snap: Snapshot, projectId: string): WorkSummary[] {
-  return snap.sessions
+function activeWork(sessions: readonly Session[], projectId: string): WorkSummary[] {
+  return sessions
     .filter(
       (s) =>
         s.projectId === projectId &&
-        s.role === "agent" &&
+        isWorkSession(s) &&
         !isSideChatSession(s) &&
         isActive(s.status),
     )
     .map(sessionWork);
 }
 
-/**
- * Now / Next data for a project: the server's status digest (sessions and automation runs,
- * queued work, scheduled runs), refreshed on session events and every 15 s.
- */
-export function useProjectStatus(projectId: string): {
-  work: WorkSummary[];
-  status: ProjectStatus | undefined;
-} {
+const NO_SESSIONS: Snapshot["sessions"] = [];
+
+export function useProjectStatus(projectId: string): { work: WorkSummary[] } {
   const client = useClient();
-  const fallback = useSnapshotData((s) => snapshotWork(s, projectId), []);
+  const live = useSnapshotData((s) => s.sessions, NO_SESSIONS);
   const { data } = useQuery({
     queryKey: projectStatusKey(projectId),
     queryFn: () => client.orchestration.projectStatus(projectId),
     refetchInterval: 15_000,
   });
-  if (!data) return { work: fallback, status: undefined };
-  // Progress and status move faster than the digest refresh: prefer the live session.
-  const live = new Map(fallback.map((w) => [w.id, w]));
-  const work = [...data.running, ...data.queued].map((w) => live.get(w.id) ?? w);
-  for (const w of fallback) if (!work.some((x) => x.id === w.id)) work.push(w);
-  return { work, status: data };
+  const liveIds = new Set(live.map((s) => s.id));
+  const onlyOnServer = (data?.sessions ?? []).filter((s) => !liveIds.has(s.id));
+  return { work: activeWork([...live, ...onlyOnServer], projectId) };
 }
 
 /** The `<codeden_status>` digest and notices prepended to role-session messages (§8.4). */

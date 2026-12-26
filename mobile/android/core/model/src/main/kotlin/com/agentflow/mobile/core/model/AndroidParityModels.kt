@@ -57,6 +57,15 @@ data class BotPageBundle(
     val sourceKind: String,
     val blocks: List<BotPageBlock>,
     val safeTextPreview: String?,
+    val serverLifetimeMs: Long? = null,
+    val deadline: BotPageDeadline? = null,
+)
+
+@Immutable
+data class BotPageDeadline(
+    val endsAtMs: Long,
+    val markedWallMs: Long,
+    val markedMonotonicMs: Long,
 )
 
 @Immutable
@@ -189,6 +198,7 @@ data class BotDashboardMilestoneDraft(
     val milestoneId: String,
     val title: String,
     val status: String = "planned",
+    val evidenceLinks: List<BotDashboardEvidence> = emptyList(),
 )
 
 @Immutable
@@ -197,6 +207,31 @@ data class BotDashboardDecisionDraft(
     val title: String,
     val reason: String = "",
     val status: String = "open",
+    val evidenceLinks: List<BotDashboardEvidence> = emptyList(),
+)
+
+@Immutable
+data class BotDashboardMetricDraft(
+    val metricId: String,
+    val label: String,
+    val value: Double? = null,
+    val unit: String = "",
+)
+
+@Immutable
+data class BotDashboardDeleteReceipt(
+    val ok: Boolean,
+    val botId: String,
+    val deletedAt: Long,
+    val canRestore: Boolean,
+)
+
+@Immutable
+data class BotDashboardRestoreReceipt(
+    val ok: Boolean,
+    val botId: String,
+    val restored: Boolean,
+    val confirmedVersion: Long,
 )
 
 sealed interface BotDashboardSnapshot {
@@ -204,6 +239,7 @@ sealed interface BotDashboardSnapshot {
     val starterQuestions: List<BotDashboardStarterQuestion>
     val confirmedVersion: Long
     val codingComplete: Boolean
+    val decisionsVersion: String?
 
     @Immutable
     data class Deleted(
@@ -213,6 +249,7 @@ sealed interface BotDashboardSnapshot {
         override val codingComplete: Boolean,
         val deletedAt: Long,
         val canRestore: Boolean,
+        override val decisionsVersion: String? = null,
     ) : BotDashboardSnapshot
 
     @Immutable
@@ -236,6 +273,7 @@ sealed interface BotDashboardSnapshot {
         val freshness: BotDashboardFreshness,
         val stale: Boolean,
         val completionTruth: String,
+        override val decisionsVersion: String? = null,
     ) : BotDashboardSnapshot
 }
 
@@ -395,6 +433,17 @@ data class ProjectAddReceipt(
     val projectName: String?,
     val verifiedInSnapshot: Boolean,
 )
+
+sealed interface EmptyProjectOutcome {
+    data class Created(val receipt: ProjectAddReceipt) : EmptyProjectOutcome
+    data class AlreadyExists(
+        val message: String,
+        val existingProjectId: String? = null,
+        val existingProjectName: String? = null,
+        val existingProjectPath: String? = null,
+        val snapshotChecked: Boolean = false,
+    ) : EmptyProjectOutcome
+}
 
 enum class ParityCapabilityState {
     AVAILABLE,

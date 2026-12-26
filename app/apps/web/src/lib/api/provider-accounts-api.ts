@@ -1,19 +1,24 @@
 import {
   AccountLoginCommandResponse,
   type CreateProviderAccountRequest,
+  PROVIDER_LOGIN_DEFAULT_TTL_SECS,
   type ProfileIsolation,
   ProviderAccountImpactResponse,
   ProviderAccountLogoutResponse,
   ProviderAccountsListResponse,
   ProviderAccountWithStatus,
+  ProviderLoginCancelRequest,
+  ProviderLoginCopyCommandRequest,
+  ProviderLoginSessionResponse,
+  ProviderLoginStartRequest,
+  ProviderLoginStatusRequest,
   RateLimitsResponse,
-  type RateLimitWindow,
   type UpdateProviderAccountRequest,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
 import { useClient } from "@/lib/api";
-import type { createFetcher } from "./http";
+import { ApiRequestError, type createFetcher } from "./http";
 
 export const providerAccountsKey = ["provider-accounts"] as const;
 export const failoverSettingsKey = ["provider-accounts", "failover-settings"] as const;
@@ -52,19 +57,6 @@ export interface AccountFailoverPatchInput {
   readonly backupAccountIds?: readonly string[];
 }
 
-export interface PendingAccountFailoverPatch {
-  readonly seq: number;
-  readonly provider: AccountFailoverProvider;
-  readonly patch: AccountFailoverPatchInput;
-}
-
-export interface AccountFailoverSyncState {
-  readonly confirmed: AccountFailoverSettings;
-  readonly pending: readonly PendingAccountFailoverPatch[];
-  readonly effective: AccountFailoverSettings;
-  readonly nextSeq: number;
-}
-
 export interface AccountQuotaSummary {
   readonly remainingPercent: number | null;
   readonly isLimited: boolean;
@@ -85,7 +77,14 @@ export interface ProviderAccountsApi {
   reorder(accountIds: string[]): Promise<ProviderAccountWithStatus[]>;
   probe(id: string, opts?: { refresh?: "manual" }): Promise<ProviderAccountWithStatus>;
   probeAll(): Promise<ProviderAccountsProbeAllResponse>;
-  loginCommand(id: string): Promise<AccountLoginCommandResponse>;
+  loginCommand(id: string, opts?: { rebind?: boolean }): Promise<AccountLoginCommandResponse>;
+  startLoginSession(
+    id: string,
+    requestId: string,
+    opts?: { rebind?: boolean },
+  ): Promise<ProviderLoginSessionResponse>;
+  getLoginSessionStatus(id: string, attemptId: string): Promise<ProviderLoginSessionResponse>;
+  cancelLoginSession(id: string, attemptId: string): Promise<ProviderLoginSessionResponse>;
   getImpact(id: string): Promise<ProviderAccountImpactResponse>;
   logout(id: string): Promise<ProviderAccountLogoutResponse>;
   getFailoverSettings(): Promise<ProviderFailoverSettingsState>;
@@ -539,6 +538,39 @@ function decodeAccountLoginCommandResponse(raw: unknown): AccountLoginCommandRes
   return AccountLoginCommandResponse.parse(unwrapServerEnvelope(raw));
 }
 
+export class LegacyLoginCommandFallbackError extends Error {
+  readonly command: AccountLoginCommandResponse;
+  constructor(command: AccountLoginCommandResponse) {
+    super("Server returned legacy login copy command");
+    this.name = "LegacyLoginCommandFallbackError";
+    this.command = command;
+  }
+}
+
+function decodeProviderLoginSessionResponse(raw: unknown): ProviderLoginSessionResponse {
+  const unwrapped = unwrapServerEnvelope(raw);
+  const sessionResult = ProviderLoginSessionResponse.safeParse(unwrapped);
+  if (sessionResult.success) return sessionResult.data;
+  const legacyResult = AccountLoginCommandResponse.safeParse(unwrapped);
+  if (legacyResult.success) {
+    throw new LegacyLoginCommandFallbackError(legacyResult.data);
+  }
+  return ProviderLoginSessionResponse.parse(unwrapped);
+}
+
+export function isUnsupportedLoginSessionError(error: unknown): boolean {
+  if (error instanceof LegacyLoginCommandFallbackError) return true;
+  if (!(error instanceof ApiRequestError)) return false;
+  return (
+    error.status === 400 ||
+    error.status === 404 ||
+    error.status === 405 ||
+    (error.status === 409 && error.code === "login_unsupported") ||
+    error.status === 501 ||
+    error.code === "capability_unavailable"
+  );
+}
+
 function decodeUsageLimitsResponse(raw: unknown): RateLimitsResponse {
   const unwrapped = unwrapServerEnvelope(raw);
   if (!isRecord(unwrapped) || !Array.isArray(unwrapped.windows)) {
@@ -638,88 +670,6 @@ function applyAccountFailoverPatch(
           ? dedupBackupIds(patch.backupAccountIds)
           : prev.backupAccountIds,
     },
-  };
-}
-
-function recomputeEffectiveAccountFailover(
-  confirmed: AccountFailoverSettings,
-  pending: readonly PendingAccountFailoverPatch[],
-): AccountFailoverSettings {
-  let state = confirmed;
-  for (const item of pending) {
-    state = applyAccountFailoverPatch(state, item.provider, item.patch);
-  }
-  return state;
-}
-
-export function createAccountFailoverSyncState(
-  confirmed: AccountFailoverSettings = defaultAccountFailoverSettings(),
-): AccountFailoverSyncState {
-  return {
-    confirmed,
-    pending: [],
-    effective: confirmed,
-    nextSeq: 1,
-  };
-}
-
-export function beginAccountFailoverPatch(
-  state: AccountFailoverSyncState,
-  provider: AccountFailoverProvider,
-  patch: AccountFailoverPatchInput,
-): { state: AccountFailoverSyncState; seq: number } {
-  const seq = state.nextSeq;
-  const pending = [...state.pending, { seq, provider, patch }];
-  return {
-    seq,
-    state: {
-      confirmed: state.confirmed,
-      pending,
-      effective: recomputeEffectiveAccountFailover(state.confirmed, pending),
-      nextSeq: seq + 1,
-    },
-  };
-}
-
-export function commitAccountFailoverPatch(
-  state: AccountFailoverSyncState,
-  seq: number,
-  serverConfirmed: AccountFailoverSettings,
-): AccountFailoverSyncState {
-  const pending = state.pending.filter((item) => item.seq !== seq);
-  return {
-    confirmed: serverConfirmed,
-    pending,
-    effective: recomputeEffectiveAccountFailover(serverConfirmed, pending),
-    nextSeq: state.nextSeq,
-  };
-}
-
-export function rollbackAccountFailoverPatch(
-  state: AccountFailoverSyncState,
-  seq: number,
-): AccountFailoverSyncState {
-  const pending = state.pending.filter((item) => item.seq !== seq);
-  return {
-    confirmed: state.confirmed,
-    pending,
-    effective: recomputeEffectiveAccountFailover(state.confirmed, pending),
-    nextSeq: state.nextSeq,
-  };
-}
-
-export function syncAccountFailoverFromServer(
-  state: AccountFailoverSyncState,
-  incoming: AccountFailoverSettings,
-): AccountFailoverSyncState {
-  if (state.pending.length > 0) {
-    return state;
-  }
-  return {
-    confirmed: incoming,
-    pending: [],
-    effective: incoming,
-    nextSeq: state.nextSeq,
   };
 }
 
@@ -838,47 +788,6 @@ export function accountQuotaSummary(
   };
 }
 
-export function isEligibleForAccountFailover(
-  item: ProviderAccountWithStatus,
-  provider: AccountFailoverProvider,
-  disabledProviders: readonly string[] = [],
-): boolean {
-  if (!item.account.enabled || item.account.archivedAt !== null) return false;
-  if (item.account.authMode !== "subscription_cli") return false;
-  if (normalizeAccountFailoverProvider(item.account.providerKind) !== provider) return false;
-  if (disabledProviders.some((id) => normalizeAccountFailoverProvider(id) === provider)) {
-    return false;
-  }
-  const auth = item.status.authState;
-  return (
-    auth !== "not_connected" && auth !== "needs_login" && auth !== "missing_key" && auth !== "error"
-  );
-}
-
-export function sortBackupCandidates(
-  candidates: readonly ProviderAccountWithStatus[],
-  _windows: readonly RateLimitWindow[],
-  isBOff: boolean,
-  nowMs = Date.now(),
-): ProviderAccountWithStatus[] {
-  const copy = [...candidates];
-  if (isBOff) {
-    return copy.sort(
-      (a, b) => a.account.priority - b.account.priority || a.account.id.localeCompare(b.account.id),
-    );
-  }
-  return copy.sort((a, b) => {
-    const qa = accountQuotaSummary(a, nowMs);
-    const qb = accountQuotaSummary(b, nowMs);
-    if (qa.isLimited !== qb.isLimited) return qa.isLimited ? 1 : -1;
-    const scoreA = qa.remainingPercent ?? -1;
-    const scoreB = qb.remainingPercent ?? -1;
-    if (scoreA !== scoreB) return scoreB - scoreA;
-    if (a.account.priority !== b.account.priority) return a.account.priority - b.account.priority;
-    return a.account.id.localeCompare(b.account.id);
-  });
-}
-
 export function createHttpProviderAccountsApi(
   http: ReturnType<typeof createFetcher>,
 ): ProviderAccountsApi {
@@ -912,12 +821,51 @@ export function createHttpProviderAccountsApi(
     },
     probeAll: () =>
       http.post("/provider-accounts/probe-all", {}, decodeProviderAccountsProbeAllResponse),
-    loginCommand: (id) =>
-      http.post(
+    loginCommand: (id, opts) => {
+      const payload =
+        opts?.rebind !== undefined
+          ? ProviderLoginCopyCommandRequest.parse({ rebind: opts.rebind })
+          : undefined;
+      return http.post(
         `/provider-accounts/${enc(id)}/login-command`,
-        undefined,
+        payload,
         decodeAccountLoginCommandResponse,
-      ),
+      );
+    },
+    startLoginSession: (id, requestId, opts) => {
+      const payload = ProviderLoginStartRequest.parse({
+        action: "start",
+        requestId,
+        ...(opts?.rebind !== undefined ? { rebind: opts.rebind } : {}),
+      });
+      return http.post(
+        `/provider-accounts/${enc(id)}/login-command`,
+        payload,
+        decodeProviderLoginSessionResponse,
+      );
+    },
+    getLoginSessionStatus: (id, attemptId) => {
+      const payload = ProviderLoginStatusRequest.parse({
+        action: "status",
+        attemptId,
+      });
+      return http.post(
+        `/provider-accounts/${enc(id)}/login-command`,
+        payload,
+        decodeProviderLoginSessionResponse,
+      );
+    },
+    cancelLoginSession: (id, attemptId) => {
+      const payload = ProviderLoginCancelRequest.parse({
+        action: "cancel",
+        attemptId,
+      });
+      return http.post(
+        `/provider-accounts/${enc(id)}/login-command`,
+        payload,
+        decodeProviderLoginSessionResponse,
+      );
+    },
     getImpact: (id) =>
       http.get(`/provider-accounts/${enc(id)}/impact`, (v) =>
         ProviderAccountImpactResponse.parse(unwrapServerEnvelope(v)),
@@ -973,6 +921,9 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
     },
   ];
   let failoverSettings = defaultProviderFailoverSettingsState();
+  const loginAttemptsByRequest = new Map<string, ProviderLoginSessionResponse>();
+  const loginAttemptsById = new Map<string, ProviderLoginSessionResponse>();
+  let loginSeq = 0;
   return {
     async list(opts) {
       const filtered = opts?.includeArchived
@@ -1056,13 +1007,12 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       );
     },
     async reorder(accountIds) {
-      const byId = new Map(items.map((entry) => [entry.account.id, entry]));
-      items = accountIds
-        .map((id, idx) => {
-          const hit = byId.get(id);
-          return hit ? { ...hit, account: { ...hit.account, priority: idx } } : undefined;
+      items = items
+        .map((entry) => {
+          const priority = accountIds.indexOf(entry.account.id);
+          return priority < 0 ? entry : { ...entry, account: { ...entry.account, priority } };
         })
-        .filter((x): x is ProviderAccountWithStatus => x !== undefined);
+        .sort((x, y) => x.account.priority - y.account.priority);
       return items;
     },
     async probe(id) {
@@ -1089,6 +1039,50 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
         cwd: profileDir,
         profileDir,
       };
+    },
+    async startLoginSession(id, requestId) {
+      const key = `${id}\0${requestId}`;
+      const existing = loginAttemptsByRequest.get(key);
+      if (existing) {
+        return { ...existing, deduplicated: true };
+      }
+      loginSeq += 1;
+      const attemptId = `mock-att-${loginSeq}`;
+      const account = items.find((entry) => entry.account.id === id);
+      const authGeneration = account?.status.authGeneration ?? account?.account.authGeneration ?? 0;
+      const response: ProviderLoginSessionResponse = {
+        attemptId,
+        accountId: id,
+        state: "awaiting_user",
+        interaction: "host_browser",
+        expiresAt: new Date(Date.now() + PROVIDER_LOGIN_DEFAULT_TTL_SECS * 1000).toISOString(),
+        verificationState: "needs_login",
+        requestId,
+        authGeneration,
+      };
+      loginAttemptsByRequest.set(key, response);
+      loginAttemptsById.set(attemptId, response);
+      return response;
+    },
+    async getLoginSessionStatus(id, attemptId) {
+      const existing = loginAttemptsById.get(attemptId);
+      if (!existing || existing.accountId !== id) {
+        throw new Error(`Login attempt ${attemptId} not found`);
+      }
+      return existing;
+    },
+    async cancelLoginSession(id, attemptId) {
+      const existing = loginAttemptsById.get(attemptId);
+      if (!existing || existing.accountId !== id) {
+        throw new Error(`Login attempt ${attemptId} not found`);
+      }
+      const cancelled: ProviderLoginSessionResponse = {
+        ...existing,
+        state: "cancelled",
+        recheckRequired: true,
+      };
+      loginAttemptsById.set(attemptId, cancelled);
+      return cancelled;
     },
     async getImpact(id) {
       const hit = items.find((entry) => entry.account.id === id);
@@ -1150,23 +1144,16 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
   };
 }
 
-export function useProviderAccountsList(opts: { enabled?: boolean } = {}) {
+export function useProviderAccountsList(
+  opts: { enabled?: boolean; refetchOnMount?: "always"; refetchOnWindowFocus?: "always" } = {},
+) {
   const client = useClient();
   return useQuery({
     queryKey: providerAccountsKey,
     queryFn: () => client.providerAccounts.list(),
     enabled: opts.enabled ?? true,
-    staleTime: 30_000,
-    retry: false,
-  });
-}
-
-export function useProviderFailoverSettings(opts: { enabled?: boolean } = {}) {
-  const client = useClient();
-  return useQuery({
-    queryKey: failoverSettingsKey,
-    queryFn: () => client.providerAccounts.getFailoverSettings(),
-    enabled: opts.enabled ?? true,
+    refetchOnMount: opts.refetchOnMount,
+    refetchOnWindowFocus: opts.refetchOnWindowFocus,
     staleTime: 30_000,
     retry: false,
   });

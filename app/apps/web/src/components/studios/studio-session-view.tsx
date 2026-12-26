@@ -5,13 +5,17 @@ import {
   FileText,
   Lock,
   RotateCcw,
-  Send,
   ShieldAlert,
   Square,
 } from "lucide-react";
 import { type ChangeEvent, useRef, useState } from "react";
 import { useI18n } from "@/lib/i18n";
-import { ComposerAttachButton, ComposerFrame, ComposerToolbar } from "../composer/composer-frame";
+import {
+  ComposerAttachButton,
+  ComposerFrame,
+  ComposerSubmitButton,
+  ComposerToolbar,
+} from "../composer/composer-frame";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -32,7 +36,13 @@ export type StudioPaletteKey =
   | "violet"
   | "stone";
 
-export type StudioSessionStatus = "idle" | "running" | "needs_review" | "stopped" | "failed";
+export type StudioSessionStatus =
+  | "idle"
+  | "not_executed"
+  | "running"
+  | "needs_review"
+  | "stopped"
+  | "failed";
 
 export type StudioEffortLevel = "low" | "medium" | "high";
 
@@ -95,7 +105,7 @@ export interface StudioSessionItem {
   model: string;
   provider: string;
   effort: StudioEffortLevel;
-  contextUsedPct: number;
+  contextUsedPct?: number | null;
   activeCount: number;
   updatedAt: string;
 }
@@ -142,11 +152,7 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const DEFAULT_MODELS: readonly StudioModelOption[] = [
-  { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", provider: "anthropic" },
-  { id: "claude-opus-4-6", label: "Claude Opus 4.6", provider: "anthropic" },
-  { id: "gpt-5.4", label: "GPT-5.4", provider: "openai" },
-];
+const NO_MODELS: readonly StudioModelOption[] = [];
 
 const EFFORT_LABELS: Record<StudioEffortLevel, string> = {
   low: "빠름",
@@ -156,6 +162,7 @@ const EFFORT_LABELS: Record<StudioEffortLevel, string> = {
 
 const SESSION_STATUS_LABELS: Record<StudioSessionStatus, string> = {
   idle: "대기",
+  not_executed: "실행되지 않음",
   running: "진행 중",
   needs_review: "검수 필요",
   stopped: "중지됨",
@@ -180,7 +187,7 @@ export function StudioSessionView({
   session,
   evidence,
   deliverables,
-  availableModels = DEFAULT_MODELS,
+  availableModels = NO_MODELS,
   defaultReviewer = "",
   readOnly = false,
   allowRecheck = true,
@@ -212,11 +219,17 @@ export function StudioSessionView({
     deliverables.find((item) => item.id === selectedArtifactId) ?? deliverables[0] ?? null;
   const selectedEvidence = evidence.find((item) => item.id === selectedEvidenceId) ?? null;
 
-  const clampedContextPct = Math.max(0, Math.min(100, Math.round(session.contextUsedPct)));
+  const isNotExecuted = session.status === "not_executed";
+  const clampedContextPct =
+    !isNotExecuted &&
+    typeof session.contextUsedPct === "number" &&
+    Number.isFinite(session.contextUsedPct)
+      ? Math.max(0, Math.min(100, Math.round(session.contextUsedPct)))
+      : null;
   const contextToneClass =
-    clampedContextPct >= 90
+    clampedContextPct !== null && clampedContextPct >= 90
       ? "border-[color-mix(in_oklch,var(--status-failed)_40%,transparent)] bg-status-failed/12 text-status-failed"
-      : clampedContextPct >= 75
+      : clampedContextPct !== null && clampedContextPct >= 75
         ? "border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/12 text-status-waiting"
         : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground";
 
@@ -282,14 +295,20 @@ export function StudioSessionView({
     }
   };
 
-  const modelChoices = availableModels.some((item) => item.id === selectedModel)
-    ? availableModels
-    : [{ id: selectedModel, label: selectedModel, provider: session.provider }, ...availableModels];
+  const hasSelectedModel = !isNotExecuted && selectedModel.trim().length > 0;
+  const modelChoices = isNotExecuted
+    ? []
+    : !hasSelectedModel || availableModels.some((item) => item.id === selectedModel)
+      ? availableModels
+      : [
+          { id: selectedModel, label: selectedModel, provider: session.provider },
+          ...availableModels,
+        ];
 
   return (
     <section
       data-testid="studio-session-view"
-      className="flex flex-col gap-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-card-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+      className="flex flex-col gap-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-card-foreground shadow-[var(--lift-1)]"
     >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
         <div className="min-w-0">
@@ -465,7 +484,7 @@ export function StudioSessionView({
               className={cn(
                 "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
                 gridMode === "contact_sheet"
-                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -478,7 +497,7 @@ export function StudioSessionView({
               className={cn(
                 "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
                 gridMode === "cardnews_4x2"
-                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -695,68 +714,73 @@ export function StudioSessionView({
               disabled={!canAttach}
               onClick={() => fileInputRef.current?.click()}
             />
-            <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-              <select
-                aria-label="모델 선택"
-                value={selectedModel}
-                disabled={!canSend}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-              >
-                {modelChoices.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="추론 강도"
-                value={selectedEffort}
-                disabled={!canSend}
-                onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-              >
-                {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                  <option key={level} value={level}>
-                    {EFFORT_LABELS[level]}
-                  </option>
-                ))}
-              </select>
-
-              <span
-                data-testid="context-window-pill"
-                className={cn(
-                  "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                  contextToneClass,
+            {!isNotExecuted && (
+              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+                {modelChoices.length > 0 && (
+                  <select
+                    aria-label="모델 선택"
+                    value={selectedModel}
+                    disabled={!canSend}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+                  >
+                    {modelChoices.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
                 )}
-              >
-                문맥 {clampedContextPct}%
-              </span>
-            </div>
 
-            <div className="flex items-center gap-2">
+                <select
+                  aria-label="추론 강도"
+                  value={selectedEffort}
+                  disabled={!canSend}
+                  onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
+                  className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+                >
+                  {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
+                    <option key={level} value={level}>
+                      {EFFORT_LABELS[level]}
+                    </option>
+                  ))}
+                </select>
+
+                {clampedContextPct !== null && (
+                  <span
+                    data-testid="context-window-pill"
+                    className={cn(
+                      "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                      contextToneClass,
+                    )}
+                  >
+                    문맥 {clampedContextPct}%
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className={cn("flex items-center gap-2", isNotExecuted && "ml-auto")}>
               {session.status === "running" && (
                 <Button
                   type="button"
-                  size="sm"
-                  variant="destructive"
+                  size="icon-sm"
+                  variant="secondary"
+                  data-composer-stop=""
+                  className="rounded-full"
+                  aria-label={t("thread.stop")}
                   disabled={!canStop}
                   onClick={() => onStopSession?.(session.id)}
                 >
-                  <Square className="size-3" />
-                  중지
+                  <Square className="size-3 fill-current" />
                 </Button>
               )}
-              <Button
-                type="button"
-                size="sm"
-                disabled={!canSend || draft.trim().length === 0}
-                onClick={handleSend}
-              >
-                <Send className="size-3.5" />
-                전송
-              </Button>
+              {(session.status !== "running" || draft.trim().length > 0) && (
+                <ComposerSubmitButton
+                  disabled={!canSend || draft.trim().length === 0}
+                  onClick={handleSend}
+                />
+              )}
             </div>
           </ComposerToolbar>
         </ComposerFrame>

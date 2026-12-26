@@ -17,6 +17,7 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.CommandEvent
+import com.agentflow.mobile.domain.repository.DeskGeneralSettings
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.Workspace
@@ -24,6 +25,7 @@ import dagger.Lazy
 import kotlinx.serialization.json.intOrNull
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
 import java.io.IOException
 import javax.inject.Inject
 import kotlinx.serialization.SerializationException
@@ -43,7 +45,7 @@ class WorkspaceRepository @Inject constructor(
     private val sessionExpiry: SessionExpiry,
     private val notes: Lazy<WorkspaceNotes>,
 ) : Workspace {
-    private class Rejected(message: String) : Exception(message)
+    private class Rejected(message: String?) : Exception(message)
 
     private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
         val endpoint = registry.snapshot()
@@ -72,13 +74,19 @@ class WorkspaceRepository @Inject constructor(
 
     private fun <T> Response<T>.value(): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
-        errorBody()?.close()
+        val refusal = errorBody()?.use { if (code() == 403) runCatching { it.string() }.getOrNull() else null }
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
-            403 -> "이 기기에는 권한이 없습니다."
+            403 -> refusal?.let(::parseApiError)?.message ?: "이 기기에는 권한이 없습니다."
             404, 409 -> "항목이 바뀌었습니다. 목록을 새로 고치세요."
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
         })
+    }
+
+    private fun <T> Response<T>.unarchiveValue(): T {
+        if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
+        if (code() == 401) throw UnauthorizedSessionException()
+        throw Rejected(unarchiveFailureMessage(code(), errorBody()?.use { runCatching { it.string() }.getOrNull() }))
     }
 
     override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
@@ -137,6 +145,15 @@ class WorkspaceRepository @Inject constructor(
         val page = api.archive(it, project, cursor).value()
         WorkspacePage(page.sessions.filter { session -> session.projectId == project && !session.archivedAt.isNullOrBlank() }
             .map { session -> DeskMappers.mapProjectSession(session) }, page.nextCursor)
+    }
+
+    override suspend fun generalSettings(host: HostProfile): Result<DeskGeneralSettings> = request(host) { binding ->
+        val dto = api.deskSettings(binding).value()
+        DeskGeneralSettings(
+            responseStylePreset = dto.responseStyle?.preset?.takeIf { it.isNotBlank() },
+            responseStyleCustomText = dto.responseStyle?.customText.orEmpty(),
+            autoCompactThresholdPercent = dto.compaction?.autoCompactThresholdPercent ?: dto.autoCompactThresholdPercent,
+        )
     }
 
     override suspend fun vision(host: HostProfile, project: String) = request(host) {
@@ -206,6 +223,21 @@ class WorkspaceRepository @Inject constructor(
         }
     }
 
+    override suspend fun archiveSession(host: HostProfile, session: String) = request(host, write = true) { binding ->
+        api.archiveSession(binding, session).value().toSessionArchive()
+    }
+
+    override suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+        request(host, write = true) { binding ->
+            val id = providerId.trim()
+            if (id.isEmpty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.any { it.isWhitespace() || it == '\u0000' }) {
+                throw Rejected("프로바이더를 확인할 수 없습니다.")
+            }
+            val payload = api.refreshProviderModels(binding, id).value()
+            if (payload.status == "failed") throw Rejected(payload.error?.trim()?.ifEmpty { null })
+            if (payload.status != "live") throw Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요.")
+        }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
@@ -242,8 +274,11 @@ class WorkspaceRepository @Inject constructor(
             }
             is WorkspaceEdit.Rename -> api.rename(binding, change.session, buildJsonObject { put("title", change.title.trim()) }).value().id
             is WorkspaceEdit.Archive -> {
-                val result = if (change.restore) api.restoreSession(binding, change.session) else api.archiveSession(binding, change.session)
-                result.value().session.id
+                if (change.restore) {
+                    api.restoreSession(binding, change.session).unarchiveValue().session.id
+                } else {
+                    api.archiveSession(binding, change.session).value().session.id
+                }
             }
             is WorkspaceEdit.Account -> api.addAccount(binding, buildJsonObject {
                 put("providerKind", change.provider.wire)
@@ -258,6 +293,39 @@ class WorkspaceRepository @Inject constructor(
                 }).value()
                 change.engine
             }
+            is WorkspaceEdit.ResponseStyle -> {
+                val trimmed = change.customText
+                api.updateSettings(binding, buildJsonObject {
+                    putJsonObject("responseStyle") {
+                        put("preset", change.preset)
+                        put("customText", trimmed)
+                    }
+                }).value()
+                val verified = api.deskSettings(binding).value().responseStyle
+                if (verified?.preset != change.preset) {
+                    throw Rejected("저장한 답변 말투를 서버에서 확인하지 못했습니다.")
+                }
+                if (change.preset == "custom" && verified.customText != trimmed) {
+                    throw Rejected("저장한 직접 입력 말투를 서버에서 확인하지 못했습니다.")
+                }
+                change.preset
+            }
+            is WorkspaceEdit.AutoCompact -> {
+                val pct = change.thresholdPercent
+                require(pct == null || pct in 1..100) { "자동 압축 비율은 1에서 100 사이여야 합니다." }
+                api.updateSettings(binding, buildJsonObject {
+                    putJsonObject("compaction") {
+                        if (pct == null) put("autoCompactThresholdPercent", JsonNull)
+                        else put("autoCompactThresholdPercent", pct)
+                    }
+                }).value()
+                val verifiedDto = api.deskSettings(binding).value()
+                val verifiedPct = verifiedDto.compaction?.autoCompactThresholdPercent ?: verifiedDto.autoCompactThresholdPercent
+                if (verifiedPct != pct) {
+                    throw Rejected("저장한 자동 압축 비율을 서버에서 확인하지 못했습니다.")
+                }
+                pct?.toString() ?: "auto"
+            }
             is WorkspaceEdit.DailyAlert -> {
                 val settings = api.usageSettings(binding).value()["settings"] as? JsonObject
                 val budgets = settings?.get("budgets") as? JsonArray ?: throw Rejected("예산 목록을 확인할 수 없습니다.")
@@ -270,6 +338,20 @@ class WorkspaceRepository @Inject constructor(
     }
 }
 
+internal fun unarchiveFailureMessage(httpCode: Int, rawErrorBody: String?): String {
+    val detail = rawErrorBody?.let(::parseApiError)
+    val errorCode = detail?.code?.trim()?.lowercase()
+    val serverMessage = detail?.message?.trim()?.takeIf { it.isNotEmpty() }
+    return when {
+        httpCode == 409 && errorCode == "worktree_identity_mismatch" ->
+            "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."
+        httpCode == 403 -> serverMessage ?: "이 기기에는 권한이 없습니다."
+        httpCode == 404 -> serverMessage ?: "보관된 대화를 찾을 수 없어요. 목록을 새로 고치세요."
+        httpCode == 409 -> serverMessage ?: "보관을 해제할 수 없어요. 목록을 새로 고치세요."
+        else -> serverMessage ?: "보관을 해제하지 못했어요 (HTTP $httpCode)."
+    }
+}
+
 internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     put("projectId", change.project.projectId)
     put("role", "agent")
@@ -279,6 +361,21 @@ internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     change.accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("accountId", it) }
     change.project.defaultModel?.let { put("model", it) }
     change.project.defaultEffort?.let { put("effort", it) }
+    val validIssue = change.issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+    val resolvedWorkKey = change.workKey?.trim()?.takeIf { it.isNotEmpty() }
+        ?: validIssue?.let { "issue:${it.repo.trim()}#${it.number}" }
+    resolvedWorkKey?.let { put("workKey", it) }
+    validIssue?.let { issue ->
+        val cleanRepo = issue.repo.trim()
+        val cleanTitle = StarterIssuesDraftPolicy.sanitizePlainTitle(issue.title)
+        val cleanState = issue.state.trim()
+        putJsonObject("issue") {
+            put("repo", cleanRepo)
+            put("number", issue.number)
+            if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+            if (cleanState.isNotEmpty()) put("state", cleanState)
+        }
+    }
 }
 
 private const val DAILY_ALERT = "mobile-daily-alert"

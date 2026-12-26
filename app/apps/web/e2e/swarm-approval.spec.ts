@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   createServer,
@@ -169,13 +170,17 @@ async function startSwarmBatchDelayProxy(
   };
 }
 
-function planningProvider(sliceRefs: readonly string[] = ["alpha", "beta"]) {
+function planningProvider(
+  sliceRefs: readonly string[] = ["alpha", "beta"],
+  workflows: Readonly<Record<string, string>> = {},
+) {
   return (base: string, env: NodeJS.ProcessEnv) => {
     const directory = join(base, "providers");
     mkdirSync(directory);
     const path = join(directory, "claude");
     const repo = JSON.stringify(join(base, "demo-repo"));
     const refsJson = JSON.stringify(sliceRefs);
+    const workflowsJson = JSON.stringify(workflows);
     writeFileSync(
       path,
       [
@@ -189,7 +194,7 @@ function planningProvider(sliceRefs: readonly string[] = ["alpha", "beta"]) {
         "  const server = JSON.parse(readFileSync(args[index+1])).mcpServers.afdesk_pm;",
         "  if (!server) continue;",
         `  const baseOid = execFileSync("git", ["-C",${repo},"rev-parse","HEAD"],{encoding:"utf8"}).trim();`,
-        `  const slices = ${refsJson}.map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5"}));`,
+        `  const slices = ${refsJson}.map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5",composition:(${workflowsJson})[ref]}));`,
         '  const response = await fetch(server.url,{method:"POST",headers:{...server.headers,"Content-Type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"plan_slices",arguments:{baseOid,slices}}})});',
         '  if (!(await response.json()).result.structuredContent.ok) throw Error("plan_slices failed");',
         "}",
@@ -210,6 +215,59 @@ function readAfStartCalls(afStateDir: string): string[] {
   return readFileSync(join(afStateDir, "af-calls.jsonl"), "utf8")
     .split("\n")
     .filter((line) => line && JSON.parse(line).cmd === "start");
+}
+
+function seedCustomWorkflow(repo: string, relPath: string, description: string) {
+  const workflowId =
+    relPath
+      .split("/")
+      .at(-1)
+      ?.replace(/\.yaml$/, "") ?? "demo-flow";
+  const initialYaml = [
+    `id: ${workflowId}`,
+    "version: 1",
+    "kind: graph",
+    `description: ${description}`,
+    "entry: spec",
+    "nodes:",
+    "  spec:       {kind: spec, phase: spec_pending}",
+    "  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}",
+    "  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}",
+    "  verify:     {kind: verify, phase: verifying, scope: run}",
+    "  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}",
+    "  spec_check: {kind: spec_check, phase: verifying}",
+    "  done:       {kind: done, disposition: pr}",
+    "routes:",
+    "  spec:       {baselined: plan}",
+    "  plan:       {validated: work}",
+    "  work:       {exited: verify}",
+    "  verify:     {green: review, fail: work, error: '@blocked'}",
+    "  review:     {approve: spec_check, request-changes: work}",
+    "  spec_check: {met: done, unmet: plan}",
+    "",
+  ].join("\n");
+  const workflowPath = join(repo, relPath);
+  mkdirSync(join(repo, ".agent-flow", "compositions"), { recursive: true });
+  writeFileSync(workflowPath, initialYaml);
+  execFileSync("git", ["-C", repo, "add", relPath]);
+  execFileSync("git", [
+    "-C",
+    repo,
+    "-c",
+    "user.name=e2e",
+    "-c",
+    "user.email=e2e@example.test",
+    "commit",
+    "-q",
+    "-m",
+    `add ${workflowId}`,
+  ]);
+  mkdirSync(join(repo, ".git", "agent-flow", "kit"), { recursive: true });
+  writeFileSync(
+    join(repo, ".git", "agent-flow", "kit", "kit.json"),
+    JSON.stringify({ kit: { version: "0.2.0", capabilities: ["run", "afdesk/5"] } }),
+  );
+  return { workflowPath, initialYaml };
 }
 
 test("owner approves the displayed swarm plan and starts both workers", async ({ page }) => {
@@ -277,14 +335,206 @@ test("owner approves the displayed swarm plan and starts both workers", async ({
   }
 });
 
-test("partial failure displays unknown status, requires explicit retry, and preserves existing run IDs", async ({
+test("owner sees the workflow of each change and the approved workflow reaches the start", async ({
   page,
 }) => {
   const server = await startE2eServer({
     useAfStub: true,
-    env: planningProvider(["alpha", "beta", "gamma"]),
+    env: planningProvider(["alpha", "beta"], { alpha: "bugfix" }),
   });
   try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    const created = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { name: "Swarm workflow", path: server.repo },
+    });
+    expect(created.ok()).toBeTruthy();
+    const { id } = (await created.json()).project;
+    writeFileSync(
+      join(server.afStateDir, "board.json"),
+      JSON.stringify({
+        schema: "af-board/1",
+        projects: [
+          {
+            id,
+            path: server.repo,
+            kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
+            board: { cards: [], runs: [], requests: [] },
+          },
+        ],
+      }),
+    );
+    const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+      headers,
+      data: { provider: "claude" },
+    });
+    expect(role.ok()).toBeTruthy();
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    await composer.fill("Fix alpha as a bug and change beta");
+    await composer.press("Enter");
+
+    const workflow = page.getByTestId("swarm-slice-workflow-alpha");
+    await expect(workflow).toContainText("버그 수정");
+    await expect(workflow).toContainText(/bugfix · [0-9a-f]{12}/);
+    await expect(page.getByTestId("swarm-slice-beta")).toBeVisible();
+    await expect(page.getByTestId("swarm-slice-workflow-beta")).toHaveCount(0);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    const approve = page.getByRole("button", { name: /^(Approve and start|승인하고 시작)$/ });
+    await approve.click();
+    await expect(approve).toHaveCount(0);
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(2);
+    const starts = readAfStartCalls(server.afStateDir);
+    const startOf = (ref: string) =>
+      starts.find((line) => line.includes(`Update ${ref} reporting`));
+    expect(startOf("alpha")).toMatch(/"--composition","bugfix"/);
+    expect(startOf("beta")).toBeDefined();
+    expect(startOf("beta")).not.toContain("--composition");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("owner sees restore-and-retry guidance when a planned workflow changes before approval", async ({
+  page,
+}) => {
+  const workflowRelPath = ".agent-flow/compositions/demo-flow.yaml";
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: planningProvider(["alpha", "beta"], { alpha: workflowRelPath }),
+  });
+  try {
+    const { workflowPath, initialYaml } = seedCustomWorkflow(
+      server.repo,
+      workflowRelPath,
+      "initial workflow for swarm refusal e2e",
+    );
+
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    await page.request.patch(`${server.url}/api/settings`, {
+      headers,
+      data: { appearance: { theme: "system", language: "ko" } },
+    });
+    const created = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { name: "Swarm workflow changed", path: server.repo },
+    });
+    expect(created.ok()).toBeTruthy();
+    const { id } = (await created.json()).project;
+    writeFileSync(
+      join(server.afStateDir, "board.json"),
+      JSON.stringify({
+        schema: "af-board/1",
+        projects: [
+          {
+            id,
+            path: server.repo,
+            kit: {
+              version: "0.2.0",
+              capabilities: ["run", "afdesk/5"],
+              differs_from_machine: false,
+            },
+            board: { cards: [], runs: [], requests: [] },
+          },
+        ],
+      }),
+    );
+    const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+      headers,
+      data: { provider: "claude" },
+    });
+    expect(role.ok()).toBeTruthy();
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    await composer.fill("Plan alpha with the custom workflow");
+    await composer.press("Enter");
+
+    const workflow = page.getByTestId("swarm-slice-workflow-alpha");
+    await expect(workflow).toContainText(/demo-flow\.yaml · [0-9a-f]{12}/);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    writeFileSync(
+      workflowPath,
+      initialYaml.replace("initial workflow for swarm refusal e2e", "changed after plan"),
+    );
+
+    const approve = page.getByTestId("swarm-batch-approve");
+    const refusalPromise = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().endsWith("/approve"),
+    );
+    await approve.click();
+    const refusal = await refusalPromise;
+    expect(refusal.status()).toBe(409);
+    const refusalBody = (await refusal.json()) as { error?: { code?: string } | string };
+    const refusalCode =
+      typeof refusalBody.error === "string" ? refusalBody.error : refusalBody.error?.code;
+    expect(refusalCode).toBe("composition_changed");
+    await expect(
+      page.getByText(
+        /계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 승인|Restore the workflow file and approve again/,
+      ),
+    ).toBeVisible();
+    if (process.env.AF_EVIDENCE_DIR) {
+      const evidenceDir = process.env.AF_EVIDENCE_DIR;
+      mkdirSync(evidenceDir, { recursive: true });
+      for (const theme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: theme });
+        await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+        for (const width of [1440, 320]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.evaluate(() =>
+            Promise.allSettled(document.getAnimations().map((a) => a.finished)),
+          );
+          await page.waitForTimeout(150);
+          await page.screenshot({
+            path: join(evidenceDir, `workflow-retry-${theme}-${width}.png`),
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 720 });
+    }
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    writeFileSync(workflowPath, initialYaml);
+    await expect(approve).toBeEnabled();
+    const retryApprovePromise = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().endsWith("/approve"),
+    );
+    await approve.click();
+    const retryApprove = await retryApprovePromise;
+    expect(retryApprove.ok(), `HTTP ${retryApprove.status()}`).toBeTruthy();
+    await expect(approve).toHaveCount(0);
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(2);
+    const starts = readAfStartCalls(server.afStateDir);
+    const startOf = (ref: string) =>
+      starts.find((line) => line.includes(`Update ${ref} reporting`));
+    expect(startOf("alpha")).toContain(workflowRelPath);
+    expect(startOf("beta")).toBeDefined();
+    expect(startOf("beta")).not.toContain("--composition");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("partial failure displays unknown status, requires explicit retry, and preserves existing run IDs", async ({
+  page,
+}) => {
+  const workflowRelPath = ".agent-flow/compositions/retry-flow.yaml";
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: planningProvider(["alpha", "beta", "gamma"], { gamma: workflowRelPath }),
+  });
+  try {
+    const { workflowPath, initialYaml } = seedCustomWorkflow(
+      server.repo,
+      workflowRelPath,
+      "initial workflow for swarm retry e2e",
+    );
     const headers = { authorization: `Bearer ${server.token}` };
     await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
     const project = await page.request.post(`${server.url}/api/projects`, {
@@ -303,7 +553,11 @@ test("partial failure displays unknown status, requires explicit retry, and pres
           {
             id,
             path: server.repo,
-            kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
+            kit: {
+              version: "0.2.0",
+              capabilities: ["run", "afdesk/5"],
+              differs_from_machine: false,
+            },
             board: { cards: [], runs: [], requests: [] },
           },
         ],
@@ -351,7 +605,10 @@ test("partial failure displays unknown status, requires explicit retry, and pres
     );
     await approve.click();
     const approveResponse = await approveResponsePromise;
-    expect(approveResponse.request().postDataJSON()).toEqual({ planSha: batch.planSha });
+    expect(approveResponse.request().postDataJSON()).toEqual({
+      planSha: batch.planSha,
+      compositionsShown: true,
+    });
     expect(approveResponse.ok(), `HTTP ${approveResponse.status()}`).toBeTruthy();
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
 
@@ -383,6 +640,38 @@ test("partial failure displays unknown status, requires explicit retry, and pres
       "unknown",
     );
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+
+    writeFileSync(
+      workflowPath,
+      initialYaml.replace("initial workflow for swarm retry e2e", "changed before retry"),
+    );
+    const retryChangedPromise = page.waitForResponse((r) =>
+      r.url().endsWith(`/batches/${batch.batchId}/retry`),
+    );
+    await page.getByTestId("swarm-batch-retry-failed").click();
+    const retryChangedResponse = await retryChangedPromise;
+    expect(retryChangedResponse.request().postDataJSON()).toEqual({
+      planSha: batch.planSha,
+      sliceRefs: ["gamma"],
+    });
+    expect(retryChangedResponse.status()).toBe(409);
+    const retryChangedBody = (await retryChangedResponse.json()) as {
+      error?: { code?: string } | string;
+    };
+    const retryChangedCode =
+      typeof retryChangedBody.error === "string"
+        ? retryChangedBody.error
+        : retryChangedBody.error?.code;
+    expect(retryChangedCode).toBe("composition_changed");
+    await expect(
+      page.getByText(
+        /승인한 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 시도.*start_session.*둘 이상|workflow for this approved change was changed or removed.*start_session.*two or more changes/i,
+      ),
+    ).toBeVisible();
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+
+    writeFileSync(workflowPath, initialYaml);
+    await expect(page.getByTestId("swarm-batch-retry-failed")).toBeEnabled();
 
     const retryFailedPromise = page.waitForResponse((r) =>
       r.url().endsWith(`/batches/${batch.batchId}/retry`),

@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 
 use af_protocol::policy::ProviderContractInput;
 
+pub use crate::provider_kinds::AccountProviderKind;
+
 use super::{
     BotRouting, Capabilities, ReadOnlySupport, SkillTransport, StructuredProgressSupport,
     SupportedProvider, UsageMode, read_only_supported,
@@ -478,9 +480,9 @@ pub fn contract_for_official_provider(provider: SupportedProvider) -> ProviderCo
         read_only_support: Some(read_only),
         bot_routing: Some(bot_routing),
         auth: ProviderAuthContract {
-            allows_cli_login: true,
+            allows_cli_login: desc.setup.sign_in_command().is_some(),
             allows_api_key: !desc.account_env.api_key.api_key_var.is_empty(),
-            allows_unauthenticated_local: false,
+            allows_unauthenticated_local: desc.setup.sign_in_command().is_none(),
             allows_credential_forwarding: false,
             requires_tls_for_remote_credentials: true,
             forbids_tcp_only_probe: true,
@@ -650,13 +652,6 @@ pub fn evaluate_provider_contract_action(
     }
 
     Ok(spec)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountProviderKind<'a> {
-    Absent,
-    Known(&'a str),
-    Unreadable,
 }
 
 pub fn provider_contract_policy_input(

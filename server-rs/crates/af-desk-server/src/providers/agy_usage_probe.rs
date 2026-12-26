@@ -12,10 +12,12 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agy_account::{AGY_MIN_USAGE_FETCH_INTERVAL_SECS, is_legacy_agy_alias};
+use crate::agy_account::{
+    AGY_MIN_USAGE_FETCH_INTERVAL_SECS, AgyAcpSessionTracker, is_legacy_agy_alias,
+};
+use crate::cli_turn_types::CliRateLimitWindow;
 use crate::providers::ProviderDescriptor;
-use crate::providers::drivers::{json_f64, non_empty_trimmed};
-use crate::session_runner::CliRateLimitWindow;
+pub use crate::providers::drivers::{json_f64, non_empty_trimmed};
 use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 
 /// Enables live `agy --version` and `agy usage --json` Class B probing by default.
@@ -700,7 +702,7 @@ impl AgyQuotaProbeCache {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HostAgyObservation {
+pub struct HostAgyObservation {
     pub key: AgyQuotaCacheKey,
     pub checked: Instant,
     pub observed_at: String,
@@ -714,7 +716,7 @@ impl HostAgyObservation {
     }
 }
 
-pub(crate) fn host_usage_for_limits(
+pub fn host_usage_for_limits(
     data_dir: &Path,
     setup: &crate::setup_status::SetupStatusCache,
 ) -> Option<HostAgyObservation> {
@@ -741,7 +743,7 @@ pub(crate) fn host_usage_for_limits(
     Some(observation)
 }
 
-pub(crate) fn append_host_usage(
+pub fn append_host_usage(
     limits: &mut af_desk_db::RateLimitsResponse,
     db: &af_desk_db::DeskDb,
     observation: HostAgyObservation,
@@ -1290,9 +1292,14 @@ const MAX_KEY_LOCKS_BEFORE_PRUNE: usize = 64;
 pub struct AgyProvenanceUsageCache {
     inner: Mutex<AgyProvenanceCacheInner>,
     key_locks: Mutex<HashMap<AgyUsageProvenanceCacheKey, Arc<tokio::sync::Mutex<()>>>>,
+    acp_sessions: AgyAcpSessionTracker,
 }
 
 impl AgyProvenanceUsageCache {
+    pub fn acp_sessions(&self) -> &AgyAcpSessionTracker {
+        &self.acp_sessions
+    }
+
     pub fn lock_for_key(&self, key: &AgyUsageProvenanceCacheKey) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .key_locks
@@ -1412,6 +1419,8 @@ impl AgyProvenanceUsageCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
+        drop(locks_guard);
+        self.acp_sessions.invalidate_account(account_id);
         next
     }
 

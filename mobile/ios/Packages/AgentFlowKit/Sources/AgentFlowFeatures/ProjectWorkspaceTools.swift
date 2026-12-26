@@ -7,23 +7,33 @@ import SwiftUI
 final class ProjectNotes {
     struct Editor: Equatable {
         let project: String
-        let scope: DirectoryScope
+        let scope: HostDraftScope
         let generation: UUID
     }
 
     private var generation = UUID()
-    private var scope: DirectoryScope?
+    private var scope: HostDraftScope?
     private var saved: [String: String] = [:]
 
-    func select(_ next: DirectoryScope) {
-        guard next != scope else { return }
+    func select(_ next: HostDraftScope) {
+        if let scope, HostDraftScope.preservesDraft(from: scope, to: next) {
+            return
+        }
         generation = UUID()
         saved.removeAll()
         scope = next
     }
 
-    func editor(for project: String, in source: DirectoryScope) -> Editor {
+    func select(_ next: DirectoryScope) {
+        select(HostDraftScope(next))
+    }
+
+    func editor(for project: String, in source: HostDraftScope) -> Editor {
         Editor(project: project, scope: source, generation: generation)
+    }
+
+    func editor(for project: String, in source: DirectoryScope) -> Editor {
+        editor(for: project, in: HostDraftScope(source))
     }
 
     func save(_ text: String, from editor: Editor) {
@@ -31,14 +41,22 @@ final class ProjectNotes {
         save(text, for: editor.project, in: editor.scope)
     }
 
-    func value(for project: String, in source: DirectoryScope) -> String {
+    func value(for project: String, in source: HostDraftScope) -> String {
         guard source == scope, source.profile != nil else { return "" }
         return saved[project] ?? ""
     }
 
-    func save(_ text: String, for project: String, in source: DirectoryScope) {
+    func value(for project: String, in source: DirectoryScope) -> String {
+        value(for: project, in: HostDraftScope(source))
+    }
+
+    func save(_ text: String, for project: String, in source: HostDraftScope) {
         guard source == scope, source.profile != nil else { return }
         saved[project] = text.isEmpty ? nil : text
+    }
+
+    func save(_ text: String, for project: String, in source: DirectoryScope) {
+        save(text, for: project, in: HostDraftScope(source))
     }
 }
 
@@ -46,43 +64,93 @@ struct ProjectWorkspaceTools: View {
     let project: ProjectSummary
     let connection: ConnectionStore
     @Environment(ProjectNotes.self) private var notes
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @State private var panel: Panel?
+    @State private var openedPanelId: String?
 
     private enum Panel: Identifiable {
         case note(ProjectNotes.Editor, String)
         case inspection
         var id: String {
             switch self {
-            case .note: "note"
-            case .inspection: "inspection"
+            case .note: "project-tools-note"
+            case .inspection: "project-tools-inspection"
             }
         }
     }
 
     var body: some View {
-        let scope = DirectoryScope(connection.state)
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let scope = HostDraftScope(connection.state)
         let editor = notes.editor(for: project.id, in: scope)
         let note = notes.value(for: project.id, in: scope)
-        VStack(spacing: AgentFlowSpace.u2) {
-            Button { panel = .note(editor, note) } label: {
-                NavRowLabel(title: "생각 정리", subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기")
+        VStack(spacing: AgentFlowSpace.u1) {
+            NaraRow(
+                title: "생각 정리",
+                subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기",
+                action: {
+                    let target = Panel.note(editor, note)
+                    if NaraSheetSlotHelper.acquire(id: target.id, coordinator: sheetCoordinator) {
+                        openedPanelId = target.id
+                        panel = target
+                    }
+                }
+            ) {
+                Image(systemName: "note.text")
+                    .foregroundStyle(palette.fg2)
             }
             .accessibilityIdentifier("project-local-note")
-            Divider()
-            Button { panel = .inspection } label: {
-                NavRowLabel(title: "Diff · PR", subtitle: "대화별 Git 상태와 터미널 명령 수")
+            Divider().overlay(palette.line)
+            NaraRow(
+                title: "Diff · PR",
+                subtitle: "대화별 Git 상태와 터미널 명령 수",
+                action: {
+                    let target = Panel.inspection
+                    if NaraSheetSlotHelper.acquire(id: target.id, coordinator: sheetCoordinator) {
+                        openedPanelId = target.id
+                        panel = target
+                    }
+                }
+            ) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .foregroundStyle(palette.fg2)
             }
             .accessibilityIdentifier("project-session-inspection")
         }
-        .buttonStyle(TactileCardButtonStyle())
         .agentFlowCard()
-        .onChange(of: editor) { _, _ in panel = nil }
-        .sheet(item: $panel) { panel in
+        .onChange(of: editor) { _, _ in
+            if let old = openedPanelId ?? panel?.id {
+                NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+            }
+            openedPanelId = nil
+            panel = nil
+        }
+        .onDisappear {
+            if let old = openedPanelId ?? panel?.id {
+                NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+            }
+            openedPanelId = nil
+        }
+        .sheet(
+            item: $panel,
+            onDismiss: {
+                if let old = openedPanelId {
+                    NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                }
+                openedPanelId = nil
+            }
+        ) { panel in
             switch panel {
             case let .note(opened, initial):
                 if opened == editor {
-                    ProjectScratchpad(note: initial, draft: initial) { text in
-                        guard opened.scope == DirectoryScope(connection.state) else { return }
+                    ProjectScratchpad(
+                        note: initial,
+                        draft: initial,
+                        isExpired: connection.state.requiresRepair
+                    ) { text in
+                        guard !connection.state.requiresRepair,
+                              opened.scope == HostDraftScope(connection.state) else { return }
                         notes.save(text, from: opened)
                     }
                 }
@@ -96,25 +164,41 @@ struct ProjectWorkspaceTools: View {
 private struct ProjectScratchpad: View {
     let note: String
     @State var draft: String
+    let isExpired: Bool
     let save: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        NavigationStack {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NaraSheet(
+            title: "생각 정리",
+            onClose: { dismiss() },
+            footerTitle: "저장",
+            isFooterDisabled: isExpired || draft == note,
+            onFooterAction: {
+                guard !isExpired else { return }
+                save(draft)
+                dismiss()
+            }
+        ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("화면을 이동해도 메모가 유지됩니다. 연결이 끊기거나 바뀌거나 앱을 종료하면 지워집니다.")
-                    .font(.footnote)
+                if isExpired {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .accessibilityIdentifier("project-scratchpad-expired-note")
+                }
+                NaraNote(
+                    message: "임시 메모 안내",
+                    reason: "화면을 이동해도 메모가 유지됩니다. 연결이 끊기거나 바뀌거나 앱을 종료하면 지워집니다.",
+                    tone: .neutral
+                )
                 TextEditor(text: $draft)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .frame(minHeight: AgentFlowComponentSize.composerPanel * 0.5)
+                    .padding(AgentFlowSpace.u2)
                     .accessibilityLabel("다음에 살펴볼 내용")
                     .agentFlowCard()
-            }
-            .padding(AgentFlowSpace.u4)
-            .navigationTitle("생각 정리")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") { save(draft); dismiss() }.disabled(draft == note)
-                }
             }
         }
         .interactiveDismissDisabled(note != draft)
@@ -180,44 +264,47 @@ private struct ProjectSessionInspector: View {
             scope: DirectoryScope(connection.state), projectID: project.id, session: session,
             active: phase == .active && connection.state.health?.ok != false, revision: revision
         )
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    SectionHeading(text: "Git · 터미널")
-                    if let session {
+        NaraSheet(title: "Diff · PR", onClose: { dismiss() }) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                SectionHeading(text: "Git · 터미널")
+                if let session {
+                    NaraFormRow(label: "대화") {
                         Picker("대화", selection: Binding(get: { session.id }, set: { selected = $0 })) {
                             ForEach(sessions) { Text($0.title).tag($0.id) }
                         }
                         .pickerStyle(.menu)
                         .accessibilityIdentifier("project-inspection-session")
-                        if !request.active || request.scope.profile == nil {
-                            Text("연결 상태를 확인하세요.")
-                        } else {
-                            switch state.visible(for: request) {
-                            case .ready(let snapshot):
-                                KeyValueCard(rows: [
-                                    ("브랜치", snapshot.branch ?? "정보 없음"),
-                                    ("앞섬", String(snapshot.ahead)),
-                                    ("뒤처짐", String(snapshot.behind)),
-                                    ("변경", snapshot.changes.label),
-                                    ("기록된 명령", "\(snapshot.commandCount)개")
-                                ])
-                            case .failed:
-                                Text("대화와 Git 상태를 함께 읽지 못했습니다. 연결과 권한을 확인하세요.")
-                            case nil:
-                                ProgressView("대화와 Git 상태 읽는 중")
-                            }
-                            Button("새로고침") { revision += 1 }
-                                .disabled(state.visible(for: request) == nil)
-                        }
-                    } else {
-                        Text("이 프로젝트에 확인할 대화가 없습니다.")
                     }
+                    if !request.active || request.scope.profile == nil {
+                        NaraNote(message: "연결 상태를 확인하세요.", tone: .offline)
+                    } else {
+                        switch state.visible(for: request) {
+                        case .ready(let snapshot):
+                            KeyValueCard(rows: [
+                                ("브랜치", snapshot.branch ?? "정보 없음"),
+                                ("앞섬", String(snapshot.ahead)),
+                                ("뒤처짐", String(snapshot.behind)),
+                                ("변경", snapshot.changes.label),
+                                ("기록된 명령", "\(snapshot.commandCount)개")
+                            ])
+                        case .failed:
+                            NaraNote(
+                                message: "대화와 Git 상태를 읽지 못했습니다.",
+                                reason: "연결과 권한을 확인하세요.",
+                                tone: .failed
+                            )
+                        case nil:
+                            ProgressView("대화와 Git 상태 읽는 중")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        Button("새로고침") { revision += 1 }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .disabled(state.visible(for: request) == nil)
+                    }
+                } else {
+                    NaraNote(message: "이 프로젝트에 확인할 대화가 없습니다.", tone: .neutral)
                 }
-                .padding(AgentFlowSpace.u4)
             }
-            .navigationTitle("Diff · PR")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } } }
         }
         .task(id: request) {
             guard !Task.isCancelled else { return }

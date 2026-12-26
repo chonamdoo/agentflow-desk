@@ -130,11 +130,13 @@ public struct PersonalDeviceHubView: View {
                 )
                 .equatable()
 
-                PersonalWebHandoffSectionView(
-                    slice: store.webHandoffSlice,
-                    onRefreshStatus: { Task { await store.refreshWebHandoffStatus() } }
-                )
-                .equatable()
+                if store.capabilities.schemaVerified && store.capabilities.webHandoff == .available {
+                    PersonalWebHandoffSectionView(
+                        slice: store.webHandoffSlice,
+                        onRefreshStatus: { Task { await store.refreshWebHandoffStatus() } }
+                    )
+                    .equatable()
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)
@@ -155,6 +157,8 @@ public struct PersonalDeviceHubView: View {
             }
             store.observeScenePhase(mapped)
         }
+        .task(id: store.isReceivingQueries) { await store.followPendingQueries() }
+        .task(id: store.pendingQueries.isEmpty) { await store.expirePendingQueries() }
         .sheet(
             item: Binding(
                 get: { store.activeConsentPreview },
@@ -255,7 +259,7 @@ private struct PersonalDeviceHeaderSectionView: View, Equatable {
                     tone: .needs,
                     icon: "lock.shield",
                     title: "보기 전용 기기 (조작 차단)",
-                    detail: "이 기기는 mobile:readonly 범위로 연결되어 있어 자료 공유와 외부 작업 승인이 모두 차단됩니다."
+                    detail: "이 기기는 보기 전용으로 연결되어 있어 자료 공유와 외부 작업 승인이 모두 차단됩니다."
                 )
             } else if !slice.isStandardVerified {
                 InlineNotice(
@@ -426,7 +430,24 @@ private struct PersonalQueriesSectionView: View, Equatable {
             .padding(AgentFlowSpace.u3)
             .agentFlowCard()
 
-            if slice.pendingQueries.isEmpty {
+            ForEach(slice.endedQueries) { request in
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(request.queryKind.localizedLabelKo)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                    Text("시간이 지났거나 취소된 질문이라 답할 수 없어요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("personal-query-ended-\(request.requestId)")
+            }
+
+            if slice.pendingQueries.isEmpty && slice.endedQueries.isEmpty {
                 EmptyStateCard(
                     title: "대기 중인 기기 조회 요청이 없습니다",
                     detail: "요청이 도착하면 대상 봇과 공유 필드를 미리 확인한 뒤 최소 범위만 전달합니다."
@@ -438,13 +459,13 @@ private struct PersonalQueriesSectionView: View, Equatable {
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.fg)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("대상 봇: \(request.botId) · 만료: \(request.expiresAtISO)")
+                        Text("대상 봇: \(request.botId) · 만료: \(UserFacingCopy.formatIsoDateTimeKo(request.expiresAtISO))")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                             .fixedSize(horizontal: false, vertical: true)
                         switch request.scope {
                         case .calendarBusy(let scope):
-                            Text("기간: \(scope.startISO) ~ \(scope.endISO) (\(scope.timeZone))")
+                            Text("기간: \(UserFacingCopy.formatIsoDateTimeKo(scope.startISO)) ~ \(UserFacingCopy.formatIsoDateTimeKo(scope.endISO)) (\(scope.timeZone))")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -502,6 +523,7 @@ private struct PersonalQueriesSectionView: View, Equatable {
         .buttonStyle(.bordered)
         .disabled(slice.isSubmitting)
         .frame(minHeight: 44)
+        .accessibilityIdentifier("personal-query-deny-\(request.requestId)")
     }
 }
 
@@ -686,7 +708,7 @@ public struct PersonalConsentPreviewSheet: View {
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg)
                         }
-                        Text("만료 시각: \(preview.request.expiresAtISO)")
+                        Text("만료 시각: \(UserFacingCopy.formatIsoDateTimeKo(preview.request.expiresAtISO))")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -852,7 +874,7 @@ private struct PersonalActionReviewSheet: View {
                                         Text("\(entry.eventKind) · \(entry.outcome)")
                                             .font(AgentFlowFont.xxs.weight(.semibold))
                                             .foregroundStyle(palette.fg)
-                                        Text("\(entry.actor) · \(entry.outcomeCode)")
+                                        Text("\(UserFacingCopy.actorLabelKo(entry.actor)) · \(entry.outcomeCode)")
                                             .font(AgentFlowFont.monoSmall)
                                             .foregroundStyle(palette.fg3)
                                     }
@@ -904,7 +926,7 @@ struct SettingsPersonalDeviceGate: View {
                 PersonalDeviceHubView(store: activeStore)
             } else {
                 EmptyStateCard(
-                    title: "연결된 Desk 호스트가 없습니다",
+                    title: "연결된 Nara 호스트가 없습니다",
                     detail: "호스트와 페어링한 뒤 기기 조회 및 외부 작업 승인을 사용할 수 있습니다."
                 )
             }

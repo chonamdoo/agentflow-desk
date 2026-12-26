@@ -921,11 +921,6 @@ pub fn run_rust_hotpaths_with_fixture(
     })
 }
 
-pub fn run_rust_hotpaths(iterations: usize) -> Result<RustHotpathResult, String> {
-    let fixture = TempHotpathFixture::create()?;
-    run_rust_hotpaths_with_fixture(&fixture, iterations)
-}
-
 fn require_valid_timing(obj: &Map<String, Value>, key: &str, runtime: &str) -> Result<f64, String> {
     let val = obj
         .get(key)
@@ -1203,32 +1198,6 @@ mod tests {
             verify_lock: "{\"schema\":1}".to_string(),
             verify_skill_manifest: "{\"name\":\"bench-skill\"}".to_string(),
         }
-    }
-
-    #[test]
-    fn rust_live_hotpaths_produce_canonical_outputs_and_positive_timings() {
-        let res = run_rust_hotpaths(10).expect("run rust hotpaths");
-        for key in HOTPATH_KEYS {
-            let ms = res.timings.get(key).expect("timing");
-            assert!(ms.is_finite() && ms > 0.0, "{key} timing invalid: {ms}");
-            let out = res.expected_outputs.get(key).expect("output");
-            assert!(!out.is_empty(), "{key} output must be non-empty");
-        }
-        assert!(
-            !res.expected_outputs
-                .sanitize_env
-                .contains("ANTHROPIC_API_KEY")
-        );
-        assert!(
-            !res.expected_outputs
-                .sanitize_env
-                .contains("OPENAI_BASE_URL")
-        );
-        assert!(
-            res.expected_outputs
-                .sanitize_env
-                .contains("\"LC_ALL\":\"C\"")
-        );
     }
 
     #[test]

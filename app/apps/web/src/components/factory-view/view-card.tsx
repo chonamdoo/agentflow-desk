@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { capText, costText, costTitle, hasCost, nearCap } from "@/components/factory/item-cost";
 import { PR_STATE_LABEL, TYPE_LABEL } from "@/components/factory/meta";
 import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { type CardState, cardNumber, cardStateLabel, prLabel, type ViewCard } from "./stages";
 
@@ -118,6 +119,7 @@ export function ViewCardButton({
   onOpen: (card: ViewCard) => void;
   className?: string;
 }) {
+  const { t } = useI18n();
   const w = card.item;
   const number = cardNumber(w);
   const rawPr = prLabel(card.pr, PR_LABELS);
@@ -125,7 +127,7 @@ export function ViewCardButton({
   // The checks matter while it's reviewed and queued; elsewhere they're old news.
   const checks = card.place === "reviewing" || card.place === "merge" ? w.checks : null;
   const cost = hasCost(w.cost) ? w.cost : null;
-  const since = ageShort(card.since, now);
+  const since = ageShort(card.since, "en", now);
   return (
     <button
       type="button"
@@ -134,7 +136,7 @@ export function ViewCardButton({
       data-testid="factory-view-card"
       data-state={card.state}
       className={cn(
-        "group @container w-full animate-rise rounded-xl border bg-[var(--s1,var(--card))] px-2.5 py-2 text-left shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] transition-all hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--card))] hover:shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+        "group @container w-full animate-rise rounded-xl border bg-[var(--s1,var(--card))] px-2.5 py-2 text-left shadow-[var(--lift-1)] transition-all hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--card))] hover:shadow-[var(--lift-2)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
         card.state === "person" &&
           "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_45%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_6%,var(--s1,var(--card)))]",
         card.state === "failed" &&
@@ -196,7 +198,10 @@ export function ViewCardButton({
           {cost && (
             <Pill
               tone={nearCap(cost) ? "person" : undefined}
-              title={[costTitle(cost), capText(cost) && `Spend cap: ${capText(cost)}`]
+              title={[
+                costTitle(cost),
+                capText(cost) && t("usage.cost.spendCap", { cap: capText(cost) ?? "" }),
+              ]
                 .filter(Boolean)
                 .join(" · ")}
               testId="factory-view-card-cost"

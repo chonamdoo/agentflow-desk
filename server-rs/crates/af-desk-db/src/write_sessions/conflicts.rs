@@ -1134,6 +1134,24 @@ impl DeskDb {
         })
     }
 
+    pub fn conflict_with_project(&self, id: &str) -> Result<Option<Value>, DbError> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT project_id, record FROM conflicts WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(project_id, record)| {
+                json!({
+                    "projectId": project_id,
+                    "record": serde_json::from_str::<Value>(&record).unwrap_or(Value::Null),
+                })
+            }))
+        })
+    }
+
     pub fn list_conflicts(&self, project: Option<&str>) -> Result<Vec<Value>, DbError> {
         self.list_session_conflicts(project, DESKTOP_LOCAL_OWNER_ACTOR, "open")
     }

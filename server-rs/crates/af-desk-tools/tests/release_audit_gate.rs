@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_desk_tools::release_audit_gate::{
-    AuditOptions, check_repo, check_repo_with_options, run_cli,
-};
+use af_desk_tools::release_audit_gate::{check_repo, run_cli};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const RECORD_RUN: &str = r#"std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(concat!(env!("CARGO_MANIFEST_DIR"), "/runs.txt")).expect("open runs"), b"run\n").expect("record run");"#;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -62,8 +62,9 @@ fn git(root: &Path, args: &[&str]) {
 
 fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, include_cap: bool) {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pkg_name = format!("af-journey-fixture-{seq}");
-    let target_name = format!("journey_{seq}");
+    let pid = std::process::id();
+    let pkg_name = format!("af-journey-fixture-{pid}-{seq}");
+    let target_name = format!("journey_{pid}_{seq}");
     let ws = workspace_root();
     let generated = "app/apps/web/src/generated/contracts";
     for entry in fs::read_dir(ws.join(generated)).expect("read generated contracts") {
@@ -74,6 +75,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     }
     for rel in [
         "app/packages/contracts/src/checks.ts",
+        "app/packages/contracts/src/feature-discovery.ts",
         "app/packages/contracts/src/input.ts",
         "app/packages/contracts/src/settings.ts",
     ] {
@@ -97,7 +99,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     write_file(root, "tools/g2-contract-pending.txt", "");
     write_file(
         root,
-        "server-rs/crates/af-desk-db/src/settings.rs",
+        "server-rs/crates/af-desk-db-base/src/settings.rs",
         "pub fn default_settings_json() -> serde_json::Value { serde_json::json!({ \"ok\": true }) }\n",
     );
     write_file(
@@ -105,7 +107,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
         "tools/g3-settings-registry.json",
         &format!(
             r#"{{
-  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaSource": "server-rs/crates/af-desk-db-base/src/settings.rs",
   "schemaFunction": "default_settings_json",
   "entries": [
     {{
@@ -208,6 +210,17 @@ fn count_pending_entries(root: &Path, rel: &str) -> usize {
         .count()
 }
 
+fn listed_test_binaries() -> Option<af_desk_tools::test_binaries::TestBinaries> {
+    std::env::var_os("AFDESK_TEST_BINARIES").map(|files| {
+        af_desk_tools::test_binaries::TestBinaries::load(
+            &files,
+            std::env::var_os("AFDESK_TEST_BINARIES_TREE").as_deref(),
+            &workspace_root(),
+        )
+        .expect("AFDESK_TEST_BINARIES")
+    })
+}
+
 #[test]
 fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     let ws = workspace_root();
@@ -219,7 +232,14 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
         "expected g1 and g3 pending items to be resolved"
     );
 
-    let pre = check_repo(&ws, Some("HEAD"), false);
+    let pre = af_desk_tools::release_audit_gate::check_repo_with_test_binaries(
+        &ws,
+        &af_desk_tools::release_audit_gate::AuditOptions {
+            base_ref: Some("HEAD".to_string()),
+            ..Default::default()
+        },
+        listed_test_binaries().as_ref(),
+    );
     assert!(pre.ok, "expected pre-release pass, got {:?}", pre.errors);
     assert!(pre.g2_ok);
     assert!(pre.g3_ok);
@@ -232,14 +252,8 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     assert_eq!(pre.g5_pending_count, 0);
     assert_eq!(pre.total_ungated_non_works, 0);
 
-    let rel = check_repo_with_options(
-        &ws,
-        &AuditOptions {
-            base_ref: Some("HEAD".into()),
-            release_mode: true,
-            vitest_bin: None,
-        },
-    );
+    let rel = pre.release_verdict();
+    assert!(rel.release_mode);
     assert!(
         rel.ok,
         "release mode must pass with 0 pending, got {:?}",
@@ -247,6 +261,30 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     );
     assert_eq!(rel.total_ungated_non_works, 0);
     assert!(rel.errors.is_empty(), "errors={:?}", rel.errors);
+}
+
+#[test]
+fn one_behavior_run_yields_the_same_verdicts_as_separate_pre_and_release_runs() {
+    let dir = TempDir::new("g5-one-run");
+    setup_minimal_audit_repo(&dir.path, "", RECORD_RUN, true);
+    write_file(
+        &dir.path,
+        "tools/g1-wiring-pending.txt",
+        "G1-001\tunwired\n",
+    );
+    let runs = dir.path.join("server-rs/crates/af-journey-runner/runs.txt");
+
+    let pre = check_repo(&dir.path, None, false);
+    let release = pre.release_verdict();
+    let recorded = fs::read_to_string(&runs).expect("read runs");
+    assert_eq!(
+        recorded.lines().count(),
+        2,
+        "one G3 run and one journey run"
+    );
+    assert!(pre.ok, "errors={:?}", pre.errors);
+    assert!(!release.ok);
+    assert_eq!(release, check_repo(&dir.path, None, true));
 }
 
 #[test]
@@ -330,6 +368,45 @@ fn disable_to_fail_journey_ignored_cfg_any_failing_and_mismatch_rejected() {
     let mismatch = check_repo(&dir.path, None, false);
     assert!(!mismatch.ok);
     assert!(!mismatch.g4_ok);
+}
+
+#[test]
+fn disable_to_fail_journey_entries_that_cannot_run_stay_errors() {
+    let dir = TempDir::new("g5-journey-entry");
+    for (from, to, expected) in [
+        (
+            "\"testId\": \"smoke_journey\"",
+            "\"testId\": \"--list\"",
+            "invalid journey test coordinates",
+        ),
+        (
+            "\"testPath\": \"server-rs/crates/af-journey-runner/tests/",
+            "\"testPath\": \"server-rs/crates/af-journey-runner/absent/",
+            "journey testPath:",
+        ),
+        (
+            "\"targetName\": \"journey_",
+            "\"targetName\": \"other_",
+            "does not match target",
+        ),
+    ] {
+        setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
+        let manifest = fs::read_to_string(dir.path.join("tools/g5-release-audit.json"))
+            .expect("read audit json");
+        let broken = manifest.replace(from, to);
+        assert_ne!(broken, manifest, "{expected}");
+        write_file(&dir.path, "tools/g5-release-audit.json", &broken);
+
+        let report = check_repo(&dir.path, None, false);
+        assert!(!report.ok, "{expected}");
+        assert!(!report.g4_ok, "{expected}");
+        assert_eq!(report.executed_journey_tests, 0, "{expected}");
+        assert!(
+            report.errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {:?}",
+            report.errors
+        );
+    }
 }
 
 #[test]

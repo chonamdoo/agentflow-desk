@@ -43,6 +43,7 @@ pub struct FolderFileEntry {
     pub kind: &'static str,
     #[serde(rename = "sizeBytes")]
     pub size: u64,
+    pub is_executable: bool,
 }
 
 #[derive(Serialize)]
@@ -54,11 +55,18 @@ pub struct FolderFilesResponse {
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/projects" {
         let q = parse_query_map(ctx.raw_query);
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
-            Ok(Registry::load(db, include_archived)?.projects)
+            let registry = Registry::load(db, include_archived)?;
+            let mut projects = registry.projects;
+            if scope.is_restricted() {
+                let aliases = Registry::aliases(db)?;
+                projects.retain(|project| scope.allows(Some(&project.id), &aliases));
+            }
+            Ok(projects)
         })
         .await;
         return Some(match res {
@@ -263,6 +271,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 }
 
 pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
         .get("projectId")
@@ -271,7 +280,18 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let project_path = if let Some(pid) = project_id {
-        match run_db(ctx.db, move |db| Registry::project(db, &pid)).await {
+        match run_db(ctx.db, move |db| {
+            let aliases = Registry::aliases(db)?;
+            if scope.is_restricted() && !scope.allows(Some(&pid), &aliases) {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid}"),
+                });
+            }
+            Registry::project(db, &pid)
+        })
+        .await
+        {
             Ok(project) => Some(PathBuf::from(project.path)),
             Err(err) => return db_error_response(err, ctx),
         }
@@ -325,19 +345,33 @@ pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static st
                 continue;
             };
             if ftype.is_symlink() {
+                let is_executable = af_protocol::is_executable_name_and_mode(&rel, None, false);
                 entries.push(FolderFileEntry {
                     path: rel,
                     kind: "file",
                     size: 0,
+                    is_executable,
                 });
             } else if ftype.is_dir() {
                 dirs.push((item.path(), rel));
             } else if ftype.is_file() {
-                let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+                let (size, unix_mode) = match item.metadata() {
+                    Ok(meta) => {
+                        #[cfg(unix)]
+                        let mode =
+                            Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()));
+                        #[cfg(not(unix))]
+                        let mode = None;
+                        (meta.len(), mode)
+                    }
+                    Err(_) => (0, None),
+                };
+                let is_executable = af_protocol::is_executable_name_and_mode(&rel, unix_mode, true);
                 files.push(FolderFileEntry {
                     path: rel,
                     kind: "file",
                     size,
+                    is_executable,
                 });
             }
         }
@@ -348,10 +382,12 @@ pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static st
                 truncated = true;
                 break;
             }
+            let is_executable = af_protocol::is_executable_name_and_mode(rel, None, false);
             entries.push(FolderFileEntry {
                 path: rel.clone(),
                 kind: "dir",
                 size: 0,
+                is_executable,
             });
         }
         for file_entry in files {
@@ -413,22 +449,17 @@ pub(super) fn read_slash_commands_for_context(
             if !is_missing_or_symlink_dir(&commands_dir) {
                 scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
             }
-            let claude_skills = claude_dir.join("skills");
-            if !is_missing_or_symlink_dir(&claude_skills) {
+        }
+        for (dir, _) in crate::providers::feature_flags::project_skill_dirs() {
+            let under_linked_claude =
+                Path::new(dir).starts_with(".claude") && is_missing_or_symlink_dir(&claude_dir);
+            if !under_linked_claude && !is_missing_or_symlink_dir(&root.join(dir)) {
                 scan_skills_dir(
-                    &claude_skills,
-                    Some(SupportedProvider::Claude.id()),
+                    &root.join(dir),
+                    crate::providers::feature_flags::sole_reader_of_project_skill_dir(dir),
                     &mut out,
                 );
             }
-        }
-        let agents_skills = root.join(".agents").join("skills");
-        if !is_missing_or_symlink_dir(&agents_skills) {
-            scan_skills_dir(
-                &agents_skills,
-                Some(SupportedProvider::Codex.id()),
-                &mut out,
-            );
         }
         let af_dir = root.join(".agent-flow");
         if !is_missing_or_symlink_dir(&af_dir) {
@@ -791,6 +822,34 @@ fn one_line_truncated(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_agents_folder_is_still_listed_and_a_linked_claude_folder_is_not() {
+        let root = std::env::temp_dir().join(format!("af-linked-skills-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for (shared, name) in [
+            ("shared-agents", "from-agents"),
+            ("shared-claude", "from-claude"),
+        ] {
+            let dir = root.join(shared).join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: linked\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("shared-agents"), repo.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(root.join("shared-claude"), repo.join(".claude")).unwrap();
+        let names: Vec<String> = super::read_slash_commands_for_context(Some(&repo), None, false)
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["from-agents"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -985,6 +1044,40 @@ mod tests {
             "agent",
             Some("2026-12-13T07:00:00.000Z"),
         );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-agent-side-chat-archived",
+            "agent",
+            Some("2026-12-13T08:45:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-agent-fork-archived",
+            "agent",
+            Some("2026-12-13T07:30:00.000Z"),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET forked_from = ?1 WHERE id = ?2",
+                params![
+                    r#"{"sessionId":"s-p1-agent-archived","kind":"side_chat"}"#,
+                    "s-p1-agent-side-chat-archived"
+                ],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET forked_from = ?1 WHERE id = ?2",
+                params![
+                    r#"{"sessionId":"s-p1-agent-archived","kind":"fork"}"#,
+                    "s-p1-agent-fork-archived"
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("set forked_from");
         seed_project_and_session(&db, "p1", &p1_dir, "s-p1-worker-active", "worker", None);
         seed_project_and_session(
             &db,
@@ -1038,22 +1131,42 @@ mod tests {
             .expect("p2 coder before");
 
         let counts = db.archived_session_counts().expect("counts");
-        assert_eq!(counts.get("p1").copied(), Some(3));
+        assert_eq!(counts.get("p1").copied(), Some(4));
         assert_eq!(counts.get("p2").copied(), Some(1));
 
         let full = db
             .archived_sessions_page("p1", 50, None)
             .expect("full page");
         let ids: Vec<&str> = full.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert!(!ids.contains(&"s-p1-agent-side-chat-archived"));
         assert_eq!(
             ids,
             vec![
                 "s-p1-worker-archived",
                 "s-p1-pm-archived",
+                "s-p1-agent-fork-archived",
                 "s-p1-agent-archived"
             ]
         );
         assert_eq!(full.sessions[0].role, "worker");
+        assert_eq!(
+            full.sessions[2]
+                .forked_from
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str),
+            Some("fork")
+        );
+        assert!(full.sessions[3].forked_from.is_none());
+        assert_eq!(
+            db.get_session("s-p1-agent-side-chat-archived")
+                .expect("side chat exists")
+                .forked_from
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str),
+            Some("side_chat")
+        );
         assert!(full.sessions.iter().all(|s| s.validate_wire_role().is_ok()));
         assert_eq!(full.next_cursor, None);
 
@@ -1066,7 +1179,10 @@ mod tests {
             .archived_sessions_page("p1", 2, Some(cursor))
             .expect("page 2");
         let page2_ids: Vec<&str> = page2.sessions.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(page2_ids, vec!["s-p1-agent-archived"]);
+        assert_eq!(
+            page2_ids,
+            vec!["s-p1-agent-fork-archived", "s-p1-agent-archived"]
+        );
         assert_eq!(page2.next_cursor, None);
 
         let mut p1_limit1_ids = Vec::new();
@@ -1087,6 +1203,7 @@ mod tests {
             vec![
                 "s-p1-worker-archived",
                 "s-p1-pm-archived",
+                "s-p1-agent-fork-archived",
                 "s-p1-agent-archived"
             ]
         );
@@ -1324,6 +1441,40 @@ mod tests {
             "coder",
             Some("2099-01-01T00:00:04.000Z"),
         );
+        seed_session_row(
+            &db,
+            &p1_id,
+            &p1_dir,
+            "s-http-p1-side-chat-archived",
+            "agent",
+            Some("2099-01-01T00:00:06.000Z"),
+        );
+        seed_session_row(
+            &db,
+            &p1_id,
+            &p1_dir,
+            "s-http-p1-fork-archived",
+            "agent",
+            Some("2099-01-01T00:00:05.000Z"),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET forked_from = ?1 WHERE id = ?2",
+                params![
+                    format!(r#"{{"sessionId":"{s_pm_id}","kind":"side_chat"}}"#),
+                    "s-http-p1-side-chat-archived"
+                ],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET forked_from = ?1 WHERE id = ?2",
+                params![
+                    format!(r#"{{"sessionId":"{s_pm_id}","kind":"fork"}}"#),
+                    "s-http-p1-fork-archived"
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("set http forked_from");
 
         let http_p1_coder_before = db
             .get_session("s-http-p1-coder-archived")
@@ -1345,9 +1496,11 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{archived_resp}");
         let sessions = archived_resp["sessions"].as_array().expect("sessions");
         let returned_ids: Vec<&str> = sessions.iter().filter_map(|s| s["id"].as_str()).collect();
-        assert_eq!(returned_ids.len(), 2, "{archived_resp}");
+        assert_eq!(returned_ids.len(), 3, "{archived_resp}");
         assert!(returned_ids.contains(&s_worker_id.as_str()));
         assert!(returned_ids.contains(&s_pm_id.as_str()));
+        assert!(returned_ids.contains(&"s-http-p1-fork-archived"));
+        assert!(!returned_ids.contains(&"s-http-p1-side-chat-archived"));
         assert!(!returned_ids.contains(&s_active_worker_id.as_str()));
         assert!(!returned_ids.contains(&s_p2_worker_id.as_str()));
         assert!(!returned_ids.contains(&"s-http-p1-orch-archived"));
@@ -1392,9 +1545,19 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(paged_p1_ids.len(), 2);
+        assert_eq!(paged_p1_ids.len(), 3);
         assert!(paged_p1_ids.contains(&s_worker_id));
         assert!(paged_p1_ids.contains(&s_pm_id));
+        assert!(
+            paged_p1_ids
+                .iter()
+                .any(|id| id == "s-http-p1-fork-archived")
+        );
+        assert!(
+            !paged_p1_ids
+                .iter()
+                .any(|id| id == "s-http-p1-side-chat-archived")
+        );
         assert!(
             !paged_p1_ids
                 .iter()
@@ -1512,6 +1675,55 @@ mod tests {
 
         drop(db);
         server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_folder_tree_flags_is_executable_without_flagging_plain_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "af-folder-tree-exec-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        let plain_dir = root.join("subdir");
+        let app_dir = root.join("Sample.app");
+        let sh_file = root.join("build.sh");
+        let bin_file = root.join("runner");
+        let txt_file = root.join("notes.txt");
+        fs::create_dir_all(&plain_dir).expect("mkdir subdir");
+        fs::create_dir_all(&app_dir).expect("mkdir app");
+        fs::write(&sh_file, b"echo ok\n").expect("write sh");
+        fs::write(&bin_file, b"#!/bin/sh\nexit 0\n").expect("write bin");
+        fs::write(&txt_file, b"hello\n").expect("write txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&plain_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod plain_dir");
+            fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod app_dir");
+            fs::set_permissions(&sh_file, fs::Permissions::from_mode(0o644)).expect("chmod sh");
+            fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+            fs::set_permissions(&txt_file, fs::Permissions::from_mode(0o644)).expect("chmod txt");
+        }
+
+        let listed = super::list_folder_tree(&root).expect("list_folder_tree");
+        let find_exec = |target: &str| {
+            listed
+                .entries
+                .iter()
+                .find(|entry| entry.path == target)
+                .unwrap_or_else(|| panic!("missing entry {target}"))
+                .is_executable
+        };
+        assert!(find_exec("build.sh"));
+        assert!(find_exec("Sample.app"));
+        assert!(!find_exec("subdir"));
+        assert!(!find_exec("notes.txt"));
+        if cfg!(unix) {
+            assert!(find_exec("runner"));
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

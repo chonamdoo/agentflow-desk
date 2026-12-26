@@ -1,17 +1,16 @@
+import AgentFlowDomain
+import Foundation
 import XCTest
 @testable import AgentFlowData
 @testable import AgentFlowFeatures
 
+private struct StubComposerUsageRepository: ComposerUsageRepository {
+    func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage? { nil }
+    func fetchCompletionCheckUsage(for scope: ComposerUsageScope) async throws -> CompletionCheckUsage? { nil }
+}
+
 final class ComposerDirectoryQueryTests: XCTestCase {
     private typealias Query = ComposerDirectoryQuery
-
-    func testSkillSelectionDoesNotReopenAfterTheSeparatingSpace() {
-        XCTAssertEqual(Query.active(in: "/skill:rev", choosingSkill: false), .skill("rev"))
-        let draft = Query.skill("rev").inserting("skill:review", in: "/skill:rev")
-        XCTAssertEqual(draft, "/skill:review ")
-        XCTAssertNil(Query.active(in: draft ?? "", choosingSkill: false))
-        XCTAssertNil(Query.active(in: "계획 /rev", choosingSkill: false))
-    }
 
     func testExplicitSkillPreservesAnExistingMessage() {
         let draft = "첫 줄\n둘째 줄"
@@ -32,27 +31,92 @@ final class ComposerDirectoryQueryTests: XCTestCase {
         XCTAssertNil(Query.file("").inserting("file\n@bot", in: "@"))
     }
 
-    func testMentionRowsReflectTheActualCandidateSource() {
-        typealias Target = WorkspaceClient.ComposerDestination
-        func options(_ target: Target?, title: Bool = true, canAttach: Bool = true) -> ComposerMentionOptions {
-            ComposerMentionOptions(target: target, hasBotTitle: title, canAttach: canAttach)
-        }
-        XCTAssertEqual(options(nil).title, "봇 멘션")
-        XCTAssertNil(options(nil, title: false).title)
-        XCTAssertEqual(options(.home).title, "봇 · 파일 멘션")
-        XCTAssertEqual(options(.home, canAttach: false).title, "봇 멘션")
-        for target in [Target.project("p"), .session("s")] {
-            XCTAssertEqual(options(target, canAttach: false).title, "파일 멘션")
-            XCTAssertFalse(ComposerMentionOptions.showsBots(for: target))
-        }
-        XCTAssertNil(options(.bot("b"), canAttach: false).title)
-    }
+    @MainActor
+    func testDirectoryCacheReusesSameTargetAndClearsOnSourceScopeChange() throws {
+        let hostA = RemoteHostProfile(
+            id: "https://desk-a.tail.ts.net",
+            label: "Desk A",
+            baseURL: try XCTUnwrap(URL(string: "https://desk-a.tail.ts.net")),
+            scope: .standard
+        )
+        let hostB = RemoteHostProfile(
+            id: "https://desk-b.tail.ts.net",
+            label: "Desk B",
+            baseURL: try XCTUnwrap(URL(string: "https://desk-b.tail.ts.net")),
+            scope: .standard
+        )
+        let scopeA = ComposerDirectorySuggestions.CacheScope(profile: hostA, generation: 1)
+        let scopeRelogin = ComposerDirectorySuggestions.CacheScope(profile: hostA, generation: 2)
+        let scopeB = ComposerDirectorySuggestions.CacheScope(profile: hostB, generation: 1)
+        let requestA = ComposerDirectorySuggestions.Request(
+            target: .project("proj-1"),
+            profile: hostA,
+            generation: 1,
+            skills: true,
+            retry: 0
+        )
+        var state = ComposerDirectorySuggestions.DirectoryState()
+        var fetchCount = 0
 
-    func testWorkspaceFilesRequireASessionOrProject() {
-        typealias Target = WorkspaceClient.ComposerDestination
-        XCTAssertFalse(Target.home.hasFiles)
-        XCTAssertFalse(Target.bot("bot").hasFiles)
-        XCTAssertTrue(Target.project("project").hasFiles)
-        XCTAssertTrue(Target.session("session").hasFiles)
+        if state.begin(requestA, scope: scopeA) {
+            fetchCount += 1
+            state.finish(["review", "plan"], for: requestA)
+        }
+        XCTAssertEqual(fetchCount, 1)
+        XCTAssertEqual(state.names, ["review", "plan"])
+        XCTAssertEqual(state.loaded, requestA)
+
+        XCTAssertFalse(state.begin(nil, scope: scopeA))
+        XCTAssertTrue(state.names.isEmpty)
+
+        XCTAssertTrue(state.begin(requestA, scope: scopeA))
+        XCTAssertEqual(state.names, ["review", "plan"])
+        XCTAssertEqual(state.loaded, requestA)
+        fetchCount += 1
+        state.finish(["review", "plan", "ship"], for: requestA)
+        XCTAssertEqual(fetchCount, 2)
+        XCTAssertEqual(state.names, ["review", "plan", "ship"])
+        XCTAssertEqual(state.loaded, requestA)
+
+        state.syncScope(scopeRelogin)
+        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertNil(state.loaded)
+        state.finish(["stale-a"], for: requestA)
+        XCTAssertTrue(state.names.isEmpty)
+
+        let expiredSource = ComposerUsageSource(profile: hostA, repository: StubComposerUsageRepository(), workspace: nil, generation: 2)
+        let expiredScope = ComposerDirectorySuggestions.cacheScope(for: expiredSource)
+        XCTAssertNil(expiredScope)
+        state.syncScope(expiredScope)
+        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertNil(state.loaded)
+
+        let requestRelogin = ComposerDirectorySuggestions.Request(
+            target: .project("proj-1"),
+            profile: hostA,
+            generation: 2,
+            skills: true,
+            retry: 0
+        )
+        XCTAssertTrue(state.begin(requestRelogin, scope: scopeRelogin))
+        XCTAssertTrue(state.names.isEmpty)
+        fetchCount += 1
+        state.finish(["deploy"], for: requestRelogin)
+        XCTAssertEqual(fetchCount, 3)
+        XCTAssertEqual(state.names, ["deploy"])
+
+        let requestB = ComposerDirectorySuggestions.Request(
+            target: .project("proj-1"),
+            profile: hostB,
+            generation: 1,
+            skills: true,
+            retry: 0
+        )
+        XCTAssertTrue(state.begin(requestB, scope: scopeB))
+        XCTAssertTrue(state.names.isEmpty)
+        fetchCount += 1
+        state.finish(["other-host"], for: requestB)
+        XCTAssertEqual(fetchCount, 4)
+        XCTAssertEqual(state.names, ["other-host"])
     }
 }

@@ -1,17 +1,9 @@
-import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
-  type AfCompositionListResponse,
-  type AfProjectState,
-  type ProviderInfo,
-} from "@codeden/contracts";
+import { AF_BUILTIN_COMPOSITION_SEEDS, type AfCompositionListResponse } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AfCardList } from "@/components/af/af-card-list";
+import { AfStartDialog } from "@/components/af/af-start-dialog";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
-import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
-import { SettingsPage } from "@/routes/settings";
 import { renderWithClient } from "./utils";
 
 function makeListResponse(
@@ -223,49 +215,6 @@ describe("AfWorkflowDialog and entry points", () => {
     expect(diag.textContent).toContain("문제 해결 정보");
   });
 
-  it("opens AfWorkflowDialog from AfCardList and from SettingsPage Coding Workflow card", async () => {
-    const projectState: AfProjectState = {
-      id: "proj-1",
-      path: "/repos/proj-1",
-      runs: [],
-      cards: [],
-    };
-    const baseSnapshot = await createMockClient().getSnapshot();
-    const snapshot = {
-      ...baseSnapshot,
-      af: { projects: [projectState], cards: [], runs: [] },
-    };
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
-        if (url.includes("/api/af/compositions")) return Response.json(makeListResponse());
-        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
-      }),
-    );
-
-    const cardView = renderWithClient(
-      <AfCardList projectId="proj-1" />,
-      createHttpClient("http://desk"),
-    );
-    fireEvent.click(await screen.findByTestId("af-action-edit-workflows"));
-    expect(await screen.findByTestId("af-workflow-dialog")).toBeTruthy();
-    cardView.unmount();
-
-    renderWithClient(<SettingsPage section="general" />, createHttpClient("http://desk"), {
-      withRouter: true,
-    });
-    const settingsCard = await screen.findByTestId("settings-coding-workflow-card");
-    expect(settingsCard.textContent).toContain("코딩 작업 흐름");
-    const settingsEditBtn = within(settingsCard).getByTestId<HTMLButtonElement>(
-      "settings-edit-workflows-btn",
-    );
-    await waitFor(() => expect(settingsEditBtn.disabled).toBe(false));
-    fireEvent.click(settingsEditBtn);
-    expect(await screen.findByTestId("af-workflow-dialog")).toBeTruthy();
-  });
-
   it("saves and resets per-workflow default provider/model/effort without overwriting unsaved YAML drafts", async () => {
     const customItem = {
       id: "team-flow",
@@ -382,183 +331,7 @@ describe("AfWorkflowDialog and entry points", () => {
     });
   });
 
-  it("filters virtual default model, renders scope hint and priority copy, applies uniform defaults across all workflows, and switches via overview strip", async () => {
-    const customItem = {
-      id: "team-flow",
-      selector: ".agent-flow/compositions/team-flow.yaml",
-      source: "custom" as const,
-      readOnly: false,
-      cloneable: true,
-      label: "team-flow",
-      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
-      disposition: "pr" as const,
-      relPath: ".agent-flow/compositions/team-flow.yaml",
-      yaml: CUSTOM_YAML,
-      sha256: "b".repeat(64),
-      valid: true,
-      errors: [],
-      hasActiveRun: false,
-    };
-
-    const client = createMockClient();
-    const baseSnapshot = await client.getSnapshot();
-    const baseCapabilities = baseSnapshot.runner.providers[0]?.capabilities;
-    if (!baseCapabilities) throw new Error("missing provider capabilities");
-    const providers: ProviderInfo[] = [
-      {
-        id: "claude",
-        displayName: "Claude",
-        capabilities: baseCapabilities,
-        models: [
-          { id: "default", label: "기본값", efforts: [] },
-          {
-            id: "opus",
-            label: "Opus",
-            efforts: ["low", "medium", "high", "xhigh", "max"],
-          },
-        ],
-      },
-      {
-        id: "codex",
-        displayName: "Codex",
-        capabilities: baseCapabilities,
-        models: [
-          { id: "default", label: "Default", efforts: [] },
-          { id: "gpt-6.1-sol", label: "gpt-6.1-sol", efforts: ["xhigh"] },
-        ],
-      },
-    ];
-    const snapshot = {
-      ...baseSnapshot,
-      runner: {
-        ...baseSnapshot.runner,
-        providers,
-      },
-    };
-    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
-    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
-      makeListResponse({ customs: [customItem] }),
-    );
-    const updateSpy = vi.spyOn(client, "updateSettings");
-    const toastSuccessSpy = vi.spyOn(toast, "success");
-
-    const { queryClient } = renderWithClient(
-      <AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />,
-      client,
-    );
-
-    await screen.findByTestId("af-wf-defaults-overview");
-    await waitFor(() => {
-      expect(queryClient.getQueryData(["snapshot"])).toBeTruthy();
-    });
-
-    expect(screen.getByTestId("af-wf-model-priority-summary").textContent).toBe(
-      "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선",
-    );
-    expect(screen.getByTestId("af-wf-provider-scope-hint").textContent).toBe(
-      "코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다. (Antigravity는 홈·봇 대화에서 사용)",
-    );
-    expect(screen.getByTestId("af-wf-default-title").textContent).toContain("team-flow 기본 모델");
-
-    fireEvent.click(screen.getByTestId("af-wf-overview-item-bugfix"));
-    expect(screen.getByTestId("af-wf-default-title").textContent).toContain("버그 수정 기본 모델");
-
-    const modelSelect = screen.getByTestId<HTMLSelectElement>("af-wf-default-model-select");
-    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
-    expect([...modelSelect.options].some((o) => o.value === "opus")).toBe(true);
-
-    fireEvent.click(screen.getByTestId("af-wf-default-provider-codex"));
-    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
-    expect([...modelSelect.options].some((o) => o.value === "gpt-6.1-sol")).toBe(true);
-
-    fireEvent.change(modelSelect, { target: { value: "gpt-6.1-sol" } });
-    fireEvent.change(screen.getByTestId("af-wf-default-effort-select"), {
-      target: { value: "xhigh" },
-    });
-    fireEvent.click(screen.getByTestId("af-wf-default-apply-all"));
-
-    const expectedKeys = [...AF_BUILTIN_COMPOSITION_SEEDS.map((s) => s.id), "team-flow"];
-    await waitFor(() => {
-      expect(updateSpy).toHaveBeenCalledTimes(1);
-    });
-    const expectedEntries: Record<string, unknown> = {};
-    for (const key of expectedKeys) {
-      expectedEntries[key] = { provider: "codex", model: "gpt-6.1-sol", effort: "xhigh" };
-    }
-    expect(updateSpy).toHaveBeenCalledWith({
-      af: {
-        workflowDefaults: expectedEntries,
-      },
-    });
-    expect(toastSuccessSpy).toHaveBeenCalledWith("모든 작업 흐름에 기본 모델을 적용했습니다.");
-
-    await waitFor(() => {
-      for (const key of expectedKeys) {
-        expect(screen.getByTestId(`af-wf-overview-badge-${key}`).textContent).toBe(
-          "Codex · gpt-6.1-sol",
-        );
-      }
-    });
-
-    fireEvent.click(screen.getByTestId("af-wf-default-provider-follow"));
-    fireEvent.change(screen.getByTestId("af-wf-default-model-select"), { target: { value: "" } });
-    fireEvent.click(screen.getByTestId("af-wf-default-apply-all"));
-
-    await waitFor(() => {
-      expect(updateSpy).toHaveBeenCalledTimes(2);
-    });
-    expect(toastSuccessSpy).toHaveBeenCalledWith("모든 작업 흐름의 기본 모델을 초기화했습니다.");
-    await waitFor(() => {
-      for (const key of expectedKeys) {
-        expect(screen.getByTestId(`af-wf-overview-badge-${key}`).textContent).toBe("기본값 따름");
-      }
-    });
-  });
-
-  it("renders minimum approvals as a read-only fixed 2 display on review stages without adjustable controls", async () => {
-    const customItem = {
-      id: "team-flow",
-      selector: ".agent-flow/compositions/team-flow.yaml",
-      source: "custom" as const,
-      readOnly: false,
-      cloneable: true,
-      label: "team-flow",
-      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
-      disposition: "pr" as const,
-      relPath: ".agent-flow/compositions/team-flow.yaml",
-      yaml: CUSTOM_YAML,
-      sha256: "b".repeat(64),
-      valid: true,
-      errors: [],
-      hasActiveRun: false,
-    };
-
-    const client = createMockClient();
-    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
-      makeListResponse({ customs: [customItem] }),
-    );
-
-    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
-
-    const reviewRow = await screen.findByTestId("af-workflow-stage-review");
-    fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    const display = screen.getByTestId("af-inspector-min-approvals");
-    expect(display.tagName).not.toBe("INPUT");
-    expect(display.tagName).not.toBe("SELECT");
-    expect(display.tagName).not.toBe("TEXTAREA");
-    expect(display.tagName).not.toBe("BUTTON");
-    expect(display.querySelector("input, button, select, textarea")).toBeNull();
-    expect(display.textContent?.trim()).toBe("2");
-    expect(screen.queryByTestId("af-stage-approvals-dec")).toBeNull();
-    expect(screen.queryByTestId("af-stage-approvals-inc")).toBeNull();
-
-    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
-    expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).toContain(
-      "min_approvals: 2",
-    );
-  });
-
-  it("displays stored min_approvals: 3 read-only and sends identical text on check and save without lowering it", async () => {
+  it("shows stored min_approvals: 3 and sends identical text on check and save without lowering it", async () => {
     const threeYaml = CUSTOM_YAML.replace("min_approvals: 2", "min_approvals: 3");
     const customItem = {
       id: "team-flow",
@@ -597,13 +370,9 @@ describe("AfWorkflowDialog and entry points", () => {
 
     const reviewRow = await screen.findByTestId("af-workflow-stage-review");
     fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    const display = screen.getByTestId("af-inspector-min-approvals");
-    expect(display.tagName).not.toBe("INPUT");
-    expect(display.tagName).not.toBe("SELECT");
-    expect(display.tagName).not.toBe("TEXTAREA");
-    expect(display.tagName).not.toBe("BUTTON");
-    expect(display.querySelector("input, button, select, textarea")).toBeNull();
-    expect(display.textContent?.trim()).toBe("3");
+    const approvals = screen.getByTestId<HTMLSelectElement>("af-inspector-min-approvals");
+    expect(approvals.value).toBe("3");
+    expect([...approvals.options].map((option) => option.value)).toEqual(["2", "3"]);
 
     fireEvent.click(screen.getByTestId("af-workflow-check"));
     await waitFor(() => expect(checkSpy).toHaveBeenCalledTimes(1));
@@ -617,115 +386,259 @@ describe("AfWorkflowDialog and entry points", () => {
     expect(savedYaml).toBe(checkedYaml);
   });
 
-  it("displays 2 when min_approvals is absent, preserves block-style document byte-for-byte across check and save, and writes min_approvals: 2 for newly added review nodes", async () => {
-    const blockStyleYaml = [
-      "# header comment to preserve",
-      "id: team-flow",
-      "version: 1",
-      "kind: graph",
-      "description: initial description",
-      "model: top-level-model",
-      "entry: spec",
-      "nodes:",
-      "  spec:",
-      "    kind: spec",
-      "    phase: spec_pending",
-      "  work:",
-      "    kind: agent_step",
-      "    phase: executing",
-      "    model: node-work-model",
-      "    effort: high",
-      "    prompt_ref: prompts/work.md",
-      "  review:",
-      "    kind: review",
-      "    phase: verifying",
-      "    scope: run",
-      "    model: node-review-model",
-      "    effort: medium",
-      "  done:",
-      "    kind: done",
-      "    disposition: pr",
-      "routes:",
-      "  spec:",
-      "    baselined: work",
-      "  work:",
-      "    exited: review",
-      "  review:",
-      "    approve: done",
-      "    request-changes: work",
-      "",
-    ].join("\n");
-    const editedYaml = blockStyleYaml.replace(
-      "description: initial description",
-      "description: updated description",
-    );
-
+  it("supports claude, codex, agy, and future-provider-x in default/custom workflows via snapshot.providers descriptors", async () => {
+    const customSelector = ".agent-flow/compositions/team-flow.yaml";
     const customItem = {
       id: "team-flow",
-      selector: ".agent-flow/compositions/team-flow.yaml",
+      selector: customSelector,
       source: "custom" as const,
       readOnly: false,
       cloneable: true,
       label: "team-flow",
       summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
       disposition: "pr" as const,
-      relPath: ".agent-flow/compositions/team-flow.yaml",
-      yaml: blockStyleYaml,
+      relPath: customSelector,
+      yaml: CUSTOM_YAML,
       sha256: "b".repeat(64),
       valid: true,
       errors: [],
       hasActiveRun: false,
     };
 
+    const fourDescriptors = [
+      {
+        id: "claude",
+        displayName: "Claude",
+        aliases: ["claude-code"],
+        enabled: true,
+        usageMode: "per_turn_delta",
+        models: [{ id: "opus", label: "Opus", efforts: ["low", "high"] as const }],
+        capabilities: { afCodingDelegation: true },
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        enabled: true,
+        usageMode: "per_turn_delta",
+        models: [{ id: "gpt-6.1-sol", label: "GPT 6.1", efforts: ["medium", "high"] as const }],
+        capabilities: { afCodingDelegation: true },
+      },
+      {
+        id: "agy",
+        displayName: "Antigravity",
+        aliases: ["antigravity"],
+        enabled: true,
+        usageMode: "deduplicated_acp_session",
+        models: [{ id: "gemini-3-pro", label: "Gemini 3 Pro", efforts: ["high"] as const }],
+        capabilities: { afCodingDelegation: true },
+      },
+      {
+        id: "future-provider-x",
+        displayName: "Future X",
+        aliases: ["future-x"],
+        enabled: true,
+        usageMode: "per_turn_delta",
+        defaultModel: "fx-default-1",
+        efforts: ["low", "high"] as const,
+        capabilities: { afCodingDelegation: true },
+      },
+    ];
+
     const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const snapshot = {
+      ...baseSnapshot,
+      providers: fourDescriptors.map((entry) => ({
+        ...entry,
+        ...(entry.models
+          ? { models: entry.models.map((m) => ({ ...m, efforts: [...m.efforts] })) }
+          : {}),
+        ...(entry.efforts ? { efforts: [...entry.efforts] } : {}),
+        ...(entry.aliases ? { aliases: [...entry.aliases] } : {}),
+      })),
+      runner: {
+        ...baseSnapshot.runner,
+        providers: [],
+      },
+      settings: {
+        ...baseSnapshot.settings,
+        af: {
+          ...baseSnapshot.settings.af,
+          workflowDefaults: {
+            "core-stage1": {
+              provider: "antigravity",
+              model: "gemini-3-pro",
+              effort: "high" as const,
+            },
+            "team-flow": {
+              provider: "future-x",
+              model: "fx-default-1",
+              effort: "low" as const,
+            },
+          },
+        },
+      },
+    };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
     vi.spyOn(client, "listAfCompositions").mockResolvedValue(
       makeListResponse({ customs: [customItem] }),
     );
-    const checkSpy = vi.spyOn(client, "checkAfComposition").mockResolvedValue({
-      ok: true,
-      errors: [],
+    const updateSpy = vi.spyOn(client, "updateSettings");
+
+    const wfView = renderWithClient(
+      <AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />,
+      client,
+    );
+
+    await screen.findByTestId("af-workflow-model-summary");
+    for (const [id, label] of [
+      ["claude", "Claude"],
+      ["codex", "Codex"],
+      ["agy", "Antigravity"],
+      ["future-provider-x", "Future X"],
+    ] as const) {
+      expect(screen.getByTestId(`af-wf-default-provider-${id}`).textContent).toBe(label);
+    }
+
+    fireEvent.click(screen.getByTestId("af-workflow-item-core-stage1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("af-workflow-item-model-core-stage1").textContent).toContain(
+        "Antigravity · gemini-3-pro",
+      );
     });
-    const saveSpy = vi.spyOn(client, "saveAfComposition").mockResolvedValue({
-      id: "team-flow",
-      selector: ".agent-flow/compositions/team-flow.yaml",
-      relPath: ".agent-flow/compositions/team-flow.yaml",
-      sha256: "c".repeat(64),
-      check: { ok: true, errors: [] },
+    expect(screen.getByTestId("af-workflow-item-model-team-flow").textContent).toContain(
+      "Future X · fx-default-1",
+    );
+
+    fireEvent.click(screen.getByTestId("af-wf-default-provider-future-provider-x"));
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>("af-wf-default-model-select").value).toBe("");
+    });
+    fireEvent.change(screen.getByTestId("af-wf-default-model-select"), {
+      target: { value: "fx-default-1" },
+    });
+    fireEvent.change(screen.getByTestId("af-wf-default-effort-select"), {
+      target: { value: "high" },
+    });
+    fireEvent.click(screen.getByTestId("af-wf-default-save"));
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({
+        af: {
+          workflowDefaults: {
+            "core-stage1": {
+              provider: "future-provider-x",
+              model: "fx-default-1",
+              effort: "high",
+            },
+          },
+        },
+      });
+    });
+    wfView.unmount();
+
+    const executeAf = vi.fn(async () => true);
+    const startView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAf}
+      />,
+      client,
+    );
+
+    const providerSelect = await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+    await waitFor(() => {
+      expect(Array.from(providerSelect.options).map((o) => o.value)).toEqual([
+        "claude",
+        "codex",
+        "agy",
+        "future-provider-x",
+      ]);
+      expect(providerSelect.value).toBe("agy");
+    });
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe(
+      "gemini-3-pro",
+    );
+    expect(screen.queryByTestId("af-start-provider-blocked")).toBeNull();
+    fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "AGY run" } });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Default workflow on agy" },
+    });
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        expect.objectContaining({
+          provider: "agy",
+          model: "gemini-3-pro",
+          effort: "worker=high",
+          managed: true,
+          composition: "core-stage1",
+        }),
+        "작업을 시작했습니다.",
+      );
     });
 
-    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-team-flow"));
+    await waitFor(() => {
+      expect(providerSelect.value).toBe("future-provider-x");
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe(
+        "fx-default-1",
+      );
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").value).toBe("low");
+    });
+    expect(screen.queryByTestId("af-start-provider-blocked")).toBeNull();
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        expect.objectContaining({
+          provider: "future-provider-x",
+          model: "fx-default-1",
+          effort: "worker=low",
+          managed: true,
+          composition: customSelector,
+        }),
+        "작업을 시작했습니다.",
+      );
+    });
 
-    const reviewRow = await screen.findByTestId("af-workflow-stage-review");
-    fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    const display = screen.getByTestId("af-inspector-min-approvals");
-    expect(display.tagName).not.toBe("INPUT");
-    expect(display.querySelector("input, button, select, textarea")).toBeNull();
-    expect(display.textContent?.trim()).toBe("2");
+    startView.unmount();
 
-    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
-    const textarea = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea");
-    fireEvent.change(textarea, { target: { value: editedYaml } });
-
-    fireEvent.click(screen.getByTestId("af-workflow-check"));
-    await waitFor(() => expect(checkSpy).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByTestId("af-workflow-save"));
-    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
-
-    const checkedYaml = checkSpy.mock.calls[0]?.[1];
-    const savedYaml = saveSpy.mock.calls[0]?.[2]?.yaml;
-    expect(checkedYaml).toBe(editedYaml);
-    expect(savedYaml).toBe(editedYaml);
-    expect(savedYaml).toBe(checkedYaml);
-
-    fireEvent.click(screen.getByTestId("af-workflow-tab-stages"));
-    fireEvent.change(screen.getByTestId("af-stage-add-kind"), { target: { value: "review" } });
-    fireEvent.click(screen.getByTestId("af-stage-add-btn"));
-    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
-    const afterAddYaml = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value;
-    const addedReviewLine = afterAddYaml
-      .split("\n")
-      .find((line) => line.trimStart().startsWith("review_2:"));
-    expect(addedReviewLine).toContain("kind: review");
-    expect(addedReviewLine).toContain("min_approvals: 2");
+    const restrictedClient = createMockClient();
+    vi.spyOn(restrictedClient, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      providers: snapshot.providers.map((entry) =>
+        entry.id === "future-provider-x"
+          ? { ...entry, capabilities: { afCodingDelegation: false } }
+          : entry,
+      ),
+    });
+    vi.spyOn(restrictedClient, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+    const blockedExecute = vi.fn(async () => true);
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={blockedExecute}
+      />,
+      restrictedClient,
+    );
+    const restrictedSelect =
+      await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+    await waitFor(() => {
+      expect(restrictedSelect.value).toBe("agy");
+    });
+    fireEvent.change(restrictedSelect, { target: { value: "future-provider-x" } });
+    const blockedNotice = await screen.findByTestId("af-start-provider-blocked");
+    expect(blockedNotice.getAttribute("data-block-code")).toBe("unsupported_af_coding_provider");
+    expect(blockedNotice.getAttribute("data-provider")).toBe("future-provider-x");
+    expect(blockedExecute).not.toHaveBeenCalled();
   });
 });

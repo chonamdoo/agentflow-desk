@@ -1,8 +1,8 @@
 # ADR-0028: agy 1급 프로바이더 편입과 약관 경계
 
 - **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-05 (2026-12-06 개정: §26.7 T4 opt-in 예외 및 Class B B9 추가; 2026-12-20 개정: `#1982` 구독 계정 자동 전환 전면 금지 및 Class B B9 자동 순환 하네스 Unship 반영)
-- **적용 범위**: `server-rs` (`af-desk-server`, `af-desk-db`), GPUI·Web의 시작 창·리뷰 패널·계정 전환 설정/UI(`desk-protocol`, `desk-gpui`, `app/packages/contracts`, `app/apps/web`), 모바일 설정(`mobile` Android·iOS), `af` 코어와의 계약(`CONTRACTS.md` §3.4, §14, §18.1, §26.2, §26.6, §26.7)
+- **날짜**: 2026-12-05 (2026-12-06 개정: §26.7 T4 opt-in 예외 및 Class B B9 추가; 2026-12-20 개정: `#1982` 구독 계정 자동 전환 전면 금지 및 Class B B9 자동 순환 하네스 Unship 반영; 2026-12-23 개정: `#2588` 로그인 폴더의 위치 확인만 허용; 2026-12-26 개정: D20 S0 원클릭 공식 CLI 로그인 세션 계약 및 전 제공자×N · 향후 제공자/모델 동일 능력 표 규칙)
+- **적용 범위**: `server-rs` (`af-protocol`, `af-desk-server`, `af-desk-db`), GPUI·Web의 시작 창·리뷰 패널·계정 전환 설정/UI(`desk-protocol`, `desk-gpui`, `app/packages/contracts`, `app/apps/web`), 모바일 설정(`mobile` Android·iOS), 공용 fixture(`design/fixtures/provider-login/v1/`), `af` 코어와의 계약(`CONTRACTS.md` §3.4, §7.6, §14, §18.1, §26.2, §26.6, §26.7, §28)
 - **관련 ADR**: [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0011`](0011-agy-routing-through-per-turn-desk-mcp-tools.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0024`](0024-scoped-bot-workspace-write.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md)
 - **설계 근거**: `design/SPEC/notes/agy-integration-tos-2026-12.md` (결정 기록 §17)
 
@@ -42,12 +42,25 @@
 
 | # | 불변식 (약관 조항) | 구조 | 검사 |
 |---|---|---|---|
-| T1 | 토큰과 로그인 파일을 읽지도 옮기지도 복사하지도 않는다 (a) | Desk는 agy 디렉터리에 `exists()`만 부른다(`agy_account.rs:24-26`). 자식에 넘기는 환경은 닫힌 목록이다(`agy_acp.rs:38-46`). af는 허용 목록 환경만 넘긴다(`af:crates/af-host/src/agy_acp.rs:117-140`) | 새 규칙 `agy-no-credential-io` `[제안]`: `server-rs/crates/**`에서 `.gemini`나 `antigravity-cli`가 든 경로에 파일 읽기, 복사, 이름 바꾸기 호출이 있으면 실패. 키체인 조회 API와 `security` 명령 호출도 실패. 허용 목록은 `is_agy_dir_initialized` 하나. 기존 시험 `agy_acp.rs:3293`(환경 제거와 `AGY_HOME` 보존) |
+| T1 | 토큰과 로그인 파일을 읽지도 옮기지도 복사하지도 않는다 (a) | Desk는 agy 디렉터리에 `exists()`를 부르고(`agy_account.rs:24-26`) 로그인 폴더의 위치만 확인한다(표 아래 `#2588`). 자식에 넘기는 환경은 닫힌 목록이다(`agy_acp.rs:38-46`). af는 허용 목록 환경만 넘긴다(`af:crates/af-host/src/agy_acp.rs:117-140`) | 새 규칙 `agy-no-credential-io` `[제안]`: `server-rs/crates/**`에서 `.gemini`나 `antigravity-cli`가 든 경로에 파일 읽기, 복사, 이름 바꾸기 호출이 있으면 실패. 키체인 조회 API와 `security` 명령 호출도 실패. 허용 목록은 `is_agy_dir_initialized` 하나. 기존 시험 `agy_acp.rs:3293`(환경 제거와 `AGY_HOME` 보존) |
 | T2 | 수정하지 않은 실행 파일을 공식 인터페이스로만 부른다 (b) | agy를 띄우는 argv를 한 곳에서만 만든다(§11.2로 중복을 지운 뒤). 하위 명령은 `acp`, `usage`, `models`, `conversations`, `--version`으로 닫는다. Google의 엔드포인트를 Desk가 직접 부르지 않는다 | 새 규칙 `agy-argv-allowlist` `[제안]`: agy 실행 파일을 띄우는 곳이 허용된 모듈 밖에 있으면 실패. 금지 플래그가 소스에 있으면 실패: `--dangerously-skip-permissions`, `--override_user_agent_name`, `--cloud_code_endpoint`, `--use_stubby_auth`, `--worker`, `--remote-agent`, `--remote-control`, `--json-schema`. af는 kit CI의 금지 플래그 시험이 이미 있다(`af:crates/af-host/src/agy_acp.rs:33-46`, `:83-113`) |
 | T3 | agy를 모델 프록시로 쓰지 않는다 (b) | agy 턴의 응답 글로 위임이나 다음 봇을 정하지 않는다. 결정은 MCP 도구 호출로만 받는다(ADR-0011). 한 번 묻고 글만 받는 호출은 agy에 없다(`providers/agy.rs:104`). Desk의 HTTP API와 `/mcp`는 agy를 "프롬프트를 넣으면 글이 나오는 모델"로 밖에 내주지 않는다. af는 핵심 도구를 끄지 않고 `--json-schema`를 쓰지 않는다(정본 `:671`) | `tests/provider_conformance.rs`에 줄을 더한다 `[제안]`: agy의 `text_only_one_shot`이 거짓이고, agy 응답에 태그가 있어도 위임과 전달이 일어나지 않는다. 새 규칙 `agy-no-text-driven-loop` `[제안]`: `parse_subagent_plan`, `parse_room_response`를 부르는 곳이 agy 분기에 닿으면 실패 |
 | T4 | 한 사람의 구독을 여러 사람에게 내주지 않고, 동종 프로바이더 구독 계정 자동 전환·순환을 전면 금지한다 (c) | (1) 구독 봇의 채널 바인딩은 소유자 전용(§1.2). (2) 실행 시점에도 본다 `[결정 5]`: 턴을 시작한 쪽이 소유자가 아니면 구독 로그인 계정으로 풀리지 않고 `subscription_owner_only_required`로 끝난다. 대상은 채널로 들어온 다른 사람의 메시지와 소유자 승인이 없는 외부 이벤트다. (3) 원격과 모바일: LAN 비밀번호 방식은 꺼져 있고, 헤드리스 호스트의 진입은 소유자가 짝지은 기기 세션뿐이다(계약 §7.6). 모바일은 허용 프로젝트 범위의 계정·사용량 조회와 명시 허용 대화 수동 선택만 허용하며 호스트 로그인·계정 변경·개별 로그아웃·CLI 갱신은 서버에서 차단한다. 초대나 팀 공유 기능을 구독 프로바이더에 잇지 않는다. (4) **`#1982` 개정(2026-12-06 `s26-7-amendment` opt-in 예외 폐기):** 같은 프로바이더(`claude`, `codex`, `agy`)의 구독 계정 사이 자동 전환·자동 순환과 동의 없는 API 과금 경로 대체는 세션·1:1 봇·룸·워크플로·루틴·자동화·예약·재시도 전 경로에서 **전면 금지**한다. 기존 전역 `settings.providers.autoSwitchOnLimit`·프로바이더별 `settings.providers.accountFailover.<provider>.autoSwitchOnLimit`·`backupAccountIds`·한도 모달 동의 이력은 읽더라도 실행 권한으로 해석하지 않고 실효 `false`로 무효화한다(구형 앱 쓰기·설정 복원 포함). 한도 도달이나 인증 실패 시 요청을 즉시 멈추고 초기화 시각과 같은 계정 재시도 또는 새 대화 수동 계정 선택만 안내한다. 수동 계정 선택은 소유자 본인이 공식 CLI로 인증하고 서버가 격리·신원을 검증한 프로필에서만 허용하며, CLI 대화 파일·자격 증명 파일·키체인·IDE DB를 읽거나 복사하지 않는다(T1 유지). 설정 저장·검증과 사용량 정책은 Rust 서버(`af-desk-db`, `af-desk-server`)가 단일 진실 공급원으로 집행한다(클라이언트 이중 코어 금지). (5) af: agy 실행은 호출한 사람의 로그인만 쓰고 주체가 `ci`면 거절한다(정본의 규범 줄을 코드 검사로). **예외(2026-12-22 소유자 결정, 아직 닫힘):** 소유자의 컴퓨터에서, 소유자가 자동 실행을 켠 프로젝트의, 신뢰 규칙을 통과한 이슈만 공장이 시작할 수 있다(`CONTRACTS.md` §53.8). 무인 사용에 대한 약관을 확인하고 결과를 §2.5에 적기 전에는 열지 않는다 | DB 시험(이미 있음). 실행 시점 시험 `[결정 5]`: 소유자가 아닌 발신자의 채널 메시지가 agy 구독 봇을 깨우지 못한다. 사용량 원장에 시작한 쪽의 종류를 적고, "agy 구독 행 가운데 소유자가 아닌 것 0건"을 시험으로 고정한다. 구독 자동 전환 차단 시험(세션·봇·룸·워크플로·재시도 공통, `#1982`·`#1983`): (a) 기본값 및 구형 `autoSwitchOnLimit: true` 설정·복원본 모두에서 한도 오류·인증 오류 뒤 다른 구독 계정 호출 0건 및 원문 전달 0건(가드를 제거하면 시험이 즉시 실패), (b) 구형 클라이언트의 `switch-account` `autoSwitchOnLimit: true`·`accountId` 생략 요청 `409 account_auto_switch_forbidden`, (c) 신원 미확인·격리 미지원·실행 중·승인 대기·갱신 중 전환 거절, (d) 정상 수동 새 대화 선택은 1회만 실행 |
 | T5 | 자동 호출을 묶는다 | `agy usage`는 수동과 `300`초 캐시 하한(§7.1; 계약 §26.7 사용량 단일 정책의 기본 `60`초보다 긴 제공자 하한 우선)을 유지한다. 모델 목록은 수동. 세션 내부 CLI 자체 자동 갱신은 상수로 끄고(`AGY_CLI_DISABLE_AUTO_UPDATE=true`), 호스트 CLI 갱신은 계약 §32의 소유자 명시 수동·선택형(기본 OFF, 배포 후 24시간 유휴) 경계만 따른다 | 프로브가 캐시 수명 안에서 한 번만 실행된다는 시험(가짜 `agy`의 호출 횟수 파일) 및 세션 환경 변수 검증 |
 | T6 | 정체를 속이지 않는다 | `clientInfo`는 `agentflow-desk`(`agy_acp.rs:51-53`), af는 `agentflow` | 상수 시험. `--override_user_agent_name` 금지(T2) |
+
+T1에서 로그인 폴더는 위치만 확인한다(`#2588`, 2026-12-23 소유자 결정). 내용 읽기, 복사, 옮기기는 계속 금지한다. 로그인 폴더, 로그인 파일이나 그 윗폴더가 링크면 `LoginGuard`(`server-rs/crates/af-desk-server/src/policy_shadow.rs`)가 실제 위치를 찾아 그곳에도 쓰지 못하게 한다. 프로바이더 이름으로 나누지 않고 등록부의 `login_store`에 적힌 경로와 그 프로바이더의 프로필 환경 변수가 가리키는 경로에 모두 같은 규칙을 쓴다.
+
+예외가 하나 있다. 링크가 가리키는 폴더가 홈이나 다른 기본 설정 폴더(`.claude`, `.codex`, `.gemini/antigravity-cli`)의 실제 위치를 품으면 그 폴더 전체는 막지 않는다. 막으면 그 안의 설정 저장과 보통 작업까지 막히기 때문이다. 이때도 링크의 이름으로 쓰는 것과 `login_store`에 적힌 로그인 파일의 실제 위치에 쓰는 것은 막는다. 프로필 환경 변수로 정한 폴더는 파일을 하나씩 따라가지 않으므로 링크의 이름으로만 막는다.
+
+`agy-no-credential-io`는 `login_store`나 `login_store_names`를 쓰는 함수가 파일을 읽거나 복사하거나 옮기거나 열면 실패한다. 그 함수가 경로나 글자(`PathBuf`, `String`, `Vec<String>` 등)를 돌려주고 같은 파일의 다른 함수가 열어도 실패한다. 이 규칙은 파일 하나 안에서 이름을 따라가므로 아래 여섯 가지는 막지 못한다. 리뷰에서 확인한다.
+
+1. 경로를 인자로 받는 다른 함수가 파일을 연다.
+2. 다른 파일의 함수가 돌려준 경로를 연다.
+3. `LoginStoreSpec` 값을 인자로 받아 `home_dirs`나 `files`의 경로를 연다.
+4. 경로를 다른 이름의 필드에 담고, 다른 함수가 그 필드의 경로를 연다.
+5. 함수가 경로를 `impl Iterator`나 `Box<dyn Iterator>`로 돌려주고, 다른 함수가 꺼내서 연다.
+6. 구조 분해하면서 `login_store: spec`처럼 이름을 바꾸고, 바꾼 이름으로 연다.
 
 T2에서 본인 캘린더의 빈 시간 조회(#2005)는 `server-rs/crates/af-desk-server/src/personal_connections/calendar.rs`에만 `https://www.googleapis.com/auth/calendar.freebusy`와 `https://www.googleapis.com/calendar/v3/freeBusy`를 정확히 허용한다. 다른 모듈, agy 함수, 경로·쿼리 추가와 대소문자 변경은 거절한다. 공유 달력 조회, 일정 생성과 초대는 허용하지 않는다.
 
@@ -60,6 +73,16 @@ T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래�
 | 확인한 날짜 | 문서 주소와 개정일 | 해당 문구 | 판단 | 확인한 사람 |
 |---|---|---|---|---|
 | `[미확인]` | `[미확인]` | `[미확인]` | `[미확인]` | `[미확인]` |
+
+### 2.6 전 제공자×N · 향후 제공자/모델 동일 능력 표 및 AGY 단계별 개방 원칙 (D20 S0)
+
+- **하드코딩된 2계정 상한 금지 (`ADR-0013 §2.8`).** `claude`, `codex`, `agy`를 포함한 모든 현행 제공자와 향후 추가되는 모든 제공자·모델은 동일한 8필드 `ProviderAccountCapabilities`(`af-protocol::ProviderAccountCapabilities`, `CONTRACTS.md` §26.7) 능력 표 기반 N-계정(`×N`) 격리·로그인·전환 계약을 따른다. `×2` 고정 상한과 제공자 이름 분기를 계약·서버·클라이언트 어디에도 두지 않는다.
+- **증거 기반 개방과 fail-closed 기본값.** 8개 능력 필드의 기본값은 모두 `false`다. `officialLogin && identityVerification && isolatedMultiProfile`이 모두 실측으로 입증된 제공자(현행·향후 동일)만 N개 계정을 개방하며, 미검증 능력은 `false`로 닫는다.
+- **AGY 단계별 개방 순서(상한 없는 능력 게이트).**
+  1. **단일 공식 ACP 로그인:** 기존 T2 허용 범위(`agy acp`, `agy acp --login`)의 공식 브라우저·터미널 인증을 먼저 제공한다. `agy login` 하위 명령은 T2 허용 목록 밖이므로 이 개정으로 열지 않는다.
+  2. **수동 N-계정 전환:** 비비밀 신원 확인(`identityVerification`)과 OS 키체인 공유 없는 독립 프로필 격리(`isolatedMultiProfile`)를 모두 실측 입증한 조합에서만 N개 계정의 수동 전환을 연다. 입증 전에는 단일 호스트 로그인으로 유지하되, 계약상 `2`계정 상한은 두지 않는다.
+  3. **개별 로그아웃 · 동시 실행 · 계정별 사용량:** `individualLogout`, `concurrentMultiAccount`, `perAccountUsageSource`는 각각 독립 증거를 확보한 뒤 개별적으로 연다.
+- **전 제공자 공통 금지 유지.** 구독 계정 자동 전환, 무음 대체, 다른 계정 원문 전달, 토큰 중계는 현행·향후 모든 제공자와 모델에서 영구 금지한다(`409 account_auto_switch_forbidden`, `409 account_switch_retry_transfer_forbidden`, `409 account_switch_new_session_required`). 원클릭 공식 CLI 로그인 세션 계약(`POST /api/provider-accounts/:id/login-command`의 `{}`·`start`·`status`·`cancel`)과 공용 합성 fixture는 `CONTRACTS.md` §26.7, `server-rs/crates/af-protocol/src/provider_login.rs`, `design/fixtures/provider-login/v1/`를 정본으로 삼는다.
 
 ## 3. 대안 및 영향 비교
 
@@ -83,7 +106,7 @@ T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래�
 | ADR-0024의 권한 해석, 3중 방어, 작업 폴더 격리, 단일 쓰기 잠금 | `providers/agy.rs:115-128`, `agy_acp.rs:945-1057`, `:2741-2813` (ADR-0024 §4가 이미 A로 분류) |
 | 닫힌 argv와 환경 목록, 정직한 `clientInfo` (T1, T2, T6) | `agy_acp.rs:36-53`, 새 검사 규칙 |
 | 응답 글로 실행을 정하지 않는 규칙 (T3) | ADR-0011, `agy_routing.rs` |
-| 구독 프로바이더의 소유자 전용 실행, 구독 계정 자동 전환·순환 전면 차단(구형 opt-in 설정 무효화 포함), 신원·격리 검증, 기기 권한 차단, CLI 자격 증명 파일 비접근 (T4, T1) | `server-rs/crates/af-desk-db/src/write_bots.rs`, `server-rs/crates/af-desk-db/src/settings.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/account_failover.rs`의 자동 전환 차단 가드(`#1983`에서 B9 자동 순환 경로 제거 후 차단 가드만 유지) |
+| 구독 프로바이더의 소유자 전용 실행, 구독 계정 자동 전환·순환 전면 차단(구형 opt-in 설정 무효화 포함), 신원·격리 검증, 기기 권한 차단, CLI 자격 증명 파일 비접근 (T4, T1) | `server-rs/crates/af-desk-db/src/write_bots.rs`, `server-rs/crates/af-desk-db-base/src/settings.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/account_failover.rs`의 자동 전환 차단 가드(`#1983`에서 B9 자동 순환 경로 제거 후 차단 가드만 유지) |
 | af의 OS 샌드박스 프로필, 호출자 HOME의 열거 집합, 그룹 정지, 빌드 게이트 | af 코어 (정본 §8.1) |
 | 기능 표지의 관문과 거절 응답 | ADR-0027 §3 |
 

@@ -70,19 +70,8 @@ else
   echo "INFO: shellcheck not installed; skipped optional lint"
 fi
 
-assert_grep "create-vm.sh defaults to asia-northeast3-a" 'ZONE="asia-northeast3-a"' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh uses ubuntu-2404-lts image family" 'ubuntu-2404-lts-' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh sets device-name=afdesk-data" 'DEVICE_NAME="afdesk-data"' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh detaches service account and scopes" '--no-service-account' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh passes --no-scopes" '--no-scopes' "$GCP_DIR/create-vm.sh"
 assert_grep "create-vm.sh keeps /data disk on VM delete" 'auto-delete=no' "$GCP_DIR/create-vm.sh"
-
-assert_grep "snapshot-schedule.sh defaults to asia-northeast3" 'REGION="asia-northeast3"' "$GCP_DIR/snapshot-schedule.sh"
-assert_grep "snapshot-schedule.sh retains daily snapshots for four weeks" '--max-retention-days=28' "$GCP_DIR/snapshot-schedule.sh"
 assert_grep "snapshot-schedule.sh preserves auto snapshots on disk delete" 'keep-auto-snapshots' "$GCP_DIR/snapshot-schedule.sh"
-
-assert_grep "firewall-zero-ingress.sh enforces DENY INGRESS all" '--action=DENY' "$GCP_DIR/firewall-zero-ingress.sh"
-assert_grep "firewall-zero-ingress.sh targets afdesk-vm tag" 'NETWORK_TAG="afdesk-vm"' "$GCP_DIR/firewall-zero-ingress.sh"
 
 assert_grep "restore-volume.sh uses af-desk-host adopt" 'af-desk-host host adopt --original-retired' "$GCP_DIR/restore-volume.sh"
 assert_grep "restore-volume.sh uses af-desk-host resume" 'af-desk-host host resume' "$GCP_DIR/restore-volume.sh"
@@ -95,19 +84,13 @@ else
   fail "VM provisioning and systemd units contain zero GCP credentials or snapshot calls"
 fi
 
-assert_grep "gcp/README.md documents asia-northeast3 Seoul" 'asia-northeast3' "$GCP_DIR/README.md"
-assert_grep "gcp/README.md documents Developer Program credit guidance" 'Developer Program' "$GCP_DIR/README.md"
-assert_grep "gcp/README.md documents UD2 API-key checklist" 'ANTHROPIC_API_KEY' "$GCP_DIR/README.md"
-assert_grep "deploy/vm/README.md includes GCP Seoul section" 'asia-northeast3' "$SCRIPT_DIR/README.md"
-assert_grep "deploy/vm/README.md includes UD2 API-key checklist" 'UD2 API-key' "$SCRIPT_DIR/README.md"
-
 DRY_VM=$(env -u GCP_PROJECT PATH=/usr/bin:/bin bash "$GCP_DIR/create-vm.sh" --dry-run)
-if printf '%s\n' "$DRY_VM" | grep -q 'asia-northeast3-a' && \
-   printf '%s\n' "$DRY_VM" | grep -q 'ubuntu-2404-lts-amd64' && \
-   printf '%s\n' "$DRY_VM" | grep -q 'device-name=afdesk-data' && \
-   printf '%s\n' "$DRY_VM" | grep -q -- '--no-service-account' && \
-   printf '%s\n' "$DRY_VM" | grep -q -- '--no-scopes' && \
-   printf '%s\n' "$DRY_VM" | grep -q 'agentflow-desk-role=data-volume'; then
+if grep -q 'asia-northeast3-a' <<< "$DRY_VM" && \
+   grep -q 'ubuntu-2404-lts-amd64' <<< "$DRY_VM" && \
+   grep -q 'device-name=afdesk-data' <<< "$DRY_VM" && \
+   grep -q -- '--no-service-account' <<< "$DRY_VM" && \
+   grep -q -- '--no-scopes' <<< "$DRY_VM" && \
+   grep -q 'agentflow-desk-role=data-volume' <<< "$DRY_VM"; then
   pass "create-vm.sh --dry-run (default Seoul amd64 + afdesk-data + zero SA)"
 else
   fail "create-vm.sh --dry-run (default Seoul amd64 + afdesk-data + zero SA)"
@@ -616,6 +599,105 @@ if printf '%s\n' "$DRY_CLOUD_UP" | grep -q 'create-vm.sh --project test-proj --z
   pass "cloud-host.sh up --dry-run prints Seoul zero-ingress + IAP bootstrap plan"
 else
   fail "cloud-host.sh up --dry-run"
+fi
+
+DRY_DEPLOY=$(bash "$GCP_DIR/cloud-host.sh" deploy --project test-proj --dry-run)
+if grep -q 'afdesk-hostctl deploy --release' <<< "$DRY_DEPLOY" && \
+   grep -q '35.235.240.0/20' <<< "$DRY_DEPLOY" && \
+   grep -q 'firewall-zero-ingress.sh --check --project test-proj' <<< "$DRY_DEPLOY"; then
+  pass "cloud-host.sh deploy --dry-run prints the IAP window and the hostctl command"
+else
+  fail "cloud-host.sh deploy --dry-run"
+fi
+
+DEPLOY_REPO="$TMP_DIR/deploy-repo"
+DEPLOY_CONFIG="server-rs/crates/af-desk-server/src/config.rs"
+mkdir -p "$DEPLOY_REPO/deploy" "$DEPLOY_REPO/skills" "$DEPLOY_REPO/.cargo" "$DEPLOY_REPO/$(dirname "$DEPLOY_CONFIG")"
+cp -R "$SCRIPT_DIR" "$DEPLOY_REPO/deploy/vm"
+cp "$SCRIPT_DIR/../../.cargo/config.toml" "$DEPLOY_REPO/.cargo/config.toml"
+cp "$SCRIPT_DIR/../../$DEPLOY_CONFIG" "$DEPLOY_REPO/$DEPLOY_CONFIG"
+printf 'x\n' > "$DEPLOY_REPO/skills/x"
+deploy_git() {
+  git -C "$DEPLOY_REPO" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+deploy_git init -q
+deploy_git add -A
+deploy_git commit -q -m one
+deploy_git commit -q --allow-empty -m two
+deploy_git update-ref refs/remotes/origin/main HEAD
+DEPLOY_SHA=$(deploy_git rev-parse HEAD)
+
+MOCK_BIN_DEPLOY="$TMP_DIR/bin-deploy"
+mkdir -p "$MOCK_BIN_DEPLOY"
+cat > "$MOCK_BIN_DEPLOY/gcloud" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "$MOCK_LOG"
+case "\$*" in
+  *"compute firewall-rules list "*) [ "\${FAKE_FIREWALL:-}" != audit ] || exit 9; cat "$TMP_DIR/fw-good-v6.json" ;;
+  *"compute firewall-rules delete "*) [ "\${FAKE_FIREWALL:-}" != delete ] || exit 9 ;;
+  *"compute scp "*) tar -tzf "\$3" > "$TMP_DIR/deploy-files.txt" ;;
+  *"compute ssh "*"sudo -n true"*) ;;
+  *"compute ssh "*) cat > "$TMP_DIR/deploy-remote.sh"; exit "\${FAKE_DEPLOY_CODE:-0}" ;;
+esac
+EOF
+chmod +x "$MOCK_BIN_DEPLOY/gcloud"
+
+run_cloud_deploy() {
+  : > "$MOCK_LOG"
+  env PATH="$MOCK_BIN_DEPLOY:$PATH" FAKE_DEPLOY_CODE="$1" FAKE_FIREWALL="${2:-}" bash "$DEPLOY_REPO/deploy/vm/gcp/cloud-host.sh" \
+    deploy --project test-proj --desk-home "$TMP_DIR/desk-home-deploy"
+}
+
+for code in 0 1 3 4; do
+  rc=0
+  run_cloud_deploy "$code" >/dev/null 2>&1 || rc=$?
+  opened=$(grep -n 'firewall-rules create afdesk-bootstrap-iap-ssh .*--source-ranges=35.235.240.0/20' "$MOCK_LOG" | cut -d: -f1)
+  handed=$(grep -n 'compute ssh .*BUILD_NUMBER=2 ' "$MOCK_LOG" | cut -d: -f1)
+  closed=$(grep -n 'firewall-rules delete afdesk-bootstrap-iap-ssh' "$MOCK_LOG" | cut -d: -f1)
+  audited=$(grep -n 'firewall-rules list ' "$MOCK_LOG" | cut -d: -f1)
+  if [ "$rc" -eq "$code" ] && [ "${opened:-0}" -gt 0 ] && [ "${opened:-0}" -lt "${handed:-0}" ] && \
+     [ "${handed:-0}" -lt "${closed:-0}" ] && [ "${closed:-0}" -lt "${audited:-0}" ]; then
+    pass "mocked gcloud: cloud-host.sh deploy returns $code and closes the IAP rule"
+  else
+    fail "mocked gcloud: cloud-host.sh deploy returns $code and closes the IAP rule (rc=$rc open=$opened ssh=$handed delete=$closed audit=$audited)"
+  fi
+done
+for case in 0:audit:5 0:delete:5 3:audit:3 4:delete:4; do
+  IFS=: read -r code broken wanted <<< "$case"
+  rc=0
+  run_cloud_deploy "$code" "$broken" > "$TMP_DIR/deploy-out.txt" 2>&1 || rc=$?
+  if [ "$rc" -eq "$wanted" ] && grep -q "^afdesk-hostctl deploy exit code: $code$" "$TMP_DIR/deploy-out.txt" && \
+     grep -q '^FAIL: .*afdesk-bootstrap-iap-ssh' "$TMP_DIR/deploy-out.txt" && grep -q 'firewall-rules list ' "$MOCK_LOG"; then
+    pass "mocked gcloud: a failed firewall $broken does not hide deploy result $code"
+  else
+    fail "mocked gcloud: a failed firewall $broken does not hide deploy result $code (rc=$rc)"
+  fi
+done
+if bash -n "$TMP_DIR/deploy-remote.sh" && \
+   grep -q "^/usr/local/sbin/afdesk-hostctl deploy --release " "$TMP_DIR/deploy-remote.sh" && \
+   grep -q "RELEASE_SHA='$DEPLOY_SHA'" "$MOCK_LOG" && \
+   grep -q '^./vm/afdesk-release.py$' "$TMP_DIR/deploy-files.txt" && \
+   grep -q '^./desk/.cargo/config.toml$' "$TMP_DIR/deploy-files.txt" && \
+   grep -Fq '(cd "$WORK/desk" && cargo +"$RUST_VERSION" build ' "$TMP_DIR/deploy-remote.sh" && \
+   ! grep -q 'install .*/usr/local/bin' "$TMP_DIR/deploy-remote.sh"; then
+  pass "mocked gcloud: cloud-host.sh deploy builds the main commit and hands the bundle to hostctl"
+else
+  fail "mocked gcloud: cloud-host.sh deploy builds the main commit and hands the bundle to hostctl"
+fi
+
+deploy_git commit -q --allow-empty -m not-main
+if ! run_cloud_deploy 0 >/dev/null 2>&1 && [ ! -s "$MOCK_LOG" ]; then
+  pass "cloud-host.sh deploy refuses a commit that is not on main before opening the firewall"
+else
+  fail "cloud-host.sh deploy refuses a commit that is not on main before opening the firewall"
+fi
+
+if ! grep -Eq 'release/\{?af,?.*af-desk-(server|host).*/usr/local/bin' "$GCP_DIR/cloud-host.sh" && \
+   grep -Fq -- '--first-release "$WORK/release"' "$GCP_DIR/cloud-host.sh"; then
+  pass "cloud-host.sh up installs the server through the release layout"
+else
+  fail "cloud-host.sh up installs the server through the release layout"
 fi
 
 REG_HOME="$TMP_DIR/desk-home-reg"

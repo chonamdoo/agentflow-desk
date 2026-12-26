@@ -76,7 +76,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     expect(cmdText).toContain("CLAUDE_CONFIG_DIR=");
     expect(cmdText).toContain(`profiles/${primaryId}`);
     expect(cmdText).toContain("claude auth login");
-    await loginDialog.getByRole("button", { name: "닫기" }).click();
+    await loginDialog.getByRole("button", { name: "닫기" }).first().click();
     await expect(loginDialog).toBeHidden();
 
     await page.getByTestId(`provider-account-detail-btn-${primaryId}`).click();
@@ -96,7 +96,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     await renameDialog.getByRole("button", { name: "저장" }).click();
     await expect(renameDialog).toBeHidden();
     await expect(detailDialog).toContainText(/Claude · 계정 \d+/);
-    await detailDialog.getByRole("button", { name: "닫기" }).click();
+    await detailDialog.getByRole("button", { name: "닫기" }).first().click();
     await expect(detailDialog).toBeHidden();
 
     await page.getByTestId("add-provider-account-btn").click();

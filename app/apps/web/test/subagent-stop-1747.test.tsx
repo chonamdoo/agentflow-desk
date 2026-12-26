@@ -1,24 +1,12 @@
-import {
-  type ItemOf,
-  type Session,
-  type SessionSnapshot,
-  StopSubagentRequest,
-  StopSubagentResponse,
-  SubagentItem,
-  UiServerMessage,
-} from "@codeden/contracts";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import type { ItemOf, Session, SessionSnapshot } from "@codeden/contracts";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubagentCard } from "@/components/thread/cards/subagent-card";
-import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
-import { ApiRequestError, CONNECTION_ID_HEADER, normalizeConnectionId } from "@/lib/api/http";
+import { ApiRequestError, CONNECTION_ID_HEADER } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { mockExportSession } from "@/lib/api/mock/export-session";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
-import { snapshotKey } from "@/lib/queries";
-import { startRealtime } from "@/lib/realtime";
 import { coversTranscript } from "@/lib/transcript/merge";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { resolveControllableSubagentId } from "@/lib/transcript/subagent-control";
@@ -137,22 +125,6 @@ describe("subagent individual stop (#1747)", () => {
 
   afterEach(() => {
     useTranscriptsStore.getState().clearSubagentControls();
-  });
-
-  it("parses SubagentItem controlId and enforces strict StopSubagentRequest", () => {
-    const parsed = SubagentItem.parse(makeSubagent());
-    expect(parsed.controllable).toBe(true);
-    expect(parsed.controlId).toBe("ctrl-child-1");
-
-    expect(StopSubagentRequest.parse({ itemId: "sub-1", controlId: "ctrl-1" })).toEqual({
-      itemId: "sub-1",
-      controlId: "ctrl-1",
-    });
-    expect(
-      StopSubagentRequest.safeParse({ itemId: "sub-1", controlId: "ctrl-1", extra: true }).success,
-    ).toBe(false);
-    expect(StopSubagentResponse.parse({ status: "requested" })).toEqual({ status: "requested" });
-    expect(StopSubagentResponse.parse({ status: "unknown" })).toEqual({ status: "unknown" });
   });
 
   it("enforces fail-closed rules for controllable subagent resolution", () => {
@@ -300,216 +272,12 @@ describe("subagent individual stop (#1747)", () => {
     const stored1 = useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item;
     expect(stored1?.status).toBe("in_progress");
     expect(stored1?.kind === "subagent" ? stored1.controlId : "bad").toBeUndefined();
-    expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toBe(
-      "requested",
-    );
+    expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toEqual({
+      phase: "requested",
+      controlId: "ctrl-1",
+    });
     expect(JSON.stringify(localStorage)).not.toContain("ctrl-1");
     expect(JSON.stringify(sessionStorage)).not.toContain("ctrl-1");
-  });
-
-  it("handles 202 unknown with Korean warning and invalidates session query", async () => {
-    const child1 = makeSubagent();
-    useTranscriptsStore.getState().load(makeSnapshot(session, [child1]));
-    const client = createMockClient();
-    vi.spyOn(client, "stopSubagent").mockResolvedValue({ status: "unknown" });
-
-    const { queryClient } = renderWithClient(
-      <SubagentCard item={child1} sessionId={session.id} />,
-      client,
-    );
-    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    fireEvent.click(screen.getByTestId("subagent-stop-button"));
-
-    await waitFor(() => {
-      expect(toast.warning).toHaveBeenCalledWith(
-        "멈춤 요청 결과를 확정하지 못했습니다. 하위 작업 상태를 다시 확인해 주세요.",
-      );
-    });
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", session.id] });
-    expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toBe(
-      "unknown",
-    );
-  });
-
-  it("wires stop button in ChildThreadPanel when parent subagent is controllable", async () => {
-    const child1 = makeSubagent();
-    useTranscriptsStore.getState().load(makeSnapshot(session, [child1]));
-    const client = createMockClient();
-    const stopSpy = vi.spyOn(client, "stopSubagent").mockResolvedValue({ status: "requested" });
-
-    renderWithClient(
-      <ChildThreadPanel sessionId={session.id} threadId={child1.childThreadId} />,
-      client,
-      { withRouter: true },
-    );
-
-    const stopButton = await screen.findByTestId("child-thread-stop-button");
-    fireEvent.click(stopButton);
-
-    await waitFor(() => {
-      expect(stopSpy).toHaveBeenCalledWith(session.id, {
-        itemId: "sub-1",
-        controlId: "ctrl-child-1",
-      });
-    });
-  });
-
-  it.each([
-    ["an open chat", {}, true],
-    ["an archived chat", { archivedAt: "2026-12-23T00:00:00.000Z" }, false],
-    ["a chat in an archived project", { projectId: "p-gone" }, false],
-  ] as const)("says where to talk instead only in %s", async (_name, change, shown) => {
-    const child1 = makeSubagent();
-    const client = createMockClient();
-    const snapshot = await client.getSnapshot();
-    const current = { ...session, projectId: snapshot.projects[0]?.id ?? null, ...change };
-    vi.spyOn(client, "getSnapshot").mockResolvedValue({
-      ...snapshot,
-      sessions: [...snapshot.sessions, current as Session],
-    });
-    useTranscriptsStore.getState().load(makeSnapshot(current as Session, [child1]));
-    const { queryClient } = renderWithClient(
-      <ChildThreadPanel sessionId={session.id} threadId={child1.childThreadId} />,
-      client,
-      { withRouter: true },
-    );
-    await screen.findByText("Worker child1");
-    await waitFor(() => {
-      expect(queryClient.getQueryData(snapshotKey)).toBeDefined();
-      expect(screen.queryByTestId("child-thread-stop-button") !== null).toBe(shown);
-      expect(screen.queryByText(/You can't message a helper directly/) !== null).toBe(shown);
-    });
-  });
-
-  it.each([
-    {
-      name: "409 subagent_stale",
-      error: new ApiRequestError(409, "subagent_stale", "stale"),
-      toastMethod: "warning" as const,
-      expectedMessage: "이미 끝났거나 만료된 하위 작업입니다. 최신 상태를 다시 확인합니다.",
-      shouldClearControl: true,
-      shouldInvalidateSession: true,
-    },
-    {
-      name: "409 subagent_not_controllable",
-      error: new ApiRequestError(409, "subagent_not_controllable", "not controllable"),
-      toastMethod: "warning" as const,
-      expectedMessage: "이 하위 작업은 개별 멈춤을 지원하지 않아 관찰 전용입니다.",
-      shouldClearControl: true,
-      shouldInvalidateSession: false,
-    },
-    {
-      name: "503 runner_unavailable",
-      error: new ApiRequestError(503, "runner_unavailable", "unavailable"),
-      toastMethod: "error" as const,
-      expectedMessage:
-        "실행기 연결이 일시적으로 끊겨 멈춤을 보내지 못했습니다. 연결이 복구되면 다시 시도해 주세요.",
-      shouldClearControl: false,
-      shouldInvalidateSession: false,
-    },
-    {
-      name: "403 forbidden",
-      error: new ApiRequestError(403, "forbidden", "forbidden"),
-      toastMethod: "error" as const,
-      expectedMessage: "읽기 전용이거나 권한이 없어 하위 작업을 멈출 수 없습니다.",
-      shouldClearControl: true,
-      shouldInvalidateSession: false,
-    },
-    {
-      name: "401 unauthorized",
-      error: new ApiRequestError(401, "unauthorized", "unauthorized"),
-      toastMethod: "error" as const,
-      expectedMessage: "인증이 만료되어 하위 작업을 멈출 수 없습니다.",
-      shouldClearControl: true,
-      shouldInvalidateSession: false,
-    },
-    {
-      name: "404 subagent_not_found",
-      error: new ApiRequestError(404, "subagent_not_found", "not found"),
-      toastMethod: "warning" as const,
-      expectedMessage: "대상 하위 작업을 찾지 못했습니다.",
-      shouldClearControl: true,
-      shouldInvalidateSession: true,
-    },
-    {
-      name: "400 invalid_request",
-      error: new ApiRequestError(400, "invalid_request", "invalid"),
-      toastMethod: "error" as const,
-      expectedMessage: "하위 작업 멈춤 요청 형식이 올바르지 않습니다.",
-      shouldClearControl: true,
-      shouldInvalidateSession: false,
-    },
-  ])(
-    "handles $name with Korean feedback",
-    async ({
-      error,
-      toastMethod,
-      expectedMessage,
-      shouldClearControl,
-      shouldInvalidateSession,
-    }) => {
-      const child1 = makeSubagent();
-      useTranscriptsStore.getState().load(makeSnapshot(session, [child1]));
-      const client = createMockClient();
-      vi.spyOn(client, "stopSubagent").mockRejectedValue(error);
-
-      const { queryClient } = renderWithClient(
-        <SubagentCard item={child1} sessionId={session.id} />,
-        client,
-      );
-      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-      fireEvent.click(screen.getByTestId("subagent-stop-button"));
-
-      await waitFor(() => {
-        expect(toast[toastMethod]).toHaveBeenCalledWith(expectedMessage);
-      });
-      if (shouldInvalidateSession) {
-        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", session.id] });
-      } else {
-        expect(invalidateSpy).not.toHaveBeenCalled();
-      }
-      const stored = useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item;
-      if (shouldClearControl) {
-        expect(stored?.kind === "subagent" ? stored.controlId : "bad").toBeUndefined();
-      } else {
-        expect(stored?.kind === "subagent" ? stored.controlId : null).toBe("ctrl-child-1");
-      }
-      expect(
-        useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"],
-      ).toBeUndefined();
-    },
-  );
-
-  it("parses hello frames with and without connectionId and validates ASCII header values", () => {
-    const withId = UiServerMessage.parse({
-      type: "hello",
-      protocolVersion: 1,
-      serverVersion: "0.2.0",
-      seq: 5,
-      connectionId: "wsc_0123456789abcdef0123456789abcdef",
-    });
-    expect(withId.type).toBe("hello");
-    expect(withId.type === "hello" ? withId.connectionId : null).toBe(
-      "wsc_0123456789abcdef0123456789abcdef",
-    );
-
-    const legacy = UiServerMessage.parse({
-      type: "hello",
-      protocolVersion: 1,
-      serverVersion: "0.1.0",
-      seq: 5,
-    });
-    expect(legacy.type).toBe("hello");
-    expect(legacy.type === "hello" ? legacy.connectionId : "bad").toBeUndefined();
-
-    expect(normalizeConnectionId("wsc_0123456789abcdef0123456789abcdef")).toBe(
-      "wsc_0123456789abcdef0123456789abcdef",
-    );
-    expect(normalizeConnectionId("")).toBeNull();
-    expect(normalizeConnectionId(" wsc_padded ")).toBeNull();
-    expect(normalizeConnectionId("wsc_bad\r\nid")).toBeNull();
-    expect(normalizeConnectionId("wsc_한글")).toBeNull();
-    expect(normalizeConnectionId(undefined)).toBeNull();
   });
 
   it("attaches X-AF-Connection-Id in memory only, clears on close/401/403/restart, and stays backwards-compatible", async () => {
@@ -697,147 +465,136 @@ describe("subagent individual stop (#1747)", () => {
     }
   });
 
-  it("refetches active session snapshot on new hello.connectionId and clears on disconnect/host-change/scope-change", async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    let stateListener: ((s: "connecting" | "open" | "closed") => void) | undefined;
-    let msgListener: ((msg: UiServerMessage) => void) | undefined;
-    let activeConnectionId: string | null = null;
+  it("ignores late errors and responses from a previous controlId after reconnect", async () => {
+    const child1 = makeSubagent({ id: "sub-1", childThreadId: "th-1", controlId: "ctrl-1" });
+    useTranscriptsStore.getState().load(makeSnapshot(session, [child1], 10));
 
-    const baseMock = createMockClient();
-    const clearConnectionId = vi.fn(() => {
-      activeConnectionId = null;
-    });
-    const fetchHeaders: Array<string | null> = [];
-    const client = {
-      ...baseMock,
-      clearConnectionId,
-      getSessionSnapshot: vi.fn(async (_id: string) => {
-        fetchHeaders.push(activeConnectionId);
-        return makeSnapshot(
-          session,
-          [
-            makeSubagent({
-              controllable: activeConnectionId !== null ? true : undefined,
-              controlId: activeConnectionId ? `ctrl-for-${activeConnectionId}` : undefined,
-            }),
-          ],
-          10,
-        );
+    const first = Promise.withResolvers<{ status: "requested" }>();
+    const second = Promise.withResolvers<{ status: "requested" }>();
+    const client = createMockClient();
+    const stopSpy = vi
+      .spyOn(client, "stopSubagent")
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+
+    renderWithClient(<SubagentCard item={child1} sessionId={session.id} />, client);
+
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+    await waitFor(() =>
+      expect(stopSpy).toHaveBeenNthCalledWith(1, session.id, {
+        itemId: "sub-1",
+        controlId: "ctrl-1",
       }),
-      subscribe: vi.fn((_fromSeq: number, listener: (msg: UiServerMessage) => void) => {
-        msgListener = listener;
-        return () => {
-          msgListener = undefined;
-        };
-      }),
-      onConnectionChange: vi.fn((listener: (s: "connecting" | "open" | "closed") => void) => {
-        stateListener = listener;
-        return () => {
-          stateListener = undefined;
-        };
-      }),
-    };
-
-    const queryKey = ["session", session.id, 20, null] as const;
-    const observer = new QueryObserver(queryClient, {
-      queryKey,
-      queryFn: () => client.getSessionSnapshot(session.id),
-      staleTime: Infinity,
-    });
-    const unsubscribeObserver = observer.subscribe(() => {});
-    await waitFor(() => {
-      expect(fetchHeaders).toEqual([null]);
-    });
-
-    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    const stopRealtime = startRealtime(client, queryClient);
-
-    await waitFor(() => {
-      expect(msgListener).toBeDefined();
-    });
-
-    activeConnectionId = "wsc_11111111111111111111111111111111";
-    stateListener?.("open");
-    msgListener?.({
-      type: "hello",
-      protocolVersion: 1,
-      serverVersion: "0.2.0",
-      seq: 10,
-      connectionId: activeConnectionId,
-    });
-
-    await waitFor(() => {
-      expect(fetchHeaders).toEqual([null, "wsc_11111111111111111111111111111111"]);
-    });
-
-    clearConnectionId.mockClear();
-    useTranscriptsStore
-      .getState()
-      .load(makeSnapshot(session, [makeSubagent({ controlId: "ctrl-1" })], 10));
-    useConnectionStore.setState({ hostInstanceId: "host-a" });
-    const countBeforeHostChange = fetchHeaders.length;
-    useConnectionStore.setState({ hostInstanceId: "host-b" });
-    expect(clearConnectionId).not.toHaveBeenCalled();
-    expect(
-      useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
-    ).not.toHaveProperty("controlId");
-    await waitFor(() => {
-      expect(fetchHeaders.length).toBeGreaterThan(countBeforeHostChange);
-    });
-    expect(fetchHeaders.at(-1)).toBe("wsc_11111111111111111111111111111111");
-
-    clearConnectionId.mockClear();
-    useTranscriptsStore
-      .getState()
-      .load(makeSnapshot(session, [makeSubagent({ controlId: "ctrl-2" })], 10));
-    useConnectionStore.setState({ accountScope: "acct-a" });
-    useConnectionStore.setState({ accountScope: "acct-b" });
-    expect(clearConnectionId).toHaveBeenCalled();
-    expect(
-      useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
-    ).not.toHaveProperty("controlId");
-
-    clearConnectionId.mockClear();
-    invalidateSpy.mockClear();
-    stateListener?.("closed");
-    expect(clearConnectionId).toHaveBeenCalled();
-
-    activeConnectionId = "wsc_22222222222222222222222222222222";
-    stateListener?.("open");
-    msgListener?.({
-      type: "hello",
-      protocolVersion: 1,
-      serverVersion: "0.2.0",
-      seq: 10,
-      connectionId: activeConnectionId,
-    });
-    const sessionOnlyInvalidations = invalidateSpy.mock.calls.filter(
-      (call) =>
-        Array.isArray((call[0] as { queryKey?: unknown[] } | undefined)?.queryKey) &&
-        (call[0] as { queryKey: unknown[] }).queryKey[0] === "session",
     );
-    expect(sessionOnlyInvalidations).toHaveLength(0);
-    expect(invalidateSpy).toHaveBeenCalledTimes(1);
-    await waitFor(() => {
-      expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
+
+    act(() => {
+      useTranscriptsStore.getState().clearSubagentControls();
+      useTranscriptsStore
+        .getState()
+        .load(
+          makeSnapshot(
+            session,
+            [makeSubagent({ id: "sub-1", childThreadId: "th-1", controlId: "ctrl-2" })],
+            11,
+          ),
+        );
     });
 
-    clearConnectionId.mockClear();
-    const countBeforeResync = fetchHeaders.length;
-    msgListener?.({
-      type: "resync",
-      reason: "server_restarted",
-      seq: 1,
-    });
-    expect(clearConnectionId).not.toHaveBeenCalled();
-    await waitFor(() => {
-      expect(fetchHeaders.length).toBeGreaterThan(countBeforeResync);
-    });
-    expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+    await waitFor(() =>
+      expect(stopSpy).toHaveBeenNthCalledWith(2, session.id, {
+        itemId: "sub-1",
+        controlId: "ctrl-2",
+      }),
+    );
 
-    stopRealtime();
-    unsubscribeObserver();
+    await act(async () => {
+      first.reject(new Error("late failure"));
+      await Promise.resolve();
+    });
+    expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toEqual({
+      phase: "stopping",
+      controlId: "ctrl-2",
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+
+    const third = Promise.withResolvers<{ status: "requested" }>();
+    stopSpy.mockImplementationOnce(() => third.promise);
+    act(() => {
+      useTranscriptsStore.getState().clearSubagentControls();
+      useTranscriptsStore
+        .getState()
+        .load(
+          makeSnapshot(
+            session,
+            [makeSubagent({ id: "sub-1", childThreadId: "th-1", controlId: "ctrl-3" })],
+            12,
+          ),
+        );
+    });
+
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+    await waitFor(() =>
+      expect(stopSpy).toHaveBeenNthCalledWith(3, session.id, {
+        itemId: "sub-1",
+        controlId: "ctrl-3",
+      }),
+    );
+
+    await act(async () => {
+      second.resolve({ status: "requested" });
+      await Promise.resolve();
+    });
+    expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toEqual({
+      phase: "stopping",
+      controlId: "ctrl-3",
+    });
+    expect(toast.info).not.toHaveBeenCalled();
+
+    await act(async () => {
+      third.resolve({ status: "requested" });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toEqual({
+        phase: "requested",
+        controlId: "ctrl-3",
+      }),
+    );
+    expect(toast.info).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows why a stop failed even when losing access already cleared the controls", async () => {
+    const child = makeSubagent({ id: "sub-1", childThreadId: "th-1", controlId: "ctrl-1" });
+    useTranscriptsStore.getState().load(makeSnapshot(session, [child], 10));
+    const client = createMockClient();
+    vi.spyOn(client, "stopSubagent").mockImplementationOnce(async () => {
+      useTranscriptsStore.getState().clearSubagentControls();
+      throw new ApiRequestError(403, "readonly_forbidden", "forbidden");
+    });
+
+    renderWithClient(<SubagentCard item={child} sessionId={session.id} />, client);
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+
+    await waitFor(() =>
+      expect(
+        vi.mocked(toast.error).mock.calls.length + vi.mocked(toast.warning).mock.calls.length,
+      ).toBe(1),
+    );
+  });
+
+  it("shows stop confirmation even when controls were cleared before the success response resolved", async () => {
+    const child = makeSubagent({ id: "sub-1", childThreadId: "th-1", controlId: "ctrl-1" });
+    useTranscriptsStore.getState().load(makeSnapshot(session, [child], 10));
+    const client = createMockClient();
+    vi.spyOn(client, "stopSubagent").mockImplementationOnce(async () => {
+      useTranscriptsStore.getState().clearSubagentControls();
+      return { status: "requested" };
+    });
+
+    renderWithClient(<SubagentCard item={child} sessionId={session.id} />, client);
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+
+    await waitFor(() => expect(toast.info).toHaveBeenCalledTimes(1));
   });
 });

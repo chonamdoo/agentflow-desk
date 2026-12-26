@@ -37,6 +37,18 @@ test.beforeEach(async ({ page }) => {
   await api(page, "POST", "/setup/complete", {});
 });
 
+let language: string | undefined;
+
+test.beforeEach(async ({ page }) => {
+  const settings = await api<{ appearance: { language: string } }>(page, "GET", "/settings");
+  language = settings.appearance.language;
+  await api(page, "PATCH", "/settings", { appearance: { language: "en" } });
+});
+
+test.afterEach(async ({ page }) => {
+  if (language) await api(page, "PATCH", "/settings", { appearance: { language } });
+});
+
 type ThemeMode = "system" | "dark" | "light";
 
 async function setTheme(page: Page, theme: "dark" | "light") {
@@ -99,7 +111,7 @@ test("create an automation in the editor, export it, delete it and import it bac
 
   await test.step("delete it", async () => {
     await page.getByRole("button", { name: `Delete ${name}` }).click();
-    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.getByRole("button", { name: /^(Delete|삭제)$/ }).click();
     await expect(page).toHaveURL(/\/automations$/);
     await expect(page.getByTestId("automation-row").filter({ hasText: name })).toHaveCount(0);
   });

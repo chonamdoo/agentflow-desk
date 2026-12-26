@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.EnvironmentInfoDto
 import com.agentflow.mobile.core.network.dto.HealthResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
+import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.HostProfileStore
@@ -28,6 +29,7 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -59,6 +61,9 @@ class HostConnectionRepositoryImplTest {
         }
 
         override suspend fun readToken(profileId: String): String? = tokens[profileId]
+        override suspend fun forgetUnlistedTokens() {
+            tokens.keys.retainAll(mutableProfiles.value.map { it.id }.toSet())
+        }
     }
 
     private class FakeVpnMonitor : VpnTransportMonitor {
@@ -191,5 +196,42 @@ class HostConnectionRepositoryImplTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull() is UnauthorizedSessionException)
         assertFalse(botsRequested)
+    }
+
+    @Test
+    fun signOutActiveDeviceRemovesProfileOn401ButKeepsItOn403() = runTest {
+        val store = RecordingHostProfileStore()
+        val registry = ActiveHostRegistry()
+        val repoScope = TestScope(UnconfinedTestDispatcher(testScheduler))
+        var statusCode = 403
+        val api = object : StubApiService() {
+            override suspend fun signOut(): Response<SignOutResponseDto> =
+                Response.error(statusCode, """{"error":{"code":"err"}}""".toResponseBody())
+        }
+        val repo = HostConnectionRepositoryImpl(
+            store = store,
+            activeHostRegistry = registry,
+            unauthenticatedApiService = StubUnauthenticatedApi(),
+            vpnMonitor = FakeVpnMonitor(),
+            apiService = api,
+            biometricKeys = noBiometricKeys,
+            scope = repoScope,
+            clockMs = { 9_000L },
+        )
+        val profile = sampleProfile()
+        repo.saveAndActivateProfile(profile, "tok_active")
+        repoScope.advanceUntilIdle()
+        advanceUntilIdle()
+
+        assertTrue(repo.signOutActiveDevice().isFailure)
+        assertEquals(1, store.readProfiles().size)
+        assertEquals(profile.id, repo.activeProfile.value?.id)
+        assertEquals("tok_active", store.readToken(profile.id))
+
+        statusCode = 401
+        assertTrue(repo.signOutActiveDevice().isSuccess)
+        assertTrue(store.readProfiles().isEmpty())
+        assertNull(repo.activeProfile.value)
+        assertNull(store.readToken(profile.id))
     }
 }

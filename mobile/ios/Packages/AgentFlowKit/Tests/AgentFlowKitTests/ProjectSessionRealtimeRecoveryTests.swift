@@ -442,6 +442,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeResync).state
             case .subagentUpdated(let sid, let subagent):
                 state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: sid, subagent: subagent)).state
+            case .followupsUpdated(let sid, let followups):
+                state = reducer.reduce(state: state, intent: .realtimeFollowupsUpdated(sessionId: sid, followups: followups)).state
             case .disconnected(let sid):
                 state = reducer.reduce(state: state, intent: .realtimeDisconnected(sessionId: sid)).state
             }
@@ -974,14 +976,20 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                         )
                     )
                 }
-            case .postMessage(let sid, let text, let token, _, _),
-                 .postMessageWithMaterial(let sid, let text, let token, _, _, _),
+            case .postMessage(let sid, let text, let token, _, _, _),
+                 .postMessageWithMaterial(let sid, let text, let token, _, _, _, _),
                  .postMessageWithRecall(let sid, let text, let token, _, _, _, _, _):
                 dispatch(.messageSent(sessionId: sid, sentText: text, sendToken: token))
             case .postInterruptSession(let sid):
                 dispatch(.sessionInterrupted(sessionId: sid))
+            case .postSendQueuedNow(let sid, let messageId):
+                dispatch(.queuedMessageSentNow(sessionId: sid, messageId: messageId, remaining: []))
+            case .deleteQueuedMessage(let sid, let messageId, let restoredText, let attachmentCount):
+                dispatch(.queuedMessageCancelled(sessionId: sid, messageId: messageId, restoredText: restoredText, attachmentCount: attachmentCount, remaining: []))
             case .postStopSubagent(let sid, let itemId, let controlId):
                 dispatch(.subagentStopAccepted(sessionId: sid, itemId: itemId, controlId: controlId, status: .requested))
+            case .postQuestionResponse(let sid, let requestId, _):
+                dispatch(.questionSettled(sessionId: sid, requestId: requestId))
             case .clearRealtimeConnectionId:
                 break
             }

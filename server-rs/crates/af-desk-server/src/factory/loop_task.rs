@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -18,26 +19,29 @@ use af_factory_core::{
     AutonomyMode, CiStatus, DiffIntegrity, Effect, FactoryLimits, GateReport, HeldPreviousStage,
     HeldReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase,
     LoopState, Observations, PauseReason, PrRef, ReviewManifest, RunDesired, RunEndOutcome,
-    StageData, StopReason, Timestamp, VerifySubstage, WaitingKind, WorkType, admit_issue,
-    classify_by_labels, counts_as_consecutive_failure, evaluate_ci, is_issue_eligible_for_intake,
-    is_transient_start_code, is_trusted_author, plan as plan_factory_effects, sort_queued_items,
+    StageData, StopReason, Timestamp, VerifySubstage, WORKER_REFUSED_CODE, WaitingKind, WorkType,
+    admit_issue, classify_by_labels, counts_as_consecutive_failure, evaluate_ci,
+    is_issue_eligible_for_intake, is_transient_start_code, is_trusted_author,
+    plan as plan_factory_effects, sort_queued_items,
 };
-use af_protocol::{FactoryStartThrottle, FactoryThrottleReason};
+use af_protocol::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 
+use crate::capability::State;
 use crate::config::HostMode;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::af_port::is_valid_commit_sha;
+use crate::factory::health_port::{HealthPort, HttpsHealth};
 use crate::factory::ports::{
-    AbortOutcome, AfPort, BoardCapacity, BoardRunObservation, BoardSnapshot, CostAmount, DoneSha,
-    FactoryClock, GithubPort, InboxNotice, InboxPort, InboxPrRef, IssueSnapshot, IssueState,
-    PortError, PortFuture, PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome,
-    StartRequest,
+    AbortOutcome, AfPort, BoardCapacity, BoardRunEntry, BoardRunObservation, BoardSnapshot,
+    CostAmount, DoneSha, FactoryClock, GithubPort, InboxNotice, InboxPort, InboxPrRef,
+    IssueSnapshot, IssueState, PortError, PortFuture, PrSnapshot, PrState, ProjectRef, RepoRef,
+    RunId, StartOutcome, StartRequest,
 };
 use crate::factory::vision::{
     DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError,
@@ -45,9 +49,17 @@ use crate::factory::vision::{
     resolve_start_protected_paths,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
+use crate::features::af_cli::coding_worker::{configured_provider, select_coding_worker};
+use crate::features::af_cli::unrecorded_run::{
+    RunProvider, observed_run_provider, unrecorded_run_notice,
+};
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
+use crate::providers::SupportedProvider;
 use crate::routes_wave0::HostModeHandle;
+
+mod post_merge_revert;
+pub mod post_merge_watch;
 
 pub const FACTORY_WORKER_GH_UNAUTHENTICATED_REASON: &str = "gh_unauthenticated";
 pub const FACTORY_WORKER_DETACHED_REASON: &str = "no_autonomous_worker_attached";
@@ -128,6 +140,33 @@ impl FactoryLoopConfig {
     }
 }
 
+fn with_inbox_input<T>(
+    notice: &InboxNotice,
+    save: impl FnOnce(&FactoryInboxNoticeInput<'_>) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let pr_value = notice.pr.as_ref().map(serde_json::to_value).transpose()?;
+    let wire_kind = match &notice.kind {
+        InboxKind::ReadyToMerge => "pr_review",
+        InboxKind::Held { .. } => "conflict",
+        InboxKind::LoopPaused { .. } | InboxKind::WorkerNotice => "message",
+        InboxKind::SpecApproval => "spec_approval",
+    };
+    let priority = match notice.priority {
+        InboxPriority::High => "high",
+        InboxPriority::Normal => "normal",
+    };
+    save(&FactoryInboxNoticeInput {
+        project_id: &notice.project_id,
+        item_id: &notice.item_id,
+        core_kind: &notice.kind,
+        wire_kind,
+        priority,
+        title: &notice.title,
+        body: notice.detail.as_deref(),
+        pr: pr_value.as_ref(),
+    })
+}
+
 pub struct DbInboxPort {
     db: Arc<DeskDb>,
 }
@@ -141,35 +180,10 @@ impl DbInboxPort {
 impl InboxPort for DbInboxPort {
     fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let pr_value = notice
-                .pr
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|err| PortError::Io(err.to_string()))?;
-            let db = Arc::clone(&self.db);
-            run_db(&db, move |conn| {
-                let wire_kind = match &notice.kind {
-                    InboxKind::ReadyToMerge => "pr_review",
-                    InboxKind::Held { .. } => "conflict",
-                    InboxKind::LoopPaused { .. } => "message",
-                    InboxKind::SpecApproval => "spec_approval",
-                };
-                let priority = match notice.priority {
-                    InboxPriority::High => "high",
-                    InboxPriority::Normal => "normal",
-                };
-                conn.raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                    project_id: &notice.project_id,
-                    item_id: &notice.item_id,
-                    core_kind: &notice.kind,
-                    wire_kind,
-                    priority,
-                    title: &notice.title,
-                    body: notice.detail.as_deref(),
-                    pr: pr_value.as_ref(),
+            run_db(&self.db, move |db| {
+                with_inbox_input(&notice, |input| {
+                    db.raise_factory_inbox_notice(input).map(|_| ())
                 })
-                .map(|_| ())
             })
             .await
             .map_err(|err| PortError::Io(err.to_string()))
@@ -284,6 +298,8 @@ struct ResumeCursor {
 
 struct GhUnauthContext<'a> {
     project_id: &'a str,
+    settings: &'a Value,
+    existing_loop_obj: &'a Map<String, Value>,
     entry: &'a ProjectWorkerHandle,
     mode: AutonomyMode,
     loop_state: &'a mut LoopState,
@@ -325,9 +341,17 @@ enum GhRepoState<'a> {
     Ready(&'a RepoRef),
 }
 
+struct WorkerNotice {
+    key: String,
+    state: String,
+    title: String,
+    detail: String,
+}
+
 struct PassWorkCtx<'a> {
     project_id: &'a str,
     project: &'a ProjectRecord,
+    settings: &'a Value,
     project_ref: &'a ProjectRef,
     entry: &'a ProjectWorkerHandle,
     worker: &'a FactoryWorkerStatus,
@@ -446,7 +470,7 @@ struct ProjectWorkerHandle {
 }
 
 impl ProjectWorkerHandle {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
             notify: Arc::new(Notify::new()),
@@ -491,10 +515,14 @@ pub struct FactorySupervisor {
     attach_supervisor: Mutex<Option<Arc<AfAttachSupervisor>>>,
     utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     global_kill_switch: AtomicBool,
+    post_merge_watch_open: AtomicBool,
+    health_port: Mutex<Arc<dyn HealthPort>>,
+    health_answers: Mutex<HashMap<String, (Timestamp, post_merge_watch::HealthAnswer)>>,
     viewer_login_cache: Mutex<Option<CachedViewerLogin>>,
     local_shutdown_tx: watch::Sender<bool>,
     server_shutdown_rx: watch::Receiver<bool>,
     projects: Mutex<HashMap<String, Arc<ProjectWorkerHandle>>>,
+    notice_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     reconciler_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     on_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
@@ -524,10 +552,16 @@ impl FactorySupervisor {
             attach_supervisor: Mutex::new(None),
             utility_executor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
+            post_merge_watch_open: AtomicBool::new(
+                post_merge_watch::capability_state() == State::Available,
+            ),
+            health_port: Mutex::new(Arc::new(HttpsHealth)),
+            health_answers: Mutex::new(HashMap::new()),
             viewer_login_cache: Mutex::new(None),
             local_shutdown_tx,
             server_shutdown_rx,
             projects: Mutex::new(HashMap::new()),
+            notice_locks: Mutex::new(HashMap::new()),
             reconciler_task: Mutex::new(None),
             #[cfg(test)]
             on_test_hook: None,
@@ -541,7 +575,7 @@ impl FactorySupervisor {
             .unwrap_or_else(|p| p.into_inner()) = attach;
     }
 
-    pub(crate) fn set_utility_executor(
+    pub fn set_utility_executor(
         &self,
         exec: Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>,
     ) {
@@ -654,9 +688,19 @@ impl FactorySupervisor {
         };
         for tracked_id in tracked_ids {
             if !active_autonomous.contains(&tracked_id) {
+                let notice_lock = self.notice_lock(&tracked_id);
+                let _notice_guard = notice_lock.lock().await;
                 self.stop_project_task(&tracked_id);
             }
         }
+    }
+
+    fn notice_lock(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .notice_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(locks.entry(project_id.to_string()).or_default())
     }
 
     fn get_or_create_project_handle(&self, project_id: &str) -> Arc<ProjectWorkerHandle> {
@@ -1170,6 +1214,7 @@ impl FactorySupervisor {
                 let mut abort_ctx = PassWorkCtx {
                     project_id,
                     project: &project,
+                    settings: &settings,
                     project_ref: &project_ref,
                     entry: &entry,
                     worker: &worker,
@@ -1207,6 +1252,10 @@ impl FactorySupervisor {
                     factory_enabled_at,
                 },
             );
+            let worker_fields = self
+                .retire_worker_state(project_id, stop_reason, &mut progress)
+                .await?;
+            next_loop.extend(worker_fields.clone());
             let mut resumed_loop_state = loop_state.apply_resume();
             normalize_sticky_pause(&mut resumed_loop_state, &limits);
             let mut resumed_next_loop = Map::new();
@@ -1223,6 +1272,7 @@ impl FactorySupervisor {
                     factory_enabled_at,
                 },
             );
+            resumed_next_loop.extend(worker_fields);
             self.persist_loop_summary_checked(
                 project_id,
                 resume.seq,
@@ -1248,6 +1298,40 @@ impl FactorySupervisor {
         let mut viewer_login: Option<String> = None;
         let mut last_gh_error: Option<String> = None;
         let healthy_worker = self.resolve_worker_status();
+
+        if items
+            .iter()
+            .any(|row| row.state.stage() == ItemStage::Watching)
+        {
+            let mut watch_ctx = PassWorkCtx {
+                project_id,
+                project: &project,
+                settings: &settings,
+                project_ref: &project_ref,
+                entry: &entry,
+                worker: &worker,
+                limits: &limits,
+                now,
+                now_rfc3339: &now_rfc3339,
+                gh_repo: repo
+                    .as_ref()
+                    .map_or(GhRepoState::Unconfigured, GhRepoState::Ready),
+                observed_issues: &BTreeMap::new(),
+                observed_prs: &BTreeMap::new(),
+                awaiting_merge_commit: &HashSet::new(),
+                loop_state: &mut loop_state,
+                progress: &mut progress,
+                last_error: &mut last_gh_error,
+                board_dirty: &mut false,
+                resume: &mut resume,
+            };
+            if let Some(report) = self
+                .process_post_merge_watches(&mut watch_ctx, &mut items)
+                .await?
+            {
+                return Ok(report);
+            }
+        }
 
         if repo.is_some() {
             if let Some(cached) = self.cached_viewer_login(now) {
@@ -1284,6 +1368,8 @@ impl FactorySupervisor {
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
                                     project_id,
+                                    settings: &settings,
+                                    existing_loop_obj: &existing_loop_obj,
                                     entry: &entry,
                                     mode,
                                     loop_state: &mut loop_state,
@@ -1386,6 +1472,8 @@ impl FactorySupervisor {
                                 .finish_gh_unauthenticated(
                                     GhUnauthContext {
                                         project_id,
+                                        settings: &settings,
+                                        existing_loop_obj: &existing_loop_obj,
                                         entry: &entry,
                                         mode,
                                         loop_state: &mut loop_state,
@@ -1465,6 +1553,8 @@ impl FactorySupervisor {
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
                                     project_id,
+                                    settings: &settings,
+                                    existing_loop_obj: &existing_loop_obj,
                                     entry: &entry,
                                     mode,
                                     loop_state: &mut loop_state,
@@ -1521,6 +1611,8 @@ impl FactorySupervisor {
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
                                     project_id,
+                                    settings: &settings,
+                                    existing_loop_obj: &existing_loop_obj,
                                     entry: &entry,
                                     mode,
                                     loop_state: &mut loop_state,
@@ -1631,17 +1723,7 @@ impl FactorySupervisor {
                         return Ok(report);
                     }
                     match self
-                        .apply_event_or_skip(
-                            project_id,
-                            &row.id,
-                            current_rev,
-                            ItemEvent::MergedObserved {
-                                sha,
-                                watch_main_ci: false,
-                                at: now,
-                            },
-                            &now_rfc3339,
-                        )
+                        .observe_merge(row, &limits, sha, now, &now_rfc3339)
                         .await?
                     {
                         Some(updated) => {
@@ -1651,7 +1733,10 @@ impl FactorySupervisor {
                             *row = updated;
                             progress.cleanup_events = progress.cleanup_events.saturating_add(1);
                             if prev_stage == ItemStage::Verifying
-                                && current_state.stage() == ItemStage::Merged
+                                && matches!(
+                                    current_state.stage(),
+                                    ItemStage::Merged | ItemStage::Watching
+                                )
                             {
                                 self.record_success_with_resume_sync(
                                     project_id,
@@ -1979,6 +2064,11 @@ impl FactorySupervisor {
             }
         }
 
+        if let Some(board) = board_snapshot.as_ref() {
+            self.record_observed_providers(&project, &settings, board, &mut items, &now_rfc3339)
+                .await?;
+        }
+
         recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let mut board_dirty = false;
         let mut start_throttled = cost_unverified_throttle.is_some();
@@ -1993,6 +2083,7 @@ impl FactorySupervisor {
             let mut work_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
+                settings: &settings,
                 project_ref: &project_ref,
                 entry: &entry,
                 worker: &worker,
@@ -2116,6 +2207,7 @@ impl FactorySupervisor {
             let mut work_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
+                settings: &settings,
                 project_ref: &project_ref,
                 entry: &entry,
                 worker: &worker,
@@ -2188,6 +2280,62 @@ impl FactorySupervisor {
         if let Some(err) = inbox_err {
             record_error(&mut last_gh_error, err);
         }
+        let notice_lock = self.notice_lock(project_id);
+        let notice_guard = notice_lock.lock().await;
+        let pid_mode = project_id.to_string();
+        let current_mode = run_db(&self.db, move |db| db.get_project(&pid_mode))
+            .await
+            .map_err(|err| err.to_string())?
+            .autonomy_mode;
+        let factory_on = parse_autonomy_mode(&current_mode).is_autonomous_factory();
+        if !factory_on {
+            return Ok(progress.into_report(
+                project_id,
+                LoopPhase::Stopped,
+                Some(StopReason::ManualOrAssisted),
+                worker,
+            ));
+        }
+        let judge = || waiting_worker_refusal(&core_items, &latest_project, &settings, &limits);
+        let worker_refusal = if loop_state.effective_pause_reason(&limits).is_some() {
+            persisted_worker_refusal(&existing_loop_obj).and_then(|_| judge())
+        } else {
+            judge()
+        };
+        let mut worker_notices: Vec<WorkerNotice> = worker_refusal
+            .iter()
+            .map(|refusal| worker_refusal_notice(&latest_project, refusal))
+            .collect();
+        let mut unobserved_notices = HashSet::new();
+        for row in items
+            .iter()
+            .filter(|row| row.state.provider.is_none() && row.state.live_build_run().is_some())
+        {
+            match board_snapshot
+                .as_ref()
+                .and_then(|board| board_run_of(board, &row.state))
+            {
+                Some(run) => worker_notices.extend(self.unrecorded_run_notice_for(
+                    &latest_project,
+                    &settings,
+                    &row.state,
+                    run,
+                    &mut unobserved_notices,
+                )),
+                None => {
+                    unobserved_notices.insert(unrecorded_notice_key(&row.id));
+                }
+            }
+        }
+        let worker_notices_val = self
+            .reconcile_worker_notices(
+                project_id,
+                worker_notices,
+                &unobserved_notices,
+                &mut progress,
+                &mut last_gh_error,
+            )
+            .await?;
         normalize_sticky_pause(&mut loop_state, &limits);
         let phase = loop_state.compute_phase(&core_items, &limits);
         let mut next_loop = Map::new();
@@ -2210,6 +2358,9 @@ impl FactorySupervisor {
         next_loop.insert("lastError".to_string(), err_val.clone());
         let start_throttle_val = json!(cost_unverified_throttle);
         next_loop.insert("startThrottle".to_string(), start_throttle_val.clone());
+        let worker_refusal_val = json!(worker_refusal);
+        next_loop.insert("workerRefusal".to_string(), worker_refusal_val.clone());
+        next_loop.insert("workerNotices".to_string(), worker_notices_val.clone());
 
         let mut resumed_loop_state = loop_state.apply_resume();
         normalize_sticky_pause(&mut resumed_loop_state, &limits);
@@ -2230,6 +2381,8 @@ impl FactorySupervisor {
         );
         resumed_next_loop.insert("lastError".to_string(), err_val);
         resumed_next_loop.insert("startThrottle".to_string(), start_throttle_val);
+        resumed_next_loop.insert("workerRefusal".to_string(), worker_refusal_val);
+        resumed_next_loop.insert("workerNotices".to_string(), worker_notices_val);
 
         let persisted = self
             .persist_loop_summary_checked(
@@ -2241,6 +2394,7 @@ impl FactorySupervisor {
                 Value::Object(resumed_next_loop),
             )
             .await?;
+        drop(notice_guard);
         let final_phase = persisted
             .get("state")
             .and_then(Value::as_str)
@@ -3086,6 +3240,8 @@ impl FactorySupervisor {
                             .flatten()
                             .is_some();
                         if !already_open
+                            && !row.state.has_failed_after_merge()
+                            && !matches!(notice.kind, InboxKind::LoopPaused { .. })
                             && let Some(detail_text) = notice.detail.as_deref()
                             && detail_text.chars().count() > 200
                         {
@@ -3118,6 +3274,196 @@ impl FactorySupervisor {
             }
         }
         (raised, resolved, first_error)
+    }
+
+    async fn record_observed_providers(
+        &self,
+        project: &ProjectRecord,
+        settings: &Value,
+        board: &BoardSnapshot,
+        items: &mut [FactoryItemStateRow],
+        at: &str,
+    ) -> Result<(), String> {
+        let configured = configured_provider(None, project.default_provider.as_deref(), settings);
+        for row in items
+            .iter_mut()
+            .filter(|row| row.state.provider.is_none() && !row.state.is_terminal())
+        {
+            let Some(RunProvider::Recorded(provider)) = board_run_of(board, &row.state)
+                .and_then(|run| observed_run_provider(run.provider.as_deref(), configured))
+            else {
+                continue;
+            };
+            let event = ItemEvent::ProviderSelected {
+                provider: provider.id().to_string(),
+            };
+            if let Some(updated) = self
+                .apply_event_or_skip(&project.id, &row.id, row.rev, event, at)
+                .await?
+            {
+                *row = updated;
+            }
+        }
+        Ok(())
+    }
+
+    fn unrecorded_run_notice_for(
+        &self,
+        project: &ProjectRecord,
+        settings: &Value,
+        item: &ItemState,
+        run: &BoardRunEntry,
+        unobserved: &mut HashSet<String>,
+    ) -> Option<WorkerNotice> {
+        let configured = configured_provider(None, project.default_provider.as_deref(), settings);
+        let RunProvider::Unrecorded(provider) =
+            observed_run_provider(run.provider.as_deref(), configured)?
+        else {
+            return None;
+        };
+        if run.is_live_free() {
+            return None;
+        }
+        let Some(blocked) = self.attach_supervisor().map_or(Some(None), |attach| {
+            attach.settled_run_block(run.run.as_str())
+        }) else {
+            unobserved.insert(unrecorded_notice_key(&item.id));
+            return None;
+        };
+        let text = unrecorded_run_notice(provider, blocked.as_deref());
+        Some(WorkerNotice {
+            key: unrecorded_notice_key(&item.id),
+            state: text.clone(),
+            title: format!("{} #{}: {text}", project.name, item.issue.number),
+            detail: item.issue.title.clone(),
+        })
+    }
+
+    async fn reconcile_worker_notices(
+        &self,
+        project_id: &str,
+        desired: Vec<WorkerNotice>,
+        unobserved: &HashSet<String>,
+        progress: &mut PassProgress,
+        last_error: &mut Option<String>,
+    ) -> Result<Value, String> {
+        let pid = project_id.to_string();
+        let row = run_db(&self.db, move |db| db.get_factory_loop_row(&pid))
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut open: BTreeMap<String, String> = row
+            .and_then(|r| r.loop_data.get("workerNotices").cloned())
+            .and_then(|raw| serde_json::from_value(raw).ok())
+            .unwrap_or_default();
+        let stale: Vec<String> = open
+            .keys()
+            .filter(|key| !unobserved.contains(*key) && !desired.iter().any(|n| n.key == **key))
+            .cloned()
+            .collect();
+        for key in stale {
+            match self.ports.inbox.resolve(project_id, &key).await {
+                Ok(()) => {
+                    open.remove(&key);
+                    progress.inbox_resolved = progress.inbox_resolved.saturating_add(1);
+                }
+                Err(err) => record_error(last_error, err.to_string()),
+            }
+        }
+        for notice in desired {
+            if open.get(&notice.key) == Some(&notice.state) {
+                continue;
+            }
+            let raised = InboxNotice {
+                project_id: project_id.to_string(),
+                item_id: notice.key.clone(),
+                kind: InboxKind::WorkerNotice,
+                priority: InboxPriority::Normal,
+                title: notice.title,
+                detail: Some(notice.detail),
+                pr: None,
+            };
+            match self.ports.inbox.raise(raised).await {
+                Ok(()) => {
+                    open.insert(notice.key, notice.state);
+                    progress.inbox_raised = progress.inbox_raised.saturating_add(1);
+                }
+                Err(err) => record_error(last_error, err.to_string()),
+            }
+        }
+        Ok(json!(open))
+    }
+
+    pub async fn hold_worker_notices(&self, project_id: &str) -> OwnedMutexGuard<()> {
+        self.notice_lock(project_id).lock_owned().await
+    }
+
+    pub async fn retire_manual_project(
+        &self,
+        project_id: &str,
+        _held: OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
+        self.stop_project_task(project_id);
+        self.close_worker_notices(project_id).await
+    }
+
+    async fn close_worker_notices(&self, project_id: &str) -> Result<(), String> {
+        let pid = project_id.to_string();
+        let Some(row) = run_db(&self.db, move |db| db.get_factory_loop_row(&pid))
+            .await
+            .map_err(|err| err.to_string())?
+            .filter(|row| {
+                row.loop_data
+                    .get("workerNotices")
+                    .and_then(Value::as_object)
+                    .is_some_and(|open| !open.is_empty())
+            })
+        else {
+            return Ok(());
+        };
+        let fields = self
+            .retire_worker_state(
+                project_id,
+                StopReason::ManualOrAssisted,
+                &mut PassProgress::default(),
+            )
+            .await?;
+        let pid = project_id.to_string();
+        let patch = Value::Object(fields);
+        run_db(&self.db, move |db| {
+            db.merge_factory_loop_state_checking_resume(
+                &pid, 0, &row.state, &patch, &row.state, &patch,
+            )
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        sync_db_events_and_notify(&self.db, &self.realtime).await;
+        Ok(())
+    }
+
+    async fn retire_worker_state(
+        &self,
+        project_id: &str,
+        stop_reason: StopReason,
+        progress: &mut PassProgress,
+    ) -> Result<Map<String, Value>, String> {
+        let mut fields = Map::new();
+        if matches!(
+            stop_reason,
+            StopReason::Disabled | StopReason::ManualOrAssisted
+        ) {
+            let notices = self
+                .reconcile_worker_notices(
+                    project_id,
+                    Vec::new(),
+                    &HashSet::new(),
+                    progress,
+                    &mut None,
+                )
+                .await?;
+            fields.insert("workerRefusal".to_string(), Value::Null);
+            fields.insert("workerNotices".to_string(), notices);
+        }
+        Ok(fields)
     }
 
     async fn process_verifying_publish(
@@ -3469,6 +3815,18 @@ impl FactorySupervisor {
         else {
             return Ok(StartCallResult::Continued);
         };
+        let Ok(provider) = select_item_worker(&row.state, ctx.project, ctx.settings) else {
+            if !is_queued {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                let event = ItemEvent::StartDeferred {
+                    code: WORKER_REFUSED_CODE.to_string(),
+                };
+                let _ = self.apply_row_event(ctx, row, event).await?;
+            }
+            return Ok(StartCallResult::Continued);
+        };
         let protected_paths = match resolve_start_protected_paths(
             Path::new(&ctx.project.path),
             &ctx.project.vision_path,
@@ -3501,23 +3859,30 @@ impl FactorySupervisor {
             IssueBodyResolution::StopStartingMore => return Ok(StartCallResult::StopStartingMore),
             IssueBodyResolution::Stopped(report) => return Ok(StartCallResult::Stopped(report)),
         };
-        if is_queued {
-            if let Some(report) = self.mid_pass_stop(ctx).await? {
-                return Ok(StartCallResult::Stopped(report));
-            }
-            if !self
-                .apply_row_event(ctx, row, ItemEvent::StartInitiated)
-                .await?
-            {
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(StartCallResult::Stopped(report));
+        }
+        if row.state.provider.is_none() {
+            let event = ItemEvent::ProviderSelected {
+                provider: provider.id().to_string(),
+            };
+            if !self.apply_row_event(ctx, row, event).await? {
                 return Ok(StartCallResult::Continued);
             }
+        }
+        if is_queued
+            && !self
+                .apply_row_event(ctx, row, ItemEvent::StartInitiated)
+                .await?
+        {
+            return Ok(StartCallResult::Continued);
         }
         let req = StartRequest {
             request_id: planned_req_id,
             origin: planned_origin,
             title: planned_title,
             issue_body,
-            provider: af_coding_provider(ctx.project.default_provider.as_deref()),
+            provider: provider.id().to_string(),
             composition: None,
             protected_paths,
         };
@@ -3594,7 +3959,7 @@ impl FactorySupervisor {
                         host_mode: stop_host_mode,
                         scope_paused: stop_global_kill,
                         project_paused: stop_project_kill,
-                        explicit_provider: stop_provider.as_deref(),
+                        explicit_provider: Some(&stop_provider),
                         explicit_model: None,
                         write_target: Some(&stop_repo_path),
                     },
@@ -3638,13 +4003,13 @@ impl FactorySupervisor {
                         },
                         scope_paused: shadow_global_kill,
                         project_paused: shadow_project_kill,
-                        explicit_provider: shadow_provider.as_deref(),
+                        explicit_provider: Some(&shadow_provider),
                         explicit_model: None,
                         write_target: Some(&shadow_repo_path),
                         actual: crate::policy_shadow::ActualExecution {
                             will_start: true,
                             deny_reason: None,
-                            provider: shadow_provider.clone(),
+                            provider: Some(shadow_provider.clone()),
                             model: None,
                             account: None,
                             autonomy: None,
@@ -3827,6 +4192,7 @@ impl FactorySupervisor {
                         let mut abort_ctx = PassWorkCtx {
                             project_id: args.project_id,
                             project: &project,
+                            settings: &Value::Null,
                             project_ref: &project_ref,
                             entry: args.entry,
                             worker: args.worker,
@@ -3872,6 +4238,11 @@ impl FactorySupervisor {
                     Value::String(args.now_rfc3339.to_string()),
                 );
                 write_safety_loop_fields(&mut resumed_loop, &resumed_loop_state);
+                let worker_fields = self
+                    .retire_worker_state(args.project_id, stop_reason, &mut args.progress)
+                    .await?;
+                next_loop.extend(worker_fields.clone());
+                resumed_loop.extend(worker_fields);
                 self.persist_loop_summary_checked(
                     args.project_id,
                     args.resume.seq,
@@ -3893,7 +4264,7 @@ impl FactorySupervisor {
 
     async fn finish_gh_unauthenticated(
         &self,
-        ctx: GhUnauthContext<'_>,
+        mut ctx: GhUnauthContext<'_>,
         err_msg: String,
     ) -> Result<PassReport, String> {
         self.clear_viewer_login_cache();
@@ -3916,6 +4287,46 @@ impl FactorySupervisor {
         self.sync_resume_from_db(ctx.project_id, ctx.entry, ctx.loop_state, ctx.resume)
             .await?;
         let core_items: Vec<ItemState> = ctx.items.iter().map(|r| r.state.clone()).collect();
+        let notice_lock = self.notice_lock(ctx.project_id);
+        let _notice_guard = notice_lock.lock().await;
+        let pid = ctx.project_id.to_string();
+        let latest_project = run_db(&self.db, move |db| db.get_project(&pid))
+            .await
+            .map_err(|err| err.to_string())?;
+        if !parse_autonomy_mode(&latest_project.autonomy_mode).is_autonomous_factory() {
+            return Ok(ctx.progress.into_report(
+                ctx.project_id,
+                LoopPhase::Stopped,
+                Some(StopReason::ManualOrAssisted),
+                worker,
+            ));
+        }
+        let mut worker_fields = Map::new();
+        if persisted_worker_refusal(ctx.existing_loop_obj).is_some() {
+            let refusal =
+                waiting_worker_refusal(&core_items, &latest_project, ctx.settings, ctx.limits);
+            let desired = refusal
+                .iter()
+                .map(|refusal| worker_refusal_notice(&latest_project, refusal))
+                .collect();
+            let unobserved: HashSet<String> = ctx
+                .items
+                .iter()
+                .filter(|row| row.state.provider.is_none() && row.state.live_build_run().is_some())
+                .map(|row| unrecorded_notice_key(&row.id))
+                .collect();
+            let notices = self
+                .reconcile_worker_notices(
+                    ctx.project_id,
+                    desired,
+                    &unobserved,
+                    &mut ctx.progress,
+                    &mut None,
+                )
+                .await?;
+            worker_fields.insert("workerRefusal".to_string(), json!(refusal));
+            worker_fields.insert("workerNotices".to_string(), notices);
+        }
         normalize_sticky_pause(ctx.loop_state, ctx.limits);
         let phase = ctx.loop_state.compute_phase(&core_items, ctx.limits);
         let mut next_loop = Map::new();
@@ -3933,6 +4344,7 @@ impl FactorySupervisor {
             },
         );
         next_loop.insert("lastError".to_string(), Value::String(err_msg.clone()));
+        next_loop.extend(worker_fields.clone());
 
         let mut resumed_loop_state = ctx.loop_state.apply_resume();
         normalize_sticky_pause(&mut resumed_loop_state, ctx.limits);
@@ -3952,6 +4364,7 @@ impl FactorySupervisor {
             },
         );
         resumed_loop.insert("lastError".to_string(), Value::String(err_msg));
+        resumed_loop.extend(worker_fields);
 
         let persisted = self
             .persist_loop_summary_checked(
@@ -3989,14 +4402,7 @@ impl FactorySupervisor {
             db.apply_item_event(&pid, &iid, expected_rev, &event, &ts)
         })
         .await;
-        match res {
-            Ok(row) => Ok(Some(row)),
-            Err(DbError::Conflict {
-                code: "factory_item_rev_mismatch" | "invalid_factory_transition",
-                ..
-            }) => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
+        post_merge_watch::skip_stale(res)
     }
 
     async fn sync_resume_from_db(
@@ -4146,12 +4552,19 @@ fn build_inbox_notice(
     kind: InboxKind,
     priority: InboxPriority,
 ) -> InboxNotice {
-    let pr = item.attached_pr().map(|pr| InboxPrRef {
-        number: pr.number,
-        url: pr.url.clone(),
-        state: "open".to_string(),
-        title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
-    });
+    let pr = item
+        .attached_pr()
+        .map(|pr| (pr.number, pr.url.as_str(), "open"))
+        .or(item
+            .post_merge
+            .as_ref()
+            .and_then(post_merge_watch::notice_pr))
+        .map(|(number, url, state)| InboxPrRef {
+            number,
+            url: url.to_string(),
+            state: state.to_string(),
+            title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
+        });
     let pr_detail = item
         .attached_pr()
         .map(|pr| format!("PR #{}: {} ({})", pr.number, pr.url, pr.head_sha));
@@ -4162,11 +4575,21 @@ fn build_inbox_notice(
         },
         _ => None,
     };
+    let failed_watch = item
+        .post_merge
+        .as_ref()
+        .filter(|_| item.has_failed_after_merge());
     let (title, detail) = match kind {
-        InboxKind::ReadyToMerge => (
-            format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
-            pr_detail,
-        ),
+        InboxKind::ReadyToMerge => match failed_watch {
+            Some(record) => {
+                let (title, detail) = post_merge_watch::post_merge_notice_text(item, record);
+                (title, Some(detail))
+            }
+            None => (
+                format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
+                pr_detail,
+            ),
+        },
         InboxKind::Held { reason } => {
             let reason_label = match reason {
                 HeldReason::ProtectedPath => "보호 경로 수정",
@@ -4239,9 +4662,27 @@ fn build_inbox_notice(
             };
             (title, detail)
         }
-        InboxKind::LoopPaused { reason } => (
-            format!("공장 루프 일시 정지: {reason:?}"),
-            Some(format!("이슈 #{}", item.issue.number)),
+        InboxKind::LoopPaused { reason } => match item.post_merge.as_ref() {
+            Some(record) if reason == PauseReason::Regression => {
+                let (title, detail) = post_merge_watch::post_merge_notice_text(item, record);
+                (title, Some(detail))
+            }
+            _ => {
+                let label = match reason {
+                    PauseReason::DailyBudget => "하루 예산을 다 썼어요",
+                    PauseReason::DailyBudgetRequired => "하루 예산이 없어요",
+                    PauseReason::Failures => "연속으로 실패했어요",
+                    PauseReason::Regression => "병합 뒤 문제가 생겼어요",
+                };
+                (
+                    format!("공장이 멈췄어요: {label}"),
+                    Some(format!("이슈 #{}", item.issue.number)),
+                )
+            }
+        },
+        InboxKind::WorkerNotice => (
+            format!("작업자 확인: #{} {}", item.issue.number, item.issue.title),
+            None,
         ),
         InboxKind::SpecApproval => (
             format!(
@@ -4346,62 +4787,10 @@ pub fn classify_by_keywords(title: &str) -> WorkType {
     WorkType::Chore
 }
 
-pub fn resolve_project_repo(project: &ProjectRecord) -> Option<RepoRef> {
-    if let Some(gh) = project.github.as_ref() {
-        if let (Some(owner), Some(name)) = (
-            gh.get("owner").and_then(Value::as_str),
-            gh.get("repo")
-                .or_else(|| gh.get("name"))
-                .and_then(Value::as_str),
-        ) && let Ok(parsed) = RepoRef::new(owner, name)
-        {
-            return Some(parsed);
-        }
-        if let Some(slug) = gh
-            .get("fullName")
-            .or_else(|| gh.get("slug"))
-            .and_then(Value::as_str)
-            && let Ok(parsed) = RepoRef::parse(slug)
-        {
-            return Some(parsed);
-        }
-    }
-    parse_github_origin_from_git_config(Path::new(&project.path))
-}
-
-fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
-    let config_path = repo_root.join(".git").join("config");
-    let raw = fs::read_to_string(config_path).ok()?;
-    let mut in_origin = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_origin = trimmed == "[remote \"origin\"]";
-            continue;
-        }
-        if !in_origin {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("url") {
-            return parse_github_remote_url(value.trim());
-        }
-    }
-    None
-}
-
-pub(crate) fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
-    let stripped = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
-        .or_else(|| url.strip_prefix("git@github.com:"))?;
-    let without_git = stripped.strip_suffix(".git").unwrap_or(stripped);
-    let clean = without_git.trim_end_matches('/');
-    RepoRef::parse(clean).ok()
-}
+#[cfg(test)]
+use crate::github_remote::parse_github_origin_from_git_config;
+pub use crate::github_remote::parse_github_remote_url;
+pub use crate::github_remote::resolve_project_repo;
 
 pub(crate) fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -4576,13 +4965,59 @@ fn observe_board_for_unattached(
     BoardRunObservation::NotFound
 }
 
-fn af_coding_provider(raw: Option<&str>) -> Option<String> {
-    let provider = crate::providers::SupportedProvider::from_id(raw?).ok()?;
-    provider
-        .descriptor()
-        .capabilities
-        .af_coding_delegation
-        .then(|| provider.id().to_string())
+fn select_item_worker(
+    item: &ItemState,
+    project: &ProjectRecord,
+    settings: &Value,
+) -> Result<SupportedProvider, FactoryWorkerRefusal> {
+    select_coding_worker(
+        item.provider.as_deref(),
+        project.default_provider.as_deref(),
+        settings,
+    )
+}
+
+fn waiting_worker_refusal(
+    items: &[ItemState],
+    project: &ProjectRecord,
+    settings: &Value,
+    limits: &FactoryLimits,
+) -> Option<FactoryWorkerRefusal> {
+    items
+        .iter()
+        .filter(|item| match item.data {
+            StageData::Queued {
+                resume_required: false,
+                ..
+            } => !limits.spec_approval || item.is_spec_approved(),
+            StageData::Building { run: None, .. } => !item.is_spec_blocking_build(),
+            _ => false,
+        })
+        .find_map(|item| select_item_worker(item, project, settings).err())
+}
+
+fn worker_refusal_notice(project: &ProjectRecord, refusal: &FactoryWorkerRefusal) -> WorkerNotice {
+    let provider = refusal.provider.as_deref().unwrap_or_default();
+    WorkerNotice {
+        key: format!("worker:{provider}:{}", refusal.code),
+        state: refusal.code.clone(),
+        title: format!("{}: {}", project.name, refusal.message),
+        detail: "공장이 새 작업을 시작하지 않아요. 기다리는 작업은 대기열에 그대로 있어요."
+            .to_string(),
+    }
+}
+
+fn persisted_worker_refusal(loop_obj: &Map<String, Value>) -> Option<FactoryWorkerRefusal> {
+    serde_json::from_value(loop_obj.get("workerRefusal")?.clone()).ok()
+}
+
+fn unrecorded_notice_key(item_id: &str) -> String {
+    format!("unrecorded:{item_id}")
+}
+
+fn board_run_of<'a>(board: &'a BoardSnapshot, item: &ItemState) -> Option<&'a BoardRunEntry> {
+    let live = item.live_build_run().map(RunId::new);
+    board.find_run(live.as_ref(), None, item.last_request_id.as_deref())
 }
 
 fn recompute_loop_counts(
@@ -4780,13 +5215,17 @@ fn write_common_loop_fields(dst: &mut Map<String, Value>, patch: LoopSummaryPatc
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use af_factory_core::{CiSnapshot, HeldReason, IssueRef, PrRef, RejectedReason, TrustKind};
+    use af_factory_core::{
+        CiSnapshot, HeldReason, IssueRef, PrRef, RejectedReason, TrustKind, WorkflowRun,
+    };
 
     use super::*;
+    use crate::factory::deployment_port::DeploymentPort;
     use crate::factory::ports::{
         AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
     };
+    use crate::factory::revert_port::RevertPort;
     use crate::routes_wave0::HostRuntimeState;
 
     const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -5161,6 +5600,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Ready {
                 run: "run-12".to_string(),
@@ -5201,6 +5641,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-13".to_string(),
@@ -5247,6 +5688,7 @@ mod tests {
             &h.project_id,
             Ok(BoardSnapshot {
                 runs: vec![BoardRunEntry {
+                    provider: None,
                     run: RunId::new("run-13"),
                     origin: Some("issue:13".to_string()),
                     request_id: Some("req-13".to_string()),
@@ -5568,6 +6010,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Held {
                 reason: HeldReason::IssueClosed,
@@ -5856,13 +6299,21 @@ mod tests {
             self.inner.pr_status(repo, number)
         }
 
-        fn branch_ci<'a>(
+        fn commit_runs<'a>(
             &'a self,
             repo: &'a RepoRef,
-            branch: &'a str,
             sha: &'a str,
-        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-            self.inner.branch_ci(repo, branch, sha)
+            limit: usize,
+        ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
+            self.inner.commit_runs(repo, sha, limit)
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            self.inner.deployments()
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            self.inner.reverts()
         }
     }
 
@@ -6331,13 +6782,21 @@ mod tests {
             Box::pin(async { Err(PortError::NotFound("unused".to_string())) })
         }
 
-        fn branch_ci<'a>(
+        fn commit_runs<'a>(
             &'a self,
             _repo: &'a RepoRef,
-            _branch: &'a str,
             _sha: &'a str,
-        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-            Box::pin(async { Ok(CiSnapshot::default()) })
+            _limit: usize,
+        ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            unreachable!("this test watches no merge")
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            unreachable!("this test watches no merge")
         }
     }
 
@@ -6563,6 +7022,214 @@ mod tests {
         assert_eq!(h.supervisor.active_project_task_count(), 0);
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeldCall {
+        ItemLookup,
+        WorkerNoticeRaised,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PassDriver {
+        DirectTick,
+        ProjectTask,
+    }
+
+    async fn switch_factory_off(
+        supervisor: Arc<FactorySupervisor>,
+        db: Arc<DeskDb>,
+        project_id: String,
+        at: Timestamp,
+    ) -> Result<(), String> {
+        let held = supervisor.hold_worker_notices(&project_id).await;
+        db.set_project_factory_mode_at(&project_id, "manual", None, at)
+            .map_err(|err| err.to_string())?;
+        supervisor.retire_manual_project(&project_id, held).await
+    }
+
+    struct GatedInbox {
+        inner: Arc<FakeInbox>,
+        hold: HeldCall,
+        armed: AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatedInbox {
+        async fn pause_at(&self, call: HeldCall) {
+            if self.hold == call && self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    impl InboxPort for GatedInbox {
+        fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
+            Box::pin(async move {
+                let worker_notice = notice.kind == InboxKind::WorkerNotice;
+                let raised = self.inner.raise(notice).await;
+                if worker_notice {
+                    self.pause_at(HeldCall::WorkerNoticeRaised).await;
+                }
+                raised
+            })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            project_id: &'a str,
+            item_id: &'a str,
+        ) -> PortFuture<'a, Result<(), PortError>> {
+            self.inner.resolve(project_id, item_id)
+        }
+
+        fn open_kind<'a>(
+            &'a self,
+            project_id: &'a str,
+            item_id: &'a str,
+        ) -> PortFuture<'a, Result<Option<InboxKind>, PortError>> {
+            Box::pin(async move {
+                self.pause_at(HeldCall::ItemLookup).await;
+                self.inner.open_kind(project_id, item_id).await
+            })
+        }
+    }
+
+    async fn switch_to_manual_while_the_pass_is_held(
+        label: &str,
+        hold: HeldCall,
+        driver: PassDriver,
+    ) {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            label,
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        h.db.patch_settings_json(&h.data_dir, &json!({ "providers": { "default": "auto" } }))
+            .expect("leave the coding worker unselected");
+        h.gh.upsert_issue(
+            &h.repo_ref,
+            sample_issue(761, "maintainer", "Held pass", base_ts + 1),
+        );
+        let gated = Arc::new(GatedInbox {
+            inner: Arc::new(FakeInbox::new()),
+            hold,
+            armed: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let supervisor = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: gated.clone(),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_secs(60),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: driver == PassDriver::ProjectTask,
+            },
+            shutdown_rx,
+        );
+
+        let pass = match driver {
+            PassDriver::DirectTick => {
+                let ticking = Arc::clone(&supervisor);
+                let ticked_project = h.project_id.clone();
+                Some(tokio::spawn(async move {
+                    ticking.run_pass(&ticked_project, PassTrigger::Tick).await
+                }))
+            }
+            PassDriver::ProjectTask => {
+                supervisor.request_tick(&h.project_id).await;
+                None
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), gated.entered.notified())
+            .await
+            .expect("the pass reaches the held inbox call");
+
+        let mut close = tokio::spawn(switch_factory_off(
+            Arc::clone(&supervisor),
+            Arc::clone(&h.db),
+            h.project_id.clone(),
+            base_ts + 20,
+        ));
+        let closed_early = tokio::time::timeout(Duration::from_millis(500), &mut close).await;
+        gated.release.notify_one();
+        match closed_early {
+            Ok(joined) => joined.expect("close task").expect("close notices"),
+            Err(_) => close.await.expect("close task").expect("close notices"),
+        }
+        if let Some(pass) = pass {
+            pass.await.expect("pass task").expect("pass");
+        }
+
+        let open = gated.inner.open_notices();
+        assert!(
+            open.iter()
+                .all(|notice| notice.kind != InboxKind::WorkerNotice),
+            "{open:?}"
+        );
+        let row =
+            h.db.get_factory_loop_row(&h.project_id)
+                .expect("read loop")
+                .expect("persisted loop");
+        assert_eq!(
+            row.loop_data["workerRefusal"],
+            Value::Null,
+            "{}",
+            row.loop_data
+        );
+        assert_eq!(row.loop_data["mode"], "manual", "{}", row.loop_data);
+        assert_eq!(
+            row.loop_data["factoryEnabledAt"],
+            Value::Null,
+            "{}",
+            row.loop_data
+        );
+        assert_eq!(row.loop_data["worker"], Value::Null, "{}", row.loop_data);
+    }
+
+    #[tokio::test]
+    async fn manual_switch_during_a_notice_raise_leaves_no_worker_notice_open() {
+        switch_to_manual_while_the_pass_is_held(
+            "manual-mid-raise",
+            HeldCall::WorkerNoticeRaised,
+            PassDriver::DirectTick,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn manual_switch_before_the_notice_step_raises_no_worker_notice() {
+        switch_to_manual_while_the_pass_is_held(
+            "manual-before-raise",
+            HeldCall::ItemLookup,
+            PassDriver::DirectTick,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn manual_switch_does_not_cut_the_project_task_between_raise_and_record() {
+        switch_to_manual_while_the_pass_is_held(
+            "manual-task-cut",
+            HeldCall::WorkerNoticeRaised,
+            PassDriver::ProjectTask,
+        )
+        .await;
+    }
+
     #[test]
     fn is_active_tracked_item_excludes_ignored_and_terminal_stages() {
         let item_for = |data: StageData| ItemState {
@@ -6581,6 +7248,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data,
         };
@@ -7100,6 +7768,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
@@ -7205,36 +7874,34 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "incomplete",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![failed_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "timeout",
-            )],
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![failed_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "timeout",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             2,
             vec![incomplete],
-            true,
         );
         let mut exhausted = make_v2_round(
             1,
@@ -7242,19 +7909,20 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "infra_human_review_required",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![
-                failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
-                failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![
+                    failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
+                    failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+                ],
             ],
         );
         exhausted["infraHold"] =
@@ -7265,24 +7933,28 @@ mod tests {
             &sha_base,
             &"9".repeat(64),
             "passed",
-            Some(&sha_base),
-            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &"9".repeat(64),
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &"9".repeat(64),
-                "approve",
-            )],
+            (
+                Some(&sha_base),
+                Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
+            ),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &"9".repeat(64),
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &"9".repeat(64),
+                    "approve",
+                )],
+            ],
         );
 
         let repo_dir = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
@@ -7295,24 +7967,25 @@ mod tests {
                     &sha_base,
                     &manifest_sha,
                     "incomplete",
-                    None,
-                    None,
-                    vec![ok_attempt(
-                        1,
-                        "s1",
-                        &sha_head,
-                        &sha_base,
-                        &manifest_sha,
-                        "approve",
-                    )],
-                    vec![failed_attempt(
-                        1,
-                        "s2",
-                        &sha_head,
-                        &sha_base,
-                        &manifest_sha,
-                        "timeout",
-                    )],
+                    (None, None),
+                    [
+                        vec![ok_attempt(
+                            1,
+                            "s1",
+                            &sha_head,
+                            &sha_base,
+                            &manifest_sha,
+                            "approve",
+                        )],
+                        vec![failed_attempt(
+                            1,
+                            "s2",
+                            &sha_head,
+                            &sha_base,
+                            &manifest_sha,
+                            "timeout",
+                        )],
+                    ],
                 ),
                 "incomplete_round",
             ),
@@ -7321,15 +7994,12 @@ mod tests {
         ] {
             write_v2_history_and_checkpoint(
                 &signer,
-                &signed_dir,
-                &history_dir,
+                (&signed_dir, &history_dir),
                 &h.project_id,
                 &repo_slug,
-                "main",
                 701,
                 rev,
                 vec![round],
-                true,
             );
             let obs = super::super::signed_readiness::Observation {
                 repo: repo_slug.clone(),
@@ -7368,36 +8038,37 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "passed",
-            Some(&sha_base),
-            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
+            (
+                Some(&sha_base),
+                Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
+            ),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             6,
             vec![current],
-            true,
         );
         let ready = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
@@ -7423,36 +8094,34 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "verification_failed",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             7,
             vec![revoked],
-            true,
         );
         let reverted = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
@@ -7540,6 +8209,7 @@ mod tests {
                 protected_touched: false,
                 retry_count: 0,
                 spec_approval: None,
+                provider: None,
                 post_merge: None,
                 data: StageData::Verifying {
                     substage: VerifySubstage::Ci,
@@ -7865,6 +8535,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
@@ -8036,6 +8707,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Ready {
                 run: "run-702".to_string(),
@@ -8206,6 +8878,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
@@ -8330,6 +9003,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-901".to_string(),
@@ -8351,6 +9025,7 @@ mod tests {
             &h.project_id,
             Ok(BoardSnapshot {
                 runs: vec![BoardRunEntry {
+                    provider: None,
                     run: RunId::new("run-901"),
                     origin: Some("issue:901".to_string()),
                     request_id: Some("req-901".to_string()),
@@ -8518,6 +9193,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-910".to_string(),
@@ -8724,6 +9400,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-920".to_string(),
@@ -8745,6 +9422,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
@@ -8798,6 +9476,7 @@ mod tests {
             &h.project_id,
             Ok(BoardSnapshot {
                 runs: vec![BoardRunEntry {
+                    provider: None,
                     run: RunId::new("run-920"),
                     origin: Some(format!("issue:{}#920", h.repo_ref.slug())),
                     request_id: Some("req-920".to_string()),
@@ -8982,7 +9661,7 @@ mod tests {
     }
 
     impl HookedAf {
-        fn new(inner: Arc<FakeAf>) -> Self {
+        pub fn new(inner: Arc<FakeAf>) -> Self {
             Self {
                 inner,
                 on_cost_since: Mutex::new(None),
@@ -9131,6 +9810,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-930".to_string(),
@@ -9147,6 +9827,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
@@ -9200,6 +9881,7 @@ mod tests {
             &h.project_id,
             Ok(BoardSnapshot {
                 runs: vec![BoardRunEntry {
+                    provider: None,
                     run: RunId::new("run-930"),
                     origin: Some(format!("issue:{}#930", h.repo_ref.slug())),
                     request_id: Some("req-930".to_string()),
@@ -9406,6 +10088,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-940".to_string(),
@@ -9427,6 +10110,7 @@ mod tests {
             &h.project_id,
             Ok(BoardSnapshot {
                 runs: vec![BoardRunEntry {
+                    provider: None,
                     run: RunId::new("run-940"),
                     origin: Some(format!("issue:{}#940", h.repo_ref.slug())),
                     request_id: Some("req-940".to_string()),
@@ -9539,6 +10223,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Building {
                 request_id: "req-950".to_string(),
@@ -9560,6 +10245,7 @@ mod tests {
             &h.project_id,
             Ok(BoardSnapshot {
                 runs: vec![BoardRunEntry {
+                    provider: None,
                     run: RunId::new("run-950"),
                     origin: Some("issue:950".to_string()),
                     request_id: Some("req-950".to_string()),

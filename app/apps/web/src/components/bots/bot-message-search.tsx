@@ -1,9 +1,12 @@
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import {
   type ReactNode,
+  type Ref,
   type RefObject,
+  useCallback,
   useEffectEvent,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
@@ -12,10 +15,6 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { BotChatMessageRow } from "./bots-api";
-
-function focusSearch(node: HTMLInputElement | null) {
-  node?.focus();
-}
 
 export function matchingMessages(
   messages: readonly BotChatMessageRow[],
@@ -36,7 +35,13 @@ export function matchingMessages(
   );
 }
 
+export interface BotMessageSearchHandle {
+  open(): void;
+  focusInput(): void;
+}
+
 export function BotMessageSearch({
+  ref,
   badges,
   children,
   messages,
@@ -44,7 +49,10 @@ export function BotMessageSearch({
   conversationId,
   feed,
   hasOlder,
+  triggerClassName,
+  returnFocusTo,
 }: {
+  ref?: Ref<BotMessageSearchHandle>;
   badges: ReactNode;
   children: ReactNode;
   messages: readonly BotChatMessageRow[];
@@ -52,21 +60,36 @@ export function BotMessageSearch({
   conversationId: string | null;
   feed: RefObject<HTMLDivElement | null>;
   hasOlder: boolean;
+  triggerClassName?: string;
+  returnFocusTo?: RefObject<HTMLElement | null>;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const attachInput = useCallback((node: HTMLInputElement | null) => {
+    input.current = node;
+    node?.focus();
+  }, []);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
+  useImperativeHandle(ref, () => ({
+    open: () => (open ? input.current?.focus() : setOpen(true)),
+    focusInput: () => input.current?.focus(),
+  }));
   const matches = matchingMessages(messages, botId, conversationId, query);
   const selected = matches.findIndex((m) => m.messageId === current?.id);
   const close = () => {
     setQuery("");
     setCurrent(null);
     setOpen(false);
-    trigger.current?.focus();
+    if (trigger.current && trigger.current.getClientRects().length > 0) {
+      trigger.current.focus();
+    } else {
+      returnFocusTo?.current?.focus();
+    }
   };
   const move = (direction: number) => {
     if (!matches.length) return;
@@ -80,7 +103,8 @@ export function BotMessageSearch({
     setCurrent({ id: match.messageId, row });
   };
   const navigate = (event: KeyboardEvent) => {
-    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key !== "Enter" && event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
@@ -108,7 +132,7 @@ export function BotMessageSearch({
   }, [target]);
   return (
     <>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-[var(--s1_5u)]">
         {badges}
         <Button
           type="button"
@@ -118,6 +142,7 @@ export function BotMessageSearch({
           aria-label={title}
           aria-expanded={open}
           aria-controls={open ? id : undefined}
+          className={triggerClassName}
           onClick={() => (open ? close() : setOpen(true))}
         >
           <Search />
@@ -130,12 +155,12 @@ export function BotMessageSearch({
           className="order-last flex w-full min-w-0 flex-wrap items-center gap-[var(--s1u)]"
         >
           <input
-            ref={focusSearch}
+            ref={attachInput}
             type="search"
             aria-label={title}
             placeholder={title}
             value={query}
-            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-ring [&::-webkit-search-cancel-button]:hidden"
+            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] [&::-webkit-search-cancel-button]:hidden"
             onChange={(event) => {
               setQuery(event.target.value);
               setCurrent(null);

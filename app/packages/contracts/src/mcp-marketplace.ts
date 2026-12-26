@@ -54,7 +54,7 @@ export type McpMarketplaceHostCompat = z.infer<typeof McpMarketplaceHostCompat>;
 export const McpMarketplaceRiskTier = z.enum(["read_only", "mutating_requires_approval"]);
 export type McpMarketplaceRiskTier = z.infer<typeof McpMarketplaceRiskTier>;
 
-export const McpMarketplaceProviderTarget = z.enum(["claude", "codex", "agy"]);
+export const McpMarketplaceProviderTarget = z.string().min(1);
 export type McpMarketplaceProviderTarget = z.infer<typeof McpMarketplaceProviderTarget>;
 
 export const McpMarketplaceHostKind = z.enum(["local_mac", "cloud_vm"]);
@@ -227,12 +227,26 @@ export type McpMarketplaceRemoteCatalogPayload = z.infer<typeof McpMarketplaceRe
 
 export const McpMarketplaceCatalogResponse = z
   .object({
-    entries: z.array(McpCatalogEntrySchema),
+    entries: z.array(z.unknown()),
     source: z.enum(["builtin", "remote_cached"]),
     currentHostKind: McpMarketplaceHostKind,
     remoteUpdatedAt: z.number().int().nonnegative().nullable(),
   })
-  .strict();
+  .strict()
+  .transform(
+    (
+      catalog,
+    ): Omit<typeof catalog, "entries"> & {
+      entries: McpCatalogEntry[];
+      hiddenEntries?: number;
+    } => {
+      const entries = catalog.entries.flatMap((entry) => {
+        const parsed = McpCatalogEntrySchema.safeParse(entry);
+        return parsed.success ? [parsed.data] : [];
+      });
+      return { ...catalog, entries, hiddenEntries: catalog.entries.length - entries.length };
+    },
+  );
 export type McpMarketplaceCatalogResponse = z.infer<typeof McpMarketplaceCatalogResponse>;
 
 export const McpMarketplacePreviewRequest = z
@@ -240,7 +254,7 @@ export const McpMarketplacePreviewRequest = z
     catalogId: McpCatalogEntryId,
     installId: McpMarketplaceInstallId.optional(),
     configValues: z.record(z.string(), z.string().max(1000)).default({}),
-    targetProviders: z.array(McpMarketplaceProviderTarget).default(["claude", "codex", "agy"]),
+    targetProviders: z.array(McpMarketplaceProviderTarget).optional(),
     targetBotIds: z.array(z.string().min(1).max(128)).default([]),
   })
   .strict();

@@ -5,11 +5,12 @@ use crate::ui_components::{
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use desk_protocol::{
     BiometricChallengeResponse, Capabilities, CapabilityId, CapabilityState, ChannelActionTicket,
     ChannelIngressResponse, ChannelPairingRecord, ConfirmChannelPairingBody,
-    CreateChannelTicketRequest, DeskClient, InboundEmailPreviewRequest,
+    CreateChannelTicketRequest, DeskClient, DeskConfig, InboundEmailPreviewRequest,
     InboundEmailPreviewResponse, InboundTestRequest, InboundTestResponse,
     RequestChannelPairingBody,
 };
@@ -38,6 +39,7 @@ const PAIRING_PROVIDERS: [&str; 6] = [
 const INBOUND_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
 
 const CHANNEL_SCOPES: [&str; 4] = ["board:read", "request:start", "action:approve", "run:abort"];
+const CHANNELS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Sub-tab selector shared with `ConnectionsPane`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -465,6 +467,8 @@ pub struct ChannelsOpsView {
     caret_visible: bool,
     field_geometry: HashMap<ChannelsFieldKey, (Bounds<Pixels>, Pixels)>,
     request_generation: u64,
+    loaded_config: Option<DeskConfig>,
+    last_loaded_at: Option<Instant>,
     capabilities: Option<Capabilities>,
 }
 
@@ -531,6 +535,8 @@ impl ChannelsOpsView {
             caret_visible: false,
             field_geometry: HashMap::new(),
             request_generation: 0,
+            loaded_config: None,
+            last_loaded_at: None,
             capabilities: None,
         }
     }
@@ -560,6 +566,57 @@ impl ChannelsOpsView {
     ) {
         self.client_slot = Some(client_slot);
         self.runtime = Some(runtime);
+        let next_config = self
+            .current_client()
+            .ok()
+            .map(|client| client.config().clone());
+        self.reset_for_config(next_config.as_ref());
+        self.reload_all(cx);
+    }
+
+    fn reset_for_config(&mut self, next: Option<&DeskConfig>) {
+        if self.loaded_config.as_ref() == next {
+            return;
+        }
+        self.request_generation = self.request_generation.wrapping_add(1);
+        self.pairings.clear();
+        self.pending_pairings.clear();
+        self.tickets.clear();
+        self.tickets_state = TicketsLoadState::Loaded;
+        self.selected_ticket_id = None;
+        self.ingress = None;
+        self.status_summary = None;
+        self.issued_pairing_token = None;
+        self.biometric_challenge = None;
+        self.email_preview_result = None;
+        self.inbound_test_result = None;
+        self.loading = false;
+        self.last_loaded_at = None;
+        self.loaded_config = next.cloned();
+    }
+
+    pub fn reload_if_stale(&mut self, cx: &mut Context<Self>) {
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.reset_for_config(None);
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let config_changed = self.loaded_config.as_ref() != Some(client.config());
+        if config_changed {
+            self.reset_for_config(Some(client.config()));
+        }
+        let is_fresh = !config_changed
+            && self.error_message.is_none()
+            && self
+                .last_loaded_at
+                .is_some_and(|at| at.elapsed() < CHANNELS_CACHE_TTL);
+        if is_fresh || (self.loading && !config_changed) {
+            return;
+        }
         self.reload_all(cx);
     }
 
@@ -637,7 +694,7 @@ impl ChannelsOpsView {
         guard
             .as_ref()
             .cloned()
-            .ok_or_else(|| "실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string())
+            .ok_or_else(|| "실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string())
     }
 
     fn spawn_backend_task<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)
@@ -670,11 +727,14 @@ impl ChannelsOpsView {
         let client = match self.current_client() {
             Ok(c) => c,
             Err(err) => {
+                self.reset_for_config(None);
                 self.error_message = Some(err);
                 cx.notify();
                 return;
             }
         };
+        let req_config = client.config().clone();
+        self.reset_for_config(Some(&req_config));
         self.loading = true;
         self.error_message = None;
         self.request_generation = self.request_generation.wrapping_add(1);
@@ -688,9 +748,21 @@ impl ChannelsOpsView {
                 if view.request_generation != req_gen {
                     return;
                 }
+                if !view
+                    .current_client()
+                    .ok()
+                    .is_some_and(|cur| cur.config() == &req_config)
+                {
+                    let next_config = view.current_client().ok().map(|cur| cur.config().clone());
+                    view.reset_for_config(next_config.as_ref());
+                    cx.notify();
+                    return;
+                }
                 view.loading = false;
                 match result {
                     Ok(payload) => {
+                        let tickets_failed =
+                            matches!(payload.tickets_state, TicketsLoadState::Failed(_));
                         view.set_snapshot_data(
                             payload.pairings.pairings,
                             payload.pairings.pending,
@@ -708,8 +780,15 @@ impl ChannelsOpsView {
                             payload.tickets_state,
                             payload.status,
                         );
+                        view.loaded_config = Some(req_config);
+                        view.last_loaded_at = if tickets_failed {
+                            None
+                        } else {
+                            Some(Instant::now())
+                        };
                     }
                     Err(err) => {
+                        view.last_loaded_at = None;
                         view.error_message = Some(err);
                     }
                 }
@@ -3187,27 +3266,6 @@ mod tests {
         .unwrap();
         assert_eq!(ok_ticket.op, "decide");
         assert_eq!(ok_ticket.choice_index, Some(2));
-    }
-
-    #[test]
-    fn channels_ops_view_source_has_no_raw_hex_or_forbidden_brands() {
-        let prod_source = include_str!("channels_ops_view.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-        ];
-        for token in forbidden {
-            assert!(!prod_source.contains(token), "forbidden token: {token}");
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-        assert!(!prod_source.contains(concat!("local", "-ok")));
     }
 
     #[test]

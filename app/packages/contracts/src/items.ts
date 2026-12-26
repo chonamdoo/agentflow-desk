@@ -40,6 +40,7 @@ export const TurnFileEvidence = z.object({
 export const AssistantGenuiBlock = z.object({
   blockId: z.string(),
   fenceIndex: z.int().nonnegative(),
+  presentation: z.string().optional(),
   block: z.record(z.string(), JsonValue),
   a2ui: z.record(z.string(), JsonValue).optional(),
 });
@@ -441,7 +442,7 @@ export const ErrorItem = z.object({
 });
 
 /** Every item kind in a turn (§7.3). Discriminated on `kind` (tool calls also on `toolKind`). */
-export const Item = z.discriminatedUnion("kind", [
+const KnownItem = z.discriminatedUnion("kind", [
   UserMessageItem,
   AssistantMessageItem,
   ReasoningItem,
@@ -456,6 +457,77 @@ export const Item = z.discriminatedUnion("kind", [
   HookRunItem,
   ErrorItem,
 ]);
+
+const KNOWN_ITEM_KINDS: ReadonlySet<string> = new Set(
+  KnownItem.options.flatMap((option) =>
+    "options" in option ? option.options.map((o) => o.shape.kind.value) : option.shape.kind.value,
+  ),
+);
+
+export const UNKNOWN_ITEM_NOTICE = "unknown_item";
+export const COMPLETION_CHECK_NOTICE = "completion_check";
+
+const RawCompletionCheckItem = z
+  .object({
+    id: Id,
+    kind: z.literal("completion_check"),
+    chainId: z.string().min(1),
+    state: z.string().optional(),
+    status: z.string().nullable().optional(),
+    reason: z.string().nullable().optional(),
+    stoppedBy: z.string().nullable().optional(),
+    stopDetail: z.string().nullable().optional(),
+    returnedCount: z.int().nonnegative().optional(),
+    maxReturns: z.int().nonnegative().optional(),
+    commandsHash: z.string().optional(),
+    failures: z.array(z.unknown()).optional(),
+    autoTurnIds: z.array(z.string()).optional(),
+    updatedAt: z.string().optional(),
+    sessionId: z.string().optional(),
+    projectId: z.string().optional(),
+    originTurnId: z.string().optional(),
+  })
+  .passthrough();
+
+const UnknownKindItem = z.object({
+  id: Id,
+  kind: z
+    .string()
+    .min(1)
+    .refine((kind) => !KNOWN_ITEM_KINDS.has(kind)),
+  status: z.unknown(),
+});
+
+export const Item = z.preprocess((value) => {
+  const completionCheck = RawCompletionCheckItem.safeParse(value);
+  if (completionCheck.success) {
+    const raw = completionCheck.data;
+    const isReported = raw.state === "reported";
+    const status: ItemStatus = "completed";
+    const level = isReported && raw.status === "failed" ? "warning" : "info";
+    return {
+      id: raw.id,
+      kind: "notice",
+      status,
+      level,
+      code: COMPLETION_CHECK_NOTICE,
+      message: raw.status ?? raw.state ?? "completion_check",
+      data: raw,
+    };
+  }
+  const unknown = UnknownKindItem.safeParse(value);
+  if (!unknown.success) return value;
+  const { id, kind, status } = unknown.data;
+  return {
+    id,
+    kind: "notice",
+    status: ItemStatus.safeParse(status).data ?? "completed",
+    level: "warning",
+    code: UNKNOWN_ITEM_NOTICE,
+    message: `Unsupported item (${kind})`,
+    data: { kind },
+  };
+}, KnownItem);
 export type Item = z.infer<typeof Item>;
 export type ItemKind = Item["kind"];
 /** Narrow `Item` to one kind: `ItemOf<"subagent">`. */
@@ -477,8 +549,3 @@ export const ItemDelta = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_input"), partialJson: z.string() }),
 ]);
 export type ItemDelta = z.infer<typeof ItemDelta>;
-
-/** The text a delta appends (`partialJson` for tool input). */
-export function itemDeltaText(delta: ItemDelta): string {
-  return delta.type === "tool_input" ? delta.partialJson : delta.text;
-}

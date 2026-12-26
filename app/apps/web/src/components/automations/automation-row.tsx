@@ -95,7 +95,7 @@ export function AutomationRow({
           <span>{describeTrigger(a.trigger)}</span>
           {state?.nextRunAt && (
             <span className="text-fg2">
-              · {isKo ? "다음" : "next"} {until(state.nextRunAt)}
+              · {isKo ? "다음" : "next"} {until(state.nextRunAt, language)}
               {state.skipNextAt === state.nextRunAt && (
                 <span className="text-[var(--refusal)]" data-tone="refusal">
                   {" "}
@@ -126,7 +126,7 @@ export function AutomationRow({
                 {t(RUN_STATUS[last.status].label)}
                 {last.skipReason && ` (${t(SKIP_REASON[last.skipReason]).toLowerCase()})`}
               </span>{" "}
-              {ago(last.startedAt)}
+              {ago(last.startedAt, language)}
             </span>
           )}
         </div>

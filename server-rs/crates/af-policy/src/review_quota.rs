@@ -349,29 +349,11 @@ pub fn classify_quota_window_id(
         "weekly" | "seven_day" | "7d" | "seven-day" | "week" => {
             (ReviewQuotaWindowKind::Weekly, None)
         }
-        "weekly-opus" | "seven_day_opus" | "5h-opus" | "five_hour_opus" => {
-            (ReviewQuotaWindowKind::ModelScoped, Some("opus".to_string()))
-        }
-        "weekly-sonnet" | "seven_day_sonnet" | "5h-sonnet" | "five_hour_sonnet" => (
-            ReviewQuotaWindowKind::ModelScoped,
-            Some("sonnet".to_string()),
-        ),
-        "weekly-haiku" | "seven_day_haiku" | "5h-haiku" | "five_hour_haiku" => (
-            ReviewQuotaWindowKind::ModelScoped,
-            Some("haiku".to_string()),
-        ),
         "account" | "account_wide" | "account-wide" => (ReviewQuotaWindowKind::AccountWide, None),
-        _ => {
-            for prefix in ["model:", "weekly-model:", "5h-model:", "seven_day_model:"] {
-                if let Some(rest) = lower.strip_prefix(prefix) {
-                    let scope = rest.trim();
-                    if !scope.is_empty() {
-                        return (ReviewQuotaWindowKind::ModelScoped, Some(scope.to_string()));
-                    }
-                }
-            }
-            (ReviewQuotaWindowKind::AccountWide, None)
-        }
+        _ => match crate::providers::window_model_scope(&lower) {
+            Some(scope) => (ReviewQuotaWindowKind::ModelScoped, Some(scope.to_string())),
+            None => (ReviewQuotaWindowKind::AccountWide, None),
+        },
     }
 }
 
@@ -576,15 +558,9 @@ fn canonical_window_id_key(kind: ReviewQuotaWindowKind, window_id: &str) -> Stri
     match kind {
         ReviewQuotaWindowKind::FiveHour => "5h".to_string(),
         ReviewQuotaWindowKind::Weekly => "weekly".to_string(),
-        ReviewQuotaWindowKind::ModelScoped => match lower.as_str() {
-            "weekly-opus" | "seven_day_opus" => "weekly-opus".to_string(),
-            "5h-opus" | "five_hour_opus" => "5h-opus".to_string(),
-            "weekly-sonnet" | "seven_day_sonnet" => "weekly-sonnet".to_string(),
-            "5h-sonnet" | "five_hour_sonnet" => "5h-sonnet".to_string(),
-            "weekly-haiku" | "seven_day_haiku" => "weekly-haiku".to_string(),
-            "5h-haiku" | "five_hour_haiku" => "5h-haiku".to_string(),
-            _ => lower,
-        },
+        ReviewQuotaWindowKind::ModelScoped => {
+            crate::providers::canonical_window_id(&lower).map_or(lower, ToString::to_string)
+        }
         ReviewQuotaWindowKind::AccountWide => match lower.as_str() {
             "account" | "account_wide" | "account-wide" => "account".to_string(),
             _ => lower,
@@ -3051,5 +3027,75 @@ mod tests {
             eval_other_account.availability,
             CandidateAvailability::Available
         );
+    }
+
+    #[test]
+    fn quota_window_classification_covers_every_registered_provider_and_unknown() {
+        use crate::providers::{LimitScope, ProviderId};
+
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            let (kind, scope) = classify_quota_window_id("weekly", None);
+            assert_eq!(kind, ReviewQuotaWindowKind::Weekly, "{}", registration.id);
+            assert_eq!(scope, None, "{}", registration.id);
+            if let LimitScope::AccountAndModel(windows) = registration.limit_scope {
+                for spec in windows {
+                    for &window_id in spec.window_ids {
+                        let (win_kind, win_scope) = classify_quota_window_id(window_id, None);
+                        assert_eq!(
+                            win_kind,
+                            ReviewQuotaWindowKind::ModelScoped,
+                            "{} {window_id}",
+                            registration.id
+                        );
+                        assert_eq!(
+                            win_scope.as_deref(),
+                            Some(spec.model_scope),
+                            "{} {window_id}",
+                            registration.id
+                        );
+                    }
+                }
+            }
+            let catalog = ReviewSupportCatalog {
+                providers: vec![ReviewProviderSupport {
+                    provider: registration.id.to_string(),
+                    usable: true,
+                    unusable_reason: None,
+                    supports_effort: true,
+                    allowed_accounts: vec!["acc-1".to_string()],
+                    models: vec![ReviewModelSupport {
+                        id: "model-a".to_string(),
+                        resolved_id: None,
+                        efforts: Some(vec!["high".to_string()]),
+                    }],
+                    enforce_model_catalog: true,
+                }],
+                allow_agy_review: true,
+                runner_parallel_cap: 1,
+            };
+            let candidate = cand(registration.id, "acc-1", Some("model-a"));
+            let probes = vec![active_sub_probe(registration.id, "acc-1")];
+            let eval = evaluate_candidate_with_catalog(
+                &candidate,
+                &catalog,
+                &probes,
+                &[],
+                T0,
+                DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            );
+            assert_eq!(
+                eval.availability,
+                CandidateAvailability::Available,
+                "{}",
+                registration.id
+            );
+        }
+        let (unknown_kind, unknown_scope) = classify_quota_window_id("model:alpha", None);
+        assert_eq!(unknown_kind, ReviewQuotaWindowKind::ModelScoped);
+        assert_eq!(unknown_scope.as_deref(), Some("alpha"));
+        let (plain_kind, plain_scope) = classify_quota_window_id("custom-window", None);
+        assert_eq!(plain_kind, ReviewQuotaWindowKind::AccountWide);
+        assert_eq!(plain_scope, None);
     }
 }

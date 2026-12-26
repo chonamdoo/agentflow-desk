@@ -6,7 +6,7 @@ import {
   type ScenarioPackV1,
 } from "@codeden/contracts/bots";
 import { QueryClient } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
 import { MobileNavDrawer } from "@/components/shell/mobile-nav";
@@ -15,8 +15,9 @@ import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
+import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
-import { renderWithClient } from "./utils";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 const HEX_B = "b".repeat(64);
@@ -242,10 +243,48 @@ function makeSampleCards(): BotCardItem[] {
 
 afterEach(() => {
   cleanup();
+  window.sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   FakeEventSource.instances = [];
   useUiStore.setState({ navOpen: false });
+});
+
+describe("work board search on /bots", () => {
+  it("sends the waiting search while the page is open and drops it once the page closes", async () => {
+    const searches: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const search = url.searchParams.get("search");
+      if (url.pathname === "/api/bots/board" && search) searches.push(search);
+      return jsonResponse({});
+    });
+    const typeSearch = async (text: string) => {
+      const view = renderWithClient(<BotsPage />);
+      fireEvent.click(await screen.findByTestId("work-board-toggle"));
+      const box = screen.getByLabelText("Search work");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      fireEvent.change(box, { target: { value: text } });
+      return view;
+    };
+    try {
+      const open = await typeSearch("stays");
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(searches).toEqual(["stays"]);
+      open.unmount();
+      window.sessionStorage.clear();
+      vi.useRealTimers();
+
+      const closed = await typeSearch("leaves");
+      closed.unmount();
+      vi.advanceTimersByTime(1_000);
+      expect(searches).toEqual(["stays"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Track 2A Shell Navigation for /bots", () => {
@@ -326,6 +365,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         });
       }
       if (method === "GET" && path === "/api/bots") {
+        const created = calls.find((c) => c.method === "POST" && c.path === "/api/bots")?.body as
+          | { displayName: string; slug: string; role: string }
+          | undefined;
+        const hasCommittedPack = calls.some(
+          (c) => c.method === "POST" && c.path === "/api/bots/packs/commit",
+        );
         return jsonResponse({
           bots: [
             {
@@ -340,6 +385,38 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
               policyEpoch: 3,
               state: "active",
             },
+            ...(hasCommittedPack
+              ? [
+                  {
+                    botId: "bot-rw-1",
+                    slug: "research-watch",
+                    displayName: "Research & Watch Bot",
+                    kind: "specialist",
+                    role: "Monitors allowlisted feeds",
+                    soulSha256: HEX_B,
+                    autonomyLevel: 0,
+                    execTier: 1,
+                    policyEpoch: 3,
+                    state: "active",
+                  },
+                ]
+              : []),
+            ...(created
+              ? [
+                  {
+                    botId: "bot-new-1",
+                    slug: created.slug,
+                    displayName: created.displayName,
+                    kind: "specialist",
+                    role: created.role,
+                    soulSha256: HEX_B,
+                    autonomyLevel: 0,
+                    execTier: 1,
+                    policyEpoch: 1,
+                    state: "active",
+                  },
+                ]
+              : []),
           ],
         });
       }
@@ -397,7 +474,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
               routineId: "rt-morning",
               triggerKind: "cron",
               state: "ok",
-              lastTickResult: "ok",
             },
           ],
           deliverables: [
@@ -549,7 +625,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const onTicketDispatched = vi.fn();
-    const { rerender } = renderWithClient(<BotsPage onTicketDispatched={onTicketDispatched} />);
+    const { rerender } = renderWithClient(
+      <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />,
+    );
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
@@ -557,7 +635,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
-      "AgentFlow 검증 요약",
+      "Nara 검증 요약",
     );
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).not.toContain("Desk");
 
@@ -650,6 +728,25 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     await waitFor(() => {
       expect(screen.getByTestId("live-computer-frame-panel")).toBeTruthy();
     });
+    expect(
+      within(screen.getByTestId("live-computer-frame-panel")).getByRole("img", {
+        name: /Live computer frame for/,
+      }),
+    ).toBeTruthy();
+    stream.emit("status", {
+      type: "status",
+      botId: "bot-chief",
+      computerState: "user_takeover",
+      takeoverState: "user_takeover",
+      arbiterOwner: "user",
+      estop: false,
+    });
+    await waitFor(() => {
+      const framePanel = screen.getByTestId("live-computer-frame-panel");
+      expect(within(framePanel).queryByRole("img")).toBeNull();
+      expect(framePanel.textContent).toContain("차단됨");
+      expect(framePanel.textContent).toContain("직접 제어 중 · 화면 관측이 가려졌습니다");
+    });
 
     const livePanel = screen.getByTestId("live-computer-panel");
     fireEvent.click(within(livePanel).getByRole("button", { name: "직접 제어" }));
@@ -685,6 +782,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       ).toBe(true);
     });
 
+    fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
     fireEvent.click(screen.getByTestId("install-pack-btn-research_watch"));
     await waitFor(() => {
       expect(screen.getByTestId("bot-pack-installer-modal")).toBeTruthy();
@@ -706,8 +804,10 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(calls.some((c) => c.method === "POST" && c.path === "/api/bots/packs/commit")).toBe(
         true,
       );
+      expect(screen.getByTestId("bot-back-to-list-btn")).toBeTruthy();
     });
 
+    fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
     fireEvent.click(screen.getByTestId("open-create-bot-btn"));
     const createDialog = screen.getByTestId("bot-create-modal");
     fireEvent.change(within(createDialog).getByLabelText("Bot display name"), {
@@ -728,8 +828,16 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       ).toBe(true);
     });
 
-    expect(screen.queryByText("Daily Ops Report")).toBeNull();
-    rerender(<BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />);
+    await waitFor(() => expect(screen.queryByText("Daily Ops Report")).toBeNull());
+    rerender(
+      <ClientWrapper>
+        <BotsPage
+          key="reopen-bot-chief"
+          routeBotId="bot-chief"
+          onTicketDispatched={onTicketDispatched}
+        />
+      </ClientWrapper>,
+    );
     await waitFor(() => {
       expect(screen.getByText("Daily Ops Report")).toBeTruthy();
     });
@@ -804,11 +912,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     expect(onTicketDispatched).toHaveBeenCalled();
   });
 
-  it("reports AgentFlow server unreachable copy without Desk branding when dispatch fails offline", async () => {
+  it("reports Nara server unreachable copy without Desk branding when dispatch fails offline", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 
     renderWithClient(
       <BotsPage
+        routeBotId="bot-1"
         initialNeedsYouCards={[
           {
             cardId: "card-offline",
@@ -831,7 +940,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     fireEvent.click(screen.getByRole("button", { name: "Take" }));
     await waitFor(() => {
       const errorEl = screen.getByTestId("bots-dispatch-error");
-      expect(errorEl.textContent).toBe("Failed to reach AgentFlow server");
+      expect(errorEl.textContent).toBe("Failed to reach Nara server");
       expect(errorEl.textContent).not.toContain("Desk");
     });
   });
@@ -948,7 +1057,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     };
 
     try {
-      renderWithClient(<BotsPage />);
+      renderWithClient(<BotsPage routeBotId="bot-chief" />);
 
       await waitFor(() => {
         expect(wsListener).not.toBeNull();
@@ -1158,7 +1267,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     };
 
     try {
-      renderWithClient(<BotsPage />);
+      renderWithClient(<BotsPage routeBotId="bot-chief" />);
       const statusBar = await waitFor(() => {
         expect(wsListener).not.toBeNull();
         const bar = screen.getByTestId("bots-status-bar");
@@ -1239,6 +1348,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
               members: ["bot-chief"],
               activeChainStatus: roomRunning ? "running" : "idle",
               state: roomRunning ? "TURN_ACTIVE" : "IDLE",
+              turnOwner: roomRunning ? "bot-chief" : null,
             },
           ],
         });
@@ -1266,6 +1376,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
             members: ["bot-chief"],
             activeChainStatus: roomRunning ? "running" : "idle",
             state: roomRunning ? "TURN_ACTIVE" : "IDLE",
+            turnOwner: roomRunning ? "bot-chief" : null,
             messages: [],
             ownerCards: [],
           },
@@ -1292,5 +1403,755 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     await waitFor(() => {
       expect(screen.queryByTestId("room-composer-stop-btn")).toBeNull();
     });
+  });
+
+  it("keeps global estop off when one bot computer stream reports estop while keeping user_takeover redaction", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let globalEstop = false;
+    let statusFails = true;
+    let chiefName = "Chief Bot";
+    let heldStatus: Promise<void> | null = null;
+    let heldReads = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => "blob:live/single-estop");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    const baseClient = createMockClient();
+    const liveClient = {
+      ...baseClient,
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        wsListener = onMessage;
+        return () => {
+          if (wsListener === onMessage) wsListener = null;
+        };
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(liveClient, queryClient);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        if (statusFails) return jsonResponse({ error: { code: "internal_error" } }, 500);
+        const current = {
+          estop: globalEstop,
+          estopEpoch: globalEstop ? 2 : 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+          arbiterOwner: "bot",
+          takeoverState: "AUTONOMOUS",
+        };
+        if (heldStatus) heldReads += 1;
+        await heldStatus;
+        return jsonResponse(current);
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-chief",
+              slug: "chief",
+              displayName: chiefName,
+              kind: "primary",
+              role: "Coordinator",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+            {
+              botId: "bot-other",
+              slug: "other",
+              displayName: "Other Bot",
+              kind: "specialist",
+              role: "Assistant",
+              soulSha256: HEX_B,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (path === "/api/bots/bot-chief") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-chief",
+            slug: "chief",
+            displayName: "Chief Bot",
+            kind: "primary",
+            role: "Coordinator",
+            soulSha256: HEX_A,
+            autonomyLevel: 1,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "active",
+          },
+          currentRunId: "run-1",
+          computerState: "bot_control",
+          ephemeralSessions: [],
+          memoryNotes: [],
+          guards: [],
+          capabilities: [],
+          routines: [],
+        });
+      }
+      if (path === "/api/bots/approvals") return jsonResponse({ estop: false, cards: [] });
+      if (path === "/api/bots/packs") return jsonResponse({ packs: [] });
+      if (path === "/api/bots/rooms") return jsonResponse({ rooms: [] });
+      if (path === "/api/studios") return jsonResponse({ studios: [] });
+      if (path === "/api/af/state") return jsonResponse({ projects: [] });
+      if (path === "/api/bots/library") return jsonResponse({ entries: [], total: 0 });
+      return jsonResponse({});
+    });
+
+    try {
+      renderWithClient(<BotsPage routeBotId="bot-chief" />);
+      await waitFor(() => expect(wsListener).not.toBeNull());
+      fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
+      const statusBar = await screen.findByTestId("bots-status-bar");
+      await waitFor(() => {
+        expect(FakeEventSource.instances).toHaveLength(1);
+      });
+      const stream = FakeEventSource.instances[0] as FakeEventSource;
+      await act(async () => {
+        stream.emit("status", {
+          type: "status",
+          botId: "bot-chief",
+          computerState: "estopped",
+          takeoverState: "idle",
+          arbiterOwner: null,
+          estop: true,
+        });
+      });
+      expect(statusBar.textContent).not.toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+
+      statusFails = false;
+      fireEvent.focus(window);
+      await waitFor(() => expect(statusBar.textContent).toContain("정상 동작 중"));
+
+      stream.emit("open");
+      stream.emit("frame", {
+        type: "frame",
+        botId: "bot-chief",
+        seq: 1,
+        capturedAt: 1000,
+        mimeType: "image/png",
+        dataBase64: "iVBORw0KGgo=",
+        width: 640,
+        height: 480,
+        url: "https://example.com",
+        redacted: false,
+        computerState: "bot_control",
+      });
+      await waitFor(() => {
+        expect(
+          within(screen.getByTestId("live-computer-frame-panel")).getByRole("img", {
+            name: /Live computer frame for/,
+          }),
+        ).toBeTruthy();
+      });
+
+      stream.emit("status", {
+        type: "status",
+        botId: "bot-chief",
+        computerState: "estopped",
+        takeoverState: "idle",
+        arbiterOwner: null,
+        estop: true,
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(statusBar.textContent).toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+      expect(screen.queryByTestId("stop-reason-estop")).toBeNull();
+
+      stream.emit("status", {
+        type: "status",
+        botId: "bot-chief",
+        computerState: "user_takeover",
+        takeoverState: "user_takeover",
+        arbiterOwner: "user",
+        estop: true,
+      });
+      await waitFor(() => {
+        const framePanel = screen.getByTestId("live-computer-frame-panel");
+        expect(within(framePanel).queryByRole("img")).toBeNull();
+        expect(framePanel.textContent).toContain("직접 제어 중 · 화면 관측이 가려졌습니다");
+      });
+      expect(statusBar.textContent).toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+
+      chiefName = "Chief Bot 2";
+      let releaseStatus = () => {};
+      heldStatus = new Promise((resolve) => {
+        releaseStatus = resolve;
+      });
+      fireEvent.focus(window);
+      await waitFor(() => expect(heldReads).toBe(1));
+      globalEstop = true;
+      act(() => {
+        wsListener?.({
+          type: "bot_event",
+          event: {
+            type: "bot.estop_changed",
+            payload: { active: true, estopEpoch: 2, channel: "desktop", reason: "owner_estop" },
+            ts: "2026-12-25T10:00:00.000Z",
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      });
+      await act(async () => releaseStatus());
+      await waitFor(() => expect(document.body.textContent).toContain("Chief Bot 2"));
+      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
+      expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      stopRealtime();
+    }
+  });
+
+  it("refreshes the room list when room.updated arrives for a non-selected room", async () => {
+    const rooms = [
+      {
+        roomId: "room-selected",
+        name: "현재 방",
+        memberCount: 1,
+        members: ["bot-chief"],
+        activeChainStatus: "idle",
+        state: "IDLE",
+      },
+    ];
+    let roomListFetches = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/bots/status")) {
+        return jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true });
+      }
+      if (url.endsWith("/api/bots")) {
+        return jsonResponse({
+          bots: [{ botId: "bot-chief", displayName: "Chief", state: "active", role: "chief" }],
+        });
+      }
+      if (url.endsWith("/api/bots/rooms")) {
+        roomListFetches += 1;
+        return jsonResponse({ rooms: [...rooms] });
+      }
+      if (url.endsWith("/api/bots/rooms/room-selected")) {
+        return jsonResponse({
+          room: {
+            roomId: "room-selected",
+            name: "현재 방",
+            memberCount: 1,
+            members: ["bot-chief"],
+            activeChainStatus: "idle",
+            state: "IDLE",
+            messages: [],
+            ownerCards: [],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { snapshot, client, push } = await (async () => {
+      const { liveClient } = await import("./support/realtime");
+      return liveClient();
+    })();
+    const { queryClient } = renderWithClient(<BotsPage routeRoomId="room-selected" />, client, {
+      withRouter: true,
+    });
+    const stop = startRealtime(client, queryClient);
+    try {
+      await waitFor(() => expect(roomListFetches).toBeGreaterThanOrEqual(1));
+      const before = roomListFetches;
+
+      rooms.push({
+        roomId: "room-other",
+        name: "다른 기기 새 방",
+        memberCount: 1,
+        members: ["bot-chief"],
+        activeChainStatus: "idle",
+        state: "IDLE",
+      });
+
+      await act(async () => {
+        push({
+          type: "events",
+          events: [
+            {
+              seq: snapshot.seq + 1,
+              sessionId: null,
+              ts: snapshot.generatedAt,
+              type: "room.updated",
+              payload: { roomId: "room-other", turnSeq: 1 },
+            },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(roomListFetches).toBeGreaterThan(before);
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("resets RoutineEditor draft when switching from Bot A to Bot B so Bot A values cannot be saved to Bot B", async () => {
+    const routinePosts: Array<{ path: string; body: unknown }> = [];
+    const botA = {
+      botId: "bot-alpha",
+      slug: "alpha",
+      displayName: "Alpha Bot",
+      kind: "primary",
+      role: "Alpha Role",
+      soulSha256: HEX_A,
+      autonomyLevel: 1,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+    const botB = {
+      botId: "bot-beta",
+      slug: "beta",
+      displayName: "Beta Bot",
+      kind: "specialist",
+      role: "Beta Role",
+      soulSha256: HEX_B,
+      autonomyLevel: 1,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "POST" && path.endsWith("/routines")) {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : null;
+        routinePosts.push({ path, body });
+        return jsonResponse({
+          routine: {
+            routineId: "rt-created",
+            title: "created",
+            paused: true,
+            cron: "0 9 * * *",
+            timezone: "Asia/Seoul",
+          },
+        });
+      }
+      if (path === "/api/bots/status") {
+        return jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true });
+      }
+      if (path === "/api/bots") return jsonResponse({ bots: [botA, botB] });
+      if (path === "/api/bots/bot-alpha") return jsonResponse({ bot: botA, routines: [] });
+      if (path === "/api/bots/bot-beta") return jsonResponse({ bot: botB, routines: [] });
+      if (path === "/api/bots/approvals") {
+        return jsonResponse({ estop: false, approvals: [], cards: [] });
+      }
+      if (path === "/api/bots/packs") return jsonResponse({ packs: [] });
+      if (path === "/api/bots/rooms") return jsonResponse({ rooms: [] });
+      if (path === "/api/studios") return jsonResponse({ studios: [] });
+      if (path === "/api/af/state") return jsonResponse({ projects: [] });
+      if (path.endsWith("/library")) return jsonResponse({ entries: [], total: 0 });
+      if (path.endsWith("/messages")) {
+        return jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null });
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return jsonResponse({ runs: [], blocks: [] });
+      }
+      return jsonResponse({});
+    });
+
+    const { rerender } = render(
+      <ClientWrapper>
+        <BotsPage routeBotId="bot-alpha" />
+      </ClientWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Alpha Bot" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(screen.getByTestId("routine-create-btn"));
+    const alphaTitleInput = screen.getByTestId("routine-title-input") as HTMLInputElement;
+    fireEvent.change(alphaTitleInput, { target: { value: "Alpha Morning Check" } });
+    expect(alphaTitleInput.value).toBe("Alpha Morning Check");
+
+    rerender(
+      <ClientWrapper>
+        <BotsPage routeBotId="bot-beta" />
+      </ClientWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Beta Bot" })).toBeTruthy();
+    });
+
+    expect(screen.queryByTestId("routine-creator-panel")).toBeNull();
+    fireEvent.click(screen.getByTestId("routine-create-btn"));
+    const betaTitleInput = screen.getByTestId("routine-title-input") as HTMLInputElement;
+    expect(betaTitleInput.value).toBe("");
+
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await Promise.resolve();
+    expect(routinePosts).toHaveLength(0);
+  });
+
+  it("closes BotBrowserCard screenshot lightbox when switching from Bot A to Bot B", async () => {
+    let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    const baseClient = createMockClient();
+    const liveClient = {
+      ...baseClient,
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        wsListener = onMessage;
+        return () => {
+          if (wsListener === onMessage) wsListener = null;
+        };
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(liveClient, queryClient);
+
+    const botA = {
+      botId: "bot-alpha",
+      slug: "alpha",
+      displayName: "Alpha Bot",
+      kind: "primary",
+      role: "Alpha Role",
+      soulSha256: HEX_A,
+      autonomyLevel: 1,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+    const botB = {
+      botId: "bot-beta",
+      slug: "beta",
+      displayName: "Beta Bot",
+      kind: "specialist",
+      role: "Beta Role",
+      soulSha256: HEX_B,
+      autonomyLevel: 1,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true });
+      }
+      if (path === "/api/bots") return jsonResponse({ bots: [botA, botB] });
+      if (path === "/api/bots/bot-alpha") return jsonResponse({ bot: botA });
+      if (path === "/api/bots/bot-beta") return jsonResponse({ bot: botB });
+      if (path === "/api/bots/approvals") {
+        return jsonResponse({ estop: false, approvals: [], cards: [] });
+      }
+      if (path === "/api/bots/packs") return jsonResponse({ packs: [] });
+      if (path === "/api/bots/rooms") return jsonResponse({ rooms: [] });
+      if (path === "/api/studios") return jsonResponse({ studios: [] });
+      if (path === "/api/af/state") return jsonResponse({ projects: [] });
+      if (path.endsWith("/library")) return jsonResponse({ entries: [], total: 0 });
+      if (path.endsWith("/messages")) {
+        return jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null });
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return jsonResponse({ runs: [], blocks: [] });
+      }
+      return jsonResponse({});
+    });
+
+    try {
+      const { rerender } = render(
+        <ClientWrapper>
+          <BotsPage routeBotId="bot-alpha" />
+        </ClientWrapper>,
+      );
+
+      await waitFor(() => {
+        expect(wsListener).not.toBeNull();
+        expect(screen.getByRole("heading", { name: "Alpha Bot" })).toBeTruthy();
+      });
+
+      act(() => {
+        wsListener?.({
+          type: "bot_event",
+          event: {
+            type: "bot.browser.screenshot",
+            payload: {
+              botId: "bot-alpha",
+              artifactId: "shot-alpha-1",
+              url: "https://example.com/alpha",
+              origin: "https://example.com",
+              width: 1280,
+              height: 720,
+              redacted: false,
+              capturedAt: "2026-12-25T10:00:00.000Z",
+            },
+            ts: "2026-12-25T10:00:00.000Z",
+          },
+        });
+        wsListener?.({
+          type: "bot_event",
+          event: {
+            type: "bot.browser.screenshot",
+            payload: {
+              botId: "bot-beta",
+              artifactId: "shot-beta-1",
+              url: "https://example.com/beta",
+              origin: "https://example.com",
+              width: 1280,
+              height: 720,
+              redacted: false,
+              capturedAt: "2026-12-25T10:00:01.000Z",
+            },
+            ts: "2026-12-25T10:00:01.000Z",
+          },
+        });
+      });
+
+      const trigger = await screen.findByTestId("bot-browser-screenshot-trigger");
+      fireEvent.click(trigger);
+      expect(screen.getByTestId("bot-browser-screenshot-lightbox")).toBeTruthy();
+
+      rerender(
+        <ClientWrapper>
+          <BotsPage routeBotId="bot-beta" />
+        </ClientWrapper>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByRole("heading", { name: "Beta Bot" })).toBeTruthy();
+      });
+      expect(screen.queryByTestId("bot-browser-screenshot-lightbox")).toBeNull();
+    } finally {
+      stopRealtime();
+    }
+  });
+
+  it("does not display Bot A late save failure on Bot B after switching while save is in flight", async () => {
+    let resolveAlphaSave!: (res: Response) => void;
+    const alphaSavePromise = new Promise<Response>((resolve) => {
+      resolveAlphaSave = resolve;
+    });
+    const savePaths: string[] = [];
+
+    const botA = {
+      botId: "bot-alpha",
+      slug: "alpha",
+      displayName: "Alpha Bot",
+      kind: "primary",
+      role: "Alpha Role",
+      soulSha256: HEX_A,
+      autonomyLevel: 1,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+    const botB = {
+      botId: "bot-beta",
+      slug: "beta",
+      displayName: "Beta Bot",
+      kind: "specialist",
+      role: "Beta Role",
+      soulSha256: HEX_B,
+      autonomyLevel: 1,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "POST" && path === "/api/bots/bot-alpha/routines") {
+        savePaths.push(path);
+        return alphaSavePromise;
+      }
+      if (path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (path === "/api/bots") return Promise.resolve(jsonResponse({ bots: [botA, botB] }));
+      if (path === "/api/bots/bot-alpha")
+        return Promise.resolve(jsonResponse({ bot: botA, routines: [] }));
+      if (path === "/api/bots/bot-beta")
+        return Promise.resolve(jsonResponse({ bot: botB, routines: [] }));
+      if (path === "/api/bots/approvals") {
+        return Promise.resolve(jsonResponse({ estop: false, approvals: [], cards: [] }));
+      }
+      if (path === "/api/bots/packs") return Promise.resolve(jsonResponse({ packs: [] }));
+      if (path === "/api/bots/rooms") return Promise.resolve(jsonResponse({ rooms: [] }));
+      if (path === "/api/studios") return Promise.resolve(jsonResponse({ studios: [] }));
+      if (path === "/api/af/state") return Promise.resolve(jsonResponse({ projects: [] }));
+      if (path.endsWith("/library"))
+        return Promise.resolve(jsonResponse({ entries: [], total: 0 }));
+      if (path.endsWith("/messages")) {
+        return Promise.resolve(jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null }));
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return Promise.resolve(jsonResponse({ runs: [], blocks: [] }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const { rerender } = render(
+      <ClientWrapper>
+        <BotsPage routeBotId="bot-alpha" />
+      </ClientWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Alpha Bot" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(screen.getByTestId("routine-create-btn"));
+    fireEvent.change(screen.getByTestId("routine-title-input"), {
+      target: { value: "Alpha In-Flight Routine" },
+    });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+
+    await waitFor(() => {
+      expect(savePaths).toEqual(["/api/bots/bot-alpha/routines"]);
+    });
+
+    rerender(
+      <ClientWrapper>
+        <BotsPage routeBotId="bot-beta" />
+      </ClientWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Beta Bot" })).toBeTruthy();
+    });
+
+    await act(async () => {
+      resolveAlphaSave(jsonResponse({ error: { message: "Alpha routine save failed" } }, 500));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(screen.queryByText(/Alpha routine save failed/)).toBeNull();
+    expect(within(screen.getByTestId("inspector-panel-routines")).queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+  });
+
+  it("recovers from /api/bots load error via retry without mounting BotWorkspace", async () => {
+    let botsMode: "error" | "empty" = "error";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots") {
+        if (botsMode === "error") {
+          return jsonResponse({ error: { message: "저장소를 읽지 못했어요" } }, 503);
+        }
+        return jsonResponse({ bots: [] });
+      }
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: false,
+        });
+      }
+      return jsonResponse({ bots: [], cards: [], packs: [], rooms: [], library: [] });
+    });
+
+    renderWithClient(<BotsPage />);
+    const errorBanner = await screen.findByTestId("bots-load-error");
+    expect(errorBanner.textContent).toContain("저장소를 읽지 못했어요");
+    expect(screen.queryByTestId("bot-workspace")).toBeNull();
+
+    botsMode = "empty";
+    fireEvent.click(screen.getByTestId("bots-retry-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("bots-load-error")).toBeNull();
+      expect(screen.getByTestId("bot-empty-state")).toBeTruthy();
+    });
+  });
+
+  it("guards double-click resume and disables resume/create actions when viewOnly is active", async () => {
+    const patchGate = Promise.withResolvers<Response>();
+    const patchCalls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (init?.method === "PATCH" && path.startsWith("/api/bots/")) {
+        patchCalls.push(path);
+        return patchGate.promise;
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const pausedBot = {
+      botId: "paused-1",
+      name: "멈춘 봇",
+      role: "일상을 정리해요",
+      isPrimary: false,
+      status: "paused" as const,
+      autonomyLevel: 0 as const,
+      soulSha256: HEX_A,
+      modelLabel: "future-provider-x / model-9",
+      harnessLabel: "tier-1",
+      currentRunId: null,
+      ephemeralSessions: [],
+      computerState: "idle" as const,
+      memoryNotes: [],
+      guards: [],
+      capabilities: [],
+      routines: [],
+      deliverables: [],
+      vaultCredentialRefs: [],
+      usageSummary: { tokens24h: 0, costUsd24h: 0 },
+    };
+
+    try {
+      renderWithClient(<BotsPage initialBots={[pausedBot]} />);
+      const resumeBtn = screen.getByTestId("bots-attention-resume-paused-1");
+      fireEvent.click(resumeBtn);
+      fireEvent.click(resumeBtn);
+      expect(patchCalls).toEqual(["/api/bots/paused-1"]);
+      patchGate.resolve(
+        jsonResponse({
+          bot: {
+            botId: "paused-1",
+            slug: "paused-1",
+            displayName: "멈춘 봇",
+            kind: "specialist",
+            role: "일상을 정리해요",
+            soulSha256: HEX_A,
+            autonomyLevel: 0,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "active",
+          },
+        }),
+      );
+
+      cleanup();
+      useConnectionStore.setState({ viewOnly: true });
+      renderWithClient(<BotsPage initialBots={[pausedBot]} />);
+      expect(
+        (screen.getByTestId("bots-attention-resume-paused-1") as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId("open-create-room-btn") as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      useConnectionStore.setState({ viewOnly: false });
+    }
   });
 });

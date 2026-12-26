@@ -34,7 +34,7 @@ import { Project } from "./entities/project";
 import { Session } from "./entities/session";
 import { FACTORY_EVENT_PAYLOADS } from "./factory-api";
 import { GITHUB_EVENT_PAYLOADS } from "./github";
-import { HostModeChangedPayload } from "./host-mode";
+import { HostModeChangedPayload, HostResourcesChangedPayload } from "./host-mode";
 import { ConflictRecord, Notice } from "./orchestration";
 import { PageVisibilitySchema } from "./p45-pages";
 import { ProviderAccountId } from "./provider-accounts";
@@ -151,6 +151,131 @@ export const BotPageUpdatedPayload = z
   })
   .strict();
 export type BotPageUpdatedPayload = z.infer<typeof BotPageUpdatedPayload>;
+
+const EpochOrTimestamp = z.union([z.int().nonnegative(), Timestamp]);
+
+export const BotDashboardPreviewedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    previewSha256: z.string().min(1).max(128),
+    confirmed: z.boolean(),
+  })
+  .strict();
+export type BotDashboardPreviewedPayload = z.infer<typeof BotDashboardPreviewedPayload>;
+
+export const BotDashboardConfirmedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    confirmedVersion: z.int().nonnegative(),
+    layoutSha256: z.string().min(1).max(128),
+    requestId: z.string().min(1).max(128),
+    codingComplete: z.boolean(),
+  })
+  .strict();
+export type BotDashboardConfirmedPayload = z.infer<typeof BotDashboardConfirmedPayload>;
+
+export const BotDashboardDeletedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    deletedAt: EpochOrTimestamp,
+  })
+  .strict();
+export type BotDashboardDeletedPayload = z.infer<typeof BotDashboardDeletedPayload>;
+
+export const BotDashboardRestoredPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    restoredAt: EpochOrTimestamp,
+  })
+  .strict();
+export type BotDashboardRestoredPayload = z.infer<typeof BotDashboardRestoredPayload>;
+
+export const BotDashboardRevokedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    revokedAt: EpochOrTimestamp,
+  })
+  .strict();
+export type BotDashboardRevokedPayload = z.infer<typeof BotDashboardRevokedPayload>;
+
+export const BotSkillPinnedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    skillId: z.string().min(1).max(128),
+    stagingId: z.string().min(1).max(128).optional(),
+    gitCommit: z.string().min(1).max(128).optional(),
+    treeSha256: z.string().min(1).max(128).optional(),
+    approvalId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type BotSkillPinnedPayload = z.infer<typeof BotSkillPinnedPayload>;
+
+export const BotSkillUnpinnedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    skillId: z.string().min(1).max(128),
+  })
+  .strict();
+export type BotSkillUnpinnedPayload = z.infer<typeof BotSkillUnpinnedPayload>;
+
+export const BotSkillInstalledPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    skillId: z.string().min(1).max(128),
+    version: z.string().min(1).max(128).optional(),
+    treeSha256: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type BotSkillInstalledPayload = z.infer<typeof BotSkillInstalledPayload>;
+
+export const BotSkillActivatedPayload = z
+  .object({
+    runId: z.string().min(1).max(128).optional(),
+    botId: z.string().min(1).max(128),
+    skillId: z.string().min(1).max(128),
+    seq: z.int().nonnegative().optional(),
+    treeSha256: z.string().min(1).max(128).optional(),
+    scriptsApproved: z.boolean().optional(),
+    scriptApprovalId: z.string().min(1).max(128).nullable().optional(),
+  })
+  .strict();
+export type BotSkillActivatedPayload = z.infer<typeof BotSkillActivatedPayload>;
+
+export const BotRoutineCreatedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    routineId: z.string().min(1).max(128),
+  })
+  .strict();
+export type BotRoutineCreatedPayload = z.infer<typeof BotRoutineCreatedPayload>;
+
+export const BotRoutineUpdatedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    routineId: z.string().min(1).max(128),
+    paused: z.boolean().optional(),
+  })
+  .strict();
+export type BotRoutineUpdatedPayload = z.infer<typeof BotRoutineUpdatedPayload>;
+
+export const BotRoutineDeletedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    routineId: z.string().min(1).max(128),
+  })
+  .strict();
+export type BotRoutineDeletedPayload = z.infer<typeof BotRoutineDeletedPayload>;
+
+export const BotRoutineWakeClaimedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    routineId: z.string().min(1).max(128),
+    scheduleVersion: z.int().nonnegative(),
+    slotMs: z.int().nonnegative(),
+    runId: z.string().min(1).max(128),
+  })
+  .strict();
+export type BotRoutineWakeClaimedPayload = z.infer<typeof BotRoutineWakeClaimedPayload>;
 
 const memoryNoteRef = {
   botId: z.string().min(1),
@@ -383,6 +508,19 @@ export const BOT_EVENT_PAYLOADS = {
   "bot.browser.step": BotBrowserStepEventSchema,
   "bot.browser.screenshot": BotBrowserScreenshotEventSchema,
   "bot.browser.wall": BotBrowserWallEventSchema,
+  "bot.dashboard.previewed": BotDashboardPreviewedPayload,
+  "bot.dashboard.confirmed": BotDashboardConfirmedPayload,
+  "bot.dashboard.deleted": BotDashboardDeletedPayload,
+  "bot.dashboard.restored": BotDashboardRestoredPayload,
+  "bot.dashboard.revoked": BotDashboardRevokedPayload,
+  "bot.skill.pinned": BotSkillPinnedPayload,
+  "bot.skill.unpinned": BotSkillUnpinnedPayload,
+  "bot.skill.installed": BotSkillInstalledPayload,
+  "bot.skill.activated": BotSkillActivatedPayload,
+  "bot.routine.created": BotRoutineCreatedPayload,
+  "bot.routine.updated": BotRoutineUpdatedPayload,
+  "bot.routine.deleted": BotRoutineDeletedPayload,
+  "bot.routine.wake_claimed": BotRoutineWakeClaimedPayload,
 } as const;
 
 export const BOT_EVENT_TYPES = [
@@ -403,6 +541,19 @@ export const BOT_EVENT_TYPES = [
   "bot.browser.step",
   "bot.browser.screenshot",
   "bot.browser.wall",
+  "bot.dashboard.previewed",
+  "bot.dashboard.confirmed",
+  "bot.dashboard.deleted",
+  "bot.dashboard.restored",
+  "bot.dashboard.revoked",
+  "bot.skill.pinned",
+  "bot.skill.unpinned",
+  "bot.skill.installed",
+  "bot.skill.activated",
+  "bot.routine.created",
+  "bot.routine.updated",
+  "bot.routine.deleted",
+  "bot.routine.wake_claimed",
 ] as const;
 
 export type BotEventType = (typeof BOT_EVENT_TYPES)[number];
@@ -523,6 +674,97 @@ export const BotRealtimeEvent = z.discriminatedUnion("type", [
       ts: Timestamp,
     })
     .strict(),
+  z
+    .object({
+      type: z.literal("bot.dashboard.previewed"),
+      payload: BotDashboardPreviewedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.dashboard.confirmed"),
+      payload: BotDashboardConfirmedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.dashboard.deleted"),
+      payload: BotDashboardDeletedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.dashboard.restored"),
+      payload: BotDashboardRestoredPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.dashboard.revoked"),
+      payload: BotDashboardRevokedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.skill.pinned"),
+      payload: BotSkillPinnedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.skill.unpinned"),
+      payload: BotSkillUnpinnedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.skill.installed"),
+      payload: BotSkillInstalledPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.skill.activated"),
+      payload: BotSkillActivatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.routine.created"),
+      payload: BotRoutineCreatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.routine.updated"),
+      payload: BotRoutineUpdatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.routine.deleted"),
+      payload: BotRoutineDeletedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.routine.wake_claimed"),
+      payload: BotRoutineWakeClaimedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
 ]);
 export type BotRealtimeEvent = z.infer<typeof BotRealtimeEvent>;
 
@@ -545,8 +787,47 @@ export const PersonalAssistNoticeEnvelope = z.object({
 });
 export type PersonalAssistNoticeEnvelope = z.infer<typeof PersonalAssistNoticeEnvelope>;
 
+export const TurnProgressEnvelope = z.object({
+  type: z.literal("agent.turn.progress"),
+  payload: z.object({ sessionId: Id, turnId: z.string().min(1).max(128) }),
+});
+
+export const RoomProgressPayload = z.object({
+  roomId: Id,
+  chainId: Id.nullish(),
+  botId: z.string().min(1).max(128),
+  displayName: z.string().max(200).optional(),
+  provider: z.string().max(128).optional(),
+  model: z.string().max(200).nullable().optional(),
+  hop: z.int().nonnegative().optional(),
+  maxHops: z.int().nonnegative().optional(),
+  phase: z.string().min(1).max(64).optional().default("working"),
+  label: z.string().max(512).optional().default(""),
+  heartbeat: z.boolean().optional().default(false),
+  hasOutput: z.boolean().optional().default(false),
+});
+export type RoomProgressPayload = z.infer<typeof RoomProgressPayload>;
+
+export const RoomProgressEvent = z.object({
+  type: z.literal("room.progress"),
+  payload: RoomProgressPayload,
+  ts: Timestamp,
+});
+export type RoomProgressEvent = z.infer<typeof RoomProgressEvent>;
+
+export const RoomProgressEnvelope = z.object({
+  seq: z.int().nonnegative(),
+  sessionId: Id.nullable(),
+  type: z.literal("room.progress"),
+  payload: RoomProgressPayload,
+  ts: Timestamp,
+});
+export type RoomProgressEnvelope = z.infer<typeof RoomProgressEnvelope>;
+
 const EPHEMERAL_EVENT_TYPES = new Set<string>([
+  "agent.turn.progress",
   "bot.chat.progress",
+  "room.progress",
   ...PERSONAL_ASSIST_NOTICE_EVENT_TYPES,
 ]);
 
@@ -602,6 +883,16 @@ export const ProviderFailoverPayload = z.object({
 });
 export type ProviderFailoverPayload = z.infer<typeof ProviderFailoverPayload>;
 
+export const ProviderLimitReachedPayload = z.object({
+  sessionId: Id,
+  projectId: Id.nullable(),
+  provider: ProviderId,
+  message: z.string(),
+  resetsAt: z.string().nullable(),
+  accountId: ProviderAccountId.nullish(),
+});
+export type ProviderLimitReachedPayload = z.infer<typeof ProviderLimitReachedPayload>;
+
 const AGENT_TURN_SCOPED_TYPES = new Set([
   "turn.started",
   "turn.completed",
@@ -625,9 +916,16 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
   const body = payload as Record<string, unknown>;
 
   if (typeof env.type === "string" && env.type.startsWith(AGENT_EVENT_PREFIX)) {
-    const subType = env.type.slice(AGENT_EVENT_PREFIX.length);
+    const rawSubType = env.type.slice(AGENT_EVENT_PREFIX.length);
+    const isTurnCancelled = rawSubType === "turn.cancelled";
+    const subType = isTurnCancelled ? "turn.interrupted" : rawSubType;
     const nextBody: Record<string, unknown> = { ...body };
-    if (!nonEmptyString(nextBody.type)) {
+    if (isTurnCancelled) {
+      nextBody.type = "turn.interrupted";
+      if (!nonEmptyString(nextBody.reason)) {
+        nextBody.reason = "user";
+      }
+    } else if (!nonEmptyString(nextBody.type)) {
       nextBody.type = subType;
     }
     const turnObj =
@@ -655,16 +953,14 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
         nextBody.threadId = legacyThreadId;
       }
     }
-    if (
-      subType === "turn.started" &&
-      nextBody.kind !== undefined &&
-      nextBody.kind !== "work" &&
-      nextBody.kind !== "compact"
-    ) {
-      delete nextBody.kind;
+    if (subType === "turn.started") {
+      const kind = nextBody.kind ?? turnObj?.kind;
+      if (kind === undefined || kind === null) delete nextBody.kind;
+      else nextBody.kind = kind;
     }
     return {
       ...env,
+      ...(isTurnCancelled ? { type: "agent.turn.interrupted" } : {}),
       sessionId,
       payload: nextBody,
     };
@@ -748,6 +1044,45 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("room.completed", z.object({ roomId: Id, chainId: Id.nullish() })),
   globalEvent("room.chain_completed", z.object({ roomId: Id, chainId: Id.nullish() })),
   globalEvent("room.updated", z.object({ roomId: Id, turnSeq: z.number().int().nonnegative() })),
+  globalEvent(
+    "room.message",
+    z.object({
+      roomId: Id,
+      chainId: Id.nullish(),
+      state: z.string(),
+      turnSeq: z.number().int().nonnegative(),
+      message: z.unknown(),
+    }),
+  ),
+  globalEvent(
+    "room.halted",
+    z.object({
+      roomId: Id,
+      state: z.string().optional(),
+      reason: z.string().optional(),
+      haltReason: z.string().optional(),
+      botId: z.string().nullish(),
+    }),
+  ),
+  globalEvent(
+    "room.halted_budget",
+    z.object({
+      roomId: Id,
+      chainId: Id.nullish(),
+      reason: z.string().optional(),
+      haltReason: z.string().optional(),
+      botId: z.string().nullish(),
+    }),
+  ),
+  globalEvent(
+    "room.halted_loop",
+    z.object({
+      roomId: Id,
+      chainId: Id.nullish(),
+      reason: z.string().optional(),
+      haltReason: z.string().optional(),
+    }),
+  ),
   globalEvent("project.created", z.object({ project: Project })),
   globalEvent("project.updated", z.object({ project: Project })),
   globalEvent("project.archived", z.object({ projectId: Id })),
@@ -769,6 +1104,11 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("session.created", z.object({ session: Session })),
   /** Any change to a session row, including status transitions. */
   globalEvent("session.updated", z.object({ session: Session, originalProjectId: Id.optional() })),
+  globalEvent(
+    "session.archived",
+    z.object({ sessionId: Id, projectId: Id.nullable().optional(), session: Session }),
+  ),
+  globalEvent("session.deleted", z.object({ sessionId: Id, projectId: Id.nullable().optional() })),
   globalEvent("inbox.created", z.object({ item: InboxItem })),
   globalEvent("inbox.updated", z.object({ item: InboxItem })),
   globalEvent("automation.saved", z.object({ automation: Automation })),
@@ -891,9 +1231,24 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("bot.browser.step", BOT_EVENT_PAYLOADS["bot.browser.step"]),
   globalEvent("bot.browser.screenshot", BOT_EVENT_PAYLOADS["bot.browser.screenshot"]),
   globalEvent("bot.browser.wall", BOT_EVENT_PAYLOADS["bot.browser.wall"]),
+  globalEvent("bot.dashboard.previewed", BOT_EVENT_PAYLOADS["bot.dashboard.previewed"]),
+  globalEvent("bot.dashboard.confirmed", BOT_EVENT_PAYLOADS["bot.dashboard.confirmed"]),
+  globalEvent("bot.dashboard.deleted", BOT_EVENT_PAYLOADS["bot.dashboard.deleted"]),
+  globalEvent("bot.dashboard.restored", BOT_EVENT_PAYLOADS["bot.dashboard.restored"]),
+  globalEvent("bot.dashboard.revoked", BOT_EVENT_PAYLOADS["bot.dashboard.revoked"]),
+  globalEvent("bot.skill.pinned", BOT_EVENT_PAYLOADS["bot.skill.pinned"]),
+  globalEvent("bot.skill.unpinned", BOT_EVENT_PAYLOADS["bot.skill.unpinned"]),
+  globalEvent("bot.skill.installed", BOT_EVENT_PAYLOADS["bot.skill.installed"]),
+  globalEvent("bot.skill.activated", BOT_EVENT_PAYLOADS["bot.skill.activated"]),
+  globalEvent("bot.routine.created", BOT_EVENT_PAYLOADS["bot.routine.created"]),
+  globalEvent("bot.routine.updated", BOT_EVENT_PAYLOADS["bot.routine.updated"]),
+  globalEvent("bot.routine.deleted", BOT_EVENT_PAYLOADS["bot.routine.deleted"]),
+  globalEvent("bot.routine.wake_claimed", BOT_EVENT_PAYLOADS["bot.routine.wake_claimed"]),
   globalEvent("host.mode_changed", HostModeChangedPayload),
+  globalEvent("host.resources.changed", HostResourcesChangedPayload),
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
+  globalEvent("provider.limit_reached", ProviderLimitReachedPayload),
   globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
   globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
   globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),

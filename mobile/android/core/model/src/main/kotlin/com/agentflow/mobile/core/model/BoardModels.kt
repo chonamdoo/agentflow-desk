@@ -87,7 +87,7 @@ object BoardProjection {
     )
 
     fun ongoingText(working: Int, needsYou: Int): String =
-        "AgentFlow · ${working}개 실행 중 · 확인 필요 $needsYou"
+        "Nara · ${working}개 실행 중 · 확인 필요 $needsYou"
 }
 
 @Immutable
@@ -252,6 +252,7 @@ data class NotificationEntry(
     val isError: Boolean,
     val cardState: CardState,
     val sessionId: String? = null,
+    val rawKind: String = kindTag,
 )
 
 data class NotificationChip(val filter: NotificationFilter, val count: Int)
@@ -302,13 +303,7 @@ data class EvidenceTarget(
     val headSha: String?,
     val actions: List<AfActionRef>,
     val parallelReview: ParallelReviewProgress? = null,
-)
-
-/** An action the ledger offers on a run. The client never builds argv; the server derives it from the projection. */
-data class AfActionRef(
-    val index: Int,
-    val op: String,
-    val label: String,
+    val stopReason: AttachStopReason? = null,
 )
 
 data class VisualEvidence(
@@ -353,7 +348,7 @@ object BriefingSummary {
         val backoff = cards.count { it.waitingKind == WaitingKind.PROVIDER_BACKOFF }
         return buildList {
             if (needsYou > 0) add("확인 필요 ${needsYou}건이 기다립니다.")
-            approvals.filter { it.createdAtEpochMs > 0 }.minByOrNull { it.createdAtEpochMs }?.let {
+            approvals.filter { it.createdAtEpochMs > 0 && !it.stoppedRun }.minByOrNull { it.createdAtEpochMs }?.let {
                 val minutes = ((nowMs - it.createdAtEpochMs) / 60_000L).coerceAtLeast(0)
                 add("가장 오래 기다린 확인은 ${it.botDisplayName} 봇의 ${it.descriptor.actionClass.kindLabelKo}이고 ${DurationLabel.minutes(minutes)}째입니다.")
             }

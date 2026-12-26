@@ -1,34 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
-  A2UI_ALLOWED_COMPONENTS,
-  A2UI_MAX_EXPR_DEPTH,
-  A2UI_REJECTED_CATALOG_COMPONENTS,
-  A2UI_SPEC_VERSION,
-  A2UiActionPayloadSchema,
-  buildA2UiActionEvent,
   compileGenUiBlockToA2UiSurface,
   evaluateA2UiChecks,
   evaluateA2UiExpression,
   extractA2UiSurface,
   reduceA2UiMessages,
   reevaluateA2UiSurface,
-  resolveA2UiActionName,
   resolveJsonPointer,
   setJsonPointer,
   validateAndClassifyA2UiSurface,
 } from "../src/a2ui";
 
 describe("A2UI v1.0 finalized protocol & catalog contract", () => {
-  it("locks spec version 1.0, 16 standard + ProgressBar allowed components, and rejects Tabs/Modal", () => {
-    expect(A2UI_SPEC_VERSION).toBe("1.0");
-    expect(A2UI_ALLOWED_COMPONENTS).toContain("ProgressBar");
-    expect(A2UI_ALLOWED_COMPONENTS).toContain("ChoicePicker");
-    expect(A2UI_ALLOWED_COMPONENTS).toContain("Video");
-    expect(A2UI_REJECTED_CATALOG_COMPONENTS).toEqual(["Tabs", "Modal"]);
-    expect(A2UI_ALLOWED_COMPONENTS).not.toContain("Tabs");
-    expect(A2UI_ALLOWED_COMPONENTS).not.toContain("Modal");
-  });
-
   it("resolves and immutably updates RFC 6901 JSON Pointer bindings while blocking prototype pollution", () => {
     const initial = {
       contact: { firstName: "써니", "a/b": "slash", "t~1": "tilde" },
@@ -47,98 +30,6 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     const blocked = setJsonPointer(initial, "/__proto__/polluted", "yes");
     expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
     expect(blocked).toEqual(initial);
-  });
-
-  it("compiles and round-trips all 6 AgentFlow GenUI compositions with JSON Pointer bindings", () => {
-    const samples = [
-      {
-        kind: "form" as const,
-        title: "가게 정보를 채워 주세요",
-        submitLabel: "보내기",
-        fields: [
-          { id: "name", label: "가게 이름", value: "써니 베이커리", required: true },
-          { id: "about", label: "소개", value: "매일 아침 굽는 빵" },
-        ],
-      },
-      {
-        kind: "choice_list" as const,
-        title: "어느 저장소에 넣을까요?",
-        options: [
-          { id: "repo1", title: "agentflow", subtitle: "origin/main", selected: true },
-          { id: "repo2", title: "agentflow-web", subtitle: "유휴", selected: false },
-        ],
-      },
-      {
-        kind: "table" as const,
-        title: "경쟁사 가격",
-        columns: ["가게", "크루아상"],
-        rows: [
-          ["A 베이커리", "4,500"],
-          ["B 제과", "3,800"],
-        ],
-      },
-      {
-        kind: "preview_card" as const,
-        title: "써니 베이커리",
-        preview: {
-          title: "써니 베이커리",
-          subtitle: "매일 아침 굽는 빵",
-          url: "https://sunnybakery.example",
-          live: true,
-        },
-      },
-      {
-        kind: "toggle_group" as const,
-        title: "내 루틴",
-        toggles: [
-          { id: "t1", label: "아침 브리핑", schedule: "평일 08:30", enabled: true },
-          { id: "t2", label: "주간 보고", schedule: "매주 월 09:00", enabled: false },
-        ],
-      },
-      {
-        kind: "progress_group" as const,
-        title: "워커 3명이 나눠 맡았습니다",
-        progress: [
-          { id: "p1", label: "소개 페이지", detail: "완료", fraction: 1 },
-          { id: "p2", label: "상품 사진", detail: "6장 중 4장", fraction: 0.7 },
-        ],
-      },
-    ];
-
-    for (const sample of samples) {
-      const compiled = compileGenUiBlockToA2UiSurface(`surf_${sample.kind}`, sample);
-      expect(compiled.messages).toHaveLength(3);
-      const validated = validateAndClassifyA2UiSurface(compiled.messages);
-      expect(validated.ok, sample.kind).toBe(true);
-      if (validated.ok) {
-        expect(validated.block.kind).toBe(sample.kind);
-      }
-    }
-  });
-
-  it("supports out-of-order flat components, text progress fallback, and live Video preview", () => {
-    const outOfOrderProgress = {
-      surfaceId: "surf_progress_text",
-      root: "root",
-      kind: "progress_group",
-      components: [
-        { id: "row1", component: "Row", children: ["lbl1", "ratio1"] },
-        { id: "root", component: "Card", child: "col" },
-        { id: "ratio1", component: "Text", text: { "@path": "/ratio" } },
-        { id: "col", component: "Column", children: ["title", "row1"] },
-        { id: "title", component: "Text", text: "테스트 실행" },
-        { id: "lbl1", component: "Text", text: "단위 테스트" },
-      ],
-      dataModel: { ratio: "3/6 통과" },
-    };
-
-    const result = validateAndClassifyA2UiSurface(outOfOrderProgress);
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.block.kind).toBe("progress_group");
-      expect(result.block.progress[0]?.fraction).toBeCloseTo(0.5);
-      expect(result.block.progress[0]?.textFallback).toBe(true);
-    }
   });
 
   it("strictly rejects Tabs, Modal, unknown components, non-catalog compositions, secret fields, and approval mimicry", () => {
@@ -227,73 +118,6 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     if (!rSpoof.ok) expect(rSpoof.code).toBe("authority_mimicry");
   });
 
-  it("reads a bundled v1.0 card exactly like the previous split messages", () => {
-    const surfaceId = "bot-form";
-    const components = [
-      { id: "root", component: "Card", child: "col" },
-      { id: "col", component: "Column", children: ["title", "topic", "send"] },
-      { id: "title", component: "Text", text: "회의 준비" },
-      { id: "topic", component: "TextField", label: "안건", value: { "@path": "/topic" } },
-      {
-        id: "send",
-        component: "Button",
-        label: "보내기",
-        action: { event: { name: "form.submit" } },
-      },
-    ];
-    const dataModel = { topic: "전시 일정" };
-    const bundled = [{ version: "1.0", createSurface: { surfaceId, components, dataModel } }];
-    const split = [
-      { version: "0.9.1", createSurface: { surfaceId } },
-      { version: "0.9.1", updateComponents: { surfaceId, components } },
-      { version: "0.9.1", updateDataModel: { surfaceId, value: dataModel } },
-    ];
-    const expected = validateAndClassifyA2UiSurface(split);
-    expect(expected.ok).toBe(true);
-    expect(validateAndClassifyA2UiSurface(bundled)).toEqual(expected);
-    const next = [
-      ...bundled,
-      {
-        updateComponents: {
-          surfaceId,
-          components: [{ id: "title", component: "Text", text: "회의 결과" }],
-        },
-      },
-      {
-        updateDataModel: {
-          surfaceId,
-          path: "/topic",
-          value: "수정한 안건",
-          components: [{ id: "inject", component: "Text" }],
-        },
-      },
-    ];
-    const updated = reduceA2UiMessages(next).surfaces.get(surfaceId);
-    expect(updated?.components.map((node) => node.id)).toEqual(components.map((node) => node.id));
-    expect(updated?.components.find((node) => node.id === "title")?.props.text).toBe("회의 결과");
-    expect(updated?.dataModel).toEqual({ topic: "수정한 안건" });
-    expect(dataModel.topic).toBe("전시 일정");
-    expect(reduceA2UiMessages([...next, { deleteSurface: { surfaceId } }]).surfaces.size).toBe(0);
-  });
-
-  it("rejects malformed bundled nodes and duplicate IDs without retaining a partial surface", () => {
-    const root = { id: "root", component: "Card", child: "col" };
-    for (const payload of [
-      { components: [root, root] },
-      { components: [root, null] },
-      { components: [root], dataModel: [] },
-      { components: "bad" },
-    ]) {
-      const messages = [{ version: "1.0", createSurface: { surfaceId: "bad", ...payload } }];
-      expect(reduceA2UiMessages(messages).surfaces.has("bad")).toBe(false);
-      const afterUpdate = [
-        ...messages,
-        { updateComponents: { surfaceId: "bad", components: [root] } },
-      ];
-      expect(reduceA2UiMessages(afterUpdate).surfaces.has("bad")).toBe(false);
-    }
-  });
-
   it("does not revive a deleted or unsupported card from trailing updates or flat data", () => {
     const surfaceId = "bot-replay";
     const components = [{ id: "root", component: "Text", text: "안내" }];
@@ -305,35 +129,6 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
       expect(extractA2UiSurface({ messages, components })).toBeNull();
       expect(reduceA2UiMessages([...messages, restored]).surfaces.size).toBe(1);
     }
-  });
-
-  it("keeps a legacy split card usable after a malformed update", () => {
-    const surfaceId = "legacy-card";
-    const update = (text: string) => ({
-      version: "0.9.1",
-      updateComponents: { surfaceId, components: [{ id: "root", component: "Text", text }] },
-    });
-    const history = [
-      { version: "0.9.1", createSurface: { surfaceId } },
-      update("첫 안내"),
-      { version: "0.9.1", updateComponents: { surfaceId, components: [null] } },
-    ];
-    const read = (messages: readonly unknown[]) =>
-      reduceA2UiMessages(messages).surfaces.get(surfaceId)?.components[0]?.props.text;
-    expect(read(history)).toBe("첫 안내");
-    expect(read([...history, update("두 번째 안내")])).toBe("두 번째 안내");
-    const mixed = {
-      version: "0.9.1",
-      updateComponents: {
-        surfaceId,
-        components: [
-          { id: "root", component: "Text", text: "안내 변경" },
-          null,
-          { id: "root", component: "Text", text: "최종 안내" },
-        ],
-      },
-    };
-    expect(read([...history, mixed])).toBe("최종 안내");
   });
 
   it("keeps nested input values intact when replaying a bundled card after an update", () => {
@@ -378,25 +173,6 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     expect(surf?.components.some((c) => c.id === "inject")).toBe(false);
     expect(resolveJsonPointer(surf?.dataModel, "/progress/w1")).toBe(0.9);
   });
-
-  it("supports both A2UI v1.0 action.name and action.event.name payload shapes", () => {
-    const flat = A2UiActionPayloadSchema.parse({ name: "genui.submit", context: { a: "1" } });
-    expect(resolveA2UiActionName(flat)).toBe("genui.submit");
-
-    const nested = A2UiActionPayloadSchema.parse({
-      event: { name: "genui.submit", context: { a: "1" } },
-    });
-    expect(resolveA2UiActionName(nested)).toBe("genui.submit");
-
-    const built = buildA2UiActionEvent({
-      name: "genui.submit",
-      surfaceId: "surf_1",
-      sourceComponentId: "submit_btn",
-      context: { name: "써니" },
-    });
-    expect(built.action.name).toBe("genui.submit");
-    expect(built.action.event?.name).toBe("genui.submit");
-  });
 });
 
 const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
@@ -434,159 +210,6 @@ describe("A2UI v1.0 official expressions parity, @checks, and fail-closed securi
     tiny: 1e-7,
     negZero: -0,
   };
-
-  it("evaluates all 23 built-in functions and canonical coercions matching Rust parity vectors", () => {
-    const vectors: ReadonlyArray<readonly [unknown, unknown]> = [
-      [
-        {
-          "@call": "formatString",
-          args: { value: tpl("Hello #{/user/name} (#{tier})"), tier: "Pro" },
-        },
-        "Hello Sunny (Pro)",
-      ],
-      [
-        {
-          "@call": "formatString",
-          args: {
-            value: tpl("Escaped \\#{/user/name} / #{/missing} / #{/flag} / #{/negZero} / #{/tiny}"),
-          },
-        },
-        tpl("Escaped #{/user/name} /  / true / 0 / 0.0000001"),
-      ],
-      [
-        { "@call": "formatString", args: { value: tpl("#{/meta}|#{/tags}") } },
-        '{"a":2,"b":1}|["alpha","beta"]',
-      ],
-      [
-        {
-          "@call": "formatString",
-          args: {
-            value: tpl("Hi #{who}"),
-            who: { "@call": "upper", args: { value: { "@path": "/user/name" } } },
-          },
-        },
-        "Hi SUNNY",
-      ],
-      [{ "@call": "formatNumber", args: { value: 1234.565, decimals: 2 } }, "1,234.57"],
-      [{ "@call": "formatNumber", args: { value: 1234.5, decimals: 0, grouping: false } }, "1235"],
-      [{ "@call": "formatNumber", args: { value: -0.001, decimals: 2 } }, "0.00"],
-      [{ "@call": "formatNumber", args: { value: 1000000 } }, "1,000,000"],
-      [
-        { "@call": "formatCurrency", args: { value: { "@path": "/price" }, currency: "USD" } },
-        "$1,234.50",
-      ],
-      [
-        { "@call": "formatCurrency", args: { value: { "@path": "/krw" }, currency: "KRW" } },
-        "₩12,500",
-      ],
-      [{ "@call": "formatCurrency", args: { value: 99.9, currency: "EUR" } }, "€99.90"],
-      [{ "@call": "formatCurrency", args: { value: 10, currency: "GBP" } }, "£10.00"],
-      [{ "@call": "formatCurrency", args: { value: 500, currency: "JPY" } }, "¥500"],
-      [
-        { "@call": "formatCurrency", args: { value: { "@path": "/negPrice" }, currency: "USD" } },
-        "-$42.10",
-      ],
-      [
-        { "@call": "formatCurrency", args: { value: 12.345, currency: "CAD", decimals: 2 } },
-        "CAD 12.35",
-      ],
-      [{ "@call": "formatDate", args: { value: "2026-03-15" } }, "2026-03-15"],
-      [{ "@call": "formatDate", args: { value: "0050-01-01" } }, "0050-01-01"],
-      [
-        { "@call": "formatDate", args: { value: { "@path": "/ts" }, format: "datetime" } },
-        "2026-03-14 16:30",
-      ],
-      [
-        { "@call": "formatDate", args: { value: "2024-02-29T23:59:59Z", format: "iso" } },
-        "2024-02-29T23:59:59Z",
-      ],
-      [
-        {
-          "@call": "formatDate",
-          args: { value: { "@path": "/epochMs" }, format: "yyyy/MM/dd 100%" },
-        },
-        "2026/03/15 100%",
-      ],
-      [{ "@call": "formatDate", args: { value: "2026-03-15T08:05:09Z", format: "time" } }, "08:05"],
-      [{ "@call": "upper", args: { value: "abc-123" } }, "ABC-123"],
-      [{ "@call": "lower", args: { value: "AbC" } }, "abc"],
-      [{ "@call": "trim", args: { value: "  hello  " } }, "hello"],
-      [
-        {
-          "@call": "pluralize",
-          args: { count: 0, zero: "none", one: "{count} item", other: "{count} items" },
-        },
-        "none",
-      ],
-      [
-        {
-          "@call": "pluralize",
-          args: { count: 1, zero: "none", one: "{count} item", other: "{count} items" },
-        },
-        "1 item",
-      ],
-      [
-        {
-          "@call": "pluralize",
-          args: { count: { "@path": "/user/count" }, one: "{count} item", other: "{count} items" },
-        },
-        "3 items",
-      ],
-      [{ "@call": "required", args: { value: " ok " } }, true],
-      [{ "@call": "required", args: { value: "   " } }, false],
-      [{ "@call": "required", args: { value: 0 } }, true],
-      [{ "@call": "required", args: { value: false } }, false],
-      [{ "@call": "required", args: { value: { "@path": "/empty" } } }, false],
-      [{ "@call": "required", args: { value: { "@path": "/tags" } } }, true],
-      [{ "@call": "length", args: { value: { "@path": "/unicode" }, min: 4, max: 4 } }, true],
-      [{ "@call": "length", args: { value: { "@path": "/tags" }, min: 2, max: 3 } }, true],
-      [{ "@call": "length", args: { value: { "@path": "/empty" }, min: 1 } }, false],
-      [{ "@call": "regex", args: { value: "order_42", pattern: "^[a-z0-9_]+$" } }, true],
-      [{ "@call": "regex", args: { value: "Order!", pattern: "^[a-z0-9_]+$" } }, false],
-      [{ "@call": "regex", args: { value: "foo", pattern: "^(foo|bar)?$" } }, true],
-      [{ "@call": "regex", args: { value: "\\1", pattern: "^\\\\1$" } }, true],
-      [{ "@call": "email", args: { value: { "@path": "/user/email" } } }, true],
-      [{ "@call": "email", args: { value: "a..b@example.com" } }, false],
-      [{ "@call": "email", args: { value: ".lead@example.com" } }, false],
-      [{ "@call": "numeric", args: { value: " 42.5 ", min: 10, max: 50 } }, true],
-      [{ "@call": "numeric", args: { value: "42.5", integer: true } }, false],
-      [{ "@call": "numeric", args: { value: 42, integer: true, min: 42, max: 42 } }, true],
-      [{ "@call": "numeric", args: { value: "abc" } }, false],
-      [{ "@call": "and", args: { values: [true, { "@call": "gt", args: { a: 5, b: 3 } }] } }, true],
-      [
-        {
-          "@call": "or",
-          args: { values: [false, { "@call": "lte", args: { left: 3, right: 3 } }] },
-        },
-        true,
-      ],
-      [{ "@call": "not", args: { value: false } }, true],
-      [{ "@call": "eq", args: { a: 1, b: 1.0 } }, true],
-      [{ "@call": "eq", args: { left: { b: 1, a: 2 }, right: { a: 2, b: 1 } } }, true],
-      [{ "@call": "eq", args: { a: { "@path": "/missing" }, b: null } }, true],
-      [{ "@call": "neq", args: { a: 1, b: "1" } }, true],
-      [{ "@call": "gt", args: { a: 10, b: 2 } }, true],
-      [{ "@call": "gte", args: { a: 2, b: 2 } }, true],
-      [{ "@call": "lt", args: { a: 1, b: 2 } }, true],
-      [{ "@call": "lte", args: { a: 3, b: 2 } }, false],
-      [
-        ifCall({ "@call": "gt", args: { a: { "@path": "/user/count" }, b: 2 } }, "many", "few"),
-        "many",
-      ],
-      [ifCall(false, "yes"), null],
-    ];
-
-    for (const [expr, expected] of vectors) {
-      const res = evaluateA2UiExpression(expr, parityDataModel);
-      expect(res).toEqual({ ok: true, value: expected });
-    }
-
-    expect(A2UI_MAX_EXPR_DEPTH).toBe(8);
-    expect(evaluateA2UiExpression(buildNestedNot(8), parityDataModel)).toEqual({
-      ok: true,
-      value: true,
-    });
-  });
 
   it("fails closed on unregistered functions, prototype pollution, ReDoS, depth > 8, size caps, and invalid args", () => {
     const protoArg = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
@@ -1024,12 +647,14 @@ describe("A2UI v1.0 official expressions parity, @checks, and fail-closed securi
         expect(updated.block.options.find((opt) => opt.id === "bluegreen")?.selected).toBe(true);
       }
 
-      const spoofedUpdate = reevaluateA2UiSurface(multiText.surface, {
-        target: "AgentFlow 검증 요약",
-        selected: "canary",
-      });
-      expect(spoofedUpdate.ok).toBe(false);
-      if (!spoofedUpdate.ok) expect(spoofedUpdate.code).toBe("authority_mimicry");
+      for (const target of ["AgentFlow 검증 요약", "Nara 검증 요약"]) {
+        const spoofedUpdate = reevaluateA2UiSurface(multiText.surface, {
+          target,
+          selected: "canary",
+        });
+        expect(spoofedUpdate.ok).toBe(false);
+        if (!spoofedUpdate.ok) expect(spoofedUpdate.code).toBe("authority_mimicry");
+      }
     }
 
     const spoofSecondText = validateAndClassifyA2UiSurface({

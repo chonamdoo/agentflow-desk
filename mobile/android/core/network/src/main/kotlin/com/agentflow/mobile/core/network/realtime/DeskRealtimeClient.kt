@@ -8,6 +8,9 @@ import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
+import com.agentflow.mobile.core.network.dto.HostResourcesRealtimeParser
+import com.agentflow.mobile.core.network.dto.TaggedHostReconnectEvent
+import com.agentflow.mobile.core.network.dto.TaggedHostResourcesEvent
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
@@ -20,6 +23,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
@@ -67,7 +73,7 @@ object DeskRealtimeEventParser {
 
     internal data class ResyncSignal(
         val reason: String,
-        val headSeq: Long?,
+        val resumeSeq: Long?,
         val timestampEpochMs: Long,
     )
 
@@ -92,17 +98,18 @@ object DeskRealtimeEventParser {
 
     fun parseHelloSeq(rawJson: String): Long? = parseHello(rawJson)?.seq
 
-    internal fun parseResyncRequired(
+    internal fun parseResync(
         rawJson: String,
         fallbackNowMs: Long = System.currentTimeMillis(),
     ): ResyncSignal? {
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
-        if (root.optionalString("type") != "resync_required") return null
-        val reason = root.optionalString("reason") ?: "resync_required"
-        val headSeq = root["headSeq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+        val type = root.optionalString("type")
+        if (type != "resync" && type != "resync_required") return null
+        val reason = root.optionalString("reason") ?: type
+        val resumeSeq = root.optionalLong("headSeq") ?: root.optionalLong("seq")
         return ResyncSignal(
             reason = reason,
-            headSeq = headSeq,
+            resumeSeq = resumeSeq,
             timestampEpochMs = parseTimestampMs(root, root) ?: fallbackNowMs,
         )
     }
@@ -133,6 +140,8 @@ object DeskRealtimeEventParser {
         val payload = (obj["payload"] as? JsonObject) ?: obj
         val timestampMs = parseTimestampMs(obj, payload) ?: fallbackNowMs
         val envelopeSessionId = obj.optionalString("sessionId")
+        parseReportedTodoEvent(type, payload, envelopeSessionId, timestampMs)?.let { return it }
+        parseFollowupsEvent(type, payload, envelopeSessionId, timestampMs)?.let { return it }
 
         return when (type) {
             "agent.turn.progress" -> DeskRealtimeEvent.AgentTurnProgress(
@@ -162,7 +171,15 @@ object DeskRealtimeEventParser {
                 val itemObj = payload["item"] as? JsonObject
                 val kind = itemObj?.optionalString("kind")?.lowercase().orEmpty()
                 val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
-                if (itemObj == null || sessionId.isEmpty() || kind != "subagent") {
+                if (itemObj == null || sessionId.isEmpty()) {
+                    null
+                } else if (kind == "user_question") {
+                    DeskRealtimeEvent.SessionUpdated(
+                        sessionId = sessionId,
+                        status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                } else if (kind != "subagent") {
                     null
                 } else {
                     val parentThreadId = payload.optionalString("threadId").orEmpty()
@@ -211,12 +228,42 @@ object DeskRealtimeEventParser {
                             timestampEpochMs = timestampMs,
                         )
                     }
-                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error")) {
+                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "user_question")) {
                     null
                 } else {
                     DeskRealtimeEvent.SessionUpdated(
                         sessionId = sessionId,
                         status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
+
+            "session.request.responded" -> {
+                val sessionId = payload.optionalString("sessionId")
+                    ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionUpdated(
+                        sessionId = sessionId,
+                        status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
+
+            "session.deleted" -> {
+                val sessionObj = payload["session"] as? JsonObject
+                val sessionId = payload.optionalString("sessionId")
+                    ?: sessionObj?.optionalString("id")
+                    ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionDeleted(
+                        sessionId = sessionId,
+                        projectId = payload.optionalString("projectId") ?: sessionObj?.optionalString("projectId"),
                         timestampEpochMs = timestampMs,
                     )
                 }
@@ -249,6 +296,23 @@ object DeskRealtimeEventParser {
                         timestampEpochMs = timestampMs,
                     )
                 }
+            }
+
+            "session.tool_approval.requested", "session.tool_approval.resolved" ->
+                (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
+                    DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
+                }
+
+            "bot.approval.created",
+            "bot.approval.approved",
+            "bot.approval.denied",
+            "bot.approval.consumed",
+            -> DeskRealtimeEvent.BotApprovalsChanged(timestampMs)
+
+            "bot.page_updated" -> {
+                val botId = payload.optionalString("botId") ?: return null
+                val pageId = payload.optionalString("pageId") ?: return null
+                DeskRealtimeEvent.BotPageUpdated(botId, pageId, timestampMs)
             }
 
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
@@ -404,7 +468,80 @@ object DeskRealtimeEventParser {
                 timestampEpochMs = timestampMs,
             )
 
-            else -> null
+            "inbox.created", "inbox.updated", "inbox.retried" -> {
+                val itemObj = payload["item"] as? JsonObject
+                DeskRealtimeEvent.InboxChanged(
+                    id = payload.optionalString("id") ?: itemObj?.optionalString("id"),
+                    status = payload.optionalString("status") ?: itemObj?.optionalString("status"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "bot.memory.changed", "bot.memory.forgotten", "bot.memory.expired" -> {
+                val botId = payload.optionalString("botId") ?: return null
+                DeskRealtimeEvent.BotMemoryChanged(
+                    botId = botId,
+                    noteId = payload.optionalString("noteId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "schedule.updated" -> DeskRealtimeEvent.ScheduleUpdated(
+                action = payload.optionalString("action"),
+                botId = payload.optionalString("botId"),
+                routineId = payload.optionalString("routineId"),
+                automationId = payload.optionalString("automationId"),
+                timestampEpochMs = timestampMs,
+            )
+
+            "project.updated" -> {
+                val projectObj = payload["project"] as? JsonObject
+                DeskRealtimeEvent.ProjectUpdated(
+                    projectId = projectObj?.optionalString("id") ?: payload.optionalString("projectId"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "settings.updated" -> DeskRealtimeEvent.SettingsUpdated(timestampEpochMs = timestampMs)
+
+            "providers.updated" -> DeskRealtimeEvent.ProvidersUpdated(
+                reason = payload.optionalString("reason"),
+                timestampEpochMs = timestampMs,
+            )
+
+            else -> when {
+                type.startsWith("bot.dashboard.") -> {
+                    val botId = payload.optionalString("botId") ?: return null
+                    DeskRealtimeEvent.BotDashboardChanged(
+                        botId = botId,
+                        eventType = type,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+                type.startsWith("bot.routine.") -> DeskRealtimeEvent.BotRoutineChanged(
+                    botId = payload.optionalString("botId"),
+                    routineId = payload.optionalString("routineId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+                type.startsWith("automation.") -> DeskRealtimeEvent.AutomationChanged(
+                    automationId = payload.optionalString("automationId"),
+                    botId = payload.optionalString("botId"),
+                    projectId = payload.optionalString("projectId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+                type.startsWith("workflow.") -> DeskRealtimeEvent.WorkflowChanged(
+                    botId = payload.optionalString("botId"),
+                    workflowId = payload.optionalString("workflowId"),
+                    workflowRunId = payload.optionalString("workflowRunId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+                else -> null
+            }
         }
     }
 
@@ -487,6 +624,9 @@ object DeskRealtimeEventParser {
     private fun JsonObject.optionalString(key: String): String? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
 
+    private fun JsonObject.optionalLong(key: String): Long? =
+        this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+
     private fun JsonObject.optionalInt(key: String): Int? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
 
@@ -500,6 +640,17 @@ class DeskRealtimeClient(
     private val initialReconnectDelayMs: Long = 1_000L,
     private val maxReconnectDelayMs: Long = 15_000L,
 ) {
+    private val hostResourcesBus = MutableSharedFlow<TaggedHostResourcesEvent>(
+        extraBufferCapacity = 32,
+    )
+    private val hostReconnectedBus = MutableSharedFlow<TaggedHostReconnectEvent>(
+        extraBufferCapacity = 16,
+    )
+
+    fun hostResourcesEvents(): SharedFlow<TaggedHostResourcesEvent> = hostResourcesBus.asSharedFlow()
+
+    fun hostReconnectedEvents(): SharedFlow<TaggedHostReconnectEvent> = hostReconnectedBus.asSharedFlow()
+
     fun clearConnectionId() {
         connectionIdStore?.clearAll()
     }
@@ -630,6 +781,14 @@ class DeskRealtimeClient(
                             }
                             webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
                             val hadHandshake = hasCompletedHandshake.getAndSet(true)
+                            if (hadHandshake) {
+                                hostReconnectedBus.tryEmit(
+                                    TaggedHostReconnectEvent(
+                                        baseUrl = baseUrl.trim().trimEnd('/'),
+                                        binding = binding,
+                                    ),
+                                )
+                            }
                             if (hadHandshake || includeConnectionLifecycle) {
                                 trySend(
                                     DeskRealtimeEvent.Reconnected(
@@ -641,15 +800,26 @@ class DeskRealtimeClient(
                             }
                             return
                         }
-                        val resync = DeskRealtimeEventParser.parseResyncRequired(text)
+                        val resync = DeskRealtimeEventParser.parseResync(text)
                         if (resync != null) {
-                            resync.headSeq?.let { head ->
-                                lastSeenSeq.updateAndGet { prev -> if (prev == null) head else maxOf(prev, head) }
+                            resync.resumeSeq?.let { seq ->
+                                if (resync.reason == "server_restarted") {
+                                    lastSeenSeq.set(seq)
+                                } else {
+                                    lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
+                                }
                             }
+                            hostReconnectedBus.tryEmit(
+                                TaggedHostReconnectEvent(
+                                    baseUrl = baseUrl.trim().trimEnd('/'),
+                                    binding = binding,
+                                ),
+                            )
                             trySend(
                                 DeskRealtimeEvent.Reconnected(
                                     reason = resync.reason,
                                     timestampEpochMs = resync.timestampEpochMs,
+                                    sameConnection = true,
                                 ),
                             )
                             return
@@ -659,6 +829,17 @@ class DeskRealtimeClient(
                         }
                         val events = DeskRealtimeEventParser.parseFrame(text)
                         events.forEach { event -> trySend(event) }
+                        val normalizedBase = baseUrl.trim().trimEnd('/')
+                        val resourceEvents = HostResourcesRealtimeParser.parseFrames(text)
+                        resourceEvents.forEach { resourceEvent ->
+                            hostResourcesBus.tryEmit(
+                                TaggedHostResourcesEvent(
+                                    baseUrl = normalizedBase,
+                                    binding = binding,
+                                    event = resourceEvent,
+                                ),
+                            )
+                        }
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

@@ -449,20 +449,6 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public struct BotRunStep: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let seq: Int
-    public let kind: String
-    public let state: String
-
-    public init(id: String, seq: Int, kind: String, state: String) {
-        self.id = id
-        self.seq = seq
-        self.kind = kind
-        self.state = state
-    }
-}
-
 public struct DeliverableReceipt: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let runId: String
@@ -538,20 +524,6 @@ public struct AuthorityFact: Identifiable, Sendable, Equatable, Hashable {
         self.id = id ?? label
         self.label = label
         self.value = value
-    }
-}
-
-public struct BotProseOutput: Identifiable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let agentName: String
-    public let text: String
-    public let timestamp: Date
-
-    public init(id: String, agentName: String, text: String, timestamp: Date) {
-        self.id = id
-        self.agentName = agentName
-        self.text = text
-        self.timestamp = timestamp
     }
 }
 
@@ -841,6 +813,7 @@ public struct BotBrowserScreenshot: Codable, Sendable, Equatable, Hashable {
 
 public struct BotBrowserWallAlert: Codable, Sendable, Equatable, Hashable {
     public static let canonicalTitleKo = "보안 확인이 필요해 브라우저 작업을 멈췄습니다"
+    public static let guideKo = "봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. 로그인한 뒤 이 일을 이어서 하는 기능은 없어요. 작업 끝내기는 완료로, 그만두기는 취소로 남아요."
 
     public let botId: String
     public let runId: String?
@@ -1422,18 +1395,7 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
     }
 
     public var kindDisplayKo: String {
-        switch kind.lowercased() {
-        case "slack": return "Slack"
-        case "telegram": return "Telegram"
-        case "discord": return "Discord"
-        case "whatsapp": return "WhatsApp"
-        case "gmail": return "Gmail"
-        case "imap_smtp": return "IMAP / SMTP"
-        case "x": return "X"
-        case "threads": return "Threads"
-        case "linkedin": return "LinkedIn"
-        default: return kind
-        }
+        UserFacingCopy.channelName(kind)
     }
 
     public var transportLabelKo: String {

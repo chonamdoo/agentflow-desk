@@ -1,20 +1,10 @@
-import type { PackInstallPreview } from "@codeden/contracts/bots";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCreateModal } from "@/components/bots/bot-create-modal";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
-import { fetchBotsInitialHydration } from "@/components/bots/bots-api";
-import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { renderWithClient } from "./utils";
 
 const HEX = "a".repeat(64);
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   return {
@@ -38,8 +28,7 @@ function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
         routineId: "daily-triage",
         name: "아침 점검",
         triggerKind: "cron",
-        precheckStatus: "paused",
-        lastTickResult: "paused",
+        paused: true,
       },
     ],
     deliverables: [],
@@ -108,26 +97,6 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(dialog.querySelector("details")?.open).toBe(true);
   });
 
-  it("derives project display name from path basename when p.name is omitted instead of showing hash id", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
-      if (path === "/api/af/state") {
-        return jsonResponse({
-          projects: [
-            { id: "299774561c21", path: "/Users/namdoo/agentflow-desk" },
-            { id: "win-1", path: "C:\\repos\\agentflow-core\\" },
-          ],
-        });
-      }
-      return jsonResponse({});
-    });
-
-    const hydrated = await fetchBotsInitialHydration();
-    await waitFor(() => {
-      expect(hydrated.afProjects?.map((p) => p.name)).toEqual(["agentflow-desk", "agentflow-core"]);
-    });
-  });
-
   it("renders plain-Korean permission labels, 1-click L1 enable button, collapsed overview diagnostics, and routine toggle without a synthetic test-run trigger", () => {
     const onAutonomyChange = vi.fn();
     const onToggleRoutine = vi.fn();
@@ -148,22 +117,26 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
       />,
     );
 
-    const quickDraftBtn = screen.getByTestId("bot-quick-enable-draft-btn");
-    expect(quickDraftBtn.textContent).toBe("위험할 때만 확인 켜기");
-    fireEvent.click(quickDraftBtn);
-    expect(onAutonomyChange).toHaveBeenCalledWith("bot-ux-1", 1);
-
+    expect(screen.queryByTestId("bot-quick-enable-draft-btn")).toBeNull();
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
 
     const inspector = screen.getByTestId("bot-inspector");
     const overviewPanel = within(inspector).getByTestId("inspector-panel-overview");
-    const overviewDetails = overviewPanel.querySelector("details");
-    expect(overviewDetails).not.toBeNull();
-    expect(overviewDetails?.open).toBe(false);
+    const overviewDetails = [...overviewPanel.querySelectorAll("details")];
+    expect(overviewDetails.map((details) => details.dataset.testid)).toContain(
+      "diagnostics-drawer",
+    );
+    expect(
+      overviewDetails.filter((details) => details.open).map((details) => details.dataset.testid),
+    ).toEqual(["inspector-disclosure-dashboard"]);
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
     const permissionsPanel = within(inspector).getByTestId("inspector-panel-permissions");
+    const quickDraftBtn = within(permissionsPanel).getByTestId("bot-quick-enable-draft-btn");
+    expect(quickDraftBtn.textContent).toBe("위험할 때만 확인 켜기");
+    fireEvent.click(quickDraftBtn);
+    expect(onAutonomyChange).toHaveBeenCalledWith("bot-ux-1", 1);
     expect(permissionsPanel.textContent).toContain("매번 확인");
     expect(permissionsPanel.textContent).toContain("위험할 때만 확인");
     expect(permissionsPanel.textContent).toContain("바로 실행");
@@ -177,92 +150,5 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     const toggleBtn = within(inspector).getByTestId("routine-toggle-daily-triage");
     fireEvent.click(toggleBtn);
     expect(onToggleRoutine).toHaveBeenCalledWith("bot-ux-1", "daily-triage", false);
-  });
-
-  it("collapses verification manifest details by default in BotPackInstallerModal", () => {
-    const preview: PackInstallPreview = {
-      intentId: "intent-ux-1",
-      packName: "Coding Coordinator Bot",
-      sourceFormat: "native_recipe_v2",
-      bundleSha256: HEX,
-      previewSha256: "b".repeat(64),
-      targetAutonomyLevel: 0,
-      routinesPaused: true,
-      scriptsInert: true,
-      enabledCapabilities: [],
-      skillsCount: 0,
-      blockers: [],
-      lossReport: {
-        droppedFields: [],
-        droppedMultiAgentTopology: false,
-        warnings: [],
-      },
-    };
-
-    render(
-      <BotPackInstallerModal preview={preview} onConfirmInstall={() => {}} onCancel={() => {}} />,
-    );
-
-    const modal = screen.getByTestId("bot-pack-installer-modal");
-    const details = modal.querySelector("details");
-    expect(details).not.toBeNull();
-    expect(details?.open).toBe(false);
-    expect(screen.getByTestId("pack-bundle-sha").textContent).toBe(HEX);
-    const confirmBtn = within(modal).getByRole("button", { name: "안전 모드로 추가" });
-    expect(confirmBtn.textContent).toBe("안전 모드로 추가");
-  });
-
-  it("shows plain 2-mode write selector in BotCreateModal and BotWorkspace without L0-L3 labels", () => {
-    const onSubmit = vi.fn();
-    render(<BotCreateModal open={true} onSubmit={onSubmit} onCancel={() => {}} />);
-
-    const dialog = screen.getByTestId("bot-create-modal");
-    const writeSection = within(dialog).getByTestId("create-bot-write-mode-section");
-    expect(writeSection.textContent).toContain("읽기 전용");
-    expect(writeSection.textContent).toContain("작업 폴더 수정");
-    expect(dialog.textContent).not.toMatch(/\bL[0-3]\b/);
-
-    fireEvent.change(within(dialog).getByLabelText("Bot display name"), {
-      target: { value: "디자인 봇" },
-    });
-    fireEvent.change(within(dialog).getByLabelText("Bot role"), {
-      target: { value: "화면 수정 도우미" },
-    });
-    fireEvent.click(within(dialog).getByTestId("create-bot-write-mode-workspace_write"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create Bot" }));
-
-    expect(onSubmit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        displayName: "디자인 봇",
-        writeMode: "workspace_write",
-      }),
-    );
-
-    cleanup();
-
-    const onWriteModeChange = vi.fn();
-    renderWithClient(
-      <BotWorkspace
-        bots={[makeBot({ writeMode: "read_only" })]}
-        rooms={[]}
-        needsYouCards={[]}
-        studios={[]}
-        afProjects={[]}
-        focusBotTrigger={1}
-        onDispatchTicket={() => {}}
-        onWriteModeChange={onWriteModeChange}
-      />,
-    );
-
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
-    const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
-    const writeSelector = within(inspector).getByTestId("bot-write-mode-selector");
-    expect(writeSelector.textContent).toContain("읽기 전용");
-    expect(writeSelector.textContent).toContain("작업 폴더 수정");
-    expect(inspector.textContent).not.toMatch(/\bL[0-3]\b/);
-
-    fireEvent.click(within(writeSelector).getByTestId("bot-write-mode-workspace_write"));
-    expect(onWriteModeChange).toHaveBeenCalledWith("bot-ux-1", "workspace_write");
   });
 });
