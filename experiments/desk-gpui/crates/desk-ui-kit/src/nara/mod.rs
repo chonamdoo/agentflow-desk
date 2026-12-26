@@ -3,7 +3,8 @@ mod shell_parts;
 mod work_parts;
 
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
+    AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Stateful, Styled, div, px, rgb, rgba,
 };
 
 use crate::icons::brand_logo;
@@ -16,9 +17,10 @@ pub use chat_parts::{
     nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_out, nara_run,
 };
 pub use shell_parts::{
-    NaraDockPanel, NaraHead, NaraSheet, NaraShellFrame, nara_dock, nara_filter_capsule_grid,
-    nara_head, nara_host_notice_bar, nara_host_notice_box, nara_pip_frame, nara_rstack,
-    nara_running_servers_section, nara_sheet, nara_shell,
+    NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, nara_dock,
+    nara_filter_capsule_grid, nara_head, nara_host_notice_bar, nara_host_notice_box,
+    nara_pip_frame, nara_rstack, nara_rstack_with_pip, nara_running_servers_section, nara_sheet,
+    nara_shell,
 };
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
@@ -168,6 +170,13 @@ impl NaraDisplayLang {
         match code.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("en") | Some("en-us") | Some("en-gb") => Self::En,
             _ => Self::Ko,
+        }
+    }
+
+    pub const fn text(self, ko: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::Ko => ko,
+            Self::En => en,
         }
     }
 }
@@ -326,6 +335,7 @@ pub struct HostResourceNotice {
     pub title: String,
     pub reason: Option<String>,
     pub metrics: String,
+    pub bar_metrics: String,
     pub can_free_disk: bool,
 }
 
@@ -391,7 +401,9 @@ pub fn host_resource_notice_copy(
                 let pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u32;
                 parts.push(format!("CPU {pct}%"));
             }
-            if let Some(count) = snapshot.waiting_tasks_count {
+            if let Some(count) = snapshot.waiting_tasks_count
+                && count > 0
+            {
                 parts.push(format!("대기 {count}"));
             }
             if snapshot.disk_low
@@ -399,17 +411,20 @@ pub fn host_resource_notice_copy(
             {
                 parts.push(format!("남은 공간 {} GB", format_scaled_decimal(free, gb)));
             }
+            let metrics = parts.join(" · ");
             Some(HostResourceNotice {
                 kind,
                 title,
                 reason: Some(reason),
-                metrics: parts.join(" · "),
+                bar_metrics: metrics.clone(),
+                metrics,
                 can_free_disk: false,
             })
         }
         HostPressureKind::Memory => {
             if let (Some(used), Some(total)) =
                 (snapshot.memory_used_bytes, snapshot.memory_total_bytes)
+                && total > 0
             {
                 parts.push(format!(
                     "{} / {} GB 사용 중",
@@ -422,23 +437,29 @@ pub fn host_resource_notice_copy(
             {
                 parts.push(format!("남은 공간 {} GB", format_scaled_decimal(free, gb)));
             }
+            let metrics = parts.join(" · ");
             Some(HostResourceNotice {
                 kind,
                 title: "메모리가 거의 다 찼어요".to_string(),
                 reason: None,
-                metrics: parts.join(" · "),
+                bar_metrics: metrics.clone(),
+                metrics,
                 can_free_disk: false,
             })
         }
         HostPressureKind::Disk => {
+            let mut bar_parts = Vec::new();
             if let Some(free) = snapshot.disk_free_bytes {
-                parts.push(format!("남은 공간 {} GB", format_scaled_decimal(free, gb)));
+                let free_str = format!("남은 공간 {} GB", format_scaled_decimal(free, gb));
+                bar_parts.push(free_str.clone());
+                parts.push(free_str);
             }
             parts.push("빌드가 멈출 수 있어요".to_string());
             Some(HostResourceNotice {
                 kind,
                 title: "저장 공간이 부족해요".to_string(),
                 reason: None,
+                bar_metrics: bar_parts.join(" · "),
                 metrics: parts.join(" · "),
                 can_free_disk: true,
             })
@@ -507,17 +528,26 @@ pub fn provider_initial_glyph(name: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-pub fn apply_nara_row_style(base: Div, state: RowState, palette: &ThemePalette) -> Div {
-    let styled = base
-        .bg(state.surface_color(palette))
-        .text_color(state.text_color(palette, false));
-    if state.has_inset_focus_ring() {
-        styled
-            .border(px(border::FOCUS))
-            .border_color(rgb(palette.ring))
+pub fn server_subtitle(srv: &RunningServerItem, lang: NaraDisplayLang) -> String {
+    let addr = format!("{}:{}", srv.host, srv.port);
+    let label = srv.label.trim();
+    let source = srv.source.label(lang);
+    if label.is_empty() || label == addr {
+        source.to_string()
     } else {
-        styled
+        format!("{source} · {label}")
     }
+}
+
+pub fn apply_nara_row_style(base: Div, state: RowState, palette: &ThemePalette) -> Div {
+    base.bg(state.surface_color(palette))
+        .text_color(state.text_color(palette, false))
+        .border(px(border::FOCUS))
+        .border_color(if state.has_inset_focus_ring() {
+            rgb(palette.ring)
+        } else {
+            transparent()
+        })
 }
 
 pub fn render_nara_brand_mark(palette: &ThemePalette, show_label: bool) -> Div {
@@ -601,7 +631,7 @@ pub(crate) fn render_part_label(label: &str, palette: &ThemePalette) -> Div {
 }
 
 pub(crate) fn render_card_shell(palette: &ThemePalette, focused: bool) -> Div {
-    let base = div()
+    div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
         .flex()
@@ -609,13 +639,23 @@ pub(crate) fn render_card_shell(palette: &ThemePalette, focused: bool) -> Div {
         .gap(px(space::S2U))
         .p(px(space::S3U))
         .rounded(px(radius::LG))
-        .bg(rgb(palette.s1));
-    if focused {
-        base.border(px(border::FOCUS))
-            .border_color(rgb(palette.ring))
-    } else {
-        base.border_1().border_color(rgba(palette.line))
-    }
+        .bg(rgb(palette.s1))
+        .border(px(border::FOCUS))
+        .border_color(if focused {
+            rgb(palette.ring)
+        } else {
+            rgba(palette.line)
+        })
+}
+
+pub fn nara_action_button(
+    id: impl Into<ElementId>,
+    label: &str,
+    primary: bool,
+    disabled: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    render_action_button(label, primary, disabled, palette).id(id)
 }
 
 pub(crate) fn render_action_button(
@@ -749,6 +789,18 @@ mod tests {
             480.0
         );
 
+        let tiny = resolve_rstack_layout(36.0, true, 220.0, false);
+        assert!(tiny.pip_collapsed);
+        assert_eq!(tiny.pip_height, 36.0);
+        assert_eq!(tiny.gap, 0.0);
+        assert_eq!(tiny.overview_max_height, 0.0);
+
+        let tight = resolve_rstack_layout(54.0, true, 220.0, false);
+        assert!(tight.pip_collapsed);
+        assert_eq!(tight.pip_height, 48.0);
+        assert_eq!(tight.gap, 6.0);
+        assert_eq!(tight.overview_max_height, 0.0);
+
         let no_pip = resolve_rstack_layout(600.0, false, 220.0, false);
         assert_eq!(no_pip.gap, 0.0);
         assert_eq!(no_pip.pip_height, 0.0);
@@ -822,6 +874,85 @@ mod tests {
         let mem_notice = host_resource_notice_copy(&mem, true).expect("mem notice");
         assert_eq!(mem_notice.metrics, "");
         assert!(!mem_notice.metrics.contains('0'));
+
+        let cpu_zero_wait = HostResourcesSnapshot {
+            host_name: Some("Mac".to_string()),
+            cpu_busy_ratio: Some(0.91),
+            overloaded: true,
+            pressure_kind: Some(HostPressureKind::Cpu),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: Some(0),
+        };
+        let cpu_zero_notice = host_resource_notice_copy(&cpu_zero_wait, true).expect("cpu notice");
+        assert_eq!(cpu_zero_notice.metrics, "CPU 91%");
+        assert!(!cpu_zero_notice.metrics.contains("대기 0"));
+
+        let mem_zero_total = HostResourcesSnapshot {
+            host_name: Some("Mac".to_string()),
+            cpu_busy_ratio: None,
+            overloaded: false,
+            pressure_kind: Some(HostPressureKind::Memory),
+            memory_total_bytes: Some(0),
+            memory_used_bytes: Some(0),
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: None,
+        };
+        let mem_zero_notice = host_resource_notice_copy(&mem_zero_total, true).expect("mem zero");
+        assert_eq!(mem_zero_notice.metrics, "");
+
+        let disk = HostResourcesSnapshot {
+            host_name: Some("Mac".to_string()),
+            cpu_busy_ratio: None,
+            overloaded: false,
+            pressure_kind: Some(HostPressureKind::Disk),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_free_bytes: Some(4_200_000_000),
+            disk_low: true,
+            waiting_tasks_count: None,
+        };
+        let disk_notice = host_resource_notice_copy(&disk, true).expect("disk notice");
+        assert_eq!(
+            disk_notice.metrics,
+            "남은 공간 4.2 GB · 빌드가 멈출 수 있어요"
+        );
+        assert_eq!(disk_notice.bar_metrics, "남은 공간 4.2 GB");
+    }
+
+    #[test]
+    fn server_subtitle_omits_separator_when_label_empty_or_matches_host_port() {
+        let same_addr = RunningServerItem {
+            host: "localhost".into(),
+            port: 3000,
+            url: "http://localhost:3000".into(),
+            label: "localhost:3000".into(),
+            source: ServerSourceKind::Project,
+            project_id: None,
+        };
+        assert_eq!(server_subtitle(&same_addr, NaraDisplayLang::Ko), "프로젝트");
+        assert_eq!(server_subtitle(&same_addr, NaraDisplayLang::En), "Project");
+
+        let empty_label = RunningServerItem {
+            label: "   ".into(),
+            ..same_addr.clone()
+        };
+        assert_eq!(
+            server_subtitle(&empty_label, NaraDisplayLang::Ko),
+            "프로젝트"
+        );
+
+        let distinct = RunningServerItem {
+            label: "웹 앱".into(),
+            ..same_addr
+        };
+        assert_eq!(
+            server_subtitle(&distinct, NaraDisplayLang::Ko),
+            "프로젝트 · 웹 앱"
+        );
     }
 
     #[test]

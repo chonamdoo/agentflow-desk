@@ -598,19 +598,21 @@ pub mod nara_layout {
             };
         }
         let pip_collapsed = user_collapsed || total <= PIP_MIN_STACK_HEIGHT_PX;
-        let pip_height = if pip_collapsed {
+        let desired_pip = if pip_collapsed {
             PIP_COLLAPSED_HEIGHT_PX
         } else {
             pip_expanded_height
                 .max(PIP_COLLAPSED_HEIGHT_PX)
                 .min((total - RSTACK_GAP_PX).max(PIP_COLLAPSED_HEIGHT_PX))
         };
-        let gap = if total > pip_height {
-            RSTACK_GAP_PX
+        let pip_height = desired_pip.min(total);
+        let remaining = (total - pip_height).max(ZERO_PX);
+        let gap = if remaining > ZERO_PX {
+            remaining.min(RSTACK_GAP_PX)
         } else {
             ZERO_PX
         };
-        let overview_max_height = (total - pip_height - gap).max(ZERO_PX);
+        let overview_max_height = (remaining - gap).max(ZERO_PX);
         RstackLayout {
             overview_max_height,
             pip_height,

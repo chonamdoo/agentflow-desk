@@ -5,7 +5,7 @@ use crate::ui_components::nara::{
 };
 use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -467,6 +467,50 @@ pub struct TaskSessionItem {
     pub title: String,
     pub status: String,
     pub project_id: Option<String>,
+    pub updated_at: String,
+}
+
+pub fn session_filter_flags_for(
+    session: &TaskSessionItem,
+    unread_session_ids: &BTreeSet<String>,
+    active_session_id: Option<&str>,
+) -> ConversationFilterFlags {
+    let status = session.status.trim().to_ascii_lowercase();
+    ConversationFilterFlags {
+        running: matches!(
+            status.as_str(),
+            "active" | "working" | "running" | "busy" | "queued" | "starting"
+        ),
+        waiting: matches!(status.as_str(), "waiting" | "needs_you" | "approval"),
+        unread: unread_session_ids.contains(&session.id) && active_session_id != Some(&session.id),
+    }
+}
+
+pub fn sync_session_unread_state(
+    sessions: &[TaskSessionItem],
+    active_session_id: Option<&str>,
+    last_seen_updated_at: &mut BTreeMap<String, String>,
+    unread_session_ids: &mut BTreeSet<String>,
+) {
+    let mut live_ids = BTreeSet::new();
+    for session in sessions {
+        live_ids.insert(session.id.as_str());
+        if active_session_id == Some(session.id.as_str()) {
+            unread_session_ids.remove(&session.id);
+        } else if let Some(prev) = last_seen_updated_at.get(&session.id)
+            && !session.updated_at.is_empty()
+            && session.updated_at > *prev
+        {
+            unread_session_ids.insert(session.id.clone());
+        }
+        if !session.updated_at.is_empty() {
+            last_seen_updated_at.insert(session.id.clone(), session.updated_at.clone());
+        } else {
+            last_seen_updated_at.entry(session.id.clone()).or_default();
+        }
+    }
+    last_seen_updated_at.retain(|id, _| live_ids.contains(id.as_str()));
+    unread_session_ids.retain(|id| live_ids.contains(id.as_str()));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,6 +658,7 @@ pub struct TaskListPane {
     pub sessions: Vec<TaskSessionItem>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
+    pub session_last_seen_updated_at: BTreeMap<String, String>,
     pub display_lang: NaraDisplayLang,
     pub selected_index: usize,
     pub active_session_id: Option<String>,
@@ -664,6 +709,7 @@ impl TaskListPane {
             sessions: Vec::new(),
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
+            session_last_seen_updated_at: BTreeMap::new(),
             display_lang: NaraDisplayLang::Ko,
             selected_index: 0,
             active_session_id: None,
@@ -823,16 +869,30 @@ impl TaskListPane {
     }
 
     pub fn session_filter_flags(&self, session: &TaskSessionItem) -> ConversationFilterFlags {
-        let status = session.status.trim().to_ascii_lowercase();
-        ConversationFilterFlags {
-            running: matches!(
-                status.as_str(),
-                "active" | "working" | "running" | "busy" | "queued" | "starting"
-            ),
-            waiting: matches!(status.as_str(), "waiting" | "needs_you" | "approval"),
-            unread: self.unread_session_ids.contains(&session.id)
-                && self.active_session_id.as_deref() != Some(session.id.as_str()),
-        }
+        session_filter_flags_for(
+            session,
+            &self.unread_session_ids,
+            self.active_session_id.as_deref(),
+        )
+    }
+
+    pub fn sync_sessions(
+        &mut self,
+        sessions: Vec<TaskSessionItem>,
+        active_session_id: Option<String>,
+    ) {
+        sync_session_unread_state(
+            &sessions,
+            active_session_id.as_deref(),
+            &mut self.session_last_seen_updated_at,
+            &mut self.unread_session_ids,
+        );
+        self.sessions = sessions;
+        self.active_session_id = active_session_id;
+    }
+
+    pub fn mark_session_read(&mut self, session_id: &str) {
+        self.unread_session_ids.remove(session_id);
     }
 
     pub fn filter_capsule_counts(&self) -> FilterCapsuleCounts {
@@ -914,6 +974,7 @@ impl TaskListPane {
         self.selected_index = ix;
         match self.entry_at(ix) {
             Some(TaskEntry::Session(session)) => {
+                self.unread_session_ids.remove(&session.id);
                 self.active_session_id = Some(session.id.clone());
                 (self.callbacks.on_select_session)(session.id);
             }
@@ -1501,7 +1562,7 @@ impl TaskListPane {
                 .items_center()
                 .justify_between()
                 .gap(px(space::S1U))
-                .hover(|s| s.bg(rgba(palette.hov)))
+                .when(!is_selected, |el| el.hover(|s| s.bg(rgba(palette.hov))))
                 .child(
                     div()
                         .truncate()
@@ -1575,13 +1636,12 @@ impl TaskListPane {
         };
         let brand_header = div()
             .id("sidebar-brand-header")
-            .h(px(nara_layout::sidebar_header_total_height()))
+            .h(px(nara_layout::HEADER_HEIGHT_PX))
             .pt(px(nara_layout::SIDEBAR_TOP_INSET_PX))
+            .pb(px(nara_layout::SIDEBAR_TOP_INSET_PX))
             .w_full()
             .flex_shrink_0()
             .bg(palette.sidebar_bg())
-            .border_b_1()
-            .border_color(rgba(palette.line))
             .flex()
             .flex_col()
             .child(
@@ -1808,9 +1868,10 @@ impl TaskListPane {
             .items_center()
             .gap(px(space::S1U))
             .when(usage.is_some(), |row| {
-                row.pr(px(space::S1U)).gap(px(space::S0_5U)).when_some(
-                    footer_probe,
-                    |row, probe| {
+                row.pl(px(space::S2U))
+                    .pr(px(space::S1U))
+                    .gap(px(space::S0_5U))
+                    .when_some(footer_probe, |row, probe| {
                         row.on_children_prepainted(move |bounds, _, _| {
                             if let Ok(mut map) = probe.lock()
                                 && let [settings, usage, ..] = bounds.as_slice()
@@ -1819,8 +1880,7 @@ impl TaskListPane {
                                 map.insert("subscription-empty-usage", *usage);
                             }
                         })
-                    },
-                )
+                    })
             })
             .child(
                 crate::ui_components::render_navigation_item(
@@ -1833,6 +1893,8 @@ impl TaskListPane {
                 .w_auto()
                 .min_w_0()
                 .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .on_click(move |_, _, _| on_settings()),
             )
             .children(usage)
@@ -1913,49 +1975,72 @@ impl TaskListPane {
             .child(search_trigger)
             .child(self.render_filter_capsules(palette, cx));
 
-        if self.conversation_filter != ConversationFilter::All && !has_query {
+        if let Some(err) = &self.error_message {
+            root = root.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::legacy::T12))
+                    .text_color(danger_fg)
+                    .child(crate::banners::format_connection_error_ko(err)),
+            );
+        }
+
+        if has_query || self.conversation_filter != ConversationFilter::All {
             let entries = self.filtered_entries();
             let count = entries.len();
             let selected_ix = self.selected_index;
             let active_sid = self.active_session_id.clone();
-            let body = if count == 0 {
-                div()
-                    .flex_1()
-                    .min_h(px(nara_layout::ZERO_PX))
-                    .w_full()
-                    .p(px(space::S4U))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::UI))
-                            .text_color(rgb(palette.fg3))
-                            .child("맞는 대화가 없어요."),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-filter-reset")
-                            .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                            .px(px(space::S3U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::PILL))
-                            .bg(rgba(palette.sel))
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_conversation_filter(ConversationFilter::All, cx);
-                            }))
-                            .child("전체 보기"),
-                    )
-                    .into_any_element()
+            let lang = self.display_lang;
+
+            let filtered_body = if count == 0 {
+                if self.conversation_filter != ConversationFilter::All && !has_query {
+                    div()
+                        .flex_1()
+                        .min_h(px(nara_layout::ZERO_PX))
+                        .w_full()
+                        .p(px(space::S4U))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(palette.fg3))
+                                .child(
+                                    lang.text("맞는 대화가 없어요.", "No matching conversations."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-filter-reset")
+                                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                                .px(px(space::S3U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::PILL))
+                                .bg(rgba(palette.sel))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_conversation_filter(ConversationFilter::All, cx);
+                                }))
+                                .child(lang.text("전체 보기", "Show all")),
+                        )
+                        .into_any_element()
+                } else {
+                    render_empty_sidebar(true, palette, cx).into_any_element()
+                }
             } else {
                 div()
                     .flex_1()
@@ -1966,7 +2051,11 @@ impl TaskListPane {
                     .pb(px(space::legacy::PX28))
                     .child(
                         uniform_list(
-                            "task-filter-capsule-items",
+                            if has_query {
+                                "task-list-items"
+                            } else {
+                                "task-filter-capsule-items"
+                            },
                             count,
                             cx.processor(
                                 move |this: &mut Self, range: Range<usize>, _window, cx| {
@@ -1995,73 +2084,8 @@ impl TaskListPane {
                     )
                     .into_any_element()
             };
-            return root.child(body).child(footer);
-        }
 
-        if let Some(err) = &self.error_message {
-            root = root.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::S2U))
-                    .py(px(space::S1_5U))
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(danger_fg)
-                    .child(crate::banners::format_connection_error_ko(err)),
-            );
-        }
-
-        if has_query {
-            let entries = self.filtered_entries();
-            let count = entries.len();
-            let selected_ix = self.selected_index;
-            let active_sid = self.active_session_id.clone();
-
-            let search_body = if count == 0 {
-                render_empty_sidebar(true, palette, cx)
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .size_full()
-                    .px(px(space::S2U))
-                    .pt(px(space::S2U))
-                    .pb(px(space::legacy::PX28))
-                    .child(
-                        uniform_list(
-                            "task-list-items",
-                            count,
-                            cx.processor(
-                                move |this: &mut Self, range: Range<usize>, _window, cx| {
-                                    let mut out = Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let Some(entry) = entries.get(ix) else {
-                                            continue;
-                                        };
-                                        let is_selected = ix == selected_ix;
-                                        out.push(render_task_row(
-                                            this,
-                                            ix,
-                                            entry,
-                                            is_selected,
-                                            active_sid.as_deref(),
-                                            palette,
-                                            cx,
-                                        ));
-                                    }
-                                    out
-                                },
-                            ),
-                        )
-                        .track_scroll(self.scroll_handle.clone())
-                        .pb(px(space::legacy::PX36))
-                        .size_full(),
-                    )
-            };
-
-            return root.child(search_body).child(footer);
+            return root.child(filtered_body).child(footer);
         }
 
         let home_active = self.active_selection == SidebarSelection::Home;
@@ -3644,6 +3668,7 @@ fn render_sidebar_project_task_row(
                 this.active_session_id = None;
                 this.active_draft_project_id = Some(task_pid.clone());
             } else if let Some(sid) = &task_sid {
+                this.mark_session_read(sid);
                 this.active_session_id = Some(sid.clone());
                 this.active_draft_project_id = None;
             }
@@ -4133,12 +4158,14 @@ mod tests {
                 title: "결제 웹훅 정리".to_string(),
                 status: "active".to_string(),
                 project_id: Some("p-1".to_string()),
+                updated_at: "2026-12-26T10:00:00Z".to_string(),
             },
             TaskSessionItem {
                 id: "s-2".to_string(),
                 title: "로그인 점검".to_string(),
                 status: "idle".to_string(),
                 project_id: Some("p-1".to_string()),
+                updated_at: "2026-12-26T09:00:00Z".to_string(),
             },
         ];
         let q = composer.text().trim().to_ascii_lowercase();
@@ -4729,49 +4756,53 @@ mod tests {
     }
 
     #[test]
-    fn conversation_filter_capsules_count_and_filter_sessions() {
-        let sessions = vec![
+    fn conversation_filter_capsules_count_and_track_unread_transitions() {
+        let initial = vec![
             TaskSessionItem {
                 id: "s-run".into(),
                 title: "Build".into(),
                 status: "running".into(),
                 project_id: None,
+                updated_at: "2026-12-26T10:00:00Z".into(),
             },
             TaskSessionItem {
                 id: "s-wait".into(),
                 title: "Review".into(),
                 status: "waiting".into(),
                 project_id: None,
+                updated_at: "2026-12-26T10:00:00Z".into(),
             },
             TaskSessionItem {
                 id: "s-idle".into(),
                 title: "Notes".into(),
                 status: "idle".into(),
                 project_id: None,
+                updated_at: "2026-12-26T10:00:00Z".into(),
             },
         ];
+        let mut last_seen = BTreeMap::new();
         let mut unread = BTreeSet::new();
-        unread.insert("s-idle".to_string());
-        unread.insert("s-run".to_string());
-        let active_sid = Some("s-run");
-        let flags: Vec<ConversationFilterFlags> = sessions
-            .iter()
-            .map(|session| {
-                let status = session.status.trim().to_ascii_lowercase();
-                ConversationFilterFlags {
-                    running: matches!(
-                        status.as_str(),
-                        "active" | "working" | "running" | "busy" | "queued" | "starting"
-                    ),
-                    waiting: matches!(status.as_str(), "waiting" | "needs_you" | "approval"),
-                    unread: unread.contains(&session.id) && active_sid != Some(session.id.as_str()),
-                }
-            })
-            .collect();
-        let counts = FilterCapsuleCounts::from_flags(flags);
+        sync_session_unread_state(&initial, Some("s-run"), &mut last_seen, &mut unread);
+        assert!(unread.is_empty());
+
+        let mut updated = initial.clone();
+        updated[0].updated_at = "2026-12-26T10:05:00Z".into();
+        updated[2].updated_at = "2026-12-26T10:05:00Z".into();
+        sync_session_unread_state(&updated, Some("s-run"), &mut last_seen, &mut unread);
+        assert!(!unread.contains("s-run"));
+        assert!(unread.contains("s-idle"));
+
+        let counts = FilterCapsuleCounts::from_flags(
+            updated
+                .iter()
+                .map(|session| session_filter_flags_for(session, &unread, Some("s-run"))),
+        );
         assert_eq!(counts.all, 3);
         assert_eq!(counts.running, 1);
         assert_eq!(counts.waiting, 1);
         assert_eq!(counts.unread, 1);
+
+        sync_session_unread_state(&updated, Some("s-idle"), &mut last_seen, &mut unread);
+        assert!(!unread.contains("s-idle"));
     }
 }

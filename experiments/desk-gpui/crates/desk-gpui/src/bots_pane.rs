@@ -8896,7 +8896,8 @@ impl BotsPane {
             }
         }
         if ks.key.as_str() == "escape" {
-            if self.composer.is_composing() {
+            if self.composer.is_composing() || self.search_composer.is_composing() {
+                cx.stop_propagation();
                 return;
             }
             if self.context_panel_for.take().is_some() {

@@ -2644,6 +2644,7 @@ fn measure_task_pane(
                 .to_string(),
             status: "running".to_string(),
             project_id: Some("p-1".to_string()),
+            updated_at: String::new(),
         }];
         pane.filter_composer.replace_text_in_range(None, "아주");
         pane

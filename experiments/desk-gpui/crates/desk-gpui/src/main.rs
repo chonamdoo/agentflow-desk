@@ -2699,6 +2699,9 @@ pub struct DeskApp {
     pip_device_name: Option<String>,
     pip_device_kind: Option<String>,
     pip_collapsed: bool,
+    last_viewport_height: f32,
+    display_lang: ui_components::nara::NaraDisplayLang,
+    last_active_session_id: Option<String>,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
     theme_mode: ThemeMode,
@@ -5731,6 +5734,14 @@ impl DeskApp {
             pip_device_name: None,
             pip_device_kind: None,
             pip_collapsed: false,
+            last_viewport_height: dim::legacy::D800,
+            display_lang: ui_components::nara::NaraDisplayLang::Ko,
+            last_active_session_id: args.home.as_deref().and_then(|home| {
+                std::fs::read_to_string(home.join("nara-last-session.txt"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            }),
             diff_manual_override: None,
             diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
@@ -5770,6 +5781,11 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
+        cx.observe(&app.settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        })
+        .detach();
+        app.sync_display_lang(cx);
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -15978,6 +15994,7 @@ impl DeskApp {
                     title,
                     status: format!("{:?}", s.status).to_lowercase(),
                     project_id: s.project_id.clone(),
+                    updated_at: s.updated_at.clone(),
                 });
             }
 
@@ -16688,12 +16705,30 @@ impl DeskApp {
             .is_some_and(|cli_sid| self.active_session_id.as_deref() == Some(cli_sid));
 
         if self.center_mode == CenterMode::Home
+            && self.active_session_id.is_none()
+            && !self.new_task_draft_mode
+            && !self.initial_session_loaded
+            && !preserve_cli_session
+            && let Some(snap) = state.snapshot.as_ref()
+            && let Some(sid) = select_last_active_session_id(
+                &snap.sessions,
+                self.last_active_session_id.as_deref(),
+                &self.pending_archiving_session_ids,
+            )
+        {
+            self.active_session_id = Some(sid.clone());
+            self.remember_last_active_session(&sid);
+            *session_slot.lock().expect("sid") = Some(sid.clone());
+            self.initial_session_loaded = true;
+            self.load_session_surfaces(&sid, cx);
+        } else if self.center_mode == CenterMode::Home
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
             if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
                 if let Some(orch_sid) = self.orchestrator_session_id.clone() {
                     self.active_session_id = Some(orch_sid.clone());
+                    self.remember_last_active_session(&orch_sid);
                     *session_slot.lock().expect("sid") = Some(orch_sid.clone());
                     self.initial_session_loaded = true;
                     self.load_session_surfaces(&orch_sid, cx);
@@ -16710,18 +16745,6 @@ impl DeskApp {
                 self.ensured_orchestrator = true;
                 self.backend.ensure_orchestrator();
             }
-        } else if self.center_mode == CenterMode::Home
-            && self.active_session_id.is_none()
-            && !self.new_task_draft_mode
-            && !self.initial_session_loaded
-            && !preserve_cli_session
-            && let Some(last_session) = sessions.first()
-        {
-            let sid = last_session.id.clone();
-            self.active_session_id = Some(sid.clone());
-            *session_slot.lock().expect("sid") = Some(sid.clone());
-            self.initial_session_loaded = true;
-            self.load_session_surfaces(&sid, cx);
         } else if self.center_mode == CenterMode::Project
             && self.active_session_id.is_none()
             && !self.new_task_draft_mode
@@ -16745,12 +16768,12 @@ impl DeskApp {
             pane.confirm_count = actionable_confirm_count;
             pane.projects = sidebar_projects;
             pane.runs = runs;
-            pane.sessions = sessions;
+            pane.display_lang = self.display_lang;
+            pane.sync_sessions(sessions, self.active_session_id.clone());
             pane.seq = seq;
             pane.ws_state = ws_label;
             pane.resync_count = resync_count;
             pane.error_message = last_error;
-            pane.active_session_id = self.active_session_id.clone();
             pane.active_draft_project_id = active_draft_pid;
             pane.clamp_selection();
             cx.notify();
@@ -17725,45 +17748,76 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
-    fn workspace_rail_width(&self, viewport: f32) -> f32 {
-        use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
+    fn sync_display_lang(&mut self, cx: &mut Context<Self>) {
+        let code = {
+            let settings = &self.settings_pane.read(cx).settings;
+            let lang = settings.appearance.language.trim();
+            if !lang.is_empty() {
+                Some(lang.to_string())
+            } else {
+                settings.locale.clone()
+            }
+        };
+        let resolved = ui_components::nara::NaraDisplayLang::from_code(code.as_deref());
+        if self.display_lang != resolved {
+            self.display_lang = resolved;
+            self.task_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    fn remember_last_active_session(&mut self, sid: &str) {
+        self.last_active_session_id = Some(sid.to_string());
+        if let Some(home) = self.args.home.as_deref() {
+            let _ = std::fs::write(home.join("nara-last-session.txt"), sid);
+        }
+    }
+
+    fn workspace_rail_width_for_viewport(&self, viewport_width: f32, viewport_height: f32) -> f32 {
+        use theme::nara_layout::{
+            ShellBreakpoint, resolve_shell_breakpoint, sidebar_width_for_viewport,
+        };
         if self.center_mode == CenterMode::Settings {
             settings_rail_width(
-                viewport,
+                viewport_width,
                 self.show_sidebar,
                 self.settings_single_column,
                 self.settings_detail_open,
             )
-        } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
-            let visible = if viewport < DESKTOP_RAIL_MIN {
-                self.narrow_start_rail_expanded
-            } else {
-                self.show_sidebar
-            };
-            if !visible { 0. } else { rail_width(viewport) }
-        } else if self.show_sidebar
-            && self.center_mode == CenterMode::Bots
-            && viewport >= DESKTOP_RAIL_MIN
+        } else if resolve_shell_breakpoint(viewport_width, viewport_height)
+            == ShellBreakpoint::Phone
         {
-            theme::SHELL_METRICS.sidebar.max_width
-        } else if self.show_sidebar {
-            if viewport <= theme::nara_layout::BREAKPOINT_NARROW_MAX_PX {
-                theme::nara_layout::SIDEBAR_NARROW_PX
+            if self.narrow_start_rail_expanded {
+                sidebar_width_for_viewport(
+                    theme::nara_layout::BREAKPOINT_NARROW_MAX_PX,
+                    theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX + theme::nara_layout::ONE_PX,
+                )
             } else {
-                theme::nara_layout::SIDEBAR_WIDE_PX
+                theme::nara_layout::ZERO_PX
             }
+        } else if self.show_sidebar {
+            sidebar_width_for_viewport(viewport_width, viewport_height)
         } else {
-            0.
+            theme::nara_layout::ZERO_PX
         }
     }
 
+    fn workspace_rail_width(&self, viewport: f32) -> f32 {
+        self.workspace_rail_width_for_viewport(viewport, self.last_viewport_height)
+    }
+
     fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
         if self.center_mode == CenterMode::Settings && self.settings_single_column {
             self.settings_detail_open = !self.settings_detail_open;
             self.pending_settings_focus = true;
-        } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
-            && f32::from(window.viewport_size().width)
-                < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
+        } else if theme::nara_layout::resolve_shell_breakpoint(
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+        ) == theme::nara_layout::ShellBreakpoint::Phone
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
         } else {
@@ -22578,33 +22632,42 @@ impl DeskApp {
 
         if show_diff_drawer {
             let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
-            let panel = if let (Some(name), Some(kind)) = (
+            let pip_spec = if let (Some(name), Some(kind)) = (
                 self.pip_device_name.as_deref(),
                 self.pip_device_kind.as_deref(),
             ) {
-                ui_components::nara::nara_rstack(
-                    self.diff_pane.clone().into_any_element(),
-                    Some(
-                        ui_components::nara::nara_pip_frame(
-                            name,
-                            kind,
-                            self.pip_collapsed,
-                            None,
-                            palette,
-                        )
-                        .into_any_element(),
-                    ),
-                    viewport_height - theme::nara_layout::HEADER_HEIGHT_PX,
-                    viewport_height,
-                    theme::nara_layout::ZERO_PX,
-                    self.pip_collapsed,
-                    palette,
-                )
-                .w_full()
-                .into_any_element()
+                let entity = cx.entity().clone();
+                Some(ui_components::nara::NaraPipSpec {
+                    device_name: name.to_string(),
+                    device_kind: kind.to_string(),
+                    user_collapsed: self.pip_collapsed,
+                    body: None,
+                    on_toggle: Some(Arc::new(move |_, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.pip_collapsed = !this.pip_collapsed;
+                            cx.notify();
+                        });
+                    })),
+                })
             } else {
-                self.diff_pane.clone().into_any_element()
+                None
             };
+            let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX)
+                .max(theme::nara_layout::ZERO_PX);
+            let (scroll_offset_y, content_height) = self
+                .diff_pane
+                .read(cx)
+                .overview_scroll_metrics(stack_height);
+            let panel = ui_components::nara::nara_rstack_with_pip(
+                self.diff_pane.clone().into_any_element(),
+                pip_spec,
+                stack_height,
+                content_height,
+                scroll_offset_y,
+                palette,
+            )
+            .w_full()
+            .into_any_element();
             return wrap_animated_right_drawer(
                 center,
                 panel,
@@ -23887,6 +23950,7 @@ impl Render for DeskApp {
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
+        self.last_viewport_height = viewport_height;
         self.settings_single_column =
             viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
 
@@ -24160,7 +24224,7 @@ impl Render for DeskApp {
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let composing = this.task_pane.read(cx).filter_composer.is_composing()
-                    || this.thread_pane.read(cx).composer.is_composing();
+                    || this.thread_pane.read(cx).is_any_composer_composing();
                 if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
                     return;
                 }
@@ -24676,6 +24740,32 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let bindings = base;
 
     bindings
+}
+
+fn select_last_active_session_id(
+    sessions: &[desk_protocol::Session],
+    persisted_id: Option<&str>,
+    pending_archiving: &HashSet<String>,
+) -> Option<String> {
+    let eligible = |s: &&desk_protocol::Session| {
+        !is_session_hidden_from_workspace(s.archived_at.as_deref(), &s.id, pending_archiving)
+            && s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) != Some("side_chat")
+    };
+    if let Some(pid) = persisted_id
+        && sessions.iter().filter(eligible).any(|s| s.id == pid)
+    {
+        return Some(pid.to_string());
+    }
+    sessions
+        .iter()
+        .filter(eligible)
+        .max_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|s| s.id.clone())
 }
 
 fn platform_titlebar_options() -> TitlebarOptions {

@@ -9,7 +9,7 @@ use super::{
     ConversationFilter, FilterCapsuleCounts, HostResourceNotice, NaraDisplayLang, PartState,
     RowState, RunningServerItem, apply_nara_row_style, render_action_button,
     render_nara_brand_mark, render_scroll_fade_overlay, render_skeleton_bar, resolve_rstack_layout,
-    scroll_fade_edges,
+    scroll_fade_edges, server_subtitle,
 };
 
 pub struct NaraShellFrame {
@@ -315,6 +315,132 @@ pub fn nara_rstack(
     stack
 }
 
+pub type PipToggleHandler = std::sync::Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
+
+pub struct NaraPipSpec {
+    pub device_name: String,
+    pub device_kind: String,
+    pub user_collapsed: bool,
+    pub body: Option<AnyElement>,
+    pub on_toggle: Option<PipToggleHandler>,
+}
+
+pub fn nara_rstack_with_pip(
+    overview: AnyElement,
+    pip: Option<NaraPipSpec>,
+    stack_height: f32,
+    content_height: f32,
+    scroll_offset_y: f32,
+    palette: &ThemePalette,
+) -> Div {
+    let user_collapsed = pip.as_ref().is_some_and(|p| p.user_collapsed);
+    let layout = resolve_rstack_layout(
+        stack_height,
+        pip.is_some(),
+        nara_layout::PIP_DEFAULT_HEIGHT_PX,
+        user_collapsed,
+    );
+    let pip_el = pip.map(|spec| {
+        nara_pip_frame_interactive(
+            &spec.device_name,
+            &spec.device_kind,
+            layout.pip_collapsed,
+            spec.body,
+            spec.on_toggle,
+            palette,
+        )
+        .into_any_element()
+    });
+    nara_rstack(
+        overview,
+        pip_el,
+        stack_height,
+        content_height,
+        scroll_offset_y,
+        layout.pip_collapsed,
+        palette,
+    )
+}
+
+pub fn nara_pip_frame_interactive(
+    device_name: &str,
+    device_kind: &str,
+    collapsed: bool,
+    body: Option<AnyElement>,
+    on_toggle: Option<PipToggleHandler>,
+    palette: &ThemePalette,
+) -> Div {
+    use gpui::{InteractiveElement, StatefulInteractiveElement, prelude::FluentBuilder};
+    let header_base = div()
+        .id("nara-pip-toggle")
+        .w_full()
+        .h(px(nara_layout::PIP_COLLAPSED_HEIGHT_PX))
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .when_some(on_toggle, |el, handler| {
+            el.cursor_pointer()
+                .on_click(move |_, window, cx| handler(window, cx))
+        })
+        .child(
+            div()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(device_name.to_string()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(device_kind.to_string()),
+                ),
+        )
+        .child(icon_svg(
+            if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            },
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.fg3)),
+        ));
+    let mut frame = div()
+        .w_full()
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(header_base);
+    if !collapsed && let Some(content) = body {
+        frame = frame.child(
+            div()
+                .flex_1()
+                .min_h(px(nara_layout::ZERO_PX))
+                .w_full()
+                .overflow_hidden()
+                .child(content),
+        );
+    }
+    frame
+}
+
 pub fn nara_pip_frame(
     device_name: &str,
     device_kind: &str,
@@ -531,8 +657,8 @@ pub fn nara_filter_capsule_grid(
 
 pub fn nara_host_notice_box(notice: &HostResourceNotice, palette: &ThemePalette) -> Div {
     let mut text = div()
-        .flex_1()
-        .min_w(px(nara_layout::ZERO_PX))
+        .w(px(nara_layout::HOST_ALERT_WIDTH_PX - space::S8U))
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(space::S0_5U))
@@ -562,41 +688,55 @@ pub fn nara_host_notice_box(notice: &HostResourceNotice, palette: &ThemePalette)
                 .child(notice.metrics.clone()),
         );
     }
-    if notice.can_free_disk {
-        text = text.child(
-            div()
-                .w_full()
-                .pt(px(space::S1U))
-                .flex()
-                .flex_wrap()
-                .child(render_action_button("공간 비우기", false, false, palette)),
-        );
-    }
-
-    div()
+    let mut outer = div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
-        .max_w(px(nara_layout::HOST_ALERT_WIDTH_PX + space::S6U))
+        .max_w(px(nara_layout::HOST_ALERT_WIDTH_PX))
+        .flex_shrink_0()
         .p(px(space::S2U))
         .rounded(px(radius::MD))
         .bg(rgba(palette.hov))
         .flex()
-        .items_start()
-        .gap(px(space::S3U))
+        .flex_col()
+        .gap(px(space::S1U))
         .child(
             div()
-                .size(px(component_size::ICON_LG))
-                .flex_shrink_0()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
                 .flex()
-                .items_center()
-                .justify_center()
-                .child(icon_svg(
-                    IconName::Alert,
-                    component_size::ICON_MD,
-                    Hsla::from(rgb(palette.fg3)),
+                .items_start()
+                .gap(px(space::S3U))
+                .child(
+                    div()
+                        .size(px(component_size::ICON_LG))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Alert,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+                .child(text),
+        );
+    if notice.can_free_disk {
+        outer = outer.child(
+            div()
+                .w_full()
+                .pl(px(space::S7U))
+                .pt(px(space::S1U))
+                .flex()
+                .child(render_action_button(
+                    NaraDisplayLang::Ko.text("공간 비우기", "Free space"),
+                    false,
+                    false,
+                    palette,
                 )),
-        )
-        .child(text)
+        );
+    }
+    outer
 }
 
 pub fn nara_host_notice_bar(notice: &HostResourceNotice, palette: &ThemePalette) -> Div {
@@ -638,10 +778,15 @@ pub fn nara_host_notice_bar(notice: &HostResourceNotice, palette: &ThemePalette)
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
-                        .child(notice.metrics.clone()),
+                        .child(notice.bar_metrics.clone()),
                 ),
         )
-        .child(render_action_button("보기", false, false, palette))
+        .child(render_action_button(
+            NaraDisplayLang::Ko.text("보기", "View"),
+            false,
+            false,
+            palette,
+        ))
 }
 
 pub fn nara_running_servers_section(
@@ -651,7 +796,7 @@ pub fn nara_running_servers_section(
     palette: &ThemePalette,
 ) -> Div {
     let header_value = if servers.is_empty() {
-        "없음".to_string()
+        lang.text("없음", "None").to_string()
     } else {
         servers.len().to_string()
     };
@@ -669,7 +814,7 @@ pub fn nara_running_servers_section(
                     .line_height(px(type_scale::LH_XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
-                    .child("실행 중인 서버"),
+                    .child(lang.text("실행 중인 서버", "Running servers")),
             )
             .child(
                 div()
@@ -680,73 +825,68 @@ pub fn nara_running_servers_section(
             ),
     );
 
-    let limit = if expanded {
-        servers.len()
-    } else {
-        nara_layout::PREVIEW_VISIBLE_ROWS.min(servers.len())
-    };
-    for srv in servers.iter().take(limit) {
-        let subtitle = format!("{} · {}", srv.source.label(lang), srv.label);
+    let make_row = |srv: &RunningServerItem| {
+        let subtitle = server_subtitle(srv, lang);
         let addr = format!("{}:{}", srv.host, srv.port);
-        section = section.child(
-            div()
-                .w_full()
-                .h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
-                .px(px(space::S2U))
-                .rounded(px(radius::SM))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(nara_layout::ZERO_PX))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(type_scale::UI))
-                                .line_height(px(type_scale::LH_UI))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.fg))
-                                .child(addr),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child(subtitle),
-                        ),
-                )
-                .child(
-                    div()
-                        .size(px(nara_layout::HOST_COPY_BUTTON_PX))
-                        .flex_shrink_0()
-                        .rounded(px(radius::SM))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg(
-                            IconName::Link,
-                            component_size::ICON_SM,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
-                ),
-        );
+        div()
+            .w_full()
+            .h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
+            .px(px(space::S2U))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(nara_layout::ZERO_PX))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(addr),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .size(px(nara_layout::HOST_COPY_BUTTON_PX))
+                    .flex_shrink_0()
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_svg(
+                        IconName::Link,
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(palette.fg3)),
+                    )),
+            )
+    };
+
+    for srv in servers.iter().take(nara_layout::PREVIEW_VISIBLE_ROWS) {
+        section = section.child(make_row(srv));
     }
 
     if servers.len() > nara_layout::PREVIEW_VISIBLE_ROWS {
+        let hidden = servers.len() - nara_layout::PREVIEW_VISIBLE_ROWS;
         let toggle = if expanded {
-            "접기".to_string()
+            lang.text("접기", "Collapse").to_string()
         } else {
-            format!(
-                "더 보기 ({})",
-                servers.len() - nara_layout::PREVIEW_VISIBLE_ROWS
-            )
+            format!("{} ({hidden})", lang.text("더 보기", "Show more"))
         };
         section = section.child(
             div()
@@ -758,6 +898,11 @@ pub fn nara_running_servers_section(
                 .text_color(rgb(palette.fg3))
                 .child(toggle),
         );
+        if expanded {
+            for srv in servers.iter().skip(nara_layout::PREVIEW_VISIBLE_ROWS) {
+                section = section.child(make_row(srv));
+            }
+        }
     }
     section
 }

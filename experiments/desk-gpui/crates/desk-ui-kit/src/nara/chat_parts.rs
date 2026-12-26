@@ -1,11 +1,11 @@
-use gpui::{Div, FontWeight, Hsla, ParentElement, Styled, div, px, rgb, rgba};
+use gpui::{AnyElement, Div, FontWeight, Hsla, ParentElement, Styled, div, px, rgb, rgba};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
 
 use super::{
-    PartState, is_executable_filename, provider_initial_glyph, render_action_button,
-    render_card_shell, render_skeleton_bar,
+    NaraDisplayLang, PartState, is_executable_filename, provider_initial_glyph,
+    render_action_button, render_card_shell, render_skeleton_bar,
 };
 
 pub struct NaraMessage {
@@ -15,6 +15,8 @@ pub struct NaraMessage {
     pub is_queued: bool,
     pub verification: Option<String>,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
+    pub queued_actions_slot: Option<AnyElement>,
 }
 
 pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
@@ -100,38 +102,46 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
 
     wrap = wrap.child(header).child(body);
     if msg.is_queued {
-        wrap = wrap
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(render_action_button(
-                        "지금 보내기",
-                        false,
-                        msg.state == PartState::Offline,
-                        palette,
-                    ))
-                    .child(render_action_button(
-                        "끝난 뒤",
-                        false,
-                        msg.state == PartState::Offline,
-                        palette,
-                    ))
-                    .child(render_action_button(
-                        "취소",
-                        false,
-                        msg.state == PartState::Offline,
-                        palette,
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg4))
-                    .child("지금 보내면 하던 답을 멈춰요"),
-            );
+        let lang = msg.lang;
+        let actions = match msg.queued_actions_slot {
+            Some(slot) => div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(slot),
+            None => div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(render_action_button(
+                    lang.text("지금 보내기", "Send now"),
+                    false,
+                    msg.state == PartState::Offline,
+                    palette,
+                ))
+                .child(render_action_button(
+                    lang.text("끝난 뒤", "After turn"),
+                    false,
+                    msg.state == PartState::Offline,
+                    palette,
+                ))
+                .child(render_action_button(
+                    lang.text("취소", "Cancel"),
+                    false,
+                    msg.state == PartState::Offline,
+                    palette,
+                )),
+        };
+        wrap = wrap.child(actions).child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text(
+                    "지금 보내면 하던 답을 멈춰요",
+                    "Sending now stops the current reply",
+                )),
+        );
     }
     wrap
 }
@@ -143,22 +153,56 @@ pub struct NaraInputBar {
     pub model: String,
     pub suggestion: Option<String>,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
+    pub editor_slot: Option<AnyElement>,
+    pub actions_slot: Option<AnyElement>,
 }
 
 pub fn nara_input(input: NaraInputBar, palette: &ThemePalette) -> Div {
     let locked = input.state == PartState::Offline;
     let running = input.state == PartState::Running;
-    let display = if !input.value.is_empty() {
-        input.value
-    } else if let Some(hint) = input.suggestion {
-        hint
-    } else {
-        input.placeholder
+    let lang = input.lang;
+    let editor = match input.editor_slot {
+        Some(slot) => div().w_full().child(slot),
+        None => {
+            let display = if !input.value.is_empty() {
+                input.value.clone()
+            } else if let Some(hint) = input.suggestion {
+                hint
+            } else {
+                input.placeholder
+            };
+            let text_color = if !input.value.is_empty() {
+                rgb(palette.fg)
+            } else if display.is_empty() {
+                rgb(palette.fg4)
+            } else {
+                rgb(palette.fg3)
+            };
+            div()
+                .w_full()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(text_color)
+                .child(display)
+        }
     };
-    let text_color = if display.is_empty() {
-        rgb(palette.fg4)
-    } else {
-        rgb(palette.fg2)
+    let send_action = match input.actions_slot {
+        Some(slot) => div()
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(slot),
+        None => div().child(render_action_button(
+            if running {
+                lang.text("멈추기", "Stop")
+            } else {
+                lang.text("보내기", "Send")
+            },
+            true,
+            locked,
+            palette,
+        )),
     };
 
     div()
@@ -174,14 +218,7 @@ pub fn nara_input(input: NaraInputBar, palette: &ThemePalette) -> Div {
         .flex_col()
         .justify_between()
         .gap(px(space::S2U))
-        .child(
-            div()
-                .w_full()
-                .text_size(px(type_scale::BODY))
-                .line_height(px(type_scale::LH_BODY))
-                .text_color(text_color)
-                .child(display),
-        )
+        .child(editor)
         .child(
             div()
                 .w_full()
@@ -210,12 +247,7 @@ pub fn nara_input(input: NaraInputBar, palette: &ThemePalette) -> Div {
                                 .child(input.model),
                         ),
                 )
-                .child(render_action_button(
-                    if running { "멈추기" } else { "보내기" },
-                    true,
-                    locked,
-                    palette,
-                )),
+                .child(send_action),
         )
 }
 
@@ -227,6 +259,8 @@ pub struct NaraAskCard {
     pub secondary_label: String,
     pub state: PartState,
     pub summary_when_done: Option<String>,
+    pub body_slot: Option<AnyElement>,
+    pub actions_slot: Option<AnyElement>,
 }
 
 pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
@@ -269,35 +303,46 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
         );
     }
 
+    let body_node = match ask.body_slot {
+        Some(slot) => div().w_full().child(slot),
+        None => div()
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .text_color(rgb(palette.fg2))
+            .child(ask.body),
+    };
+    let actions_node = match ask.actions_slot {
+        Some(slot) => div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(space::S2U))
+            .child(slot),
+        None => div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(space::S2U))
+            .child(render_action_button(
+                &ask.secondary_label,
+                false,
+                locked,
+                palette,
+            ))
+            .child(render_action_button(
+                &ask.primary_label,
+                true,
+                locked,
+                palette,
+            )),
+    };
+
     render_card_shell(palette, false)
         .child(header)
-        .child(
-            div()
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .text_color(rgb(palette.fg2))
-                .child(ask.body),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(space::S2U))
-                .child(render_action_button(
-                    &ask.secondary_label,
-                    false,
-                    locked,
-                    palette,
-                ))
-                .child(render_action_button(
-                    &ask.primary_label,
-                    true,
-                    locked,
-                    palette,
-                )),
-        )
+        .child(body_node)
+        .child(actions_node)
 }
 
 pub struct NaraRunLine {

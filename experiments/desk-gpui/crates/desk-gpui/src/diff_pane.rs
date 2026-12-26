@@ -2313,6 +2313,12 @@ impl DiffPane {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn overview_scroll_metrics(&self, viewport_height: f32) -> (f32, f32) {
+        let offset_y = (-f32::from(self.viewer_md_scroll.offset().y)).max(0.0);
+        let max_scroll = f32::from(self.viewer_md_scroll.max_offset().height).max(0.0);
+        (offset_y, viewport_height.max(0.0) + max_scroll)
+    }
+
     fn render_pr_header(
         &self,
         palette: &'static ThemePalette,
@@ -3337,9 +3343,9 @@ impl DiffPane {
             ));
         }
 
-        let analysis_enabled =
-            self.is_capability_available(desk_protocol::CapabilityId::LspManager)
-                && self.analysis_enabled();
+        let analysis_enabled = self
+            .is_capability_available(desk_protocol::CapabilityId::LspManager)
+            && self.analysis_enabled();
         if analysis_enabled {
             root = root.child(
                 div()

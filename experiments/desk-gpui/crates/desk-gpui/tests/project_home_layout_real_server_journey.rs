@@ -1233,18 +1233,21 @@ async fn assert_empty_project_layout(
     #[cfg(feature = "gallery-observe")]
     capture_product(cx, app, window, "project").await;
     {
-        use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
-        assert_eq!(DESKTOP_RAIL_MIN, 970.0, "desktop rail threshold");
-        for (viewport, expected) in [
-            (1024.0, 240.0),
-            (1280.0, 243.2),
-            (1440.0, 272.0),
-            (1600.0, 272.0),
+        use crate::theme::nara_layout::{
+            SIDEBAR_NARROW_PX, SIDEBAR_WIDE_PX, sidebar_width_for_viewport,
+        };
+        for (viewport, height, expected) in [
+            (640.0, 640.0, 0.0),
+            (900.0, 640.0, SIDEBAR_NARROW_PX),
+            (1024.0, 700.0, SIDEBAR_WIDE_PX),
+            (1280.0, 800.0, SIDEBAR_WIDE_PX),
+            (1440.0, 900.0, SIDEBAR_WIDE_PX),
+            (1280.0, 420.0, 0.0),
         ] {
-            assert!(
-                (rail_width(viewport) - expected).abs() <= 0.05,
-                "rail width at {viewport}: {} vs {expected}",
-                rail_width(viewport)
+            assert_eq!(
+                sidebar_width_for_viewport(viewport, height),
+                expected,
+                "nara rail width at {viewport}x{height}"
             );
         }
     }
@@ -1264,20 +1267,22 @@ async fn assert_empty_project_layout(
         let (rail, sidebar, narrow_open) = app
             .read_with(cx, |app, _| {
                 (
-                    app.workspace_rail_width(width),
+                    app.workspace_rail_width_for_viewport(width, height),
                     app.show_sidebar,
                     app.narrow_start_rail_expanded,
                 )
             })
             .expect("read workspace rail");
-        let expected_rail = if width < crate::theme::project_home_layout::DESKTOP_RAIL_MIN {
+        let expected_rail = if crate::theme::nara_layout::resolve_shell_breakpoint(width, height)
+            == crate::theme::nara_layout::ShellBreakpoint::Phone
+        {
             if narrow_open {
-                crate::theme::project_home_layout::rail_width(width)
+                crate::theme::nara_layout::SIDEBAR_NARROW_PX
             } else {
                 0.
             }
         } else if sidebar {
-            243.2
+            crate::theme::nara_layout::sidebar_width_for_viewport(width, height)
         } else {
             0.
         };
@@ -1354,7 +1359,7 @@ async fn assert_empty_project_layout(
         let starter = visible("project-starter-card");
         assert_eq!(
             starter.top() < last.top(),
-            width == 640.,
+            (width - rail) < crate::theme::project_home_layout::STARTER_GRID_MIN,
             "responsive starter layout"
         );
         assert!(
@@ -1403,7 +1408,7 @@ async fn assert_empty_project_layout(
             near(tile.center().y - arrow.center().y, 0.),
             "starter tile and arrow share a row: {tile:?} / {arrow:?}"
         );
-        if width == 640. {
+        if (width - rail) < crate::theme::project_home_layout::STARTER_GRID_MIN {
             assert!(
                 near(starter.center().y - tile.center().y, 0.),
                 "single-column tile centered: {starter:?} / {tile:?}"

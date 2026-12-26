@@ -16,9 +16,34 @@ pub struct NaraRow {
     pub trailing: String,
     pub state: RowState,
     pub waiting: bool,
+    pub part_state: PartState,
+    pub trailing_slot: Option<AnyElement>,
 }
 
 pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
+    if row.part_state == PartState::Loading {
+        return div()
+            .w_full()
+            .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .flex()
+            .items_center()
+            .child(render_skeleton_bar(palette));
+    }
+    let trailing_el = match row.trailing_slot {
+        Some(slot) => div().flex_shrink_0().child(slot),
+        None => div()
+            .flex_shrink_0()
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(if row.waiting {
+                rgb(palette.needs)
+            } else {
+                rgb(palette.fg3)
+            })
+            .child(row.trailing),
+    };
     let base = div()
         .w_full()
         .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
@@ -34,7 +59,9 @@ pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
                 .size(px(nara_layout::STATUS_DOT_PX))
                 .flex_shrink_0()
                 .rounded(px(radius::PILL))
-                .bg(if row.waiting {
+                .bg(if row.part_state == PartState::Failed {
+                    rgb(palette.failed)
+                } else if row.waiting {
                     rgb(palette.needs)
                 } else {
                     rgb(palette.fg4)
@@ -64,18 +91,7 @@ pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
                         .child(row.subtitle),
                 ),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(if row.waiting {
-                    rgb(palette.needs)
-                } else {
-                    rgb(palette.fg3)
-                })
-                .child(row.trailing),
-        );
+        .child(trailing_el);
     apply_nara_row_style(base, row.state, palette)
 }
 
@@ -244,11 +260,19 @@ pub struct NaraHistRow {
     pub actor: String,
     pub revertable: bool,
     pub non_revert_reason: Option<String>,
+    pub state: PartState,
 }
 
 pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
+    if hist.state == PartState::Loading {
+        return div()
+            .w_full()
+            .px(px(space::S2_5U))
+            .py(px(space::S2U))
+            .child(render_skeleton_bar(palette));
+    }
     let trailing = if hist.revertable {
-        render_action_button("되돌리기", false, false, palette)
+        render_action_button("되돌리기", false, hist.state == PartState::Offline, palette)
     } else {
         render_part_label(
             hist.non_revert_reason
@@ -300,13 +324,20 @@ pub struct NaraNumCard {
     pub comparison: String,
     pub limit_ratio: Option<f32>,
     pub measured_at: Option<String>,
+    pub state: PartState,
 }
 
 pub fn nara_num(num: NaraNumCard, palette: &ThemePalette) -> Div {
-    let value_text = num
-        .value
-        .map(|v| format!("{v} {}", num.unit))
-        .unwrap_or_else(|| "값 없음".to_string());
+    if num.state == PartState::Loading {
+        return render_card_shell(palette, false)
+            .child(render_part_label(&num.label, palette))
+            .child(render_skeleton_bar(palette));
+    }
+    let value_text = match (num.state, num.value) {
+        (PartState::Failed, _) => "불러오지 못함".to_string(),
+        (_, Some(v)) => format!("{v} {}", num.unit),
+        (_, None) => "값 없음".to_string(),
+    };
     let mut card = render_card_shell(palette, false)
         .child(render_part_label(&num.label, palette))
         .child(
@@ -438,6 +469,14 @@ pub fn nara_pick(pick: NaraPickMenu, palette: &ThemePalette) -> Div {
                     .child(pick.search_placeholder),
             ),
     );
+    if pick.state == PartState::Loading {
+        return box_div.child(render_skeleton_bar(palette));
+    }
+    if pick.state == PartState::Failed {
+        return box_div
+            .child(render_part_label("목록을 불러오지 못했어요.", palette))
+            .child(render_action_button("다시 시도", false, false, palette));
+    }
     if pick.options.is_empty() || pick.state == PartState::Empty {
         return box_div.child(render_part_label("찾는 것이 없어요.", palette));
     }
@@ -540,6 +579,7 @@ pub struct NaraStopControl {
     pub stop_all: bool,
     pub outcome_summary: Option<String>,
     pub state: PartState,
+    pub actions_slot: Option<AnyElement>,
 }
 
 pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
@@ -547,6 +587,19 @@ pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
         format!("{} (한 번 더 확인)", stop.scope_label)
     } else {
         stop.scope_label
+    };
+    let action_el = match stop.actions_slot {
+        Some(slot) => div().flex_shrink_0().child(slot),
+        None => div().child(render_action_button(
+            if stop.state == PartState::Done {
+                "다시 켜기"
+            } else {
+                "멈추기"
+            },
+            stop.stop_all,
+            stop.state == PartState::Offline,
+            palette,
+        )),
     };
     let mut wrap = render_card_shell(palette, false).child(
         div()
@@ -563,16 +616,7 @@ pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
                     .text_color(rgb(palette.fg))
                     .child(label),
             )
-            .child(render_action_button(
-                if stop.state == PartState::Done {
-                    "다시 켜기"
-                } else {
-                    "멈추기"
-                },
-                stop.stop_all,
-                stop.state == PartState::Offline,
-                palette,
-            )),
+            .child(action_el),
     );
     if let Some(summary) = stop.outcome_summary {
         wrap = wrap.child(render_part_label(&summary, palette));

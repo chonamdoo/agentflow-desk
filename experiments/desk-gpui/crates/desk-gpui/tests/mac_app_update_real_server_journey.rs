@@ -428,34 +428,99 @@ fn verify_mac_app_update_real_server_journey(
         );
     }
 
-    let (wide_rail, narrow_rail) = app.update(cx, |a, cx| {
-        a.center_mode = crate::CenterMode::Confirm;
-        a.show_sidebar = true;
-        let counts_before = a.task_pane.read(cx).filter_capsule_counts();
-        a.task_pane.update(cx, |pane, cx| {
-            pane.set_conversation_filter(
-                crate::ui_components::nara::ConversationFilter::Running,
-                cx,
+    let (home_wide, home_narrow, home_landscape, project_wide, project_narrow) =
+        app.update(cx, |a, cx| {
+            a.show_sidebar = true;
+            a.narrow_start_rail_expanded = false;
+            let initial_sessions = vec![
+                crate::task_pane::TaskSessionItem {
+                    id: "s-active".into(),
+                    title: "Active".into(),
+                    status: "running".into(),
+                    project_id: None,
+                    updated_at: "2026-12-26T10:00:00Z".into(),
+                },
+                crate::task_pane::TaskSessionItem {
+                    id: "s-other".into(),
+                    title: "Other".into(),
+                    status: "idle".into(),
+                    project_id: None,
+                    updated_at: "2026-12-26T10:00:00Z".into(),
+                },
+            ];
+            a.task_pane.update(cx, |pane, cx| {
+                pane.sync_sessions(initial_sessions.clone(), Some("s-active".into()));
+                let mut updated = initial_sessions;
+                updated[1].updated_at = "2026-12-26T10:05:00Z".into();
+                pane.sync_sessions(updated.clone(), Some("s-active".into()));
+                assert_eq!(pane.filter_capsule_counts().unread, 1);
+                pane.set_conversation_filter(
+                    crate::ui_components::nara::ConversationFilter::Unread,
+                    cx,
+                );
+                assert_eq!(pane.filtered_entries().len(), 1);
+                pane.sync_sessions(updated, Some("s-other".into()));
+                assert_eq!(pane.filter_capsule_counts().unread, 0);
+                pane.set_conversation_filter(
+                    crate::ui_components::nara::ConversationFilter::All,
+                    cx,
+                );
+            });
+            let sample_proto: Vec<desk_protocol::Session> = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "s-old",
+                    "status": "idle",
+                    "updatedAt": "2026-12-26T09:00:00Z",
+                    "createdAt": "2026-12-26T08:00:00Z"
+                }))
+                .expect("old session"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "s-newest",
+                    "status": "idle",
+                    "updatedAt": "2026-12-26T11:00:00Z",
+                    "createdAt": "2026-12-26T08:00:00Z"
+                }))
+                .expect("newest session"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "s-archived",
+                    "status": "idle",
+                    "updatedAt": "2026-12-26T12:00:00Z",
+                    "archivedAt": "2026-12-26T12:01:00Z"
+                }))
+                .expect("archived session"),
+            ];
+            let pending = std::collections::HashSet::new();
+            assert_eq!(
+                crate::select_last_active_session_id(&sample_proto, None, &pending).as_deref(),
+                Some("s-newest")
             );
+            assert_eq!(
+                crate::select_last_active_session_id(&sample_proto, Some("s-old"), &pending)
+                    .as_deref(),
+                Some("s-old")
+            );
+            assert_eq!(
+                crate::select_last_active_session_id(&sample_proto, Some("s-archived"), &pending)
+                    .as_deref(),
+                Some("s-newest")
+            );
+            a.center_mode = crate::CenterMode::Home;
+            let hw = a.workspace_rail_width_for_viewport(1440.0, 900.0);
+            let hn = a.workspace_rail_width_for_viewport(900.0, 700.0);
+            let hl = a.workspace_rail_width_for_viewport(1280.0, 420.0);
+            a.center_mode = crate::CenterMode::Project;
+            let pw = a.workspace_rail_width_for_viewport(1440.0, 900.0);
+            let pn = a.workspace_rail_width_for_viewport(900.0, 700.0);
+            (hw, hn, hl, pw, pn)
         });
-        assert_eq!(
-            a.task_pane.read(cx).conversation_filter,
-            crate::ui_components::nara::ConversationFilter::Running
-        );
-        a.task_pane.update(cx, |pane, cx| {
-            pane.set_conversation_filter(crate::ui_components::nara::ConversationFilter::All, cx);
-        });
-        assert_eq!(a.task_pane.read(cx).filter_capsule_counts(), counts_before);
-        (
-            a.workspace_rail_width(1440.0),
-            a.workspace_rail_width(900.0),
-        )
-    });
-    if wide_rail != crate::theme::nara_layout::SIDEBAR_WIDE_PX
-        || narrow_rail != crate::theme::nara_layout::SIDEBAR_NARROW_PX
+    if home_wide != crate::theme::nara_layout::SIDEBAR_WIDE_PX
+        || home_narrow != crate::theme::nara_layout::SIDEBAR_NARROW_PX
+        || home_landscape != 0.0
+        || project_wide != crate::theme::nara_layout::SIDEBAR_WIDE_PX
+        || project_narrow != crate::theme::nara_layout::SIDEBAR_NARROW_PX
     {
         return Err(format!(
-            "expected Nara rail widths (248, 216), got ({wide_rail}, {narrow_rail})"
+            "expected Nara rail widths (248, 216, 0, 248, 216), got ({home_wide}, {home_narrow}, {home_landscape}, {project_wide}, {project_narrow})"
         ));
     }
 

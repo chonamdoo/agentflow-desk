@@ -5470,7 +5470,19 @@ impl ThreadPane {
         }
     }
 
+    pub fn is_any_composer_composing(&self) -> bool {
+        self.composer.is_composing() || self.search_composer.is_composing()
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::ime::should_guard_ime_key(
+            self.is_any_composer_composing(),
+            event.keystroke.key.as_str(),
+            None,
+        ) {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
             && !self.context_panel_expanded

@@ -7,13 +7,13 @@ use crate::ui_components::nara::{
     ConversationFilter, FilterCapsuleCounts, HostPressureKind, HostResourcesSnapshot, NaraAskCard,
     NaraCalItem, NaraDisplayLang, NaraDockPanel, NaraFlowStep, NaraFormRow, NaraHead, NaraHistRow,
     NaraInputBar, NaraMessage, NaraNote, NaraNumCard, NaraOutputTile, NaraPartId, NaraPickMenu,
-    NaraRow, NaraRunLine, NaraSentRow, NaraSheet, NaraShellFrame, NaraSiftCard, NaraStopControl,
-    NaraViewFrame, PartState, RowState, RunningServerItem, ServerSourceKind,
+    NaraPipSpec, NaraRow, NaraRunLine, NaraSentRow, NaraSheet, NaraShellFrame, NaraSiftCard,
+    NaraStopControl, NaraViewFrame, PartState, RowState, RunningServerItem, ServerSourceKind,
     host_resource_notice_copy, nara_ask, nara_cal, nara_dock, nara_filter_capsule_grid, nara_flow,
     nara_form, nara_head, nara_hist, nara_host_notice_bar, nara_host_notice_box, nara_input,
-    nara_msg, nara_note, nara_num, nara_out, nara_pick, nara_pip_frame, nara_row, nara_rstack,
-    nara_run, nara_running_servers_section, nara_sent, nara_sheet, nara_shell, nara_sift,
-    nara_stop, nara_view,
+    nara_msg, nara_note, nara_num, nara_out, nara_pick, nara_row, nara_rstack_with_pip, nara_run,
+    nara_running_servers_section, nara_sent, nara_sheet, nara_shell, nara_sift, nara_stop,
+    nara_view,
 };
 
 const PARTS_SOURCES: &[&str] = &[
@@ -187,6 +187,8 @@ fn build_parts_showcase(
                     is_queued: queued,
                     verification: Some("확인함".into()),
                     state,
+                    lang: NaraDisplayLang::Ko,
+                    queued_actions_slot: None,
                 },
                 palette,
             ))
@@ -198,6 +200,9 @@ fn build_parts_showcase(
                     model: "기본 모델".into(),
                     suggestion: Some("변경 내용을 요약해 줘".into()),
                     state,
+                    lang: NaraDisplayLang::Ko,
+                    editor_slot: None,
+                    actions_slot: None,
                 },
                 palette,
             ))
@@ -210,6 +215,8 @@ fn build_parts_showcase(
                     secondary_label: "취소".into(),
                     state,
                     summary_when_done: Some("승인함".into()),
+                    body_slot: None,
+                    actions_slot: None,
                 },
                 palette,
             ))
@@ -249,6 +256,8 @@ fn build_parts_showcase(
                     trailing: "2".into(),
                     state: RowState::Selected,
                     waiting: true,
+                    part_state: state,
+                    trailing_slot: None,
                 },
                 palette,
             ))
@@ -288,6 +297,7 @@ fn build_parts_showcase(
                     actor: "나".into(),
                     revertable: state != PartState::Offline,
                     non_revert_reason: Some("연결 끊김".into()),
+                    state,
                 },
                 palette,
             ))
@@ -299,6 +309,7 @@ fn build_parts_showcase(
                     comparison: "어제보다 4% 증가".into(),
                     limit_ratio: Some(0.64),
                     measured_at: Some("14:00 측정".into()),
+                    state,
                 },
                 palette,
             ))
@@ -339,6 +350,7 @@ fn build_parts_showcase(
                     stop_all: false,
                     outcome_summary: Some(format!("부품 {}개", NaraPartId::ALL.len())),
                     state,
+                    actions_slot: None,
                 },
                 palette,
             ));
@@ -431,6 +443,8 @@ fn build_shell_view(
                     trailing: "1".into(),
                     state: RowState::Selected,
                     waiting: true,
+                    part_state: state,
+                    trailing_slot: None,
                 },
                 palette,
             ))
@@ -449,29 +463,25 @@ fn build_shell_view(
             NaraDisplayLang::Ko,
             palette,
         ));
-        let pip = show_pip.then(|| {
-            nara_pip_frame(
-                "Pixel 10",
-                "에뮬레이터",
-                false,
-                Some(
-                    div()
-                        .p(px(space::S2U))
-                        .text_color(rgb(palette.fg3))
-                        .child("실시간 화면")
-                        .into_any_element(),
-                ),
-                palette,
-            )
-            .into_any_element()
+        let pip = show_pip.then(|| NaraPipSpec {
+            device_name: "Pixel 10".into(),
+            device_kind: "에뮬레이터".into(),
+            user_collapsed: false,
+            body: Some(
+                div()
+                    .p(px(space::S2U))
+                    .text_color(rgb(palette.fg3))
+                    .child("실시간 화면")
+                    .into_any_element(),
+            ),
+            on_toggle: None,
         });
-        let dock = nara_rstack(
+        let dock = nara_rstack_with_pip(
             overview.into_any_element(),
             pip,
             nara_layout::PIP_MIN_STACK_HEIGHT_PX + space::S9U,
             nara_layout::HOST_BAR_HEIGHT_PX + space::S8U,
             nara_layout::ZERO_PX,
-            false,
             palette,
         )
         .into_any_element();
@@ -500,6 +510,8 @@ fn build_shell_view(
                     is_queued: false,
                     verification: None,
                     state,
+                    lang: NaraDisplayLang::Ko,
+                    queued_actions_slot: None,
                 },
                 palette,
             )))
