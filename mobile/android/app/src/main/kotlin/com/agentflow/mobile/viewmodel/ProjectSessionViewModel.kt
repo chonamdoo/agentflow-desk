@@ -520,7 +520,7 @@ class ProjectSessionViewModel internal constructor(
             }
             current.copy(
                 projectName = projectName.ifBlank { current.projectName },
-                session = current.session ?: cachedSession,
+                session = if (cachedSession?.isArchived == true) cachedSession else (current.session ?: cachedSession),
                 errorMessage = null,
                 isConnectionLost = false,
                 subagents = nextSubagents,
@@ -1781,6 +1781,8 @@ class ProjectSessionViewModel internal constructor(
         val sentText = current.inputText.trim()
         val sentAttachments = current.attachments
         if (current.sessionId.isBlank() ||
+            current.session == null ||
+            current.session.isArchived ||
             (sentText.isEmpty() && sentAttachments.isEmpty()) ||
             current.isSending ||
             current.starter.isRevalidatingForSend ||
