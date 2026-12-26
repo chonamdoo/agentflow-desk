@@ -138,11 +138,8 @@ class RefreshModelsServerTest : WiringServerCase() {
         assertTrue(unknown.isFailure)
         assertEquals("요청을 처리하지 못했습니다 (HTTP 400).", unknown.exceptionOrNull()?.message)
 
-        val directRefresh = call("POST", "/api/providers/agy/refresh-models", "{}")
-        assertEquals("live", directRefresh.text("status"))
-        assertTrue(
-            directRefresh.getValue("models").jsonArray.any { it.jsonObject.text("id") == "gemini-4-neon" },
-        )
+        val (beforeStatus, beforeModels) = snapshotModels("agy")
+        assertTrue(beforeStatus != "live" || beforeModels.none { it.model == "gemini-4-neon" })
 
         val agyDirectory = ProviderDirectory(
             persistentListOf(ProviderEntry(ProviderId("agy"), "AGY", usesLogin = false)),

@@ -234,13 +234,16 @@ internal fun ChatModelPicker(
     if (open) {
         var refreshing by remember(cacheKey) { mutableStateOf(false) }
         var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
+        var loadEpoch by remember(cacheKey) { mutableIntStateOf(0) }
         var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
         LaunchedEffect(cacheKey, reloadNonce) {
+            val epoch = ++loadEpoch
             if (result?.isFailure == true) {
                 result = null
             }
             val loaded = latestOnLoad(threadId)
             ensureActive()
+            if (epoch != loadEpoch) return@LaunchedEffect
             result = loaded
             val choices = loaded.getOrNull()
             if (choices != null) {
@@ -255,6 +258,7 @@ internal fun ChatModelPicker(
                 return@LaunchedEffect
             }
             val (refreshIds, refreshNames) = request
+            val epoch = ++loadEpoch
             refreshing = true
             val outcome = try {
                 val failures = refreshFn(refreshIds, refreshNames)
@@ -263,9 +267,11 @@ internal fun ChatModelPicker(
                     val reloaded = latestOnLoad(threadId)
                     ensureActive()
                     if (reloaded.isSuccess) {
-                        result = reloaded
-                        reloaded.getOrNull()?.let { list ->
-                            reconcileSelectedModelWithCatalog(latestSelected, list)?.let(latestOnSelect)
+                        if (epoch == loadEpoch) {
+                            result = reloaded
+                            reloaded.getOrNull()?.let { list ->
+                                reconcileSelectedModelWithCatalog(latestSelected, list)?.let(latestOnSelect)
+                            }
                         }
                         null
                     } else {
