@@ -52,6 +52,25 @@ const ComparisonItemSchema = z
   })
   .strict();
 
+function computeProgressBarBps(current: number, total: number): number {
+  if (current === total) return REPORT_BAR_BPS_MAX;
+  const floored = Number((BigInt(current) * BigInt(REPORT_BAR_BPS_MAX)) / BigInt(total));
+  return Math.min(REPORT_BAR_BPS_MAX - 1, Math.max(0, floored));
+}
+
+function formatProgressPercent(barBps: number): string {
+  const whole = Math.floor(barBps / 100);
+  const frac = barBps % 100;
+  if (frac === 0) return `${whole}%`;
+  const fracText = String(frac).padStart(2, "0").replace(/0+$/, "");
+  return `${whole}.${fracText}%`;
+}
+
+function computeComparisonBarBps(value: number, maxValue: number): number {
+  if (maxValue <= 0) return 0;
+  return Math.floor((value * REPORT_BAR_BPS_MAX) / maxValue + 0.5);
+}
+
 const ProgressItemSchema = z
   .object({
     label: z.string().min(1).max(40),
@@ -67,13 +86,19 @@ const ProgressItemSchema = z
       ctx.addIssue({ code: "custom", message: "progress current exceeds total" });
       return;
     }
-    if (item.current < item.total) {
-      if (item.barBps >= REPORT_BAR_BPS_MAX) {
-        ctx.addIssue({ code: "custom", message: "incomplete progress cannot reach 10000 barBps" });
-      }
-      if (item.isComplete) {
-        ctx.addIssue({ code: "custom", message: "incomplete progress cannot mark isComplete" });
-      }
+    const expectedBarBps = computeProgressBarBps(item.current, item.total);
+    if (item.barBps !== expectedBarBps) {
+      ctx.addIssue({ code: "custom", message: "progress barBps mismatch" });
+      return;
+    }
+    const expectedComplete = item.current === item.total;
+    if (item.isComplete !== expectedComplete) {
+      ctx.addIssue({ code: "custom", message: "progress isComplete mismatch" });
+      return;
+    }
+    const expectedDisplay = `${item.current}/${item.total} · ${formatProgressPercent(expectedBarBps)}`;
+    if (item.display !== expectedDisplay) {
+      ctx.addIssue({ code: "custom", message: "progress display mismatch" });
     }
   });
 
@@ -100,9 +125,15 @@ const ReportV1ComparisonSchema = z
       return;
     }
     const labels = new Set<string>();
+    const maxValue = Math.max(...data.items.map((item) => item.value));
     for (const [index, item] of data.items.entries()) {
       if (data.barBps[index] !== item.barBps) {
         ctx.addIssue({ code: "custom", message: "comparison barBps value mismatch" });
+        return;
+      }
+      const expectedBarBps = computeComparisonBarBps(item.value, maxValue);
+      if (item.barBps !== expectedBarBps) {
+        ctx.addIssue({ code: "custom", message: "comparison barBps formula mismatch" });
         return;
       }
       if (labels.has(item.label)) {

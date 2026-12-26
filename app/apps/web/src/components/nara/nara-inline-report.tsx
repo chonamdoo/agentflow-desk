@@ -1,5 +1,6 @@
 import type { AssistantGenuiBlock } from "@codeden/contracts";
 import { useMemo } from "react";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { NaraNum } from "./nara-num";
 import {
@@ -16,16 +17,53 @@ import {
   type ReportV1ProgressData,
 } from "./report-v1";
 
-const SEGMENT_TONES = [
-  "bg-[var(--fg)]",
-  "bg-[var(--fg2)]",
-  "bg-[var(--fg3)]",
-  "bg-[var(--fg4)]",
-  "bg-[var(--line-2)]",
-  "bg-[var(--s3)]",
-] as const;
-
 const SCALE_TICKS = [25, 50, 75] as const;
+
+interface ReportLabels {
+  readonly region: string;
+  readonly keyMetrics: string;
+  readonly comparison: string;
+  readonly progress: string;
+  readonly table: string;
+  readonly fallbackMeta: string;
+  readonly sourcePrefix: string;
+  readonly asOfPrefix: string;
+  readonly unitPrefix: string;
+  readonly baselinePrefix: string;
+  readonly relativeSize: string;
+  readonly maxReference: string;
+}
+
+const REPORT_LABELS: Record<"ko" | "en", ReportLabels> = {
+  ko: {
+    region: "보고서",
+    keyMetrics: "핵심 수치",
+    comparison: "항목 비교",
+    progress: "진행률",
+    table: "표",
+    fallbackMeta: "기본 표로 표시",
+    sourcePrefix: "출처",
+    asOfPrefix: "기준",
+    unitPrefix: "단위",
+    baselinePrefix: "기준",
+    relativeSize: "상대 크기",
+    maxReference: "최대값 기준선",
+  },
+  en: {
+    region: "Report",
+    keyMetrics: "Key metrics",
+    comparison: "Comparison",
+    progress: "Progress",
+    table: "Table",
+    fallbackMeta: "Shown as table",
+    sourcePrefix: "Source",
+    asOfPrefix: "As of",
+    unitPrefix: "Unit",
+    baselinePrefix: "Baseline",
+    relativeSize: "Relative size",
+    maxReference: "Max reference",
+  },
+};
 
 function uniqueKeys(items: readonly string[]): string[] {
   const seen = new Map<string, number>();
@@ -36,11 +74,12 @@ function uniqueKeys(items: readonly string[]): string[] {
   });
 }
 
-function formatAsOfText(asOf: string): string {
+function formatAsOfText(asOf: string, lang: "ko" | "en"): string {
   const parsed = Date.parse(asOf);
   if (Number.isNaN(parsed)) return asOf;
   try {
-    return new Intl.DateTimeFormat("ko-KR", {
+    return new Intl.DateTimeFormat(lang === "en" ? "en-US" : "ko-KR", {
+      year: "numeric",
       month: "numeric",
       day: "numeric",
       hour: "2-digit",
@@ -68,13 +107,25 @@ function ReportHeader({ title, meta }: { title: string; meta?: string }) {
   );
 }
 
-function ReportSourceFooter({ source, asOf }: { source: string; asOf?: string }) {
+function ReportSourceFooter({
+  source,
+  asOf,
+  lang,
+  labels,
+}: {
+  source: string;
+  asOf?: string;
+  lang: "ko" | "en";
+  labels: ReportLabels;
+}) {
   return (
     <div className="mt-2.5 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-t border-[var(--line)] pt-2 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-      <span className="min-w-0 break-words">출처: {source}</span>
+      <span className="min-w-0 break-words">
+        {labels.sourcePrefix}: {source}
+      </span>
       {asOf && (
         <time dateTime={asOf} title={asOf} className="shrink-0 tabular-nums text-[var(--fg4)]">
-          기준 {formatAsOfText(asOf)}
+          {labels.asOfPrefix} {formatAsOfText(asOf, lang)}
         </time>
       )}
     </div>
@@ -85,10 +136,12 @@ function ReportKpiSection({
   blockId,
   title,
   data,
+  labels,
 }: {
   blockId: string;
   title: string;
   data: ReportV1KpiData;
+  labels: ReportLabels;
 }) {
   const itemKeys = uniqueKeys(data.items.map((item) => item.label));
   const gridCols =
@@ -105,7 +158,7 @@ function ReportKpiSection({
       data-testid="nara-report-kpi"
       data-report-block-id={blockId}
       data-report-role="kpi"
-      aria-label={title || "핵심 수치"}
+      aria-label={title || labels.keyMetrics}
       className="min-w-0 max-w-full rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3"
     >
       <ReportHeader title={title} />
@@ -113,7 +166,9 @@ function ReportKpiSection({
         {data.items.map((item, idx) => {
           const compareParts: string[] = [];
           if (item.baseline !== undefined) {
-            compareParts.push(`기준 ${formatReportNumber(item.baseline)} ${item.unit}`);
+            compareParts.push(
+              `${labels.baselinePrefix} ${formatReportNumber(item.baseline)} ${item.unit}`,
+            );
           }
           if (item.delta !== undefined) {
             compareParts.push(formatReportDelta(item.delta, item.unit));
@@ -141,10 +196,12 @@ function ReportComparisonSection({
   blockId,
   title,
   data,
+  labels,
 }: {
   blockId: string;
   title: string;
   data: ReportV1ComparisonData;
+  labels: ReportLabels;
 }) {
   const itemKeys = uniqueKeys(data.items.map((item) => item.label));
 
@@ -153,10 +210,10 @@ function ReportComparisonSection({
       data-testid="nara-report-comparison"
       data-report-block-id={blockId}
       data-report-role="comparison"
-      aria-label={title || "항목 비교"}
+      aria-label={title || labels.comparison}
       className="min-w-0 max-w-full rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3"
     >
-      <ReportHeader title={title} meta={`단위: ${data.unit}`} />
+      <ReportHeader title={title} meta={`${labels.unitPrefix}: ${data.unit}`} />
       <ul className="grid min-w-0 gap-2.5">
         {data.items.map((item, idx) => {
           const widthPct = barBpsPercent(item.barBps);
@@ -201,9 +258,9 @@ function ReportComparisonSection({
             className="inline-block h-2 w-3 rounded-[var(--r-xs)] bg-[var(--fg2)]"
             aria-hidden="true"
           />
-          <span>상대 크기</span>
+          <span>{labels.relativeSize}</span>
           <span className="inline-block h-2.5 w-0.5 bg-[var(--fg3)]" aria-hidden="true" />
-          <span>최대값 기준선</span>
+          <span>{labels.maxReference}</span>
         </span>
       </div>
     </section>
@@ -214,64 +271,24 @@ function ReportProgressSection({
   blockId,
   title,
   data,
+  labels,
 }: {
   blockId: string;
   title: string;
   data: ReportV1ProgressData;
+  labels: ReportLabels;
 }) {
   const itemKeys = uniqueKeys(data.items.map((item) => item.label));
-  const totalCount = data.items.length;
-  const maxCombinedBps = totalCount * REPORT_BAR_BPS_MAX;
-  const sumCurrent = data.items.reduce((acc, item) => acc + item.current, 0);
-  const sumTotal = data.items.reduce((acc, item) => acc + item.total, 0);
 
   return (
     <section
       data-testid="nara-report-progress"
       data-report-block-id={blockId}
       data-report-role="progress"
-      aria-label={title || "진행률"}
+      aria-label={title || labels.progress}
       className="min-w-0 max-w-full rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3"
     >
-      <ReportHeader
-        title={title}
-        meta={totalCount > 1 ? `합계 ${sumCurrent}/${sumTotal}` : undefined}
-      />
-      {totalCount > 1 && (
-        <div className="mb-3 min-w-0">
-          <div
-            aria-hidden="true"
-            className="flex h-2.5 w-full overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]"
-          >
-            {data.items.map((item, idx) => {
-              const sharePct = maxCombinedBps > 0 ? (item.barBps / maxCombinedBps) * 100 : 0;
-              const tone = SEGMENT_TONES[idx % SEGMENT_TONES.length];
-              return (
-                <div
-                  key={itemKeys[idx]}
-                  className={cn("h-full", tone)}
-                  style={{ width: `${sharePct}%` }}
-                  data-segment-bar-bps={item.barBps}
-                />
-              );
-            })}
-          </div>
-          <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-            {data.items.map((item, idx) => {
-              const tone = SEGMENT_TONES[idx % SEGMENT_TONES.length];
-              return (
-                <span key={itemKeys[idx]} className="inline-flex min-w-0 items-center gap-1.5">
-                  <span
-                    className={cn("inline-block size-2 shrink-0 rounded-[var(--r-xs)]", tone)}
-                    aria-hidden="true"
-                  />
-                  <span className="min-w-0 break-words">{item.label}</span>
-                </span>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      <ReportHeader title={title} />
       <ul className="grid min-w-0 gap-2.5">
         {data.items.map((item, idx) => {
           const widthPct = barBpsPercent(item.barBps);
@@ -293,7 +310,7 @@ function ReportProgressSection({
                 className="h-2 w-full overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]"
               >
                 <div
-                  className="h-full rounded-[var(--r-pill)] bg-[var(--fg)]"
+                  className="h-full rounded-[var(--r-pill)] bg-[var(--fg2)]"
                   style={{ width: `${widthPct}%` }}
                   data-bar-bps={item.barBps}
                 />
@@ -312,12 +329,14 @@ function ReportTableView({
   reportRole,
   table,
   meta,
+  labels,
 }: {
   testId: string;
   blockId: string;
   reportRole: string;
   table: ReportTableData;
   meta?: string;
+  labels: ReportLabels;
 }) {
   const columnKeys = uniqueKeys(table.columns);
   const rowKeys = uniqueKeys(table.rows.map((row) => row.join("\u001f")));
@@ -327,7 +346,7 @@ function ReportTableView({
       data-testid={testId}
       data-report-block-id={blockId}
       data-report-role={reportRole}
-      aria-label={table.title || "표"}
+      aria-label={table.title || labels.table}
       className="min-w-0 max-w-full rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3"
     >
       <ReportHeader title={table.title} meta={meta} />
@@ -374,7 +393,12 @@ function ReportTableView({
   );
 }
 
-function renderParsedEntry(entry: ParsedReportEntry, showFooter: boolean) {
+function renderParsedEntry(
+  entry: ParsedReportEntry,
+  showFooter: boolean,
+  lang: "ko" | "en",
+  labels: ReportLabels,
+) {
   if (entry.kind === "fallback_table") {
     return (
       <ReportTableView
@@ -383,25 +407,39 @@ function renderParsedEntry(entry: ParsedReportEntry, showFooter: boolean) {
         blockId={entry.blockId}
         reportRole="fallback_table"
         table={{ title: entry.title, columns: entry.columns, rows: entry.rows }}
-        meta="기본 표로 표시"
+        meta={labels.fallbackMeta}
+        labels={labels}
       />
     );
   }
   const body = (() => {
     switch (entry.report.role) {
       case "kpi":
-        return <ReportKpiSection blockId={entry.blockId} title={entry.title} data={entry.report} />;
+        return (
+          <ReportKpiSection
+            blockId={entry.blockId}
+            title={entry.title}
+            data={entry.report}
+            labels={labels}
+          />
+        );
       case "comparison":
         return (
           <ReportComparisonSection
             blockId={entry.blockId}
             title={entry.title}
             data={entry.report}
+            labels={labels}
           />
         );
       case "progress":
         return (
-          <ReportProgressSection blockId={entry.blockId} title={entry.title} data={entry.report} />
+          <ReportProgressSection
+            blockId={entry.blockId}
+            title={entry.title}
+            data={entry.report}
+            labels={labels}
+          />
         );
       case "table":
         if (!entry.table) return null;
@@ -411,6 +449,7 @@ function renderParsedEntry(entry: ParsedReportEntry, showFooter: boolean) {
             blockId={entry.blockId}
             reportRole="table"
             table={entry.table}
+            labels={labels}
           />
         );
     }
@@ -422,7 +461,12 @@ function renderParsedEntry(entry: ParsedReportEntry, showFooter: boolean) {
   return (
     <div key={entry.blockId} className="min-w-0">
       {body}
-      <ReportSourceFooter source={entry.report.source} asOf={entry.report.asOf} />
+      <ReportSourceFooter
+        source={entry.report.source}
+        asOf={entry.report.asOf}
+        lang={lang}
+        labels={labels}
+      />
     </div>
   );
 }
@@ -434,6 +478,10 @@ export function NaraInlineReportGroup({
   blocks: readonly AssistantGenuiBlock[];
   className?: string;
 }) {
+  const { lang } = useI18n();
+  const locale: "ko" | "en" = lang === "en" ? "en" : "ko";
+  const labels = REPORT_LABELS[locale];
+
   const parsed = useMemo(
     () =>
       blocks
@@ -461,11 +509,13 @@ export function NaraInlineReportGroup({
     <section
       data-testid="nara-inline-report-group"
       data-report-count={parsed.length}
-      aria-label="보고서"
+      aria-label={labels.region}
       className={cn("mb-3 flex min-w-0 max-w-full flex-col gap-2.5", className)}
     >
-      {parsed.map((entry) => renderParsedEntry(entry, !useSharedFooter))}
-      {sharedSource && <ReportSourceFooter source={sharedSource} asOf={sharedAsOf} />}
+      {parsed.map((entry) => renderParsedEntry(entry, !useSharedFooter, locale, labels))}
+      {sharedSource && (
+        <ReportSourceFooter source={sharedSource} asOf={sharedAsOf} lang={locale} labels={labels} />
+      )}
     </section>
   );
 }

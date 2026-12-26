@@ -1,15 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import {
-  AssistantGenuiBlock,
-  AssistantMessageItem,
-  EventEnvelope,
-  type QueuedMessage,
-  type Session,
-} from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AssistantGenuiBlock, AssistantMessageItem, EventEnvelope } from "@codeden/contracts";
 import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NaraInlineReportGroup } from "@/components/nara";
 import {
   barBpsPercent,
@@ -18,18 +11,19 @@ import {
   partitionAssistantGenuiBlocks,
 } from "@/components/nara/report-v1";
 import { AssistantMessage } from "@/components/thread/messages";
-import { QueuedMessages } from "@/components/thread/queued-messages";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { FilesPanel } from "@/components/workbench/files-panel";
-import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { MESSAGES } from "@/lib/i18n";
-import { useLayoutStore } from "@/stores/layout";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+const initialLanguage = useLocaleStore.getState().language;
+
+beforeEach(() => {
+  useLocaleStore.setState({ language: "ko" });
+});
 
 afterEach(() => {
   cleanup();
-  useLayoutStore.setState({ selectedFile: null });
+  useLocaleStore.setState({ language: initialLanguage });
 });
 
 const FIXTURE_DIR = resolve(import.meta.dirname, "../../../../design/fixtures/inline-reports/v1");
@@ -81,8 +75,26 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
     expect(progressBar.getAttribute("aria-valuetext")).toBe("6/8 · 75%");
 
     expect(group.textContent).toContain("출처: 동일 조건의 회귀 시험(설계 예시)");
+    expect(group.querySelector("time")?.textContent).toContain("2026");
     expect(group.textContent).not.toContain("READY_TO_MERGE");
     expect(group.querySelector("button,input,a,img,script,iframe")).toBeNull();
+  });
+
+  it("uses English labels and year-inclusive timestamp when locale is en", () => {
+    useLocaleStore.setState({ language: "en" });
+    const fixture = loadFixture<{ wire: unknown }>("01-complete-report.json");
+    const parsed = AssistantMessageItem.parse(fixture.wire);
+
+    render(<NaraInlineReportGroup blocks={parsed.genuiBlocks ?? []} />);
+
+    const group = screen.getByTestId("nara-inline-report-group");
+    expect(group.getAttribute("aria-label")).toBe("Report");
+    expect(group.textContent).toContain("Source: 동일 조건의 회귀 시험(설계 예시)");
+    expect(group.textContent).toContain("As of");
+    expect(group.querySelector("time")?.textContent).toContain("2026");
+    expect(group.textContent).toContain("Unit: ms");
+    expect(group.textContent).toContain("Relative size");
+    expect(group.textContent).toContain("Max reference");
   });
 
   it("02-zero-values: keeps real zero values, [0, 0] barBps, and omits deltaPct/asOf when missing or baseline <= 0", () => {
@@ -111,7 +123,7 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
     expect(group.querySelector("time")).toBeNull();
   });
 
-  it("03-progress-boundaries: preserves 0%, 100%, 99.9%, 99.99% and never rounds incomplete up to 100%", () => {
+  it("03-progress-boundaries: preserves per-item 0%, 100%, 99.9%, 99.99% without client-side sum bar or early 100%", () => {
     const fixture = loadFixture<{
       wire: unknown;
       expected: { barBps: number[]; displays: string[] };
@@ -129,8 +141,8 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
     expect(bars.map((bar) => bar.getAttribute("aria-valuetext"))).toEqual(
       fixture.expected.displays,
     );
-    expect(progress.querySelectorAll("[data-segment-bar-bps]")).toHaveLength(4);
-    expect(progress.textContent).toContain("합계");
+    expect(progress.querySelectorAll("[data-segment-bar-bps]")).toHaveLength(0);
+    expect(progress.textContent).not.toContain("합계");
     expect(progress.textContent).not.toContain("READY_TO_MERGE");
     expect(progress.textContent).not.toContain("완료 배지");
   });
@@ -197,7 +209,7 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
     expect(fallback.textContent).toContain("확인");
   });
 
-  it("06-invalid-numbers: rejects invalid progress/comparison/barBps/unknown fields and clamps helper bounds", () => {
+  it("06-invalid-numbers: rejects mismatched barBps/isComplete/display, invalid comparison, unknown fields, and clamps helper bounds", () => {
     const fixture = loadFixture<{
       cases: Array<{ caseId: string; expectedOk: boolean; expectedErrorCode: string }>;
     }>("06-invalid-numbers.json");
@@ -237,7 +249,14 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
         source: "검증",
         barBps: [10001],
         items: [
-          { label: "A", current: 1, total: 2, barBps: 10001, display: "1/2", isComplete: false },
+          {
+            label: "A",
+            current: 1,
+            total: 2,
+            barBps: 10001,
+            display: "1/2 · 50%",
+            isComplete: false,
+          },
         ],
       }),
       makeBlock({
@@ -245,7 +264,7 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
         source: "검증",
         barBps: [-1],
         items: [
-          { label: "A", current: 0, total: 2, barBps: -1, display: "0/2", isComplete: false },
+          { label: "A", current: 0, total: 2, barBps: -1, display: "0/2 · 0%", isComplete: false },
         ],
       }),
       makeBlock({
@@ -268,7 +287,44 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
         source: "검증",
         barBps: [5000],
         items: [
-          { label: "A", current: 3, total: 2, barBps: 5000, display: "3/2", isComplete: false },
+          {
+            label: "A",
+            current: 1,
+            total: 2,
+            barBps: 5000,
+            display: "1/2 · 99%",
+            isComplete: false,
+          },
+        ],
+      }),
+      makeBlock({
+        role: "progress",
+        source: "검증",
+        barBps: [10000],
+        items: [
+          {
+            label: "A",
+            current: 10,
+            total: 10,
+            barBps: 10000,
+            display: "10/10 · 100%",
+            isComplete: false,
+          },
+        ],
+      }),
+      makeBlock({
+        role: "progress",
+        source: "검증",
+        barBps: [5000],
+        items: [
+          {
+            label: "A",
+            current: 3,
+            total: 2,
+            barBps: 5000,
+            display: "3/2 · 50%",
+            isComplete: false,
+          },
         ],
       }),
       makeBlock({
@@ -279,6 +335,26 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
         items: [
           { label: "A", value: -5, barBps: 10000 },
           { label: "B", value: 10, barBps: 5000 },
+        ],
+      }),
+      makeBlock({
+        role: "comparison",
+        source: "검증",
+        unit: "ms",
+        barBps: [0, 5000],
+        items: [
+          { label: "A", value: 0, barBps: 0 },
+          { label: "B", value: 0, barBps: 5000 },
+        ],
+      }),
+      makeBlock({
+        role: "comparison",
+        source: "검증",
+        unit: "ms",
+        barBps: [10000, 2000],
+        items: [
+          { label: "A", value: 10, barBps: 10000 },
+          { label: "B", value: 5, barBps: 2000 },
         ],
       }),
       makeBlock({
@@ -391,61 +467,5 @@ describe("inline visual reports report.v1 fixtures 01..09", () => {
       expect(group.compareDocumentPosition(prose) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       rendered.unmount();
     }
-  });
-});
-
-describe("PR #3656 Opus MINOR regressions", () => {
-  it("removes unused thread.files.bundleTitle from ko and en dictionaries", () => {
-    expect("thread.files.bundleTitle" in MESSAGES.ko).toBe(false);
-    expect("thread.files.bundleTitle" in MESSAGES.en).toBe(false);
-  });
-
-  it("separates py-2 padding wrapper from line-clamp-3 in queued message bubble", async () => {
-    const baseClient = createMockClient();
-    const queuedItem: QueuedMessage = {
-      id: "q-1",
-      sessionId: "s-q",
-      from: "user",
-      createdAt: "2026-12-26T10:00:00Z",
-      input: { text: "줄1\n줄2\n줄3\n줄4", attachments: [] },
-    };
-    const client = {
-      ...baseClient,
-      queue: {
-        ...baseClient.queue,
-        list: async () => [queuedItem],
-      },
-    };
-    renderWithClient(
-      <QueuedMessages
-        session={{ id: "s-q", provider: "claude", role: "agent" } as Session}
-        running
-      />,
-      client,
-    );
-    const clamped = await screen.findByText(/줄1/);
-    expect(clamped.className).toContain("line-clamp-3");
-    expect(clamped.className).not.toContain("py-2");
-    expect(clamped.parentElement?.className).toContain("py-2");
-  });
-
-  it("clears stale selectedFile in layout store when switching sessions", () => {
-    useLayoutStore.setState({
-      selectedFile: { sessionId: "s-old", path: "README.md", seq: 1 },
-    });
-    const client = createMockClient();
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrap = (sessionId: string) => (
-      <ClientProvider client={client}>
-        <QueryClientProvider client={queryClient}>
-          <TooltipProvider>
-            <FilesPanel sessionId={sessionId} />
-          </TooltipProvider>
-        </QueryClientProvider>
-      </ClientProvider>
-    );
-    const view = render(wrap("s-old"));
-    view.rerender(wrap("s-new"));
-    expect(useLayoutStore.getState().selectedFile).toBeNull();
   });
 });

@@ -140,6 +140,12 @@
   outline: var(--border-thick) solid var(--ring);
   outline-offset: calc(-1 * var(--border-thick));
 }
+.pm-workspace
+  .message-tools
+  :is([data-composer-submit], [data-composer-stop]):enabled:focus-visible {
+  outline: var(--border-thick) solid var(--action-ink);
+  outline-offset: calc(-2 * var(--border-thick));
+}
 @media (height > 37.5rem) {
   @container writing (width > 556px) {
     .pm-workspace .message-box .message-body {

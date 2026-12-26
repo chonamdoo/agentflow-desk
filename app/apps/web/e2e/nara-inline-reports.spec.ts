@@ -174,27 +174,44 @@ test.describe("Nara inline visual reports (report.v1) on real server", () => {
           );
         expect(kpiCols).toBe(2);
 
+        const scrollAndVerify = async (locator: ReturnType<Page["locator"]>, shotName: string) => {
+          await page.waitForTimeout(250);
+          await expect(async () => {
+            await locator.evaluate((el) => {
+              el.scrollIntoView({ block: "center", behavior: "instant" });
+            });
+            await page.waitForTimeout(200);
+            await expect(locator).toBeInViewport({ timeout: 500 });
+          }).toPass({ timeout: 10_000 });
+          await page.screenshot({
+            path: join(evidenceDir, shotName),
+            fullPage: false,
+          });
+        };
+
         const firstKpi = page.getByTestId("nara-report-kpi").first();
-        await firstKpi.evaluate((el) => el.scrollIntoView({ block: "start" }));
-        await page.waitForTimeout(150);
-        await page.screenshot({
-          path: join(evidenceDir, `report-01-${theme}-${vp.label}.png`),
-          fullPage: false,
-        });
+        await scrollAndVerify(firstKpi, `report-01-kpi-${theme}-${vp.label}.png`);
+
+        const firstComparison = page.getByTestId("nara-report-comparison").first();
+        await scrollAndVerify(firstComparison, `report-01-comparison-${theme}-${vp.label}.png`);
+
+        const fixture03Progress = page.locator(
+          '[data-testid="nara-report-progress"][data-report-block-id="item-rep-003:0"]',
+        );
+        await expect(fixture03Progress).toBeVisible();
+        await scrollAndVerify(fixture03Progress, `report-03-progress-${theme}-${vp.label}.png`);
 
         if (vp.label === "1440" || vp.label === "390") {
-          const tableCard = page.getByTestId("nara-report-table").nth(1);
-          await tableCard.evaluate((el) => el.scrollIntoView({ block: "start" }));
-          await page.waitForTimeout(150);
+          const tableCard = page.locator(
+            '[data-testid="nara-report-table"][data-report-block-id="item-rep-004:0"]',
+          );
+          await expect(tableCard).toBeVisible();
           const firstRowHeight = await tableCard
             .locator("tbody tr")
             .first()
             .evaluate((el) => el.getBoundingClientRect().height);
           expect(firstRowHeight).toBeLessThan(200);
-          await page.screenshot({
-            path: join(evidenceDir, `report-04-table-${theme}-${vp.label}.png`),
-            fullPage: false,
-          });
+          await scrollAndVerify(tableCard, `report-04-table-${theme}-${vp.label}.png`);
         }
       }
     }
