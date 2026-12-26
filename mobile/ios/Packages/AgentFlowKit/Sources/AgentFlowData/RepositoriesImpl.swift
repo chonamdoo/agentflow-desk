@@ -1501,21 +1501,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
-        let dto: ApprovalsListResponseDTO = try await apiClient.get(
+        let answer = try await apiClient.getData(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
             queryItems: [URLQueryItem(name: "status", value: "pending")],
             bearerToken: context.token,
+            accept: "application/json",
             classifyApprovalRead: true
         )
+        let dto = try apiClient.decode(ApprovalsListResponseDTO.self, from: answer.data)
         try await profileStore.verifyContextActive(context)
-        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
-            (dto.cards ?? []).reduce(into: [:]) { acc, card in
-                acc[card.approvalId] = card
-            }
-        var results = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
-        }
+        var results = OutboundSendMapper.approvals(dto, body: answer.data)
         let openInbox: [InboxItemDTO]?
         do {
             openInbox = try await apiClient.get(
@@ -1875,7 +1871,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)",
             bearerToken: token,
-            accept: "application/json"
+            accept: "application/json",
+            classifySessionRead: true
         ).data
         let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
             try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
@@ -1887,8 +1884,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions
+                userQuestions: detail.userQuestions,
+                queuedMessages: detail.queuedMessages
             )
         }
         do {
@@ -1903,8 +1902,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions
+                userQuestions: detail.userQuestions,
+                queuedMessages: detail.queuedMessages
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1914,8 +1915,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions
+                userQuestions: detail.userQuestions,
+                queuedMessages: detail.queuedMessages
             )
         }
     }
@@ -2012,6 +2015,37 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         return response.status ?? "interrupted"
+    }
+
+    public func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대기 말을 보낼 수 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let encodedMessage = try encodedSegment(messageId, field: "messageId")
+        let response: QueueMutationResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/queue/\(encodedMessage)/send-now",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return response.messages?.map { DtoMapper.mapQueuedMessage($0, fallbackSessionId: sessionId) }
+    }
+
+    public func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대기 말을 취소할 수 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let encodedMessage = try encodedSegment(messageId, field: "messageId")
+        let response: QueueMutationResponseDTO = try await apiClient.delete(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/queue/\(encodedMessage)",
+            bearerToken: token
+        )
+        return response.messages?.map { DtoMapper.mapQueuedMessage($0, fallbackSessionId: sessionId) }
     }
 
     public func respondToSessionQuestion(

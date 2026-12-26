@@ -128,4 +128,25 @@ spawn_lsp_under_estop_or_b_off E-Stop·AFDESK_B_OFF 상태에서 LSP 기동 상�
     기대 성질 L4: 나옴  그 밖의 성질·순환: 안 나옴
 변이 검출: 56 / 56
 성질별 반례가 나온 설정이 있는 성질: 24 / 24
+== D22: 조정 주체 선점·조사 슬롯 상한·보드 run.done 투영 모델 ==
+설계(D22 swarm board)                          상태      840  전이      3338  반례 0
+    성질별 반례 수: D22S1=0 D22S2=0 D22S3=0 D22S4=0 D22S5=0 D22S6=0 D22S7=0  순환=0
+  도달 native_two_children_active
+  도달 desk_two_children_active
+  도달 board_done_after_run_done
+  도달 conflict_clears_board_done
+  도달 resumed_session_preserves_owner
+  도달 lost_reply_preserves_owner
+D22 board 도달 가능성: 6 / 6
+비원자 동시 선점                                    상태      840  전이      3518  반례: D22S1
+양쪽 조사 자식 동시 활성                               상태      840  전이      3418  반례: D22S2
+조사 상한 초과 시작                                  상태      840  전이      3358  반례: D22S3
+조사 완료를 보드 완료로 표시                             상태      840  전이      3482  반례: D22S4
+미해소 충돌 무시하고 보드 완료                            상태      840  전이      3506  반례: D22S4
+미확인 모드 자식 시작                                 상태      840  전이      3358  반례: D22S5
+Class B 끔 상태에서 Desk 활성                       상태      920  전이      3624  반례: D22S6
+응답 유실 후 재선점                                  상태      840  전이      3698  반례: D22S7
+재개 세션 재선점                                    상태      840  전이      3698  반례: D22S7
+D22 board 변이 검출: 9 / 9
+
 결과: 기대대로

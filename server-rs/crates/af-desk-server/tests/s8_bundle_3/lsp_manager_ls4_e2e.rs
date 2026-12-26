@@ -575,6 +575,7 @@ async fn ls4_bridge_type_definition_and_complete_pre_edit_impact_with_bounded_ha
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: Some(fx.bridge.attachment.clone()),
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],

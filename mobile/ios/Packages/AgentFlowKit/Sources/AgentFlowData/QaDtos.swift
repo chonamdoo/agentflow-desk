@@ -9,6 +9,8 @@ public struct HostStatusResponseDTO: Decodable, Sendable {
     public let desktopConnected: Bool?
     public let qaNodeOnline: Bool?
     public let activeRunCount: Int?
+    public let hostResources: HostResourcesSnapshotDTO?
+    public let servers: [HostLocalServerDTO]?
 }
 
 public struct HostResumeResponseDTO: Decodable, Sendable {
@@ -142,7 +144,9 @@ enum QaDtoMapper {
             instanceId: dto.instanceId,
             desktopConnected: dto.desktopConnected,
             qaNodeOnline: dto.qaNodeOnline,
-            activeRunCount: dto.activeRunCount
+            activeRunCount: dto.activeRunCount,
+            hostResources: dto.hostResources.map(HostResourcesDtoMapper.mapSnapshot),
+            servers: dto.servers.map { $0.map(HostResourcesDtoMapper.mapServer) }
         )
     }
 

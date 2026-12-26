@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
@@ -234,6 +235,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                     hostMode = HostMode.fromWire(snapBody.hostMode),
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
+                    followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
@@ -336,7 +339,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 httpStatus = httpCode,
             ) to null
         }
-        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body)) to body
+        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body) + OutboundSendMapper.approvedButUnsent(body)) to body
     }
 }
 
@@ -710,6 +713,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 exitCode = AfExitCode.REFUSED,
                 awaitingSnapshot = false,
                 detail = detail,
+                errorCode = code,
             )
         }
         423, 429 -> ApprovalOutcome(
@@ -733,7 +737,10 @@ class ApprovalRepositoryImpl @Inject constructor(
         private const val MAX_REASON_CHARS = 2000
         private val TERMINAL_CONFLICT_CODES = setOf(
             "approval_not_pending",
+            "approval_not_pending_or_expired",
             "approval_already_consumed",
+            "approval_already_consumed_or_mismatched",
+            "approval_epoch_mismatch",
             "ticket_already_consumed",
             "approval_expired",
             "approval_not_found",

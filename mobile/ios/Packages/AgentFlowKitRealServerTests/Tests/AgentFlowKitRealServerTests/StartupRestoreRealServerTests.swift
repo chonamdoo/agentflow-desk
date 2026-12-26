@@ -109,6 +109,7 @@ final class StartupRestoreRealServerTests: XCTestCase {
         profiles: RemoteProfileStore,
         suiteName: String
     ) -> (AppStores, AppRouter, NSWindow) {
+        PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
         Container.shared.manager.reset()
         Scope.singleton.reset()
         Container.shared.apiClient.register { api }

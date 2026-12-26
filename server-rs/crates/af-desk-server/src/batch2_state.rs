@@ -57,11 +57,13 @@ struct MobileSessionRecord {
     token_digest: [u8; 32],
     ws_tickets: HashMap<String, Instant>,
     active: watch::Sender<bool>,
+    scope_version: watch::Sender<u64>,
     label: String,
     scope: String,
     bound_host: String,
     node_id: Option<String>,
     allowed_project_ids: Vec<String>,
+    project_scope_restricted: bool,
     allowed_platforms: Vec<String>,
     expires_at: Instant,
 }
@@ -75,6 +77,7 @@ impl Drop for MobileSessionRecord {
 impl MobileSessionRecord {
     fn subscribe(&self) -> SessionSubscription {
         SessionSubscription::new(self.active.subscribe(), self.expires_at)
+            .with_scope_version(self.scope_version.subscribe())
     }
 }
 
@@ -138,6 +141,13 @@ pub enum PairExchangeTxError<E> {
     Persist(E),
 }
 
+pub enum MobileSessionChange<'a> {
+    Revoked(Option<&'a str>),
+    ScopeChanged(&'a str),
+}
+
+type MobileRevokeHook = Arc<dyn Fn(MobileSessionChange<'_>) + Send + Sync>;
+
 #[derive(Default)]
 pub struct Batch2State {
     pub remote_image_grants: Mutex<HashMap<String, (String, Instant)>>,
@@ -152,6 +162,7 @@ pub struct Batch2State {
     pub setup_recovery_scope: Option<String>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub provider_login_sessions: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
@@ -160,6 +171,7 @@ pub struct Batch2State {
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
+    mobile_revoke_hook: Mutex<Option<MobileRevokeHook>>,
     pub personal: crate::personal_access::PersonalAccess,
     pub(crate) personal_device_queries: crate::personal_connections::device::DeviceQueryService,
     remote_access_lock: Mutex<()>,
@@ -239,6 +251,15 @@ impl Batch2State {
         keystore: Arc<dyn af_vault::keystore::MasterKeyStore>,
     ) {
         self.direct_api.set_keystore(keystore);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_provider_login_sessions(
+        mut self,
+        manager: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
+    ) -> Self {
+        self.provider_login_sessions = manager;
+        self
     }
 
     pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {
@@ -441,6 +462,47 @@ impl Batch2State {
 
     pub fn mobile_subscription(&self, token: &str) -> Option<SessionSubscription> {
         self.with_mobile_session(token, |session| session.subscribe())
+    }
+
+    pub fn mobile_subscription_by_id(&self, session_id: &str) -> Option<SessionSubscription> {
+        let now = Instant::now();
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions
+            .get(session_id)
+            .filter(|s| is_valid_mobile_scope(&s.scope))
+            .map(MobileSessionRecord::subscribe)
+    }
+
+    pub fn set_mobile_revoke_hook(&self, hook: MobileRevokeHook) {
+        if let Ok(mut guard) = self.mobile_revoke_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_mobile_session_allowed_projects(
+        &self,
+        session_id: &str,
+        project_ids: Vec<String>,
+    ) -> bool {
+        let updated = {
+            let Ok(mut sessions) = self.mobile_sessions.lock() else {
+                return false;
+            };
+            let Some(record) = sessions.get_mut(session_id) else {
+                return false;
+            };
+            record.project_scope_restricted =
+                record.project_scope_restricted || !project_ids.is_empty();
+            record.allowed_project_ids = project_ids;
+            record.scope_version.send_modify(|v| *v = v.wrapping_add(1));
+            true
+        };
+        if updated && let Some(hook) = self.mobile_revoke_hook.lock().ok().and_then(|g| g.clone()) {
+            hook(MobileSessionChange::ScopeChanged(session_id));
+        }
+        updated
     }
 
     pub fn set_power_gate(&self, power_gate: Option<Arc<crate::power_gate::PowerGate>>) {
@@ -744,11 +806,13 @@ impl Batch2State {
                     token_digest,
                     ws_tickets: HashMap::new(),
                     active: watch::channel(true).0,
+                    scope_version: watch::channel(0).0,
                     label: input.device_name,
                     scope: effective_scope.clone(),
                     bound_host: bound_host.clone(),
                     node_id: bound_node_id.clone(),
                     allowed_project_ids: allowed_project_ids.clone(),
+                    project_scope_restricted: !allowed_project_ids.is_empty(),
                     allowed_platforms: allowed_platforms.clone(),
                     expires_at: expires_instant,
                 },
@@ -788,6 +852,7 @@ impl Batch2State {
                     bound_host: record.bound_host.clone(),
                     node_id: record.node_id.clone(),
                     allowed_project_ids: record.allowed_project_ids.clone(),
+                    project_scope_restricted: record.project_scope_restricted,
                     allowed_platforms: record.allowed_platforms.clone(),
                 })
             } else {
@@ -809,6 +874,7 @@ impl Batch2State {
                 bound_host: record.bound_host.clone(),
                 node_id: record.node_id.clone(),
                 allowed_project_ids: record.allowed_project_ids.clone(),
+                project_scope_restricted: record.project_scope_restricted,
                 allowed_platforms: record.allowed_platforms.clone(),
             })
     }
@@ -861,10 +927,16 @@ impl Batch2State {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         persist()?;
         self.personal_device_queries.revoke_device(device_id);
-        let Ok(mut sessions) = self.mobile_sessions.lock() else {
-            return Ok(false);
+        let removed = {
+            let Ok(mut sessions) = self.mobile_sessions.lock() else {
+                return Ok(false);
+            };
+            sessions.remove(device_id).is_some()
         };
-        Ok(sessions.remove(device_id).is_some())
+        if let Some(hook) = self.mobile_revoke_hook.lock().ok().and_then(|g| g.clone()) {
+            hook(MobileSessionChange::Revoked(Some(device_id)));
+        }
+        Ok(removed)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -884,6 +956,9 @@ impl Batch2State {
         self.personal_device_queries.revoke_all();
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
             sessions.clear();
+        }
+        if let Some(hook) = self.mobile_revoke_hook.lock().ok().and_then(|g| g.clone()) {
+            hook(MobileSessionChange::Revoked(None));
         }
         Ok(())
     }
@@ -1075,10 +1150,12 @@ impl Batch2State {
                     token_digest,
                     ws_tickets: HashMap::new(),
                     active: watch::channel(true).0,
+                    scope_version: watch::channel(0).0,
                     label,
                     scope,
                     bound_host,
                     node_id,
+                    project_scope_restricted: !allowed_project_ids.is_empty(),
                     allowed_project_ids,
                     allowed_platforms,
                     expires_at: now_inst + rem,

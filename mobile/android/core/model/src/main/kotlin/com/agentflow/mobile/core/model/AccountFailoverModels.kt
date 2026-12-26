@@ -65,6 +65,7 @@ import kotlin.math.roundToInt
     val availableAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val isSaving: Boolean = false,
     val errorMessage: String? = null,
+    val accountCapabilities: ProviderAccountCapabilities = ProviderAccountCapabilities.DEFAULT_DISABLED,
 ) {
     val allAccounts: ImmutableList<ProviderAccountItem>
         get() = (backupAccounts + availableAccounts).distinctBy { it.id }.toImmutableList()
@@ -183,6 +184,8 @@ object AccountFailoverProjection {
                 availableAccounts = providerAccounts.toImmutableList(),
                 isSaving = provider in savingProviders,
                 errorMessage = providerErrors[provider],
+                accountCapabilities = snapshot.providers.entry(provider.wire)?.accountCapabilities
+                    ?: ProviderAccountCapabilities.DEFAULT_DISABLED,
             )
         }.toImmutableList()
 

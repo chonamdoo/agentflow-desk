@@ -88,6 +88,7 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
                 router.reconcileProjects([])
@@ -508,6 +509,32 @@ public struct RootView: View {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
+        .task(id: stores.connection.state.activeProfile?.id) {
+            guard let hostId = stores.connection.state.activeProfile?.id else {
+                stores.hostResources.send(.syncActiveHost(hostId: nil))
+                return
+            }
+            stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
+                switch event {
+                case .changed(let payload):
+                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
+                case .reconnected:
+                    stores.hostResources.send(.reconnected)
+                case .disconnected:
+                    stores.hostResources.send(.setOffline(true))
+                }
+            }
+        }
+        .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
+            let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
+            stores.hostResources.send(.setOffline(offline))
+        }
+        .onChange(of: stores.connection.state.requiresRepair) { _, requiresRepair in
+            if requiresRepair {
+                stores.hostResources.send(.setOffline(true))
+            }
+        }
         .background(
             AccountFailoverLimitSheetHost(store: stores.accountFailover) {
                 router.push(.settings)
@@ -527,7 +554,7 @@ public struct RootView: View {
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
         }
-        .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
+        .onChange(of: stores.inbox.state.handledRevision) { _, _ in
             stores.refreshData()
         }
         .onChange(of: stores.bots.state.lastDeletedBotId) { _, deletedBotId in
@@ -600,6 +627,21 @@ public struct RootView: View {
         AccountFailoverToastHost(store: stores.accountFailover) {
             router.push(.settings)
         }
+        HostResourcesSheetHostView(
+            store: stores.hostResources,
+            currentProjectId: currentHostProjectId
+        )
+    }
+
+    private var currentHostProjectId: String? {
+        HostResourcesScopeResolver.currentProjectId(
+            selectedTab: router.selectedTab,
+            homePath: router.homePath,
+            confirmationsPath: router.confirmationsPath,
+            projectsPath: router.projectsPath,
+            botsPath: router.botsPath,
+            projectDetailId: router.projectDetailId
+        )
     }
 
     private var hasTopShellBanner: Bool {
@@ -628,7 +670,8 @@ public struct RootView: View {
                 inbox: stores.inbox,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                onOpenApproval: { router.push(.approval(approvalId: $0)) }
             )
         case .runEvidence(let cardId):
             if let card = stores.board.state.cards.first(where: { $0.id == cardId }) {
@@ -671,7 +714,9 @@ public struct RootView: View {
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
-                recallClient: stores.connection.state.workspace?.conversationRecallClient()
+                recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                hostResourcesStore: stores.hostResources,
+                liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
@@ -685,7 +730,6 @@ public struct RootView: View {
                 selectedNewChatAccounts: stores.connection.state.canEditWorkspace && stores.accountFailover.state.settingsSlice.allowConversationAccountSwitch
                     ? stores.accountFailover.state.settingsSlice.selectedNewChatAccounts
                     : [:],
-                providerAliases: stores.accountFailover.state.settingsSlice.providerAliases,
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     router.recordLastProjectSession(
@@ -993,7 +1037,16 @@ public struct RootView: View {
                 onOpenGlobalHalt: { router.push(.halt) }
             )
         case .notifications:
-            NotificationsView(store: stores.notifications) { item in
+            NotificationsView(
+                store: stores.notifications,
+                canDismiss: stores.connection.state.activeProfile?.scope == .standard
+                    && !stores.connection.state.requiresRepair,
+                isOffline: stores.connection.state.activeProfile == nil
+                    || stores.connection.state.requiresRepair
+                    || (stores.connection.state.health == nil
+                        && !stores.connection.state.isCheckingHealth
+                        && stores.connection.state.errorMessage != nil)
+            ) { item in
                 router.openNotification(
                     item,
                     bots: stores.bots.state.bots,

@@ -863,17 +863,23 @@ impl AutomationsPane {
         }
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let autos = client.list_all_automations(None).await;
-            let runs = client.list_automation_runs(100).await;
-            let upcoming = if fetch_upcoming {
-                Some(client.list_upcoming_automations().await)
-            } else {
-                None
-            };
-            let settings = match project_id.as_deref() {
-                Some(pid) => Some(client.get_project_automation_settings(pid).await),
-                None => None,
-            };
+            let (autos, runs, upcoming, settings) = tokio::join!(
+                client.list_all_automations(None),
+                client.list_automation_runs(100),
+                async {
+                    if fetch_upcoming {
+                        Some(client.list_upcoming_automations().await)
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    match project_id.as_deref() {
+                        Some(pid) => Some(client.get_project_automation_settings(pid).await),
+                        None => None,
+                    }
+                },
+            );
             let _ = tx.send((autos, runs, upcoming, settings)).await;
         });
         cx.spawn(async move |this, cx| {

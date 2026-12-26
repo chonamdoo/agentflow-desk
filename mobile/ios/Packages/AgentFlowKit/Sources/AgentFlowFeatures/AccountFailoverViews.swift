@@ -70,6 +70,11 @@ struct AccountFailoverSectionView: View {
             if state.isLoading && state.slices.allSatisfy({ $0.allAccounts.isEmpty }) {
                 Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             }
+            if state.isProviderListMissing {
+                Text(ProviderDirectory.missingListNotice).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("accounts-provider-list-missing")
+            }
             if let errorMessage = state.errorMessage {
                 NaraNote(
                     message: "연결 계정 정보를 불러오지 못했습니다",
@@ -80,17 +85,11 @@ struct AccountFailoverSectionView: View {
                     onAction: onRetryLoad
                 )
             }
-            if !state.isLoading && state.errorMessage == nil && state.slices.isEmpty {
-                Text("연결된 컴퓨터에 등록된 계정이 없습니다.")
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .accessibilityIdentifier("connected-accounts-empty")
-            }
             ForEach(state.slices) { slice in
                 ProviderConnectedAccountsCardView(
                     slice: slice,
-                    selectedAccountId: state.selectedNewChatAccounts[slice.provider],
                     multiAccountLoginAvailable: state.multiAccountLoginAvailable,
+                    selectedAccountId: state.selectedNewChatAccounts[slice.provider],
                     onSelectAccount: { account in
                         let id = "account-detail-\(account.id)"
                         if NaraSheetSlotHelper.acquire(id: id, coordinator: sheetCoordinator) {
@@ -182,13 +181,11 @@ struct AccountFailoverHeaderView: View, Equatable {
     var body: some View {
         let _ = bodyObserver?.onEvaluate("header")
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack(spacing: AgentFlowSpace.u2) {
+            HStack {
                 SectionHeading(text: title)
-                    .layoutPriority(1)
                 Spacer(minLength: 0)
                 Button("연결 문제 확인", action: onTroubleshoot)
                     .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityIdentifier("mobile-troubleshoot-btn")
             }
             InlineNotice(tone: .idle, icon: "info.circle", title: noticeTitle, detail: noticeBody)
@@ -200,13 +197,13 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accountFailoverBodyObserver) private var bodyObserver
     let slice: ProviderFailoverSlice
-    let selectedAccountId: String?
     let multiAccountLoginAvailable: Bool
+    let selectedAccountId: String?
     let onSelectAccount: (ProviderAccountItem) -> Void
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slice == rhs.slice
-            && lhs.selectedAccountId == rhs.selectedAccountId
             && lhs.multiAccountLoginAvailable == rhs.multiAccountLoginAvailable
+            && lhs.selectedAccountId == rhs.selectedAccountId
     }
 
     private func quotaSummaryLine(for account: ProviderAccountItem) -> String {
@@ -222,12 +219,15 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
     }
 
     var body: some View {
-        let _ = bodyObserver?.onEvaluate("provider:\(slice.provider.rawValue)")
+        let _ = bodyObserver?.onEvaluate("provider:\(slice.provider.wire)")
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let accounts = slice.allAccounts
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
-                Text(slice.displayName).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text("\(slice.providerName) (\(accounts.count))").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                    Text("호스트 연결 안내 · 모바일에서 등록/로그아웃 불가").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
                 Spacer(minLength: 0)
                 if slice.hasReportedCapabilities {
                     let multiUnlocked = multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount
@@ -240,7 +240,9 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
             if let err = slice.errorMessage { Text(err).font(AgentFlowFont.xxs).foregroundStyle(palette.failed) }
             Rectangle().fill(palette.line).frame(height: 1)
             if accounts.isEmpty {
-                Text("연결된 컴퓨터에 등록된 계정이 없습니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                Text(slice.usesLogin ? "연결된 컴퓨터에 등록된 계정이 없습니다." : ProviderDirectory.noLoginNotice)
+                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(accounts) { account in
                     let recovery = AccountRecoveryClassifier.classify(account)
@@ -248,14 +250,9 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     HStack(spacing: AgentFlowSpace.u2) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             HStack(spacing: AgentFlowSpace.u1) {
-                                Text(account.displayLabel)
-                                    .font(AgentFlowFont.ui)
-                                    .foregroundStyle(palette.fg)
-                                    .lineLimit(1)
-                                    .layoutPriority(1)
+                                Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
                                 if selectedAccountId == account.id {
                                     StatusPill(text: "새 대화 선택됨", tone: .done)
-                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                             Text(subtitle).font(AgentFlowFont.monoSmall).foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
@@ -263,12 +260,11 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                         Spacer(minLength: 0)
                         Button("상세") { onSelectAccount(account) }
                             .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityIdentifier("connected-account-detail-\(account.provider.rawValue)-\(account.id)")
+                            .accessibilityIdentifier("connected-account-detail-\(account.provider.wire)-\(account.id)")
                     }
                     .frame(minHeight: 44)
                     .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("connected-account-\(account.provider.rawValue)-\(account.id)")
+                    .accessibilityIdentifier("connected-account-\(account.provider.wire)-\(account.id)")
                 }
             }
         }
@@ -276,7 +272,7 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("connected-accounts-card-\(slice.provider.rawValue)")
+        .accessibilityIdentifier("connected-accounts-card-\(slice.provider.wire)")
     }
 }
 
@@ -297,7 +293,7 @@ private struct ConnectedAccountDetailSheet: View {
             onFooterAction: canSwitch ? onSelect : onRecheck
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("\(account.resolvedProviderName) · \(account.displayLabel)")
+                Text("\(account.providerName) · \(account.displayLabel)")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
                     .fixedSize(horizontal: false, vertical: true)
@@ -368,7 +364,7 @@ private struct ConnectedAccountsTroubleshootSheet: View {
                 } else {
                     ForEach(issues, id: \.0.id) { acct, guide in
                         NaraNote(
-                            message: "\(acct.resolvedProviderName) · \(acct.displayLabel): \(guide.title)",
+                            message: "\(acct.providerName) · \(acct.displayLabel): \(guide.title)",
                             reason: guide.detail,
                             tone: .failed
                         )
@@ -386,8 +382,6 @@ struct AccountFailoverToastHost: View {
         if let toast = store.state.activeFailoverToast {
             FailoverToastBannerView(
                 event: toast,
-                providerDisplayNames: store.state.snapshot.providerDisplayNames,
-                providerAliases: store.state.snapshot.providerAliases,
                 onOpenSettings: { store.send(.dismissFailoverToast); onOpenSettings() },
                 onDismiss: { store.send(.dismissFailoverToast) }
             )
@@ -494,8 +488,6 @@ struct AccountFailoverLimitSheetHost: View {
                 let sheetId = "account-limit-notice-\(notice.id)"
                 LimitReachedNoticeSheet(
                     notice: notice,
-                    providerDisplayNames: store.state.snapshot.providerDisplayNames,
-                    providerAliases: store.state.snapshot.providerAliases,
                     onOpenSettings: {
                         NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
                         ownedLimitSheetId = nil
@@ -521,14 +513,12 @@ struct AccountFailoverLimitSheetHost: View {
 
 struct FailoverToastBannerView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let event: ProviderFailoverNotification
-    var providerDisplayNames: [AccountFailoverProvider: String] = [:]
-    var providerAliases: [String: AccountFailoverProvider] = [:]
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let provider = AccountFailoverProvider.resolve(wire: event.fromProvider, aliases: providerAliases)
-        let providerName = provider.flatMap { providerDisplayNames[$0] } ?? provider?.displayName ?? event.fromProvider
+        let providerName = providers.name(for: event.fromProvider)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack {
                 Text("\(providerName) 계정 상태 안내").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
@@ -553,14 +543,12 @@ struct FailoverToastBannerView: View {
 
 struct LimitReachedNoticeSheet: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let notice: ProviderLimitReachedNotice
-    var providerDisplayNames: [AccountFailoverProvider: String] = [:]
-    var providerAliases: [String: AccountFailoverProvider] = [:]
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let provider = AccountFailoverProvider.resolve(wire: notice.provider, aliases: providerAliases)
-        let providerDisplay = provider.flatMap { providerDisplayNames[$0] } ?? provider?.displayName ?? notice.provider
+        let providerDisplay = providers.name(for: notice.provider)
         NaraSheet(
             title: "구독 한도 안내",
             onClose: onDismiss,

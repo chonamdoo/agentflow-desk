@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.sendsNothing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.HostProfile
@@ -63,7 +64,7 @@ class StoppedRunServerTest : WiringServerCase() {
         private val snapshots = DeskSnapshotRepositoryImpl(hosts, api, feed, ledger)
         private val approvals = ApprovalRepositoryImpl(hosts, api, NoSigner, ledger)
 
-        fun inbox() = InboxViewModel(ResolveApprovalUseCase(approvals), feed, ledger, hosts, SessionExpiry())
+        fun inbox() = InboxViewModel(ResolveApprovalUseCase(approvals), feed, ledger, hosts, SessionExpiry(), sendsNothing(approvals))
 
         fun pending(): List<BotApprovalItem> = runBlocking { snapshots.fetchSnapshot().getOrThrow().approvals }
     }

@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.core.network.dto.SessionThreadDto
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -77,5 +78,89 @@ class ReportedTodoMapperTest {
     @Test
     fun aSessionWithoutATodoListHasNone() {
         assertNull(todo(item("""{"kind":"assistant_message","id":"a1","text":"안녕"}""", position = 1)))
+    }
+
+    @Test
+    fun followupsAreMappedOnlyAfterLatestTurnAndCappedAtFour() {
+        val active = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                items = listOf(
+                    item("""{"kind":"assistant_message","id":"a1","text":"완료"}""", position = 1),
+                    item(
+                        """{"kind":"followups","id":"fu-1","source":"utility","suggestions":[
+                            {"prompt":"하나","label":"1번"},
+                            {"prompt":"둘"},
+                            {"prompt":"셋"},
+                            {"prompt":"넷"},
+                            {"prompt":"다섯"}
+                        ]}""",
+                        position = 2,
+                    ),
+                ),
+            ),
+            "s1",
+        )
+        assertEquals("fu-1", active.followups?.itemId)
+        assertEquals(4, active.followups?.suggestions?.size)
+        assertEquals("1번", active.followups?.suggestions?.first()?.displayText)
+
+        val clearedByUser = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                items = listOf(
+                    item("""{"kind":"followups","id":"fu-1","source":"utility","suggestions":[{"prompt":"하나"}]}""", position = 1),
+                    item("""{"kind":"user_message","id":"u2","text":"새 질문"}""", position = 2),
+                ),
+            ),
+            "s1",
+        )
+        assertNull(clearedByUser.followups)
+    }
+
+    @Test
+    fun followupsIgnoreChildThreadsAndFollowLastRootTurn() {
+        val mapped = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                threads = listOf(
+                    SessionThreadDto(id = "root", sessionId = "s1"),
+                    SessionThreadDto(id = "child-1", sessionId = "s1", parentThreadId = "root"),
+                ),
+                items = listOf(
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "root",
+                        turnId = "t1",
+                        position = 1,
+                        item = Json.parseToJsonElement("""{"kind":"followups","id":"fu-root","source":"utility","suggestions":[{"prompt":"루트 추천"}]}"""),
+                    ),
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "root",
+                        turnId = "t1",
+                        position = 2,
+                        item = Json.parseToJsonElement("""{"kind":"assistant_message","id":"a-root","text":"마무리"}"""),
+                    ),
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "child-1",
+                        turnId = "t-sub",
+                        position = 3,
+                        item = Json.parseToJsonElement("""{"kind":"user_message","id":"u-sub","text":"서브"}"""),
+                    ),
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "child-1",
+                        turnId = "t-sub",
+                        position = 4,
+                        item = Json.parseToJsonElement("""{"kind":"followups","id":"fu-sub","source":"utility","suggestions":[{"prompt":"서브 추천"}]}"""),
+                    ),
+                ),
+            ),
+            "s1",
+        )
+        assertEquals("fu-root", mapped.followups?.itemId)
+        assertEquals(listOf("루트 추천"), mapped.followups?.suggestions?.map { it.prompt })
     }
 }

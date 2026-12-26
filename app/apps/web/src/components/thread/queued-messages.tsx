@@ -21,6 +21,7 @@ import { useProjectArchived } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { useWriteBlockedReason } from "@/lib/view-only";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -77,6 +78,7 @@ function QueuedRow({
   running,
   canSendNow,
   offline,
+  blockedReason,
   primary = false,
 }: {
   session: Session;
@@ -85,6 +87,7 @@ function QueuedRow({
   running: boolean;
   canSendNow: boolean;
   offline: boolean;
+  blockedReason: string | null;
   primary?: boolean;
 }) {
   const { t } = useI18n();
@@ -94,6 +97,7 @@ function QueuedRow({
   const [draft, setDraft] = useState<string | null>(null);
   const [afterTurn, setAfterTurn] = useState(true);
   const actionInFlightRef = useRef(false);
+  const blocked = blockedReason !== null;
   const refresh = () => queryClient.invalidateQueries({ queryKey: queueKey(session.id) });
   const onError = (e: Error) => {
     toast.error(e.message || t("thread.queue.changeFailed"));
@@ -171,7 +175,7 @@ function QueuedRow({
     [message.input.attachments, client],
   );
   const busy = edit.isPending || remove.isPending || sendNow.isPending;
-  const locked = busy || offline;
+  const locked = busy || blocked || offline;
   const canEdit = message.editable !== false;
   const from = senderLabel(message.from);
   const save = () => {
@@ -224,9 +228,11 @@ function QueuedRow({
           )}
           {draft === null ? (
             message.input.text && (
-              <p className="ml-auto line-clamp-3 max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)] opacity-80">
-                {message.input.text}
-              </p>
+              <div className="ml-auto max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 opacity-80">
+                <p className="line-clamp-3 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)]">
+                  {message.input.text}
+                </p>
+              </div>
             )
           ) : (
             <div className="space-y-1.5">
@@ -246,7 +252,12 @@ function QueuedRow({
                 className="min-h-16 text-xs"
               />
               <div className="flex gap-1.5">
-                <Button size="xs" onClick={save} disabled={locked}>
+                <Button
+                  size="xs"
+                  onClick={save}
+                  disabled={locked}
+                  title={blockedReason ?? undefined}
+                >
                   {t("common.save")}
                 </Button>
                 <Button size="xs" variant="ghost" onClick={() => setDraft(null)}>
@@ -284,7 +295,7 @@ function QueuedRow({
             size="icon-xs"
             variant="ghost"
             aria-label={t("common.edit")}
-            title={t("common.edit")}
+            title={blockedReason ?? t("common.edit")}
             disabled={locked}
             onClick={() => setDraft(message.input.text)}
             className="shrink-0 text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:size-[var(--sz-control-lg)]"
@@ -305,7 +316,9 @@ function QueuedRow({
                 type="button"
                 data-testid="queued-send-now-btn"
                 aria-describedby={running ? warningId : undefined}
-                title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
+                title={
+                  blockedReason ?? t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")
+                }
                 disabled={locked}
                 onClick={handleSendNow}
                 className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 font-medium text-[var(--fg)] hover:bg-[var(--s3)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
@@ -317,6 +330,7 @@ function QueuedRow({
               type="button"
               data-testid="queued-after-turn-btn"
               aria-pressed={afterTurn}
+              title={blockedReason ?? undefined}
               disabled={locked}
               onClick={() => setAfterTurn((prev) => !prev)}
               className={cn(
@@ -331,6 +345,7 @@ function QueuedRow({
             <button
               type="button"
               data-testid="queued-cancel-btn"
+              title={blockedReason ?? undefined}
               disabled={locked}
               onClick={handleRemove}
               className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-transparent px-2.5 font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
@@ -359,12 +374,14 @@ function QueuedMessagesTray({
   running,
   canSendNow,
   offline,
+  blockedReason,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
   running: boolean;
   canSendNow: boolean;
   offline: boolean;
+  blockedReason: string | null;
 }) {
   const { t } = useI18n();
   const [earlierOpen, setEarlierOpen] = useState(false);
@@ -379,6 +396,15 @@ function QueuedMessagesTray({
       data-offline={offline ? "true" : undefined}
       className="mx-auto w-full max-w-[46rem] space-y-1.5 px-3 pb-2 sm:px-6"
     >
+      {blockedReason ? (
+        <p
+          role="status"
+          data-testid="queued-blocked-reason"
+          className="px-1 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+        >
+          {blockedReason}
+        </p>
+      ) : null}
       {earlier.length > 0 && (
         <div className="space-y-1.5">
           <button
@@ -410,6 +436,7 @@ function QueuedMessagesTray({
                   running={running}
                   canSendNow={canSendNow}
                   offline={offline}
+                  blockedReason={blockedReason}
                 />
               ))}
             </ul>
@@ -426,6 +453,7 @@ function QueuedMessagesTray({
             running={running}
             canSendNow={canSendNow}
             offline={offline}
+            blockedReason={blockedReason}
             primary
           />
         </ul>
@@ -435,6 +463,7 @@ function QueuedMessagesTray({
 }
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
+  const { t } = useI18n();
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
   const offline = useClientDisconnected();
@@ -442,6 +471,9 @@ export function QueuedMessages({ session, running }: { session: Session; running
   const botsStatus = useBotsStatus(undefined, 15_000);
   const estopActive = botsStatus.data?.estop ?? false;
   const readOnly = projectArchived || Boolean(session.archivedAt);
+  const writeBlockedReason = useWriteBlockedReason();
+  const blockedReason =
+    writeBlockedReason ?? (readOnly ? t("composer.archivedSessionReadonly") : null);
   if (messages.length === 0) return null;
   return (
     <QueuedMessagesTray
@@ -450,6 +482,7 @@ export function QueuedMessages({ session, running }: { session: Session; running
       running={running}
       canSendNow={running || !readOnly}
       offline={offline || viewOnly || estopActive}
+      blockedReason={blockedReason}
     />
   );
 }

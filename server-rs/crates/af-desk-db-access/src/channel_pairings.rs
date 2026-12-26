@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::hint::black_box;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, Row, params};
@@ -106,17 +105,7 @@ fn forbidden(code: &'static str, msg: impl Into<String>) -> DbError {
     }
 }
 
-pub fn ct_eq_hex_64(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    if ab.len() != 64 || bb.len() != 64 {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for idx in 0..64 {
-        diff |= black_box(ab[idx]) ^ black_box(bb[idx]);
-    }
-    black_box(diff) == 0
-}
+pub use af_desk_db_core::ct_eq_hex_64;
 
 fn validate_provider(raw: &str) -> Result<String, DbError> {
     let t = raw.trim();

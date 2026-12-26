@@ -43,6 +43,7 @@ assert_not_contains() {
 
 fake_repo=$work/repo
 mkdir -p "$fake_repo/tools" \
+    "$fake_repo/server-rs/crates/af-desk-db-bots/src" \
     "$fake_repo/server-rs/crates/af-desk-db/src" \
     "$fake_repo/server-rs/crates/af-desk-db-base/src" \
     "$fake_repo/server-rs/crates/af-policy/src" \
@@ -53,7 +54,7 @@ mkdir -p "$fake_repo/tools" \
 cp "$script_src" "$fake_repo/tools/verify-guard-mutations.sh"
 chmod +x "$fake_repo/tools/verify-guard-mutations.sh"
 
-cat > "$fake_repo/server-rs/crates/af-desk-db/src/bot_workflows.rs" <<'EOF'
+cat > "$fake_repo/server-rs/crates/af-desk-db-bots/src/bot_workflows.rs" <<'EOF'
 if let Some(reason) = af_protocol::policy::stop_decision(&stop) {
 }
 EOF
@@ -165,7 +166,7 @@ fi
 
 mkdir -p "$CARGO_TARGET_DIR/debug"
 detect_mutant() {
-    if grep -Fq 'if false && af_protocol::policy::stop_decision' server-rs/crates/af-desk-db/src/bot_workflows.rs; then echo estop; return; fi
+    if grep -Fq 'if false && af_protocol::policy::stop_decision' server-rs/crates/af-desk-db-bots/src/bot_workflows.rs; then echo estop; return; fi
     if grep -Fq '        false,' server-rs/crates/af-policy/src/lib.rs; then echo policy-estop; return; fi
     if grep -Fq 'Ok((_, _, _)) => false,' server-rs/crates/af-desk-server/src/policy_shadow.rs; then echo session-estop; return; fi
     if grep -Fq 'PROTECTED_DIR_SEGMENTS: &[&str] = &[];' server-rs/crates/af-policy/src/lib.rs; then echo config-directory; return; fi

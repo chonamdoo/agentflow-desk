@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { ApprovalCard } from "./cards/approval-card";
 import { CheckRunCard } from "./cards/check-run-card";
+import { CompletionCheckCard, completionCheckOf } from "./cards/completion-check-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
 import { QuestionCard } from "./cards/question-card";
 import { SharedArtifactCard, sharedArtifactOf } from "./cards/shared-artifact-card";
@@ -421,6 +422,10 @@ export function TimelineRowView({
           if (notices) return <NoticeBatchCard notices={notices} />;
           const checks = checkRunOf(item);
           if (checks) return <CheckRunCard item={item} data={checks} sessionId={sessionId} />;
+          const completionCheck = completionCheckOf(item);
+          if (completionCheck) {
+            return <CompletionCheckCard item={item} data={completionCheck} sessionId={sessionId} />;
+          }
           return <NoticeCard item={item} />;
         }
         case "error":

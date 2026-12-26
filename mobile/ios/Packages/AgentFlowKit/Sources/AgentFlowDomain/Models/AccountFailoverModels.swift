@@ -1,46 +1,5 @@
 import Foundation
 
-public struct AccountFailoverProvider: Identifiable, Sendable, Equatable, Codable, Hashable {
-    public static let claude = AccountFailoverProvider(rawValue: "claude")
-    public static let codex = AccountFailoverProvider(rawValue: "codex")
-    public static let agy = AccountFailoverProvider(rawValue: "agy")
-
-    public let rawValue: String
-    public var id: String { rawValue }
-    public var displayName: String { rawValue }
-
-    public init(rawValue: String) {
-        self.rawValue = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    public init?(wire: String?) {
-        guard let normalized = wire?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !normalized.isEmpty else {
-            return nil
-        }
-        self.rawValue = normalized
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = try container.decode(String.self)
-        guard let parsed = AccountFailoverProvider(wire: raw) else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Empty provider identifier")
-        }
-        self = parsed
-    }
-
-    public static func resolve(wire: String?, aliases: [String: AccountFailoverProvider]) -> AccountFailoverProvider? {
-        guard let parsed = AccountFailoverProvider(wire: wire) else { return nil }
-        return aliases[parsed.rawValue] ?? parsed
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
-    }
-}
-
 public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashable {
     public static let allDisabled = ProviderAccountCapabilities()
 
@@ -177,8 +136,8 @@ public struct AccountQuotaWindowSummary: Identifiable, Sendable, Equatable {
 
 public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     public let id, label, authMode: String
-    public let provider: AccountFailoverProvider
-    public let providerDisplayName: String?
+    public let provider: ProviderId
+    public let providerName: String
     public let enabled, isLimited: Bool
     public let priority: Int
     public let remainingPercent: Int?
@@ -194,7 +153,7 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
 
     public init(
         id: String,
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         label: String,
         authMode: String,
         enabled: Bool,
@@ -210,11 +169,11 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         isolationStatus: String? = nil,
         failureClass: String? = nil,
         lastCheckedAt: String? = nil,
-        providerDisplayName: String? = nil
+        providerName: String? = nil
     ) {
         self.id = id
         self.provider = provider
-        self.providerDisplayName = providerDisplayName
+        self.providerName = providerName ?? provider.wire
         self.label = label
         self.authMode = authMode
         self.enabled = enabled
@@ -230,13 +189,6 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         self.isolationStatus = isolationStatus
         self.failureClass = failureClass
         self.lastCheckedAt = lastCheckedAt
-    }
-
-    public var resolvedProviderName: String {
-        if let name = providerDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            return name
-        }
-        return provider.displayName
     }
 
     public var displayLabel: String {
@@ -266,37 +218,34 @@ public struct ProviderFailoverPolicyData: Sendable, Equatable {
 }
 
 public struct AccountFailoverSnapshot: Sendable, Equatable {
-    public let policies: [AccountFailoverProvider: ProviderFailoverPolicyData]
+    public let policies: [ProviderId: ProviderFailoverPolicyData]
     public let accounts: [ProviderAccountItem]
     public let allowConversationAccountSwitch: Bool
     public let multiAccountLoginAvailable: Bool
-    public let providerCapabilities: [AccountFailoverProvider: ProviderAccountCapabilities]
-    public let providerDisplayNames: [AccountFailoverProvider: String]
-    public let providerAliases: [String: AccountFailoverProvider]
-
+    public let providerCapabilities: [ProviderId: ProviderAccountCapabilities]
+    public let providers: ProviderDirectory
     public init(
-        policies: [AccountFailoverProvider: ProviderFailoverPolicyData] = [:],
+        policies: [ProviderId: ProviderFailoverPolicyData] = [:],
         accounts: [ProviderAccountItem] = [],
         allowConversationAccountSwitch: Bool = false,
         multiAccountLoginAvailable: Bool = false,
-        providerCapabilities: [AccountFailoverProvider: ProviderAccountCapabilities] = [:],
-        providerDisplayNames: [AccountFailoverProvider: String] = [:],
-        providerAliases: [String: AccountFailoverProvider] = [:]
+        providerCapabilities: [ProviderId: ProviderAccountCapabilities] = [:],
+        providers: ProviderDirectory = ProviderDirectory()
     ) {
+        self.providers = providers
         self.policies = policies
         self.accounts = accounts
         self.allowConversationAccountSwitch = allowConversationAccountSwitch
         self.multiAccountLoginAvailable = multiAccountLoginAvailable
         self.providerCapabilities = providerCapabilities
-        self.providerDisplayNames = providerDisplayNames
-        self.providerAliases = providerAliases
     }
 }
 
 public struct ProviderFailoverSlice: Identifiable, Sendable, Equatable {
-    public var id: AccountFailoverProvider { provider }
-    public let provider: AccountFailoverProvider
-    public let displayName: String
+    public var id: ProviderId { provider }
+    public let provider: ProviderId
+    public let providerName: String
+    public let usesLogin: Bool
     public let capabilities: ProviderAccountCapabilities
     public let hasReportedCapabilities: Bool
     public let autoSwitchOnLimit, isSaving: Bool
@@ -313,8 +262,9 @@ public struct ProviderFailoverSlice: Identifiable, Sendable, Equatable {
     }
 
     public init(
-        provider: AccountFailoverProvider,
-        displayName: String? = nil,
+        provider: ProviderId,
+        providerName: String? = nil,
+        usesLogin: Bool = true,
         capabilities: ProviderAccountCapabilities = .allDisabled,
         hasReportedCapabilities: Bool = false,
         autoSwitchOnLimit: Bool = false,
@@ -324,11 +274,8 @@ public struct ProviderFailoverSlice: Identifiable, Sendable, Equatable {
         errorMessage: String? = nil
     ) {
         self.provider = provider
-        if let custom = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-            self.displayName = custom
-        } else {
-            self.displayName = provider.displayName
-        }
+        self.providerName = providerName ?? provider.wire
+        self.usesLogin = usesLogin
         self.capabilities = capabilities
         self.hasReportedCapabilities = hasReportedCapabilities
         self.autoSwitchOnLimit = autoSwitchOnLimit
@@ -345,27 +292,24 @@ public struct AccountFailoverSettingsSlice: Sendable, Equatable {
     public let slices: [ProviderFailoverSlice]
     public let allowConversationAccountSwitch: Bool
     public let multiAccountLoginAvailable: Bool
-    public let selectedNewChatAccounts: [AccountFailoverProvider: String]
-    public let providerDisplayNames: [AccountFailoverProvider: String]
-    public let providerAliases: [String: AccountFailoverProvider]
+    public let selectedNewChatAccounts: [ProviderId: String]
+    public let isProviderListMissing: Bool
     public init(
         isLoading: Bool = false,
         errorMessage: String? = nil,
-        slices: [ProviderFailoverSlice] = AccountFailoverProjection.defaultSlices(),
+        slices: [ProviderFailoverSlice] = [],
         allowConversationAccountSwitch: Bool = false,
         multiAccountLoginAvailable: Bool = false,
-        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:],
-        providerDisplayNames: [AccountFailoverProvider: String] = [:],
-        providerAliases: [String: AccountFailoverProvider] = [:]
+        selectedNewChatAccounts: [ProviderId: String] = [:],
+        isProviderListMissing: Bool = false
     ) {
+        self.isProviderListMissing = isProviderListMissing
         self.isLoading = isLoading
         self.errorMessage = errorMessage
         self.slices = slices
         self.allowConversationAccountSwitch = allowConversationAccountSwitch
         self.multiAccountLoginAvailable = multiAccountLoginAvailable
         self.selectedNewChatAccounts = selectedNewChatAccounts
-        self.providerDisplayNames = providerDisplayNames
-        self.providerAliases = providerAliases
     }
 }
 
@@ -382,7 +326,7 @@ public struct AccountRecoveryBanner: Sendable, Equatable {
 
 public enum AccountRecoveryClassifier {
     public static func classify(_ account: ProviderAccountItem) -> AccountRecoveryBanner? {
-        let fullLabel = "\(account.resolvedProviderName) · \(account.displayLabel)"
+        let fullLabel = "\(account.providerName) · \(account.displayLabel)"
         switch account.failureClass {
         case "mobile_unpaired":
             return AccountRecoveryBanner(
@@ -461,7 +405,8 @@ public enum AccountRecoveryClassifier {
 
 public enum FailoverNoticeCopy {
     public static let sectionTitle = "연결 계정"
-    public static let hostManagedBody = "로그인·등록·로그아웃은 연결된 컴퓨터에서만 할 수 있어요. 모바일은 인증 URL이나 기기 코드를 받지 않으며, 허용된 경우에만 새 대화 계정을 직접 고를 수 있어요."
+    public static let hostManagedTitle = "연결된 컴퓨터에서 계정 로그인과 등록을 관리합니다"
+    public static let hostManagedBody = "모바일에는 CLI 자격 증명을 저장하지 않습니다. 호스트에서 허용된 경우에만 새 대화 계정을 수동으로 고를 수 있으며, 읽기 전용 기기는 항상 차단됩니다."
     public static let openSettingsLabel = "연결 계정 보기"
     public static let dismissLabel = "닫기"
     public static let manualRetryNotice = "구독 한도에 도달해도 다른 계정으로 자동 전환하지 않습니다. 초기화 시각 이후 같은 계정으로 직접 다시 시도하거나 새 대화를 시작하세요."
@@ -482,46 +427,40 @@ public enum FailoverNoticeCopy {
 }
 
 public enum AccountFailoverProjection {
-    public static func defaultSlices() -> [ProviderFailoverSlice] {
-        []
-    }
-
     public static func buildSlices(
         snapshot: AccountFailoverSnapshot,
-        savingProviders: Set<AccountFailoverProvider> = [],
-        providerErrors: [AccountFailoverProvider: String] = [:]
+        savingProviders: Set<ProviderId> = [],
+        providerErrors: [ProviderId: String] = [:]
     ) -> [ProviderFailoverSlice] {
-        var providers = Set<AccountFailoverProvider>()
-        providers.formUnion(snapshot.accounts.map(\.provider))
-        providers.formUnion(snapshot.providerCapabilities.keys)
-        providers.formUnion(snapshot.providerDisplayNames.keys)
-        providers.formUnion(savingProviders)
-        providers.formUnion(providerErrors.keys)
-        return providers
-            .sorted { $0.rawValue < $1.rawValue }
-            .map { provider in
-                let providerAccounts = snapshot.accounts
-                    .filter { $0.provider == provider }
-                    .sorted { lhs, rhs in
-                        let lOrd = lhs.defaultDisplayNumber ?? (lhs.priority + 1)
-                        let rOrd = rhs.defaultDisplayNumber ?? (rhs.priority + 1)
-                        return lOrd != rOrd ? lOrd < rOrd : lhs.id < rhs.id
-                    }
-                let reportedCapabilities = snapshot.providerCapabilities[provider]
-                let resolvedName = snapshot.providerDisplayNames[provider]
-                    ?? providerAccounts.first?.providerDisplayName
-                return ProviderFailoverSlice(
-                    provider: provider,
-                    displayName: resolvedName,
-                    capabilities: reportedCapabilities ?? .allDisabled,
-                    hasReportedCapabilities: reportedCapabilities != nil,
-                    autoSwitchOnLimit: false,
-                    backupAccounts: [],
-                    availableAccounts: providerAccounts,
-                    isSaving: savingProviders.contains(provider),
-                    errorMessage: providerErrors[provider]
-                )
-            }
+        providerIds(in: snapshot).map { provider in
+            let providerAccounts = snapshot.accounts
+                .filter { $0.provider == provider }
+                .sorted { lhs, rhs in
+                    let lOrd = lhs.defaultDisplayNumber ?? (lhs.priority + 1)
+                    let rOrd = rhs.defaultDisplayNumber ?? (rhs.priority + 1)
+                    return lOrd != rOrd ? lOrd < rOrd : lhs.id < rhs.id
+                }
+            let reported = snapshot.providerCapabilities[provider]
+            return ProviderFailoverSlice(
+                provider: provider,
+                providerName: snapshot.providers.name(for: provider),
+                usesLogin: snapshot.providers.entry(provider.wire)?.usesLogin ?? true,
+                capabilities: reported ?? .allDisabled,
+                hasReportedCapabilities: reported != nil,
+                autoSwitchOnLimit: false,
+                backupAccounts: [],
+                availableAccounts: providerAccounts,
+                isSaving: savingProviders.contains(provider),
+                errorMessage: providerErrors[provider]
+            )
+        }
+    }
+
+    private static func providerIds(in snapshot: AccountFailoverSnapshot) -> [ProviderId] {
+        var seen = Set<ProviderId>()
+        let listed = snapshot.providers.entries.map(\.id)
+        let extra = snapshot.accounts.map(\.provider).sorted { $0.wire < $1.wire }
+        return (listed + extra).filter { seen.insert($0).inserted }
     }
 
     public static func remainingPercent(fromUsed usedPercent: Double?) -> Int? {
@@ -560,8 +499,8 @@ public enum DeskFailoverRealtimeEvent: Sendable, Equatable {
 
 public struct AccountFailoverState: Sendable, Equatable {
     public var snapshot: AccountFailoverSnapshot
-    public var savingProviders: Set<AccountFailoverProvider>
-    public var providerErrors: [AccountFailoverProvider: String]
+    public var savingProviders: Set<ProviderId>
+    public var providerErrors: [ProviderId: String]
     public var isLoading: Bool
     public var errorMessage, shellErrorMessage: String?
     public var settingsSlice: AccountFailoverSettingsSlice
@@ -570,18 +509,18 @@ public struct AccountFailoverState: Sendable, Equatable {
     public var loadGeneration: Int = 0
     public var policyEpoch: Int = 0
     public var hasLoadedSnapshot: Bool = false
-    public var providerPatchEpochs: [AccountFailoverProvider: Int] = [:]
-    public var selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
+    public var providerPatchEpochs: [ProviderId: Int] = [:]
+    public var selectedNewChatAccounts: [ProviderId: String] = [:]
 
     public init(
         snapshot: AccountFailoverSnapshot = AccountFailoverSnapshot(),
-        savingProviders: Set<AccountFailoverProvider> = [],
-        providerErrors: [AccountFailoverProvider: String] = [:],
+        savingProviders: Set<ProviderId> = [],
+        providerErrors: [ProviderId: String] = [:],
         isLoading: Bool = false,
         errorMessage: String? = nil,
         activeFailoverToast: ProviderFailoverNotification? = nil,
         activeLimitNotice: ProviderLimitReachedNotice? = nil,
-        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
+        selectedNewChatAccounts: [ProviderId: String] = [:]
     ) {
         self.snapshot = snapshot
         self.savingProviders = savingProviders
@@ -594,10 +533,7 @@ public struct AccountFailoverState: Sendable, Equatable {
             errorMessage: errorMessage,
             slices: AccountFailoverProjection.buildSlices(snapshot: snapshot, savingProviders: savingProviders, providerErrors: providerErrors),
             allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
-            multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
-            selectedNewChatAccounts: selectedNewChatAccounts,
-            providerDisplayNames: snapshot.providerDisplayNames,
-            providerAliases: snapshot.providerAliases
+            selectedNewChatAccounts: selectedNewChatAccounts
         )
         self.activeFailoverToast = activeFailoverToast
         self.activeLimitNotice = activeLimitNotice
@@ -611,8 +547,7 @@ public struct AccountFailoverState: Sendable, Equatable {
             allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
             multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
             selectedNewChatAccounts: selectedNewChatAccounts,
-            providerDisplayNames: snapshot.providerDisplayNames,
-            providerAliases: snapshot.providerAliases
+            isProviderListMissing: hasLoadedSnapshot && snapshot.providers.entries.isEmpty
         )
     }
 }
@@ -621,7 +556,7 @@ public enum AccountFailoverIntent: Sendable, Equatable {
     case load, dismissFailoverToast, dismissLimitNotice, dismissShellError, resetForConnectionChange
     case loaded(AccountFailoverSnapshot, generation: Int, startEpoch: Int)
     case loadFailed(String, generation: Int)
-    case selectConversationAccount(provider: AccountFailoverProvider, accountId: String)
+    case selectConversationAccount(provider: ProviderId, accountId: String)
     case receivedRealtime(DeskFailoverRealtimeEvent)
 }
 
@@ -648,8 +583,7 @@ public struct AccountFailoverReducer: MviReducer {
                 allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
                 multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
                 providerCapabilities: snapshot.providerCapabilities,
-                providerDisplayNames: snapshot.providerDisplayNames,
-                providerAliases: snapshot.providerAliases
+                providers: snapshot.providers
             )
             if !snapshot.allowConversationAccountSwitch {
                 next.selectedNewChatAccounts = [:]
