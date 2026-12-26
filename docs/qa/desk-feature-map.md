@@ -787,3 +787,14 @@
 | 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
 | 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
 | 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |
+
+### 13.13 봇 통합 머리줄·개요·재시도 컨트롤
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 봇 통합 머리줄 모바일 새 그룹 메뉴 (`bots-unified-header.tsx`) | `testid:ambient-create-room-item` | `/bots` 목록 화면(`view === "list"`)이고 모바일 폭(`md:hidden`, 768px 미만)에서 `ambient-actions` 메뉴를 열었다. `viewOnly \|\| status?.estop === true \|\| botsCount < 2`이면 비활성이다. | 누르면 새 그룹 대화 만들기 창을 연다(`onOpenCreateRoom`). 봇이 2개 미만이면 `"봇이 2개 이상 있어야 그룹 대화를 만들 수 있어요"` 안내를 함께 표시한다. |
+| 봇 통합 머리줄 목록 복귀 버튼 (`bots-unified-header.tsx`) | `testid:bot-back-to-list-btn` | `/bots`에서 목록이 아닌 화면(`view !== "list"`, 즉 `bot` 또는 `room`)이다. | 라우터가 있으면 `/bots` 링크로 이동하고, 없으면 `onBackToList`를 호출해 봇 목록 화면으로 돌아간다. |
+| 봇 머리줄 더 보기 버튼 (`bot-workspace.tsx`) | `testid:bot-header-more-btn` | 통합 크롬을 넘기지 않은 단독 봇 화면(`!renderBotChrome`)이다. | 누르면 봇 메뉴(`botMenuItemsNode`) 드롭다운이 열린다. |
+| 봇 개요 작업판 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-board-row` | `bots-overview-summary`("한눈에") 안에서 `boardSnapshot`이 있을 때 보인다. | `하는 중 N · 확인 필요 N` 요약을 표시하며 누르면 `onOpenBoard`로 봇 작업판을 연다. |
+| 봇 개요 자료 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-library-row` | `bots-overview-summary`("한눈에") 안에서 `libraryCount > 0 && onScrollToLibrary`일 때 보인다. | 자료 개수를 표시하며 누르면 `onScrollToLibrary`로 자료 목록으로 이동한다. |
+| 봇 목록 다시 시도 버튼 (`bot-list-overview.tsx`, `bot-workspace.tsx`) | `testid:bots-retry-btn` | 봇 목록 조회 실패(`loadError`) 알림(`bots-load-error`)이 표시된다. `bot-workspace.tsx`의 빈 화면 분기에서는 `onRetryLoad`가 있을 때만 보인다. `retrying` 중에는 비활성·대기 상태다. | 누르면 `onRetry` 또는 `onRetryLoad`를 호출해 봇 목록을 다시 불러온다. |
