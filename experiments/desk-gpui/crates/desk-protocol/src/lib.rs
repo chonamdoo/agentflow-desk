@@ -433,11 +433,12 @@ pub use tool_search::{
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
 };
 pub use transcript::{
-    AssistantMessageFields, ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields,
-    ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, SessionWorkItem,
+    AssistantMessageFields, ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus,
+    MAX_FOLLOWUP_SUGGESTIONS, NoticeItemFields, ReasoningItemFields, SendMessageResponse,
+    SendMessageStatus, SessionFollowups, SessionSnapshot, SessionWorkItem,
     SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
     ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
-    UserMessageFields, UserQuestionItemFields, WhenBusy,
+    UserMessageFields, UserQuestionItemFields, WhenBusy, latest_followups_from_snapshot,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,

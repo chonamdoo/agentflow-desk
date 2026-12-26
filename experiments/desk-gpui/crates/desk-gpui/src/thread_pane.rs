@@ -28,11 +28,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
-    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionContextUsageSummary,
-    SessionTranscriptExport, SessionWorkItem, SlashCommand, StartSessionRequest,
-    SubagentControlCoordinator, SubagentParentProjection, SubagentStopContext, SubagentStopDenial,
-    UpdateSessionRequest, is_fence_close, is_target_fence_info, parse_fence_open,
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, FollowupSuggestion, GenUiField,
+    GenUiKind, McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection,
+    SessionContextUsageSummary, SessionFollowups, SessionTranscriptExport, SessionWorkItem,
+    SlashCommand, StartSessionRequest, SubagentControlCoordinator, SubagentParentProjection,
+    SubagentStopContext, SubagentStopDenial, UpdateSessionRequest, is_fence_close,
+    is_target_fence_info, parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -1905,6 +1906,149 @@ impl SendOutbox {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowupKeyAction {
+    Insert,
+    Dismiss,
+    Cycle(isize),
+}
+
+fn resolve_followup_key_action(key: &str, count: usize) -> Option<FollowupKeyAction> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        "tab" => Some(FollowupKeyAction::Insert),
+        "escape" => Some(FollowupKeyAction::Dismiss),
+        "down" if count > 1 => Some(FollowupKeyAction::Cycle(1)),
+        "up" if count > 1 => Some(FollowupKeyAction::Cycle(-1)),
+        _ => None,
+    }
+}
+
+fn has_active_decision_card_in_items(
+    items: &[ThreadItemView],
+    submitted: Option<&HashMap<String, String>>,
+    pending_block_id: Option<&str>,
+) -> bool {
+    for item in items.iter().rev() {
+        match item.role_kind {
+            ThreadRoleKind::User => return false,
+            ThreadRoleKind::Assistant => {
+                if let Some(blocks) = &item.genui_blocks {
+                    for blk in blocks.iter() {
+                        let is_choice = blk
+                            .source()
+                            .block
+                            .get("kind")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|k| k.eq_ignore_ascii_case("choice_list"));
+                        if !is_choice {
+                            continue;
+                        }
+                        let block_id = inline_a2ui_block_id(&item.id, blk.fence_index());
+                        let already_submitted =
+                            submitted.is_some_and(|map| map.contains_key(&block_id));
+                        let is_pending = pending_block_id == Some(block_id.as_str());
+                        if !already_submitted && !is_pending {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct FollowupSuggestionState {
+    followups: Option<SessionFollowups>,
+    signature: String,
+    index: usize,
+    dismissed: bool,
+}
+
+impl FollowupSuggestionState {
+    fn signature_for(followups: &SessionFollowups) -> String {
+        let mut sig = String::with_capacity(followups.item_id.len() + 64);
+        sig.push_str(&followups.item_id);
+        for entry in &followups.suggestions {
+            sig.push('\0');
+            sig.push_str(&entry.prompt);
+        }
+        sig
+    }
+
+    fn set(&mut self, next: Option<SessionFollowups>) -> bool {
+        let Some(next) = next.filter(|f| !f.suggestions.is_empty()) else {
+            return self.clear();
+        };
+        let next_sig = Self::signature_for(&next);
+        if self.signature != next_sig {
+            self.signature = next_sig;
+            self.followups = Some(next);
+            self.index = 0;
+            self.dismissed = false;
+            return true;
+        }
+        let len = next.suggestions.len();
+        self.followups = Some(next);
+        self.index %= len;
+        false
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = self.followups.is_some()
+            || !self.signature.is_empty()
+            || self.index != 0
+            || self.dismissed;
+        self.followups = None;
+        self.signature.clear();
+        self.index = 0;
+        self.dismissed = false;
+        had
+    }
+
+    fn len(&self) -> usize {
+        self.followups.as_ref().map_or(0, |f| f.suggestions.len())
+    }
+
+    fn active(&self) -> Option<&FollowupSuggestion> {
+        if self.dismissed {
+            return None;
+        }
+        let list = &self.followups.as_ref()?.suggestions;
+        if list.is_empty() {
+            return None;
+        }
+        list.get(self.index % list.len())
+    }
+
+    fn cycle(&mut self, delta: isize) -> bool {
+        let len = self.len();
+        if self.dismissed || len <= 1 {
+            return false;
+        }
+        let next = (self.index as isize + delta).rem_euclid(len as isize) as usize;
+        if next == self.index {
+            return false;
+        }
+        self.index = next;
+        true
+    }
+
+    fn dismiss(&mut self) -> bool {
+        if self.dismissed || self.followups.is_none() {
+            return false;
+        }
+        self.dismissed = true;
+        true
+    }
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -2048,6 +2192,9 @@ pub struct ThreadPane {
     on_transition_work_item: Option<WorkItemTransitionHandler>,
     on_refresh_work_items: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
+    followups_enabled: bool,
+    has_pending_user_question: bool,
+    followup_state: FollowupSuggestionState,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
     suppress_empty_placeholder: bool,
@@ -2254,6 +2401,9 @@ impl ThreadPane {
             on_transition_work_item: None,
             on_refresh_work_items: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
+            followups_enabled: true,
+            has_pending_user_question: false,
+            followup_state: FollowupSuggestionState::default(),
             layout_probe: None,
             work_items_layout_probe: None,
             suppress_empty_placeholder: false,
@@ -2263,6 +2413,97 @@ impl ThreadPane {
 
     pub fn set_suppress_empty_placeholder(&mut self, suppress: bool) {
         self.suppress_empty_placeholder = suppress;
+    }
+
+    pub fn set_followups_enabled(&mut self, enabled: bool) -> bool {
+        if self.followups_enabled == enabled {
+            return false;
+        }
+        self.followups_enabled = enabled;
+        true
+    }
+
+    pub fn set_has_pending_user_question(&mut self, pending: bool) -> bool {
+        if self.has_pending_user_question == pending {
+            return false;
+        }
+        self.has_pending_user_question = pending;
+        true
+    }
+
+    pub fn set_followups(&mut self, session_id: &str, followups: Option<SessionFollowups>) -> bool {
+        if self.session_id.as_deref() != Some(session_id) {
+            return false;
+        }
+        self.followup_state.set(followups)
+    }
+
+    pub fn clear_followups(&mut self) -> bool {
+        self.followup_state.clear()
+    }
+
+    fn has_active_decision_card(&self) -> bool {
+        let scope = a2ui_scope_key(self.session_id.as_deref());
+        let submitted = self.submitted_a2ui_labels_by_session.get(&scope);
+        let pending = self
+            .last_a2ui_submit
+            .as_ref()
+            .filter(|p| p.scope == scope)
+            .map(|p| p.block_id.as_str());
+        has_active_decision_card_in_items(&self.items, submitted, pending)
+    }
+
+    pub fn visible_followup_suggestion(&self) -> Option<&FollowupSuggestion> {
+        if !self.followups_enabled
+            || self.new_task_draft
+            || self.is_session_archived()
+            || self.loading
+            || self.draft_scope_locked
+            || self.send_connection().is_none()
+            || self.is_turn_active()
+            || self.dictation.is_some()
+            || !self.composer.text().is_empty()
+            || !self.pending_attachments.is_empty()
+            || self.outbox.recall.is_some()
+            || !self.pending_approvals.is_empty()
+            || self.has_pending_user_question
+            || self.has_active_decision_card()
+            || self.active_slash_popup().is_some()
+            || self.active_mention_popup().is_some()
+        {
+            return None;
+        }
+        self.followup_state.active()
+    }
+
+    fn insert_active_followup_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self.visible_followup_suggestion().map(|s| s.prompt.clone()) else {
+            return false;
+        };
+        self.search_focused = false;
+        self.context_menu = None;
+        self.model_picker.close();
+        self.composer.clear();
+        self.composer.replace_text_in_range(None, &prompt);
+        self.composer.set_cursor_utf8(prompt.len());
+        self.composer_scroll_y = px(0.0);
+        self.reset_mention_nav();
+        self.reset_slash_nav();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+        true
+    }
+
+    pub fn apply_active_followup_suggestion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.insert_active_followup_draft(cx) {
+            return false;
+        }
+        self.focus_handle.focus(window);
+        true
     }
 
     pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
@@ -4158,6 +4399,8 @@ impl ThreadPane {
             .remove(DRAFT_A2UI_SCOPE);
         self.a2ui_toggle_session_order
             .retain(|s| s != DRAFT_A2UI_SCOPE);
+        self.has_pending_user_question = false;
+        self.followup_state.clear();
         self.reset_working_tracking();
     }
 
@@ -4648,6 +4891,8 @@ impl ThreadPane {
             self.session_status = "loading".to_string();
             self.composer_scroll_y = px(0.0);
             self.last_a2ui_submit = None;
+            self.has_pending_user_question = false;
+            self.followup_state.clear();
             self.reset_working_tracking();
         }
         self.loading = true;
@@ -5446,6 +5691,7 @@ impl ThreadPane {
             &self.capture_start,
             model_selection,
         ) {
+            self.followup_state.clear();
             self.composer_scroll_y = px(0.0);
             self.dispatch_send(intent, cx);
         }
@@ -5842,6 +6088,40 @@ impl ThreadPane {
                     return;
                 }
                 _ => {}
+            }
+        }
+        if self.focus_handle.is_focused(window)
+            && !self.composer.is_composing()
+            && !self.model_picker.model_picker_open
+            && self.context_menu.is_none()
+            && !ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && self.visible_followup_suggestion().is_some()
+            && let Some(action) =
+                resolve_followup_key_action(ks.key.as_str(), self.followup_state.len())
+        {
+            match action {
+                FollowupKeyAction::Insert => {
+                    self.apply_active_followup_suggestion(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                FollowupKeyAction::Dismiss => {
+                    if self.followup_state.dismiss() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+                FollowupKeyAction::Cycle(delta) => {
+                    if self.followup_state.cycle(delta) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         }
         match ks.key.as_str() {
@@ -8477,12 +8757,56 @@ impl Render for ThreadPane {
                     .child("응답이 끝나면 보낼 수 있습니다."),
             )
         });
+        let followup_suggestion = self.visible_followup_suggestion().cloned();
+        let has_followup = followup_suggestion.is_some();
         let composer_card = composer_card
+            .when_some(followup_suggestion, |card, suggestion| {
+                card.child(
+                    div()
+                        .w_full()
+                        .px(px(crate::theme::voice_toolbar::FIELD_INSET))
+                        .pt(px(if narrow { space::S1_5U } else { space::S2U }))
+                        .child(
+                            div()
+                                .id("composer-followup-apply")
+                                .w_full()
+                                .min_w(px(0.0))
+                                .min_h(px(component_size::CONTROL_MD))
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_active_followup_suggestion(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(type_scale::BODY))
+                                        .line_height(px(type_scale::LH_BODY))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(suggestion.prompt),
+                                ),
+                        ),
+                )
+            })
             .child(
                 layout
                     .field()
                     .px(px(crate::theme::voice_toolbar::FIELD_INSET))
-                    .pt(px(if narrow { space::S2_5U } else { space::S3U }))
+                    .pt(px(if has_followup {
+                        space::S1U
+                    } else if narrow {
+                        space::S2_5U
+                    } else {
+                        space::S3U
+                    }))
                     .pb(px(space::S2_5U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
@@ -15654,5 +15978,162 @@ mod tests {
                 .contains("첨부 파일 크기가 너무 큽니다.")
         );
         assert!(!unrelated_note.body.contains("멈춘 이유:"));
+    }
+
+    #[test]
+    fn followup_state_cycles_dismisses_and_resets_on_new_signature_or_clear() {
+        let mut state = FollowupSuggestionState::default();
+        let initial = SessionFollowups {
+            item_id: "fu-1".into(),
+            turn_id: Some("turn-1".into()),
+            suggestions: vec![
+                FollowupSuggestion {
+                    prompt: "첫 추천".into(),
+                    label: Some("1번".into()),
+                },
+                FollowupSuggestion {
+                    prompt: "둘째 추천".into(),
+                    label: None,
+                },
+                FollowupSuggestion {
+                    prompt: "셋째 추천".into(),
+                    label: None,
+                },
+            ],
+        };
+        assert!(state.set(Some(initial.clone())));
+        assert_eq!(state.active().map(|s| s.prompt.as_str()), Some("첫 추천"));
+
+        assert!(state.cycle(1));
+        assert_eq!(state.active().map(|s| s.prompt.as_str()), Some("둘째 추천"));
+        assert!(state.cycle(-1));
+        assert_eq!(state.active().map(|s| s.prompt.as_str()), Some("첫 추천"));
+        assert!(state.cycle(-1));
+        assert_eq!(state.active().map(|s| s.prompt.as_str()), Some("셋째 추천"));
+        assert!(state.cycle(1));
+        assert_eq!(state.active().map(|s| s.prompt.as_str()), Some("첫 추천"));
+
+        assert!(state.dismiss());
+        assert!(state.active().is_none());
+        assert!(!state.cycle(1));
+        assert!(!state.set(Some(initial)));
+        assert!(state.active().is_none());
+
+        let next_turn = SessionFollowups {
+            item_id: "fu-2".into(),
+            turn_id: Some("turn-2".into()),
+            suggestions: vec![FollowupSuggestion {
+                prompt: "새 턴 추천".into(),
+                label: None,
+            }],
+        };
+        assert!(state.set(Some(next_turn)));
+        assert_eq!(
+            state.active().map(|s| s.prompt.as_str()),
+            Some("새 턴 추천")
+        );
+        assert!(!state.cycle(1));
+
+        assert!(state.clear());
+        assert!(state.active().is_none());
+    }
+
+    #[test]
+    fn followup_key_action_maps_tab_escape_and_arrows_only_when_applicable() {
+        assert_eq!(resolve_followup_key_action("tab", 0), None);
+        assert_eq!(
+            resolve_followup_key_action("tab", 1),
+            Some(FollowupKeyAction::Insert)
+        );
+        assert_eq!(
+            resolve_followup_key_action("escape", 1),
+            Some(FollowupKeyAction::Dismiss)
+        );
+        assert_eq!(resolve_followup_key_action("down", 1), None);
+        assert_eq!(resolve_followup_key_action("up", 1), None);
+        assert_eq!(
+            resolve_followup_key_action("down", 3),
+            Some(FollowupKeyAction::Cycle(1))
+        );
+        assert_eq!(
+            resolve_followup_key_action("up", 3),
+            Some(FollowupKeyAction::Cycle(-1))
+        );
+        assert_eq!(resolve_followup_key_action("left", 3), None);
+        assert_eq!(resolve_followup_key_action("right", 3), None);
+        assert_eq!(resolve_followup_key_action("enter", 3), None);
+    }
+
+    #[test]
+    fn followup_active_decision_card_hides_until_submitted_or_replied() {
+        let block = desk_protocol::InlineGenUiBlock {
+            block_id: "b-1".into(),
+            fence_index: 0,
+            presentation: None,
+            block: serde_json::json!({
+                "kind": "choice_list",
+                "title": "선택",
+                "options": [{ "id": "o-1", "title": "예" }]
+            }),
+            a2ui: None,
+        };
+        let choice_msg = ThreadItemView {
+            id: "m-choice".into(),
+            badge: "응답".into(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "고르세요".into(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: Some(Arc::new(vec![CoreInlineBlock::resolve("m-choice", &block)])),
+        };
+        let user_msg = ThreadItemView {
+            id: "m-user".into(),
+            badge: "나".into(),
+            role_kind: ThreadRoleKind::User,
+            body: "응답함".into(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        };
+        let plain_assistant = ThreadItemView {
+            id: "m-plain".into(),
+            badge: "응답".into(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "완료".into(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        };
+        let block_id = inline_a2ui_block_id("m-choice", 0);
+        let submitted = HashMap::from([(block_id.clone(), "예".to_string())]);
+
+        assert!(has_active_decision_card_in_items(
+            std::slice::from_ref(&choice_msg),
+            None,
+            None,
+        ));
+        assert!(!has_active_decision_card_in_items(
+            std::slice::from_ref(&choice_msg),
+            Some(&submitted),
+            None,
+        ));
+        assert!(!has_active_decision_card_in_items(
+            std::slice::from_ref(&choice_msg),
+            None,
+            Some(block_id.as_str()),
+        ));
+        assert!(!has_active_decision_card_in_items(
+            &[choice_msg.clone(), user_msg.clone()],
+            None,
+            None,
+        ));
+        assert!(!has_active_decision_card_in_items(
+            &[choice_msg, user_msg, plain_assistant],
+            None,
+            None,
+        ));
     }
 }

@@ -29,6 +29,15 @@ fn expected_moved_chat() -> Vec<String> {
     ])
 }
 
+fn expected_followup_suggestion() -> Vec<String> {
+    super::sv(&[
+        "id:composer-followup-apply",
+        "변경된 테스트를 실행해서 회귀가 없는지 확인해 줘",
+        "svg-button:thread-attach-btn",
+        "svg-button:thread-send-btn",
+    ])
+}
+
 pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
@@ -72,6 +81,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
         expect: Some(expected_composer_actions),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "followup-suggestion",
+        class: StateClass::Typical,
+        build: followup_suggestion,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_followup_suggestion),
         min_nodes: None,
     },
 ];
@@ -134,6 +154,28 @@ fn earlier_draft(fx: &mut FixtureCx) -> GalleryView {
         pane
     });
     Box::new(move || pane.clone().into_any_element())
+}
+
+fn followup_suggestion(fx: &mut FixtureCx) -> GalleryView {
+    session(fx, |pane, _, _| {
+        pane.set_followups(
+            SESSION_ID,
+            Some(desk_protocol::SessionFollowups {
+                item_id: "fu-gallery-1".into(),
+                turn_id: Some("turn-1".into()),
+                suggestions: vec![
+                    desk_protocol::FollowupSuggestion {
+                        prompt: "변경된 테스트를 실행해서 회귀가 없는지 확인해 줘".into(),
+                        label: Some("테스트".into()),
+                    },
+                    desk_protocol::FollowupSuggestion {
+                        prompt: "PR 초안을 정리해 줘".into(),
+                        label: None,
+                    },
+                ],
+            }),
+        );
+    })
 }
 
 fn session(

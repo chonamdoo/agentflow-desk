@@ -135,6 +135,7 @@ pub struct ThreadLoadedPayload {
     pub last_user_prompt: Option<(String, String)>,
     pub subagents: Option<desk_protocol::SubagentParentProjection>,
     pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
+    pub followups: Option<desk_protocol::SessionFollowups>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3170,6 +3171,7 @@ impl BackendController {
                         .collect();
                     let views = build_thread_items(&snap);
                     let subagents = Some(build_subagent_projection(&snap));
+                    let followups = desk_protocol::latest_followups_from_snapshot(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
                     let archived = snap
@@ -3194,6 +3196,7 @@ impl BackendController {
                         last_user_prompt,
                         subagents,
                         user_questions,
+                        followups,
                     })
                 });
             let _ = tx
