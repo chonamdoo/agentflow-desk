@@ -10,6 +10,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.sync.Mutex
 
 @HiltViewModel
@@ -18,6 +19,9 @@ class WorkspaceViewModel @Inject constructor(
     private val prefs: DevicePrefs,
 ) : ViewModel() {
     private val mutation = Mutex()
+
+    internal val mutationScope: CoroutineScope
+        get() = viewModelScope
 
     private val editors = mutableMapOf<Pair<HostProfile, String>, ProjectNoteEditor>()
 
@@ -61,6 +65,8 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun flows(host: HostProfile, bot: String) = repository.flows(host, bot)
 
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
+
+    suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))

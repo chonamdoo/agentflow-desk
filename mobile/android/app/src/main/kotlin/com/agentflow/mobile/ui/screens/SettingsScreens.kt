@@ -6,7 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,16 +15,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -35,29 +41,36 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.BuildConfig
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
-import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
-import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFormToggleRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraGraphLine
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNum
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverUiState
@@ -76,6 +89,9 @@ import com.agentflow.mobile.core.model.UpdateAccessPolicy
 import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.repository.DeskGeneralSettings
+import com.agentflow.mobile.domain.repository.ResponseStylePreset
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.prefs.DisplayMode
@@ -84,10 +100,11 @@ import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.SubscriptionLinks
-import com.agentflow.mobile.viewmodel.ConnectorsUiState
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.model.BotSummary
 
 @Composable
@@ -138,6 +155,8 @@ fun SettingsScreen(
     onRemoveHost: (String) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
+    val settingsScope = workspace.mutationScope
     val context = LocalContext.current
     val resolvedUpdates = if (updatesState == null) {
         rememberHiltUpdatesBinding(host)
@@ -173,6 +192,7 @@ fun SettingsScreen(
     var account by remember(host?.id) { mutableStateOf(false) }
     var images by remember(host?.id) { mutableStateOf(false) }
     var accountCreated by remember(host?.id) { mutableStateOf(false) }
+    var sheetSaveError by remember(host?.id) { mutableStateOf<String?>(null) }
     var modelsTab by rememberSaveable(host?.id) { mutableStateOf("accounts") }
     var workspacePage by remember(host, page) { mutableStateOf<String?>(null) }
     val configuration = LocalConfiguration.current
@@ -235,15 +255,42 @@ fun SettingsScreen(
         if (current == SettingsPage.GENERAL) {
             item { SectionLabel("화면 테마") }
             item {
-                DisplayMode.entries.forEach { mode ->
-                    SettingsRow(mode.label, subtitle = if (prefs.displayMode == mode) "선택됨" else null, onClick = { onDisplayMode(mode) })
-                }
-                SettingsRow("표시 언어", subtitle = "한국어")
-                SettingsRow("후속 제안 표시", subtitle = "홈에서 답변 아래에 다음 질문을 표시합니다.",
-                    trailing = { DsSwitch(prefs.followUps, onFollowUps) })
-                SettingsRow("앱 정보", onClick = { page = SettingsPage.ABOUT })
-                if (host != null && writable && reachable) {
-                    ReplyStyleSettings(host)
+                NaraForm {
+                    DisplayMode.entries.forEach { mode ->
+                        NaraRow(
+                            title = mode.label,
+                            selected = prefs.displayMode == mode,
+                            trailing = if (prefs.displayMode == mode) "선택됨" else null,
+                            onClick = { onDisplayMode(mode) },
+                        )
+                    }
+                    HorizontalDivider(color = tokens.line)
+                    NaraRow(title = "표시 언어", subtitle = "한국어")
+                    NaraFormToggleRow(
+                        label = "후속 제안 표시",
+                        checked = prefs.followUps,
+                        onCheckedChange = onFollowUps,
+                    )
+                    Text(
+                        text = "답변 아래에 다음에 할 질문을 표시합니다.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+                    )
+                    if (host != null) {
+                        HorizontalDivider(color = tokens.line)
+                        GeneralServerSettingsSection(
+                            host = host,
+                            workspace = workspace,
+                            writable = writable,
+                            reachable = reachable,
+                        )
+                    }
+                    HorizontalDivider(color = tokens.line)
+                    NaraRow(title = "앱 정보", onClick = { page = SettingsPage.ABOUT })
+                    if (host != null && writable && reachable) {
+                        ReplyStyleSettings(host)
+                    }
                 }
             }
         }
@@ -270,44 +317,58 @@ fun SettingsScreen(
         if (current == SettingsPage.ALERTS) {
         item { SectionLabel("이 기기") }
         item {
-            DsCard(contentPadding = 0) {
-                Column(modifier = Modifier.padding(horizontal = AgentFlowLegacySpacing.dp15)) {
-                    SettingsRow(
-                        title = "알림",
-                        subtitle = approvalAlertWording(),
-                        trailing = {
-                            DsSwitch(prefs.notificationsEnabled, { on ->
-                                if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
-                            })
-                        },
-                    )
-                    HorizontalDivider(color = tokens.line)
-                    SettingsRow(
-                        title = "지문 인증",
-                        subtitle = "결제·영구 삭제 승인과 전체 봇 멈춤 해제에 필수",
-                        trailing = {
-                            when (keyRegistered) {
-                                true -> StatusPill("등록됨", StatusTone.DONE)
-                                false -> StatusPill("미등록", StatusTone.NEEDS)
-                                null -> StatusPill("확인 중", tokens.fg3)
-                            }
-                        },
-                    )
-                    HorizontalDivider(color = tokens.line)
-                    SettingsRow(
-                        title = "음성 읽기",
-                        subtitle = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
-                        trailing = { DsSwitch(prefs.readAloud, onReadAloud) },
-                    )
-                    HorizontalDivider(color = tokens.line)
-                    SettingsRow(
-                        title = "조용한 시간",
-                        subtitle = "${prefs.quietStart} ~ ${prefs.quietEnd}",
-                        subtitleMono = true,
-                        trailing = { DsSwitch(prefs.quietHours, onQuietHours) },
-                    )
-                    SettingsRow("시간 설정", onClick = { quiet = true })
-                }
+            NaraForm {
+                NaraFormToggleRow(
+                    label = "알림",
+                    checked = prefs.notificationsEnabled,
+                    onCheckedChange = { on ->
+                        if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
+                    },
+                )
+                Text(
+                    text = approvalAlertWording(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+                )
+                HorizontalDivider(color = tokens.line)
+                NaraRow(
+                    title = "지문 인증",
+                    trailing = when (keyRegistered) {
+                        true -> "등록됨"
+                        false -> "미등록"
+                        null -> "확인 중"
+                    },
+                )
+                Text(
+                    text = "결제·영구 삭제 승인과 전체 봇 멈춤 해제에 필수",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+                )
+                HorizontalDivider(color = tokens.line)
+                NaraFormToggleRow(
+                    label = "음성 읽기",
+                    checked = prefs.readAloud,
+                    onCheckedChange = onReadAloud,
+                )
+                Text(
+                    text = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+                )
+                HorizontalDivider(color = tokens.line)
+                NaraFormToggleRow(
+                    label = "조용한 시간",
+                    checked = prefs.quietHours,
+                    onCheckedChange = onQuietHours,
+                )
+                NaraRow(
+                    title = "시간 설정",
+                    subtitle = "${prefs.quietStart} ~ ${prefs.quietEnd}",
+                    onClick = { quiet = true },
+                )
             }
         }
         }
@@ -349,7 +410,21 @@ fun SettingsScreen(
                         SettingsRow(
                             title = "연결 해제",
                             subtitle = "이 모바일 기기의 연결만 끊습니다. 호스트 CLI 로그인과 계정은 유지됩니다.",
-                            onClick = { confirmSignOut = true },
+                            onClick = {
+                                val spec = NaraAlertSpec(
+                                    title = "연결을 끊을까요?",
+                                    body = "이 기기에서 작업 상태와 확인 요청을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.",
+                                    confirmLabel = "연결 해제",
+                                    cancelLabel = "취소",
+                                    destructive = true,
+                                    onConfirm = onSignOut,
+                                )
+                                if (sheetController != null) {
+                                    sheetController.openAlert(spec)
+                                } else {
+                                    confirmSignOut = true
+                                }
+                            },
                         )
                     }
                 }
@@ -570,22 +645,47 @@ fun SettingsScreen(
             )
         }
         }
+        sheetSaveError?.let { err ->
+            item {
+                NaraNote(
+                    title = "저장하지 못했어요",
+                    reason = err,
+                    actionLabel = "닫기",
+                    onAction = { sheetSaveError = null },
+                    isError = true,
+                )
+            }
+        }
     }
 
     if (quiet) QuietRangeDialog(prefs, { quiet = false }, onQuietRange)
     if (account && host != null && writable) {
-        AccountDialog({ account = false }) { edit ->
-            workspace.apply(host, edit).onSuccess { accountCreated = true; onLoadAccountFailover() }
+        AccountDialog(
+            close = { account = false },
+            onSaveFailure = { sheetSaveError = it },
+            saveScope = settingsScope,
+        ) { edit ->
+            workspace.apply(host, edit).onSuccess { accountCreated = true; sheetSaveError = null; onLoadAccountFailover() }
         }
     }
-    if (images && host != null) ImageDialog(host, workspace, writable) { images = false }
+    if (images && host != null) ImageDialog(host, workspace, writable, onSaveFailure = { sheetSaveError = it }, saveScope = settingsScope) { images = false }
     if (confirmSignOut) {
-        AlertDialog(
-            onDismissRequest = { confirmSignOut = false },
-            title = { Text("연결을 끊을까요?") },
-            text = { Text("이 기기에서 작업 상태와 확인 요청을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.") },
-            confirmButton = { TextButton({ confirmSignOut = false; onSignOut() }) { Text("연결 해제") } },
-            dismissButton = { TextButton({ confirmSignOut = false }) { Text("취소") } },
+        val spec = NaraAlertSpec(
+            title = "연결을 끊을까요?",
+            body = "이 기기에서 작업 상태와 확인 요청을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.",
+            confirmLabel = "연결 해제",
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                confirmSignOut = false
+                onSignOut()
+            },
+            onDismiss = { confirmSignOut = false },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = spec.onConfirm,
+            onDismiss = spec.onDismiss,
         )
     }
 }
@@ -622,33 +722,68 @@ fun UsageScreen(
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val usageScope = rememberCoroutineScope()
     var editing by rememberSaveable { mutableStateOf(false) }
+    var budgetSaveError by remember { mutableStateOf<String?>(null) }
     if (editing && onBudget != null) {
-        BudgetDialog({ editing = false }) { amount -> onBudget(amount).onSuccess { onRetry() } }
+        BudgetDialog(
+            close = { editing = false },
+            onSaveFailure = { budgetSaveError = it },
+            saveScope = usageScope,
+        ) { amount ->
+            onBudget(amount).onSuccess {
+                budgetSaveError = null
+                onRetry()
+            }
+        }
     }
     SettingsLayerList(onCloseSettings, modifier, onBack) {
         item { ScreenTitle("사용량") }
+        budgetSaveError?.let { err ->
+            item {
+                NaraNote(
+                    title = "예산 알림을 저장하지 못했어요",
+                    reason = err,
+                    actionLabel = "닫기",
+                    onAction = { budgetSaveError = null },
+                    isError = true,
+                )
+            }
+        }
         when (state) {
-            Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
+            Loadable.Idle, Loadable.Loading -> item {
+                NaraNum(label = "사용량", value = null, state = NaraLoadState.LOADING)
+            }
             is Loadable.Failed -> {
-                item { NoticeBox("사용량을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
-                item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
+                item {
+                    NaraNum(label = "사용량", value = null, state = NaraLoadState.FAILED)
+                }
+                item {
+                    NaraNote(
+                        title = "사용량을 불러오지 못했습니다",
+                        reason = state.message,
+                        actionLabel = "다시 시도",
+                        onAction = onRetry,
+                        isError = true,
+                    )
+                }
             }
             is Loadable.Loaded -> {
                 val u = state.value
-                item { Text(u.rangeLabel, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
                 item {
-                    DsCard {
-                        Text(if (u.isApiEquivalent) "API 환산 비용" else "비용", style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
-                        Text(u.totalCostUsd?.let { UiFormat.usd(it) } ?: "미확인", style = MaterialTheme.typography.displaySmall, color = tokens.fg)
-                        Text("${u.perDayUsd?.let { UiFormat.usd(it) } ?: "미확인"}/일 · ${u.billingLabel}", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
-                        if (u.isApiEquivalent) {
-                            Text(
-                                "구독 로그인이라 이 금액은 같은 작업을 API로 돌렸을 때의 추정치이고, 실제 청구액이 아닙니다.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg3,
-                            )
-                        }
+                    NaraNum(
+                        label = if (u.isApiEquivalent) "API 환산 비용" else "비용",
+                        value = u.totalCostUsd?.let { UiFormat.usd(it) },
+                        comparison = "${u.perDayUsd?.let { UiFormat.usd(it) } ?: "미확인"}/일 · ${u.billingLabel}",
+                        measuredAt = u.rangeLabel,
+                        state = if (u.totalCostUsd == null) NaraLoadState.EMPTY else NaraLoadState.READY,
+                    )
+                    if (u.isApiEquivalent) {
+                        Text(
+                            "구독 로그인이라 이 금액은 같은 작업을 API로 돌렸을 때의 추정치이고, 실제 청구액이 아닙니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
                     }
                 }
                 if (u.dailyCostUsd.isNotEmpty()) {
@@ -657,7 +792,7 @@ fun UsageScreen(
                 }
                 item { SectionLabel("구독 한도") }
                 if (u.windows.isEmpty()) {
-                    item { NoticeBox("관측된 구독 한도가 없습니다", "프로바이더가 한도를 알려 주면 표시합니다.", emphasized = false) }
+                    item { NaraNote(title = "관측된 구독 한도가 없습니다", reason = "프로바이더가 한도를 알려 주면 표시합니다.") }
                 }
                 items(
                     count = u.windows.size,
@@ -667,102 +802,79 @@ fun UsageScreen(
                     },
                 ) { index ->
                     val w = u.windows[index]
+                    val usedPercent = w.usedPercent
                     DsCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = w.label,
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val (text, textColor) = when {
-                                w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.accessibleToneTextColor(StatusTone.FAILED)
-                                w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.accessibleToneTextColor(StatusTone.NEEDS) else tokens.fg3
-                                else -> "미확인" to tokens.fg3
+                            Text(w.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                            when (w.level) {
+                                LimitLevel.LIMITED -> StatusPill("한도 도달", StatusTone.FAILED)
+                                LimitLevel.WARNING -> StatusPill("한도 근접", StatusTone.NEEDS)
+                                LimitLevel.OK -> Unit
                             }
-                            Text(
-                                text = text,
-                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
-                                color = textColor,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
                         }
-                        val usedPercent = w.usedPercent
-                        if (usedPercent != null) {
-                            ProgressBar(
-                                fraction = usedPercent / 100f,
-                                color = when (w.level) {
-                                    LimitLevel.OK -> tokens.done
-                                    LimitLevel.WARNING -> tokens.needs
-                                    LimitLevel.LIMITED -> tokens.failed
-                                },
-                            )
-                        }
-                        Text(
-                            UiFormat.resetsLabel(nowMs, w.resetsAtEpochMs) + if (w.stale) " · 오래된 값" else "",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg3,
+                        NaraNum(
+                            label = UiFormat.resetsLabel(nowMs, w.resetsAtEpochMs),
+                            value = when {
+                                usedPercent != null -> usedPercent.toString()
+                                w.level == LimitLevel.LIMITED -> "한도 도달"
+                                else -> null
+                            },
+                            unit = if (usedPercent != null) "% 사용" else "",
+                            limitRatio = usedPercent?.let { it / 100f },
+                            comparison = if (w.level == LimitLevel.LIMITED) "한도 도달" else null,
+                            measuredAt = if (w.stale) "오래된 값" else null,
+                            state = when {
+                                usedPercent == null && w.level != LimitLevel.LIMITED -> NaraLoadState.EMPTY
+                                w.stale -> NaraLoadState.OFFLINE
+                                else -> NaraLoadState.READY
+                            },
                         )
                     }
                 }
                 item { SectionLabel("예산") }
-                if (onBudget != null) item { SettingsRow("예산 알림", subtitle = "일일 한도 설정", onClick = { editing = true }) }
+                if (onBudget != null) item { NaraRow(title = "예산 알림", subtitle = "일일 한도 설정", onClick = { editing = true }) }
                 if (u.budgets.isEmpty()) {
-                    item { NoticeBox("표시할 예산이 없습니다", "설정과 연결 상태를 확인하세요.", emphasized = false) }
+                    item { NaraNote(title = "표시할 예산이 없습니다", reason = "설정과 연결 상태를 확인하세요.") }
                 }
                 items(u.budgets.size) { index ->
                     val b = u.budgets[index]
-                    val budgetFraction = if (b.limitUsd > 0.0) (b.spentUsd / b.limitUsd).toFloat() else 0f
-                    val budgetColor = when (b.level) {
-                        BudgetLevel.OK -> tokens.done
-                        BudgetLevel.WARNING -> tokens.needs
-                        BudgetLevel.EXCEEDED -> tokens.failed
+                    val budgetFraction = if (b.limitUsd > 0.0) (b.spentUsd / b.limitUsd).toFloat() else null
+                    val budgetTone = when (b.level) {
+                        BudgetLevel.OK -> StatusTone.DONE
+                        BudgetLevel.WARNING -> StatusTone.NEEDS
+                        BudgetLevel.EXCEEDED -> StatusTone.FAILED
                     }
                     DsCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = b.label,
-                                modifier = Modifier.weight(1f),
+                                "${b.label} · ${b.periodLabel}",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = tokens.fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            StatusPill(
-                                b.level.labelKo,
-                                when (b.level) {
-                                    BudgetLevel.OK -> StatusTone.DONE
-                                    BudgetLevel.WARNING -> StatusTone.NEEDS
-                                    BudgetLevel.EXCEEDED -> StatusTone.FAILED
-                                },
-                            )
+                            StatusPill(b.level.labelKo, budgetTone)
                         }
-                        Text(b.periodLabel, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                        ProgressBar(fraction = budgetFraction, color = budgetColor)
-                        Text(
-                            "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)}",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.fg2,
+                        NaraNum(
+                            label = "누적 사용",
+                            value = UiFormat.usd(b.spentUsd),
+                            comparison = "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)}",
+                            limitRatio = budgetFraction,
+                            state = NaraLoadState.READY,
                         )
                     }
                 }
                 item {
-                    NoticeBox(
-                        title = "모바일에서는 읽기만 합니다",
-                        body = "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다.",
-                        icon = DsIcons.Lock,
-                        tone = NoticeTone.DANGER,
+                    NaraNote(
+                        title = NaraPhoneLock.DESKTOP_ONLY_NOTICE,
+                        reason = "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다.",
                     )
                 }
             }
@@ -771,34 +883,25 @@ fun UsageScreen(
 }
 
 @Composable
-private fun ProgressBar(fraction: Float, color: androidx.compose.ui.graphics.Color) {
-    val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.pill)
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(8.dp)
-            .clip(shape)
-            .background(tokens.sunk, shape)
-            .border(AgentFlowBorder.hairline, tokens.line, shape),
-    ) {
-        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(8.dp).background(color, shape))
-    }
-}
-
-@Composable
 private fun DailyBars(values: List<Double>, labels: List<String>) {
     val tokens = AgentFlowTokens.colors
     val max = (values.maxOrNull() ?: 0.0).coerceAtLeast(0.0001)
     DsCard {
-        Row(Modifier.fillMaxWidth().height(104.dp), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u), verticalAlignment = Alignment.Bottom) {
+        if (values.size >= 2) {
+            NaraGraphLine(points = values.map { it.toFloat() })
+        }
+        Row(
+            Modifier.fillMaxWidth().height(AgentFlowSpacing.s9u + AgentFlowSpacing.s7u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            verticalAlignment = Alignment.Bottom,
+        ) {
             values.forEach { v ->
                 Box(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight((v / max).toFloat().coerceIn(0.04f, 1f))
                         .clip(RoundedCornerShape(topStart = AgentFlowLegacyRadius.dp3, topEnd = AgentFlowLegacyRadius.dp3))
-                        .background(tokens.running),
+                        .background(tokens.fg3),
                 )
             }
         }
@@ -885,6 +988,312 @@ private fun IncidentCard(row: IncidentDraftRow) {
         }
         Text(row.formatMetaLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         row.linkedIssue?.let { Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
+    }
+}
+
+@Composable
+internal fun GeneralServerSettingsSection(
+    host: HostProfile,
+    workspace: WorkspaceViewModel,
+    writable: Boolean,
+    reachable: Boolean,
+) {
+    val tokens = AgentFlowTokens.colors
+    val sectionScope = workspace.mutationScope
+    var sectionActive by remember(host.id) { mutableStateOf(true) }
+    DisposableEffect(host.id) {
+        sectionActive = true
+        onDispose { sectionActive = false }
+    }
+    var retry by remember(host.id) { mutableStateOf(0) }
+    var loaded by remember(host.id) { mutableStateOf<Loadable<DeskGeneralSettings>>(Loadable.Loading) }
+    var saveNotice by remember(host.id) { mutableStateOf<String?>(null) }
+    var saveError by remember(host.id) { mutableStateOf<String?>(null) }
+    var editingStyle by remember(host.id) { mutableStateOf(false) }
+    var editingCompact by remember(host.id) { mutableStateOf(false) }
+    val canEdit = writable && reachable
+
+    androidx.compose.runtime.LaunchedEffect(host, retry) {
+        loaded = Loadable.Loading
+        workspace.generalSettings(host)
+            .onSuccess { loaded = Loadable.Loaded(it) }
+            .onFailure { loaded = Loadable.Failed(it.message ?: "설정을 불러오지 못했습니다.") }
+    }
+
+    when (val state = loaded) {
+        Loadable.Idle, Loadable.Loading -> {
+            NaraRow(title = "답변 말투 · 대화 압축", state = NaraLoadState.LOADING)
+        }
+        is Loadable.Failed -> {
+            NaraNote(
+                title = "서버 설정을 불러오지 못했습니다",
+                reason = state.message,
+                actionLabel = "다시 시도",
+                onAction = { retry++ },
+                isError = true,
+            )
+        }
+        is Loadable.Loaded -> {
+            val current = state.value
+            val preset = ResponseStylePreset.fromWire(current.responseStylePreset)
+            if (preset != null) {
+                NaraRow(
+                    title = "답변 말투",
+                    subtitle = preset.labelKo,
+                    trailing = if (canEdit) "변경" else null,
+                    onClick = if (canEdit) ({ editingStyle = true }) else null,
+                )
+            }
+            val compactLabel = current.autoCompactThresholdPercent?.let { "${it}%" } ?: "모델에 맡기기"
+            NaraRow(
+                title = "대화 압축",
+                subtitle = compactLabel,
+                trailing = if (canEdit) "변경" else null,
+                onClick = if (canEdit) ({ editingCompact = true }) else null,
+            )
+            if (!canEdit) {
+                Text(
+                    text = NaraPhoneLock.DESKTOP_ONLY_NOTICE,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+                )
+            }
+            Text(
+                text = "자동 압축 비율을 정합니다. 대화 입력창에는 세션 압축 버튼만 둡니다.",
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg3,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+            )
+            saveNotice?.let {
+                NaraNote(title = it, actionLabel = "닫기", onAction = { saveNotice = null })
+            }
+            saveError?.let {
+                NaraNote(title = "저장하지 못했어요", reason = it, isError = true, actionLabel = "닫기", onAction = { saveError = null })
+            }
+
+            if (editingStyle && preset != null && canEdit) {
+                ResponseStyleSheet(
+                    initialPreset = preset,
+                    initialCustomText = current.responseStyleCustomText,
+                    onDismiss = { editingStyle = false },
+                    onSaveFailure = { if (sectionActive) saveError = it },
+                    saveScope = sectionScope,
+                    onSave = { nextPreset, nextCustom ->
+                        workspace.apply(host, WorkspaceEdit.ResponseStyle(nextPreset.wire, nextCustom))
+                            .onSuccess {
+                                if (sectionActive) {
+                                    saveError = null
+                                    saveNotice = "답변 말투를 저장했습니다."
+                                    retry++
+                                }
+                            }
+                            .onFailure {
+                                if (sectionActive) {
+                                    saveError = it.message ?: "답변 말투를 저장하지 못했습니다."
+                                }
+                            }
+                    },
+                )
+            }
+
+            if (editingCompact && canEdit) {
+                AutoCompactSheet(
+                    initialPercent = current.autoCompactThresholdPercent,
+                    onDismiss = { editingCompact = false },
+                    onSaveFailure = { if (sectionActive) saveError = it },
+                    saveScope = sectionScope,
+                    onSave = { nextPct ->
+                        workspace.apply(host, WorkspaceEdit.AutoCompact(nextPct))
+                            .onSuccess {
+                                if (sectionActive) {
+                                    saveError = null
+                                    saveNotice = "대화 압축 설정을 저장했습니다."
+                                    retry++
+                                }
+                            }
+                            .onFailure {
+                                if (sectionActive) {
+                                    saveError = it.message ?: "대화 압축 설정을 저장하지 못했습니다."
+                                }
+                            }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResponseStyleSheet(
+    initialPreset: ResponseStylePreset,
+    initialCustomText: String,
+    onDismiss: () -> Unit,
+    onSaveFailure: (String) -> Unit,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
+    onSave: suspend (ResponseStylePreset, String) -> Result<String>,
+) {
+    var selected by remember { mutableStateOf(initialPreset) }
+    var customText by remember { mutableStateOf(initialCustomText) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        active = true
+        onDispose { active = false }
+    }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
+    val customValid = selected != ResponseStylePreset.CUSTOM ||
+        (customText.trim().isNotEmpty() && customText.length <= ResponseStylePreset.CUSTOM_MAX_CHARS)
+    val tokens = AgentFlowTokens.colors
+    NaraSheet(
+        title = "답변 말투",
+        sheetId = "settings-response-style",
+        onDismiss = { currentOnDismiss() },
+        primaryLabel = if (busy) "저장 중" else "말투 적용",
+        primaryEnabled = customValid && !busy,
+        onPrimary = {
+            if (busy || !customValid) return@NaraSheet
+            busy = true
+            error = null
+            saveScope.launch {
+                try {
+                    val textToSend = if (selected == ResponseStylePreset.CUSTOM) customText.trim() else initialCustomText
+                    onSave(selected, textToSend)
+                        .onSuccess { if (active) currentOnDismiss() }
+                        .onFailure { err ->
+                            val msg = err.message ?: "답변 말투를 저장하지 못했습니다."
+                            if (active) {
+                                error = msg
+                            } else {
+                                currentOnSaveFailure(msg)
+                            }
+                        }
+                } finally {
+                    if (active) busy = false
+                }
+            }
+        },
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                ResponseStylePreset.entries.forEach { option ->
+                    val isSelected = selected == option
+                    NaraRow(
+                        title = option.labelKo,
+                        selected = isSelected,
+                        trailing = if (isSelected) "선택됨" else null,
+                        onClick = if (busy) null else ({ selected = option }),
+                    )
+                }
+                if (selected == ResponseStylePreset.CUSTOM) {
+                    OutlinedTextField(
+                        value = customText,
+                        onValueChange = { customText = it },
+                        label = { Text("직접 입력 (최대 ${ResponseStylePreset.CUSTOM_MAX_CHARS}자)") },
+                        enabled = !busy,
+                        isError = !customValid,
+                        modifier = Modifier.fillMaxWidth().testTag("settings-response-style-custom-input"),
+                    )
+                    Text(
+                        text = "${customText.length} / ${ResponseStylePreset.CUSTOM_MAX_CHARS}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (customText.length > ResponseStylePreset.CUSTOM_MAX_CHARS) tokens.failed else tokens.fg3,
+                    )
+                }
+                error?.let { NaraNote(title = "저장하지 못했어요", reason = it, isError = true) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoCompactSheet(
+    initialPercent: Int?,
+    onDismiss: () -> Unit,
+    onSaveFailure: (String) -> Unit,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
+    onSave: suspend (Int?) -> Result<String>,
+) {
+    var autoMode by remember { mutableStateOf(initialPercent == null) }
+    var textValue by remember { mutableStateOf(initialPercent?.toString().orEmpty()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        active = true
+        onDispose { active = false }
+    }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
+    val parsedPct = textValue.trim().toIntOrNull()?.takeIf { it in 1..100 }
+    val canSave = autoMode || parsedPct != null
+    val presets = listOf(50, 60, 70, 80, 90)
+    NaraSheet(
+        title = "대화 압축",
+        sheetId = "settings-auto-compact",
+        onDismiss = { currentOnDismiss() },
+        primaryLabel = if (busy) "저장 중" else "저장",
+        primaryEnabled = canSave && !busy,
+        onPrimary = {
+            if (busy || !canSave) return@NaraSheet
+            busy = true
+            error = null
+            saveScope.launch {
+                try {
+                    onSave(if (autoMode) null else parsedPct)
+                        .onSuccess { if (active) currentOnDismiss() }
+                        .onFailure { err ->
+                            val msg = err.message ?: "대화 압축 설정을 저장하지 못했습니다."
+                            if (active) {
+                                error = msg
+                            } else {
+                                currentOnSaveFailure(msg)
+                            }
+                        }
+                } finally {
+                    if (active) busy = false
+                }
+            }
+        },
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                NaraRow(
+                    title = "모델에 맡기기",
+                    selected = autoMode,
+                    trailing = if (autoMode) "선택됨" else null,
+                    onClick = if (busy) null else ({ autoMode = true }),
+                )
+                presets.forEach { pct ->
+                    val isSelected = !autoMode && parsedPct == pct
+                    NaraRow(
+                        title = "${pct}%",
+                        selected = isSelected,
+                        trailing = if (isSelected) "선택됨" else null,
+                        onClick = if (busy) null else ({
+                            autoMode = false
+                            textValue = pct.toString()
+                        }),
+                    )
+                }
+                OutlinedTextField(
+                    value = textValue,
+                    onValueChange = {
+                        autoMode = false
+                        textValue = it
+                    },
+                    label = { Text("직접 비율 입력 (1–100%)") },
+                    singleLine = true,
+                    enabled = !busy,
+                    isError = !autoMode && parsedPct == null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth().testTag("settings-auto-compact-input"),
+                )
+                error?.let { NaraNote(title = "저장하지 못했어요", reason = it, isError = true) }
+            }
+        }
     }
 }
 

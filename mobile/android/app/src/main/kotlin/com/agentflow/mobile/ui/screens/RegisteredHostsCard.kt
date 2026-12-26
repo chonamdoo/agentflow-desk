@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -20,6 +19,9 @@ import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
@@ -35,6 +37,7 @@ internal fun RegisteredHostsCard(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
     var removingId by rememberSaveable { mutableStateOf<String?>(null) }
     DsCard(modifier.testTag("settings-registered-hosts"), contentPadding = 0) {
         Column(Modifier.padding(horizontal = AgentFlowSpacing.s3_5u)) {
@@ -63,7 +66,31 @@ internal fun RegisteredHostsCard(
                         ) { Text(if (busy) "처리 중" else "이 컴퓨터로 바꾸기") }
                     }
                     TextButton(
-                        onClick = { removingId = profile.id },
+                        onClick = {
+                            val body = buildString {
+                                append("이 휴대폰에 저장된 연결 정보만 지웁니다. 다시 쓰려면 새 QR로 연결해야 합니다. ")
+                                append("그 컴퓨터에 남은 이 기기의 등록은 그 컴퓨터의 기기 목록에서 따로 해제해 주세요.")
+                                if (profile.id == activeHostId) {
+                                    append(
+                                        if (hosts.size > 1) " 지금 쓰는 컴퓨터라서 지우면 다른 등록 컴퓨터로 바뀝니다."
+                                        else " 지금 쓰는 컴퓨터라서 지우면 연결이 끊깁니다.",
+                                    )
+                                }
+                            }
+                            val spec = NaraAlertSpec(
+                                title = "${profile.displayName} 컴퓨터를 목록에서 지울까요?",
+                                body = body,
+                                confirmLabel = "지우기",
+                                cancelLabel = "취소",
+                                destructive = true,
+                                onConfirm = { onRemoveHost(profile.id) },
+                            )
+                            if (sheetController != null) {
+                                sheetController.openAlert(spec)
+                            } else {
+                                removingId = profile.id
+                            }
+                        },
                         enabled = !busy,
                         modifier = Modifier.testTag("settings-host-remove-${profile.id}"),
                     ) { Text("목록에서 지우기", color = if (busy) tokens.fg4 else tokens.failed) }
@@ -72,30 +99,32 @@ internal fun RegisteredHostsCard(
         }
     }
     hosts.firstOrNull { it.id == removingId }?.let { target ->
-        AlertDialog(
-            onDismissRequest = { removingId = null },
-            title = { Text("${target.displayName} 컴퓨터를 목록에서 지울까요?") },
-            text = {
-                Text(
-                    buildString {
-                        append("이 휴대폰에 저장된 연결 정보만 지웁니다. 다시 쓰려면 새 QR로 연결해야 합니다. ")
-                        append("그 컴퓨터에 남은 이 기기의 등록은 그 컴퓨터의 기기 목록에서 따로 해제해 주세요.")
-                        if (target.id == activeHostId) {
-                            append(
-                                if (hosts.size > 1) " 지금 쓰는 컴퓨터라서 지우면 다른 등록 컴퓨터로 바뀝니다."
-                                else " 지금 쓰는 컴퓨터라서 지우면 연결이 끊깁니다.",
-                            )
-                        }
-                    },
+        val body = buildString {
+            append("이 휴대폰에 저장된 연결 정보만 지웁니다. 다시 쓰려면 새 QR로 연결해야 합니다. ")
+            append("그 컴퓨터에 남은 이 기기의 등록은 그 컴퓨터의 기기 목록에서 따로 해제해 주세요.")
+            if (target.id == activeHostId) {
+                append(
+                    if (hosts.size > 1) " 지금 쓰는 컴퓨터라서 지우면 다른 등록 컴퓨터로 바뀝니다."
+                    else " 지금 쓰는 컴퓨터라서 지우면 연결이 끊깁니다.",
                 )
+            }
+        }
+        val spec = NaraAlertSpec(
+            title = "${target.displayName} 컴퓨터를 목록에서 지울까요?",
+            body = body,
+            confirmLabel = "지우기",
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                removingId = null
+                onRemoveHost(target.id)
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    removingId = null
-                    onRemoveHost(target.id)
-                }) { Text("지우기", color = tokens.failed) }
-            },
-            dismissButton = { TextButton(onClick = { removingId = null }) { Text("취소") } },
+            onDismiss = { removingId = null },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = spec.onConfirm,
+            onDismiss = spec.onDismiss,
         )
     }
 }
