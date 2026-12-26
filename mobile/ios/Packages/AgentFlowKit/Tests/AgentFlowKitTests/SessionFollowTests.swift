@@ -265,9 +265,10 @@ final class SessionFollowTests: XCTestCase {
         XCTAssertTrue(opened.screen.press(card))
         XCTAssertEqual(opened.followed.ids, ["t", "t"])
         opened.store.send(.open(sessionId: "t", projectName: "", cachedSession: nil))
-        await waitForScreen("없는 대화") { opened.store.state.errorMessage != nil && !opened.store.state.isFetching }
+        await waitForScreen("없는 대화") { opened.store.state.accessState.isUnavailable && !opened.store.state.isFetching }
         XCTAssertEqual(opened.store.state.messages, [])
         await reopenOld(opened)
+        XCTAssertFalse(opened.store.state.accessState.isUnavailable)
         XCTAssertNil(opened.store.state.errorMessage)
         XCTAssertEqual(opened.store.state.composerText, "남길 글")
         XCTAssertNotNil(opened.screen.element(card))
