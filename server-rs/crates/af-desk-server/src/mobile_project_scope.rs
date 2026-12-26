@@ -1118,6 +1118,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(
+        "session.todo_plan.changed",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
         "session.tool_approval.requested",
         RealtimeEventScopePolicy::SessionBound,
     ),

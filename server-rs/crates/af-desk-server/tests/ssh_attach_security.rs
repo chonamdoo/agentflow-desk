@@ -2117,10 +2117,19 @@ async fn ssh_attach_revocation_and_sign_out_terminate_active_workbench_browser_w
     let ws_a_closed = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
         .await
         .expect("revoked attach /ws/browser still open");
-    assert!(
-        matches!(ws_a_closed, None | Some(Ok(Message::Close(_)) | Err(_))),
-        "revoked attach /ws/browser received unexpected frame: {ws_a_closed:?}"
-    );
+    match ws_a_closed {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(
+                frame.code,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4001),
+                "revoked attach /ws/browser close frame: {frame:?}"
+            );
+            assert_eq!(frame.reason.as_str(), "session_revoked");
+        }
+        other => {
+            panic!("revoked attach /ws/browser expected close 4001 session_revoked, got: {other:?}")
+        }
+    }
 
     let mut retry_a_req = format!("ws://127.0.0.1:{attach_port}{browser_ws_path}")
         .into_client_request()
@@ -2177,10 +2186,19 @@ async fn ssh_attach_revocation_and_sign_out_terminate_active_workbench_browser_w
     let ws_b_closed = tokio::time::timeout(Duration::from_secs(2), ws_b.next())
         .await
         .expect("signed-out attach /ws/browser still open");
-    assert!(
-        matches!(ws_b_closed, None | Some(Ok(Message::Close(_)) | Err(_))),
-        "signed-out attach /ws/browser received unexpected frame: {ws_b_closed:?}"
-    );
+    match ws_b_closed {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(
+                frame.code,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4001),
+                "signed-out attach /ws/browser close frame: {frame:?}"
+            );
+            assert_eq!(frame.reason.as_str(), "session_revoked");
+        }
+        other => panic!(
+            "signed-out attach /ws/browser expected close 4001 session_revoked, got: {other:?}"
+        ),
+    }
 
     let mut retry_b_req = format!("ws://127.0.0.1:{attach_port}{browser_ws_path}")
         .into_client_request()

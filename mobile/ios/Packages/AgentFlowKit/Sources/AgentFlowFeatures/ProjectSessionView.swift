@@ -12,8 +12,10 @@ import AppKit
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.composerUsageSource) private var usageSource
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -84,6 +86,8 @@ public struct ProjectSessionView: View {
         view.focus = focus
         return view
     }
+
+    var openMovedSession: ((String) -> Void)?
 
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
@@ -194,6 +198,17 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private var checkUsageRequest: CompletionCheckUsageRequest {
+        let isOpen = store.state.sessionId == sessionId
+            && projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        return CompletionCheckUsageRequest(
+            source: usageSource,
+            sessionId: sessionId,
+            checks: isOpen ? store.state.completionChecks : [],
+            attempt: checkUsage.attempt
+        )
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && !estopActive
@@ -278,7 +293,7 @@ public struct ProjectSessionView: View {
                             estopActive: estopActive,
                             hostMode: hostMode,
                             isConnected: hostId != nil
-                        ),
+                        ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
                     )
@@ -352,6 +367,8 @@ public struct ProjectSessionView: View {
                     disconnected: disconnected,
                     palette: palette
                 )
+
+                MovedSessionCard(destination: state.movedToBySessionId[sessionId], open: openMovedSession)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
@@ -365,6 +382,7 @@ public struct ProjectSessionView: View {
         }
         .refreshable {
             store.send(.forceRefresh)
+            checkUsage.retryIfFailed()
             workItemsRefreshToken &+= 1
             await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
@@ -474,6 +492,7 @@ public struct ProjectSessionView: View {
         .onChange(of: turnTransitionKey) { _, _ in
             dismissStopConfirmation()
         }
+        .modifier(FollowMovedSession(store: store, sessionId: sessionId, open: openMovedSession))
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
             pendingChoiceBlockId = nil
@@ -481,6 +500,7 @@ public struct ProjectSessionView: View {
         .onChange(of: scenePhase) { oldPhase, newPhase in
             liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
+                checkUsage.retryIfFailed()
                 workItemsRefreshToken &+= 1
             }
         }
@@ -528,6 +548,7 @@ public struct ProjectSessionView: View {
                 onRefresh: refresh
             )
         }
+        .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
@@ -631,7 +652,15 @@ public struct ProjectSessionView: View {
             || state.isSendBusy
             || state.isAwaitingReply
         let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+        let usageRequest = checkUsageRequest
+        let completionChecks = CompletionCheckPlacement(
+            checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
+            returns: state.automaticReturns,
+            messageIds: state.messages.map(\.id),
+            isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        )
         questionCards(after: nil, state: state, isConnected: !disconnected)
+        CompletionCheckList(entries: completionChecks.leading)
         ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
             let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
             let isLatest = offset == lastAssistantOffset && !trailingHasUser
@@ -642,9 +671,11 @@ public struct ProjectSessionView: View {
                 canChoose: isLatest && canCompose && !choiceBlocked
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+            CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
-        if state.isSendBusy {
+        CompletionCheckList(entries: completionChecks.trailing)
+        if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
                 : "메시지 전송 중…"

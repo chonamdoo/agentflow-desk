@@ -39,6 +39,7 @@ fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite()
                 title: "Claim done without proof".to_string(),
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: None,
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -54,6 +55,7 @@ fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite()
             UpsertSessionWorkItemInput {
                 id: Some("wi-real".to_string()),
                 title: "Run unit tests".to_string(),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -66,6 +68,7 @@ fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite()
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: Some(Some("   ".to_string())),
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
@@ -94,6 +97,7 @@ fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite()
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: Some(Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE.to_string())),
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
@@ -116,6 +120,7 @@ fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite()
             &created.item.id,
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_DROPPED_BY_USER.to_string()),
+                expected_revision: Some(2),
                 ..Default::default()
             },
         )
@@ -146,6 +151,7 @@ fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_do
                 title: "Preseeded open item".to_string(),
                 status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
                 evidence_ref: Some("pending".to_string()),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -159,6 +165,7 @@ fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_do
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: None,
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
@@ -176,6 +183,7 @@ fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_do
                 title: "Preseeded open item".to_string(),
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: None,
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
@@ -192,6 +200,7 @@ fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_do
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: Some(Some("cargo test PASS".to_string())),
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
@@ -204,6 +213,7 @@ fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_do
             "wi-preseed",
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                expected_revision: Some(2),
                 ..Default::default()
             },
         )
@@ -218,6 +228,7 @@ fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_do
             TransitionSessionWorkItemInput {
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: None,
+                expected_revision: Some(3),
                 ..Default::default()
             },
         )
@@ -254,6 +265,7 @@ fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
             UpsertSessionWorkItemInput {
                 id: Some("wi-1".to_string()),
                 title: "Session A item".to_string(),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -264,6 +276,7 @@ fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
             UpsertSessionWorkItemInput {
                 id: Some("wi-1".to_string()),
                 title: "Session B item".to_string(),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -279,6 +292,7 @@ fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
                 id: Some("wi-long".to_string()),
                 title: "Long constraint".to_string(),
                 verbatim_constraint: Some("x".repeat(2_001)),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -294,6 +308,7 @@ fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
             UpsertSessionWorkItemInput {
                 id: Some(format!("wi-cap-{idx}")),
                 title: format!("Item {idx}"),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -305,6 +320,7 @@ fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
             UpsertSessionWorkItemInput {
                 id: Some("wi-cap-overflow".to_string()),
                 title: "Overflow item".to_string(),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -331,6 +347,7 @@ fn archived_session_and_archived_project_reject_writes_while_preserving_reads() 
         UpsertSessionWorkItemInput {
             id: Some("wi-arch-1".to_string()),
             title: "Before archive".to_string(),
+            expected_revision: Some(0),
             ..Default::default()
         },
     )
@@ -395,6 +412,7 @@ fn archived_session_and_archived_project_reject_writes_while_preserving_reads() 
         UpsertSessionWorkItemInput {
             id: Some("wi-proj-1".to_string()),
             title: "Before project archive".to_string(),
+            expected_revision: Some(0),
             ..Default::default()
         },
     )
@@ -465,12 +483,14 @@ fn batch_upsert_commits_atomically_and_rolls_back_all_on_single_failure() {
         UpsertSessionWorkItemInput {
             id: Some("wi-b1".to_string()),
             title: "Valid item 1".to_string(),
+            expected_revision: Some(0),
             actor: WorkItemActor::AgentMcp,
             ..Default::default()
         },
         UpsertSessionWorkItemInput {
             id: Some("wi-b2".to_string()),
             title: "Valid item 2".to_string(),
+            expected_revision: Some(0),
             actor: WorkItemActor::AgentMcp,
             ..Default::default()
         },
@@ -478,6 +498,7 @@ fn batch_upsert_commits_atomically_and_rolls_back_all_on_single_failure() {
             id: Some("wi-b3".to_string()),
             title: "Forbidden dropped status".to_string(),
             status: Some(WORK_ITEM_STATUS_DROPPED_BY_USER.to_string()),
+            expected_revision: Some(0),
             actor: WorkItemActor::AgentMcp,
             ..Default::default()
         },
@@ -502,6 +523,7 @@ fn batch_upsert_commits_atomically_and_rolls_back_all_on_single_failure() {
             origin_turn_seq: Some(idx),
             title: format!("Atomic batch task {idx}"),
             verbatim_constraint: Some(format!("Constraint {idx}")),
+            expected_revision: Some(0),
             actor: WorkItemActor::AgentMcp,
             ..Default::default()
         })
@@ -522,6 +544,7 @@ fn batch_upsert_commits_atomically_and_rolls_back_all_on_single_failure() {
         .map(|idx| UpsertSessionWorkItemInput {
             id: Some(format!("wi-cap-{idx}")),
             title: format!("Cap task {idx}"),
+            expected_revision: Some(0),
             actor: WorkItemActor::AgentMcp,
             ..Default::default()
         })
@@ -642,6 +665,7 @@ fn legacy_single_pk_work_items_table_preserves_assignee_dependencies_and_revisio
             UpsertSessionWorkItemInput {
                 id: Some("wi-1".to_string()),
                 title: "New B".to_string(),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )

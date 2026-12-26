@@ -193,7 +193,6 @@ struct TranscriptSearch: View {
             .onChange(of: ownerOnly) { _, _ in restart() }
             .onChange(of: store.state.projects) { _, rows in
                 if let projectId, !rows.contains(where: { $0.id == projectId }) { self.projectId = nil }
-                restart()
             }
             .onChange(of: request.session) { _, _ in
                 ownerViewModel.resetForConnectionChange(

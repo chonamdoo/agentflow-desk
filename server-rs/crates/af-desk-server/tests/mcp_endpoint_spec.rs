@@ -1362,7 +1362,7 @@ async fn mcp_session_work_items_enforce_per_session_scope_and_host_only_terminal
             "method": "tools/call",
             "params": {
                 "name": "desk.session.work_items.transition",
-                "arguments": { "itemId": item_id, "status": "verified_done" }
+                "arguments": { "itemId": item_id, "status": "verified_done", "expectedRevision": 1 }
             }
         }),
     )

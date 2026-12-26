@@ -9,17 +9,31 @@ const REFUSAL_KEYS: ReadonlyMap<string, MessageKey> = new Map([
   ["composition_needs_managed", "role.swarmWorkflowNeedsManaged"],
 ]);
 
+const AFTER_APPROVAL_REFUSAL_KEYS: ReadonlyMap<string, MessageKey> = new Map([
+  ["composition_changed", "role.swarmWorkflowChangedAfterApproval"],
+]);
+
 const ENDING_KEYS: ReadonlyMap<string, MessageKey> = new Map([
   ["report", "role.swarmWorkflowReport"],
   ["pr", "role.swarmWorkflowPr"],
 ]);
 
+function refusalMessageKey(code: unknown, afterApproval: boolean): MessageKey | undefined {
+  if (typeof code !== "string") return undefined;
+  if (afterApproval) {
+    const postKey = AFTER_APPROVAL_REFUSAL_KEYS.get(code);
+    if (postKey) return postKey;
+  }
+  return REFUSAL_KEYS.get(code);
+}
+
 export function planRefusalToast(
   { code, message }: { readonly code?: unknown; readonly message: string },
   t: (key: MessageKey) => string,
   summary?: string,
+  afterApproval = false,
 ): readonly [title: string, options: { readonly description?: string }] {
-  const key = typeof code === "string" ? REFUSAL_KEYS.get(code) : undefined;
+  const key = refusalMessageKey(code, afterApproval);
   if (!key) return [message, { description: summary }];
   return [t(key), { description: [summary, message].filter(Boolean).join(" · ") }];
 }

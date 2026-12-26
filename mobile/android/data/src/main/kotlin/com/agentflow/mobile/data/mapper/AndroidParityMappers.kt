@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardConfirmed
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardDeleteReceipt
 import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardLayout
@@ -12,6 +13,7 @@ import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardMilestone
 import com.agentflow.mobile.core.model.BotDashboardPreview
 import com.agentflow.mobile.core.model.BotDashboardPreviewReceipt
+import com.agentflow.mobile.core.model.BotDashboardRestoreReceipt
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStarterQuestion
 import com.agentflow.mobile.core.model.BotDashboardStateKind
@@ -35,12 +37,15 @@ import com.agentflow.mobile.core.network.dto.CompactReceiptDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmReceiptDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmedDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionDto
+import com.agentflow.mobile.core.network.dto.DashboardDeleteResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardEvidenceDto
 import com.agentflow.mobile.core.network.dto.DashboardMetricDto
+import com.agentflow.mobile.core.network.dto.DashboardMetricsResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
+import com.agentflow.mobile.core.network.dto.DashboardRestoreResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardStarterDto
 import com.agentflow.mobile.core.network.dto.MemoryForgetReceiptDto
 import com.agentflow.mobile.core.network.dto.MemoryListResponseDto
@@ -366,6 +371,50 @@ object AndroidParityMappers {
         )
     }
 
+    fun mapDashboardMetrics(
+        dto: DashboardMetricsResponseDto,
+        expectedBotId: String,
+    ): List<BotDashboardMetric> {
+        val botId = requireText(dto.botId, "botId")
+        if (botId != expectedBotId) invalid("봇 식별자가 일치하지 않습니다.", "bot_id_mismatch")
+        return requireValue(dto.metrics, "metrics").map(::mapMetric)
+    }
+
+    fun mapDashboardDeleteReceipt(
+        dto: DashboardDeleteResponseDto,
+        expectedBotId: String,
+    ): BotDashboardDeleteReceipt {
+        val ok = requireValue(dto.ok, "ok")
+        if (!ok) invalid("대시보드 삭제가 서버에서 확인되지 않았습니다.", "dashboard_delete_failed")
+        val botId = requireText(dto.botId, "botId")
+        if (botId != expectedBotId) invalid("봇 식별자가 일치하지 않습니다.", "bot_id_mismatch")
+        val state = requireText(dto.state, "state")
+        if (state != "deleted") invalid("대시보드 삭제 상태가 올바르지 않습니다.", "dashboard_delete_invalid")
+        return BotDashboardDeleteReceipt(
+            ok = ok,
+            botId = botId,
+            deletedAt = requireValue(dto.deletedAt, "deletedAt"),
+            canRestore = requireValue(dto.canRestore, "canRestore"),
+        )
+    }
+
+    fun mapDashboardRestoreReceipt(
+        dto: DashboardRestoreResponseDto,
+        expectedBotId: String,
+    ): BotDashboardRestoreReceipt {
+        val ok = requireValue(dto.ok, "ok")
+        val restored = requireValue(dto.restored, "restored")
+        if (!ok || !restored) invalid("대시보드 복구가 서버에서 확인되지 않았습니다.", "dashboard_restore_failed")
+        val botId = requireText(dto.botId, "botId")
+        if (botId != expectedBotId) invalid("봇 식별자가 일치하지 않습니다.", "bot_id_mismatch")
+        return BotDashboardRestoreReceipt(
+            ok = ok,
+            botId = botId,
+            restored = restored,
+            confirmedVersion = requireValue(dto.confirmedVersion, "confirmedVersion"),
+        )
+    }
+
     fun mapMemoryNote(dto: MemoryNoteDto, expectedBotId: String): BotMemoryNote {
         val botId = requireText(dto.botId, "note.botId")
         if (botId != expectedBotId) invalid("메모리의 봇 식별자가 일치하지 않습니다.", "bot_id_mismatch")
@@ -485,7 +534,7 @@ object AndroidParityMappers {
 
     fun mapProjectAddReceipt(
         dto: ProjectAddReceiptDto,
-        requestedPath: String,
+        requestedPath: String? = null,
     ): ProjectAddReceipt {
         val timedOut = requireValue(dto.timedOut, "timedOut")
         val code = requireValue(dto.code, "code")
@@ -507,10 +556,12 @@ object AndroidParityMappers {
         val projectPath = (project["path"] as? JsonPrimitive)?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: invalid("등록된 프로젝트 경로가 응답에 없습니다.", "registration_missing_path")
-        val normalizedReq = requestedPath.trim().trimEnd('/').ifEmpty { "/" }
-        val normalizedResp = projectPath.trimEnd('/').ifEmpty { "/" }
-        if (normalizedResp != normalizedReq) {
-            invalid("서버에 등록된 경로($projectPath)가 요청 경로($requestedPath)와 다릅니다.", "registration_path_mismatch")
+        if (requestedPath != null) {
+            val normalizedReq = requestedPath.trim().trimEnd('/').ifEmpty { "/" }
+            val normalizedResp = projectPath.trimEnd('/').ifEmpty { "/" }
+            if (normalizedResp != normalizedReq) {
+                invalid("서버에 등록된 경로($projectPath)가 요청 경로($requestedPath)와 다릅니다.", "registration_path_mismatch")
+            }
         }
         val name = (project["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         return ProjectAddReceipt(
