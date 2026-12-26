@@ -585,6 +585,7 @@ data class DeskSnapshot(
     val providers: ProviderDirectory = ProviderDirectory(),
     val followupsEnabled: Boolean = true,
     val followupsSendOnClick: Boolean = false,
+    val knownSessionIds: Set<String>? = null,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
