@@ -285,6 +285,17 @@ fun AgentFlowAppShell(
             homeViewModel.refresh()
         }
     }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.approvalsChanges.collect {
+            homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(inboxState.lastOutcome) {
+        val outcome = inboxState.lastOutcome ?: return@LaunchedEffect
+        if (outcome.awaitingSnapshot || outcome.approvalId in inboxState.terminalApprovalIds) {
+            homeViewModel.refresh()
+        }
+    }
 
     LaunchedEffect(backStack) { backStack.ensureShellRoot() }
     val dispatch = remember(backStack, snackbarHostState) {
@@ -990,6 +1001,7 @@ fun AgentFlowAppShell(
                             projectSessionViewModel.closeSession(key.sessionId)
                         }
                     }
+                    FollowNewSession(projectSessionState, key.sessionId, backStack) { homeViewModel.refresh() }
                     val sessionSynced = projectSessionState.sessionId == key.sessionId
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
@@ -1031,6 +1043,9 @@ fun AgentFlowAppShell(
                         hostResourcesState = hostResourcesState,
                         currentProjectId = currentHostProjectId,
                         onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
+                        followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
+                        followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
+                        onSendFollowup = projectSessionViewModel::sendFollowup,
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&

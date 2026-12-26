@@ -1,0 +1,15 @@
+mod approved_recall_tests;
+mod archived_turns_tests;
+mod completion_checks_db;
+mod conversation_recall_tests;
+mod db_batch3_sessions_bots;
+mod dc4_conversation_refs;
+mod derived_sessions_tests;
+mod idle_compaction;
+mod pm_swarm_db;
+mod pm_swarm_tests;
+mod pm_swarm_work_tests;
+mod restart_cut_tests;
+mod session_todos_db;
+mod session_work_key_conflicts;
+mod subagent_stop_tests;

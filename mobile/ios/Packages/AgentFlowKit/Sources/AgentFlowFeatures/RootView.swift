@@ -88,6 +88,17 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(
+            \.projectWorkspaceContext,
+            ProjectWorkspaceContext(
+                notifications: stores.notifications.state.items,
+                readNotificationIds: stores.notifications.state.readIds,
+                lastReadAt: stores.notifications.state.lastReadAt,
+                approvals: stores.inbox.state.approvals,
+                estopActive: stores.halt.state.estop.active
+            )
+        )
+        .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
                 router.reconcileProjects([])
@@ -553,7 +564,7 @@ public struct RootView: View {
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
         }
-        .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
+        .onChange(of: stores.inbox.state.handledRevision) { _, _ in
             stores.refreshData()
         }
         .onChange(of: stores.bots.state.lastDeletedBotId) { _, deletedBotId in
@@ -669,7 +680,8 @@ public struct RootView: View {
                 inbox: stores.inbox,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                onOpenApproval: { router.push(.approval(approvalId: $0)) }
             )
         case .runEvidence(let cardId):
             if let card = stores.board.state.cards.first(where: { $0.id == cardId }) {
@@ -677,7 +689,8 @@ public struct RootView: View {
                     evidence: stores.evidence,
                     card: card,
                     authenticate: { await stores.authenticate(reason: "\(card.title) 변경 내용과 검증 결과를 엽니다") },
-                    loadImage: { try await stores.loadEvidenceImage($0) }
+                    loadImage: { try await stores.loadEvidenceImage($0) },
+                    runActionsBlocked: RunActionGate.blockedReason(scope: stores.connection.state.activeProfile?.scope)
                 )
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
@@ -713,7 +726,8 @@ public struct RootView: View {
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
-                hostResourcesStore: stores.hostResources
+                hostResourcesStore: stores.hostResources,
+                liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(

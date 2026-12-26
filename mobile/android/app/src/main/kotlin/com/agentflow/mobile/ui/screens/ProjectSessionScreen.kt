@@ -73,6 +73,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
@@ -163,6 +164,9 @@ fun ProjectSessionScreen(
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    followupsEnabled: Boolean = true,
+    followupsSendOnClick: Boolean = false,
+    onSendFollowup: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -420,14 +424,44 @@ fun ProjectSessionScreen(
                     return@items
                 }
                 SessionMessageRow(
-                    state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    message = state.messages[index],
+                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                        onEditInput(nextInput)
+                    } else {
+                        null
+                    },
                 )
             }
-            reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            if (state.activeTodoPlan != null) {
+                val outerTurn = when {
+                    session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank() ->
+                        com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
+                    state.activeTodoPlanOuterTurnState != null -> state.activeTodoPlanOuterTurnState
+                    else -> when (session?.status?.trim()?.lowercase()) {
+                        "interrupted", "cancelled", "canceled", "failed", "stopped", "aborted", "error" ->
+                            com.agentflow.mobile.core.model.TodoOuterTurnState.INTERRUPTED
+                        else -> com.agentflow.mobile.core.model.TodoOuterTurnState.COMPLETED
+                    }
+                }
+                activeTodoPlanItem(
+                    plan = state.activeTodoPlan,
+                    outerTurnState = outerTurn,
+                    onOpenList = { todoSheetOpen = true },
+                )
+            } else {
+                reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            }
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
+                }
+            }
+            state.continuedSessionId?.let { next ->
+                item(key = "continued-conversation") {
+                    ContinuedConversationCard { onOpenExistingSession?.invoke(next, state.projectName) }
                 }
             }
             if (state.isSending) {
@@ -546,17 +580,32 @@ fun ProjectSessionScreen(
                     ),
                 )
             }
-            val todoList = state.reportedTodo
-            if (todoList != null && todoList.todos.isNotEmpty()) {
-                add(
-                    NaraDeckEntry(
-                        id = "todo",
-                        title = "진행 현황 · ${todoList.completedCount}건 끝남",
-                        detail = "전체 ${todoList.activeCount}건 · 목록 열기",
-                        icon = DsIcons.CheckCircle,
-                        onClick = { todoSheetOpen = true },
-                    ),
-                )
+            val activePlan = state.activeTodoPlan
+            if (activePlan != null) {
+                if (!activePlan.isExplicitClear && activePlan.entries.isNotEmpty()) {
+                    add(
+                        NaraDeckEntry(
+                            id = "todo",
+                            title = "진행 현황 · ${activePlan.completedCount}건 끝남",
+                            detail = "전체 ${activePlan.activeCount}건 · 목록 열기",
+                            icon = DsIcons.CheckCircle,
+                            onClick = { todoSheetOpen = true },
+                        ),
+                    )
+                }
+            } else {
+                val todoList = state.reportedTodo
+                if (todoList != null && todoList.todos.isNotEmpty()) {
+                    add(
+                        NaraDeckEntry(
+                            id = "todo",
+                            title = "진행 현황 · ${todoList.completedCount}건 끝남",
+                            detail = "전체 ${todoList.activeCount}건 · 목록 열기",
+                            icon = DsIcons.CheckCircle,
+                            onClick = { todoSheetOpen = true },
+                        ),
+                    )
+                }
             }
             if (state.subagents.items.isNotEmpty()) {
                 val runningSubagents = state.subagents.items.count {
@@ -689,6 +738,31 @@ fun ProjectSessionScreen(
                 }
                 else -> null
             }
+            val lastMessageHasDecisionCard = state.messages.lastOrNull()?.genuiBlocks
+                ?.any { block ->
+                    val allowed = block as? com.agentflow.mobile.core.model.GenUiGateResult.Allowed
+                        ?: return@any false
+                    allowed.isOpen && (
+                        allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.FORM ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.SELECT_LIST ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.TOGGLE_GROUP
+                        )
+                } == true
+            val hasBlockingQuestionOrChoice = state.messages.any { it.userQuestion?.isPending == true } ||
+                (state.canSubmitChoice && lastMessageHasDecisionCard)
+            val visibleFollowups = if (
+                followupsEnabled &&
+                session?.isArchived != true &&
+                !isTurnActive &&
+                !composerBusy &&
+                !hasBlockingQuestionOrChoice &&
+                state.attachments.isEmpty() &&
+                state.inputText.isEmpty()
+            ) {
+                state.followups
+            } else {
+                null
+            }
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
@@ -713,6 +787,10 @@ fun ProjectSessionScreen(
                 errorBanner = starterNoticeBanner,
                 focusRequester = composerFocusRequester,
                 cursorToEndRevision = state.starter.cursorToEndRevision,
+                followupSuggestions = visibleFollowups?.suggestions.orEmpty(),
+                followupItemId = visibleFollowups?.itemId.orEmpty(),
+                followupsSendOnClick = followupsSendOnClick,
+                onSendFollowup = onSendFollowup,
                 headerContextSlot = {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                         val recipientLabel = state.projectName.takeIf { it.isNotBlank() } ?: session?.title
@@ -810,28 +888,73 @@ fun ProjectSessionScreen(
     }
 }
 
+internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String): String {
+    val trimmedUnsent = unsentText.trim()
+    if (trimmedUnsent.isEmpty()) return existingDraft
+    return if (existingDraft.isBlank()) {
+        trimmedUnsent
+    } else {
+        "${existingDraft.trimEnd()}\n$trimmedUnsent"
+    }
+}
+
 @Composable
-internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: ((String) -> Unit)?) {
+internal fun SessionMessageRow(
+    message: ProjectSessionMessage,
+    onChoiceSubmit: ((String) -> Unit)?,
+    isSessionActive: Boolean = false,
+    onRestoreUnsent: ((String) -> Unit)? = null,
+) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
             val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
-            Row(
+            val isQueued = message.turnState == SessionMessageTurnState.QUEUED
+            val isCancelled = message.turnState == SessionMessageTurnState.CANCELLED
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Box(
                     modifier = Modifier
                         .widthIn(max = AgentFlowComponentSize.composerPanel)
                         .clip(bubbleShape)
-                        .background(tokens.s2, bubbleShape)
+                        .background(if (isQueued || isCancelled) tokens.s1 else tokens.s2, bubbleShape)
                         .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
                         Text(
                             text = message.content,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
+                            color = if (isQueued || isCancelled) tokens.fg2 else tokens.fg,
+                        )
+                    }
+                }
+                if (isQueued) {
+                    Text(
+                        text = if (isSessionActive) "답변이 끝나면 이어서 볼게요" else "아직 보내지 않았어요",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-queued-caption"),
+                    )
+                } else if (isCancelled) {
+                    Text(
+                        text = if (message.hasAttachments) {
+                            "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                        } else {
+                            "보내지 않은 말이에요."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-cancelled-caption"),
+                    )
+                    val restoreText = message.rawUserText ?: message.content.takeUnless { message.hasAttachments }
+                    if (onRestoreUnsent != null && !restoreText.isNullOrBlank()) {
+                        SecondaryActionButton(
+                            label = "입력창에 넣기",
+                            onClick = { onRestoreUnsent(restoreText) },
+                            modifier = Modifier.testTag("session-msg-restore-button"),
                         )
                     }
                 }

@@ -1310,4 +1310,63 @@ describe("realtime runner status", () => {
     expect(updated?.factoryLimits.dailyBudget).toEqual({ tokens: 50 });
     expect(updated?.factoryLimits.itemBudget).toEqual({});
   });
+
+  it("invalidates pm-work-tasks on mismatched work_tasks revision and hello reconnect", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    queryClient.setQueryData(["pm-work-tasks", "session-pm", "list"], {
+      schema: "desk-work-tasks/1",
+      sessionId: "session-pm",
+      projectId: "project-1",
+      revision: "rev-old",
+      pm: { answerCount: 1, latestAnswerAt: null },
+      tasks: [],
+    });
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    invalidateSpy.mockClear();
+    push({
+      type: "work_tasks",
+      action: "updated",
+      projectId: "project-1",
+      sessionId: "session-pm",
+      revision: "rev-old",
+      at: "2026-12-23T05:00:00.000Z",
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    push({
+      type: "work_tasks",
+      action: "updated",
+      projectId: "project-1",
+      sessionId: "session-pm",
+      revision: "rev-new",
+      at: "2026-12-23T05:00:01.000Z",
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["pm-work-tasks", "session-pm"],
+    });
+
+    invalidateSpy.mockClear();
+    push({
+      type: "hello",
+      protocolVersion: 1,
+      serverVersion: "1",
+      seq: snapshot.seq,
+      connectionId: "conn-1",
+    });
+    push({
+      type: "hello",
+      protocolVersion: 1,
+      serverVersion: "1",
+      seq: snapshot.seq,
+      connectionId: "conn-2",
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["pm-work-tasks"] });
+  });
 });

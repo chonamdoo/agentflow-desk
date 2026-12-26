@@ -1372,8 +1372,8 @@ public struct BotDashboardSectionView: View {
         } label: {
             Text("기억 · 말투 · 문서")
                 .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.accent)
-                .frame(minHeight: 44)
+                .foregroundStyle(palette.fg2)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1472,49 +1472,49 @@ public struct BotDashboardSectionView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
         .sheet(isPresented: $showingPreviewSheet) {
-            NavigationStack {
-                Form {
-                    Section("목표와 첫 단계 (미리보기)") {
+            NaraSheet(
+                title: "대시보드 미리보기 만들기",
+                onClose: { showingPreviewSheet = false }
+            ) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    NaraForm(saveTitle: nil) {
                         TextField("봇 목표", text: $previewGoalDraft)
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .accessibilityIdentifier("bot-dashboard-preview-goal-field")
                         TextField("첫 마일스톤 제목", text: $previewMilestoneDraft)
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .accessibilityIdentifier("bot-dashboard-preview-milestone-field")
                         Text(BotDashboardMemoryPolicy.previewNotApprovalNoticeKo)
                             .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
                     }
-                }
-                .navigationTitle("대시보드 미리보기 만들기")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("취소") { showingPreviewSheet = false }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("미리보기 저장") {
-                            let goal = previewGoalDraft
-                            let milestone = previewMilestoneDraft
-                            Task {
-                                let ok = await viewModel.createDashboardPreview(
-                                    goal: goal,
-                                    milestoneTitle: milestone,
-                                    client: client,
-                                    onUnauthorized: onUnauthorized
-                                )
-                                if ok {
-                                    showingPreviewSheet = false
-                                }
+                    Button("미리보기 저장") {
+                        let goal = previewGoalDraft
+                        let milestone = previewMilestoneDraft
+                        Task {
+                            let ok = await viewModel.createDashboardPreview(
+                                goal: goal,
+                                milestoneTitle: milestone,
+                                client: client,
+                                onUnauthorized: onUnauthorized
+                            )
+                            if ok {
+                                showingPreviewSheet = false
                             }
                         }
-                        .disabled(
-                            !canMutate
-                                || viewModel.isMutating
-                                || previewGoalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || previewMilestoneDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
-                        .accessibilityIdentifier("bot-dashboard-preview-submit")
                     }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(
+                        !canMutate
+                            || viewModel.isMutating
+                            || previewGoalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || previewMilestoneDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .accessibilityIdentifier("bot-dashboard-preview-submit")
                 }
             }
         }
@@ -1909,7 +1909,7 @@ public struct BotDashboardSectionView: View {
                             .font(AgentFlowFont.xxxs.weight(.medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(link.verified ? palette.accent : palette.failed)
+                    .foregroundStyle(link.verified ? palette.fg : palette.failed)
                     .padding(.horizontal, AgentFlowSpace.u2)
                     .frame(minHeight: 44)
                     .background(
@@ -2454,7 +2454,7 @@ public struct BotDetailWorkspaceSheet: View {
         .agentFlowCard()
         .overlay(
             RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                .strokeBorder(isHighlighted ? palette.accent : Color.clear, lineWidth: AgentFlowBorder.focus)
+                .strokeBorder(isHighlighted ? palette.fg3 : Color.clear, lineWidth: AgentFlowBorder.focus)
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("bot-memory-card-\(note.noteId)")
@@ -2571,57 +2571,60 @@ public struct BotDetailWorkspaceSheet: View {
     }
 
     private var addMemorySheet: some View {
-        NavigationStack {
-            Form {
-                Section("새 봇 기억") {
+        NaraSheet(
+            title: "봇 기억 추가",
+            onClose: { showingAddMemorySheet = false }
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraForm(saveTitle: nil) {
                     TextField("제목", text: $newMemoryTitle)
+                        .font(AgentFlowFont.body)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .accessibilityIdentifier("bot-memory-create-title")
                     TextField("내용", text: $newMemoryBody, axis: .vertical)
+                        .font(AgentFlowFont.body)
                         .lineLimit(3...8)
                         .accessibilityIdentifier("bot-memory-create-body")
                     TextField("출처 참조 (선택, 예: session:s-1)", text: $newMemorySourceRef)
+                        .font(AgentFlowFont.body)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                     TextField("범위 제한 (선택)", text: $newMemoryScopeRef)
-                    Toggle("상단 고정", isOn: $newMemoryPinned)
+                        .font(AgentFlowFont.body)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    NaraFormRow(label: "상단 고정") {
+                        Toggle("상단 고정", isOn: $newMemoryPinned)
+                            .labelsHidden()
+                    }
                 }
-            }
-            .navigationTitle("봇 기억 추가")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("취소") { showingAddMemorySheet = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") {
-                        let input = BotMemoryCreateInput(
-                            title: newMemoryTitle,
-                            body: newMemoryBody,
-                            pinned: newMemoryPinned,
-                            priority: 0,
-                            sourceRef: newMemorySourceRef,
-                            scopeRef: newMemoryScopeRef
+                Button("저장") {
+                    let input = BotMemoryCreateInput(
+                        title: newMemoryTitle,
+                        body: newMemoryBody,
+                        pinned: newMemoryPinned,
+                        priority: 0,
+                        sourceRef: newMemorySourceRef,
+                        scopeRef: newMemoryScopeRef
+                    )
+                    Task {
+                        let ok = await viewModel.createMemoryNote(
+                            input,
+                            client: client,
+                            recallClient: recallClient,
+                            onUnauthorized: onUnauthorized
                         )
-                        Task {
-                            let ok = await viewModel.createMemoryNote(
-                                input,
-                                client: client,
-                                recallClient: recallClient,
-                                onUnauthorized: onUnauthorized
-                            )
-                            if ok {
-                                showingAddMemorySheet = false
-                            }
+                        if ok {
+                            showingAddMemorySheet = false
                         }
                     }
-                    .disabled(
-                        !canMutate
-                            || viewModel.isMutating
-                            || newMemoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || newMemoryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                    .accessibilityIdentifier("bot-memory-create-submit")
                 }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(
+                    !canMutate
+                        || viewModel.isMutating
+                        || newMemoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || newMemoryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                .accessibilityIdentifier("bot-memory-create-submit")
             }
         }
     }
