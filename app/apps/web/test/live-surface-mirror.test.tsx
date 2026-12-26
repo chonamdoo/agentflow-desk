@@ -4,6 +4,7 @@ import {
   type LiveSurfaceTicketResponse,
 } from "@codeden/contracts";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   formatLiveSurfaceChipText,
@@ -243,6 +244,7 @@ describe("LiveSurfaceConnection", () => {
     expect(onVisibilityVisible).toHaveBeenCalledTimes(1);
 
     unsub();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(socket.readyState).toBe(3);
     document.dispatchEvent(new Event("visibilitychange"));
     expect(onVisibilityVisible).toHaveBeenCalledTimes(1);
@@ -1033,8 +1035,63 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
       />,
     );
 
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(closeSpy).toHaveBeenCalled();
     expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
     expect(screen.getByTestId("live-surface-chip").textContent).toContain("iPhone 17");
+  });
+
+  it("keeps the active connection alive across React StrictMode double-subscription", async () => {
+    const android = makeSurface({ surfaceId: "surf-strict", displayName: "Pixel Strict" });
+    const { socket } = makeMockSocket();
+    const ticketControl: {
+      resolve?: (
+        value: Awaited<
+          ReturnType<typeof import("../src/lib/live-surface-api").issueLiveSurfaceTicket>
+        >,
+      ) => void;
+    } = {};
+    const createSocket = vi.fn(() => socket);
+    const createConnection = () =>
+      new LiveSurfaceConnection({
+        issueTicket: () =>
+          new Promise((resolve) => {
+            ticketControl.resolve = resolve;
+          }),
+        createSocket,
+        wsOrigin: "http://127.0.0.1:4318",
+      });
+
+    const { unmount } = render(
+      <StrictMode>
+        <LiveSurfaceSessionBody
+          surfaces={[android]}
+          viewOnly={false}
+          onRefreshSurfaces={() => {}}
+          onTerminalSurface={() => {}}
+          createConnection={createConnection}
+        />
+      </StrictMode>,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-chip"));
+    expect(screen.getByTestId("live-surface-dialog")).toBeTruthy();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    ticketControl.resolve?.({
+      surfaceId: android.surfaceId,
+      ticket: "lst_strict",
+      wsPath: "/ws/live-surface",
+      expiresAt: "2026-12-26T15:00:00Z",
+      ttlSecs: 30,
+      ticketScope: "live_surface",
+      canControl: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(createSocket).toHaveBeenCalledTimes(1);
+    unmount();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(socket.readyState).toBe(3);
   });
 });

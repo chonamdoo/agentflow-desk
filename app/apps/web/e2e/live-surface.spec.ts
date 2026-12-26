@@ -215,7 +215,7 @@ test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:
           const overflow = await page.evaluate(
             () => document.documentElement.scrollWidth - window.innerWidth,
           );
-          expect(overflow).toBeLessThanOrEqual(1);
+          expect(overflow).toBe(0);
           await page.screenshot({
             path: join(captureDir, `live-surface-${width}-${theme}.png`),
             fullPage: false,

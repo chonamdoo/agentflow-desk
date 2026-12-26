@@ -174,6 +174,7 @@ export class LiveSurfaceConnection {
   private pausedByThisViewer = false;
   private connectSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private unmountCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private pendingClaimRequestId: string | null = null;
   private pendingTextInputId: string | null = null;
@@ -257,13 +258,26 @@ export class LiveSurfaceConnection {
     this.visibilityHandler = null;
   }
 
+  private clearUnmountCloseTimer() {
+    if (this.unmountCloseTimer !== null) {
+      clearTimeout(this.unmountCloseTimer);
+      this.unmountCloseTimer = null;
+    }
+  }
+
   subscribe = (listener: () => void): (() => void) => {
+    this.clearUnmountCloseTimer();
     this.listeners.add(listener);
     this.attachVisibilityListener();
     return () => {
       this.listeners.delete(listener);
-      if (this.listeners.size === 0) {
-        this.close();
+      if (this.listeners.size === 0 && this.unmountCloseTimer === null) {
+        this.unmountCloseTimer = setTimeout(() => {
+          this.unmountCloseTimer = null;
+          if (this.listeners.size === 0) {
+            this.close();
+          }
+        }, 0);
       }
     };
   };
@@ -338,6 +352,7 @@ export class LiveSurfaceConnection {
     maxFps = 15,
   ): Promise<void> {
     this.disposed = false;
+    this.clearUnmountCloseTimer();
     if (this.listeners.size > 0) {
       this.attachVisibilityListener();
     }
@@ -895,6 +910,7 @@ export class LiveSurfaceConnection {
   close() {
     this.disposed = true;
     this.connectSeq += 1;
+    this.clearUnmountCloseTimer();
     this.clearReconnectTimer();
     this.detachVisibilityListener();
     this.activeOpenArgs = null;
