@@ -1,6 +1,9 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -50,7 +54,9 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -74,7 +80,7 @@ internal fun SearchInput(
                 imageVector = Icons.Outlined.Search,
                 contentDescription = null,
                 tint = tokens.fg3,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(AgentFlowComponentSize.iconLg),
             )
         },
         singleLine = true,
@@ -94,7 +100,10 @@ internal fun SearchInput(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .sizeIn(
+                        minWidth = NaraTouchMetrics.touchTarget,
+                        minHeight = NaraTouchMetrics.touchTarget,
+                    )
                     .semantics(mergeDescendants = true) {
                         contentDescription = "검색어 지우기"
                         role = Role.Button
@@ -105,7 +114,7 @@ internal fun SearchInput(
                 Text(
                     text = "지우기",
                     style = MaterialTheme.typography.labelLarge,
-                    color = tokens.accent,
+                    color = tokens.fg2,
                 )
             }
         }),
@@ -113,7 +122,7 @@ internal fun SearchInput(
         keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() ?: defaultKeyboardAction(ImeAction.Search) }),
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
+            .heightIn(min = NaraTouchMetrics.touchTarget)
             .semantics { contentDescription = label },
     )
 }
@@ -140,13 +149,20 @@ internal fun ProjectTargetList(
             if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
                 onDismiss()
                 true
-            } else false
+            } else {
+                false
+            }
         },
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("받는 곳", Modifier.weight(1f).semantics { heading() }, color = tokens.fg, style = MaterialTheme.typography.titleLarge)
-            TextButton(onDismiss) { Text("닫기") }
+            Text(
+                "받는 곳",
+                Modifier.weight(1f).semantics { heading() },
+                color = tokens.fg,
+                style = MaterialTheme.typography.titleLarge,
+            )
+            TextButton(onDismiss) { Text("닫기", color = tokens.fg2) }
         }
         SearchInput("프로젝트 검색", query, { query = it }, Modifier.testTag("project-target-query")) {
             if (term.isNotEmpty()) matches.singleOrNull()?.let { onSelect(it.projectId) }
@@ -178,12 +194,27 @@ internal fun ProjectTargetList(
 @Composable
 private fun TargetRow(name: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     Row(
-        modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
-            .padding(vertical = AgentFlowSpacing.s2_5u),
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .clip(shape)
+            .background(if (selected) tokens.sel else tokens.bg.copy(alpha = 0f), shape)
+            .naraFocusBorder(focused, shape)
+            .selectable(
+                selected = selected,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(name, Modifier.weight(1f), color = if (selected) tokens.action else tokens.fg)
-        if (selected) Text("선택됨", color = tokens.action, style = MaterialTheme.typography.labelMedium)
+        Text(name, Modifier.weight(1f), color = if (selected) tokens.fg else tokens.fg2)
+        if (selected) Text("선택됨", color = tokens.fg2, style = MaterialTheme.typography.labelMedium)
     }
 }

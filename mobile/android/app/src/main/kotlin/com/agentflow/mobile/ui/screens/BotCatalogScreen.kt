@@ -1,18 +1,23 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,19 +25,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
-import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
-import com.agentflow.mobile.core.designsystem.components.FilterPill
-import com.agentflow.mobile.core.designsystem.components.NoticeBox
-import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
-import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotControlPolicy
@@ -42,10 +55,8 @@ import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.persistentListOf
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -77,25 +88,23 @@ fun BotCatalogScreen(
 
     SettingsLayerList(onCloseSettings, modifier, onBack, standaloneLabel = "봇") {
         item(key = "title", contentType = "title") {
-            ScreenTitle(
-                text = "봇 템플릿 카탈로그",
+            NaraHead(
+                title = "봇 템플릿 카탈로그",
                 subtitle = "큐레이션된 봇 템플릿과 설치된 봇 상태를 확인합니다.",
             )
         }
         item(key = "desktop-only-banner", contentType = "notice") {
-            NoticeBox(
+            NaraNote(
                 title = "데스크톱에서 설치할 수 있습니다",
-                body = "새 봇 설치와 외부 봇 가져오기는 보안 검증을 위해 데스크톱에서만 진행됩니다.",
-                icon = DsIcons.Info,
-                tone = NoticeTone.INFO,
+                reason = "새 봇 설치와 외부 봇 가져오기는 보안 검증을 위해 데스크톱에서만 진행됩니다.",
             )
         }
         if (estopActive) {
             item(key = "estop-banner", contentType = "notice") {
-                NoticeBox(
+                NaraNote(
                     title = "전체 봇 멈춤이 켜져 있습니다",
-                    body = "전체 봇 멈춤 중에는 개별 봇을 다시 켜거나 멈출 수 없습니다.",
-                    tone = NoticeTone.DANGER,
+                    reason = "전체 봇 멈춤 중에는 개별 봇을 다시 켜거나 멈출 수 없습니다.",
+                    isError = true,
                 )
             }
         }
@@ -120,29 +129,35 @@ fun BotCatalogScreen(
                     hostMode = hostMode,
                 )
                 val busy = bot.botId in state.busyBotIds
-                DsCard(onClick = { onOpenBot(bot.botId) }) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                        verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    NaraRow(
+                        title = bot.displayName,
+                        subtitle = bot.cardState.labelKo,
+                        leading = {
+                            NaraBotFace(
+                                seed = bot.identitySeed,
+                                state = bot.characterState,
+                                size = AgentFlowComponentSize.avatarMd,
+                                ground = tokens.bg,
+                            )
+                        },
+                        onClick = { onOpenBot(bot.botId) },
+                    )
+                    FlowRow(
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
-                        BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 40.dp)
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                        ) {
-                            Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                            ) {
-                                CardStateBadge(bot.cardState)
-                            }
-                        }
+                        CardStateBadge(bot.cardState)
                     }
                     if (MobileScope.isMobileOwner(scope)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = AgentFlowSpacing.s2u),
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         ) {
                             BotPauseButton(
@@ -163,12 +178,14 @@ fun BotCatalogScreen(
                             text = "보기만 권한에서는 봇 상태를 변경할 수 없습니다.",
                             style = MaterialTheme.typography.labelMedium,
                             color = tokens.fg3,
+                            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
                         )
                     } else if (bot.isPaused && hostMode == HostMode.BOOT_HOLD) {
                         Text(
                             text = "재개 대기 중에는 봇을 다시 켤 수 없습니다.",
                             style = MaterialTheme.typography.labelMedium,
                             color = tokens.fg3,
+                            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
                         )
                     }
                 }
@@ -178,18 +195,41 @@ fun BotCatalogScreen(
             SectionLabel("템플릿 목록 (${filtered.size})")
         }
         item(key = "category-filters", contentType = "filters") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 categories.forEach { cat ->
-                    FilterPill(
-                        label = cat.labelKo,
-                        selected = state.selectedCategoryId == cat.id,
-                        onClick = { onSelectCategory(cat.id) },
-                    )
+                    val isSelected = state.selectedCategoryId == cat.id
+                    val shape = RoundedCornerShape(AgentFlowRadius.pill)
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val focused by interactionSource.collectIsFocusedAsState()
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                            .clip(shape)
+                            .background(if (isSelected) tokens.sel else tokens.s1, shape)
+                            .naraFocusBorder(focused, shape)
+                            .semantics { selected = isSelected }
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                role = Role.Tab,
+                            ) { onSelectCategory(cat.id) }
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = cat.labelKo,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (isSelected) tokens.fg else tokens.fg2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -203,7 +243,11 @@ fun BotCatalogScreen(
             }
         } else if (state.errorMessage != null && state.templates.isEmpty()) {
             item(key = "error", contentType = "error") {
-                NoticeBox("봇 템플릿을 불러오지 못했습니다", state.errorMessage, tone = NoticeTone.DANGER)
+                NaraNote(
+                    title = "봇 템플릿을 불러오지 못했습니다",
+                    reason = state.errorMessage,
+                    isError = true,
+                )
             }
             item(key = "retry", contentType = "retry") {
                 PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth())
@@ -221,67 +265,61 @@ fun BotCatalogScreen(
                 key = { "tpl-" + it.templateId },
                 contentType = { "template-card" },
             ) { template ->
-                BotTemplateCard(template = template)
+                BotTemplateRow(template = template)
             }
         }
     }
 
     pendingDeleteBot?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteBot = null },
-            containerColor = tokens.s2,
-            titleContentColor = tokens.fg,
-            textContentColor = tokens.fg2,
-            title = { Text("봇을 삭제할까요?") },
-            text = {
-                Text("${target.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.")
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = "봇을 삭제할까요?",
+                body = "${target.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.",
+                confirmLabel = "삭제",
+                cancelLabel = "취소",
+                destructive = true,
+                onConfirm = {
+                    pendingDeleteBot = null
+                    onDeleteBot(target.botId)
+                },
+                onDismiss = { pendingDeleteBot = null },
+            ),
+            onConfirm = {
+                pendingDeleteBot = null
+                onDeleteBot(target.botId)
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingDeleteBot = null
-                        onDeleteBot(target.botId)
-                    },
-                ) {
-                    Text("삭제", color = tokens.failed)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteBot = null }) {
-                    Text("취소", color = tokens.fg2)
-                }
-            },
+            onDismiss = { pendingDeleteBot = null },
         )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BotTemplateCard(
+private fun BotTemplateRow(
     template: BotTemplateSummary,
 ) {
     val tokens = AgentFlowTokens.colors
-    DsCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = template.titleKo,
-                style = MaterialTheme.typography.titleMedium,
-                color = tokens.fg,
-                modifier = Modifier.weight(1f),
-            )
-            StatusPill("데스크톱에서 설치", tokens.fg3)
-        }
-        Text(
-            text = template.summaryKo,
-            style = MaterialTheme.typography.bodyMedium,
-            color = tokens.fg2,
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+    ) {
+        NaraRow(
+            title = template.titleKo,
+            subtitle = template.summaryKo,
+            trailing = "데스크톱에서 설치",
+            leading = {
+                NaraBotFace(
+                    seed = template.templateId,
+                    state = com.agentflow.mobile.core.model.BotCharacterState.IDLE,
+                    size = AgentFlowComponentSize.avatarSm,
+                    ground = tokens.bg,
+                )
+            },
         )
         if (template.firstStepsKo.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
+            Column(
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+            ) {
                 template.firstStepsKo.take(2).forEach { step ->
                     Text(
                         text = "• $step",
@@ -295,7 +333,8 @@ private fun BotTemplateCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = AgentFlowSpacing.s2u),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 template.bundledSkillNamesKo.forEach { skill ->
@@ -312,6 +351,7 @@ private fun BotTemplateCard(
                 text = "기본 실행: ${trigger.whenKo}",
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.fg4,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
             )
         }
     }
