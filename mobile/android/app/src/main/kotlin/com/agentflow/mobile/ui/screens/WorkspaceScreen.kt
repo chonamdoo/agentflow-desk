@@ -659,6 +659,8 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                onLoadStarterIssues = workspace::starterIssues,
+                onRevalidateStarterIssue = workspace::revalidateStarterIssue,
                 onRefreshModels = if (canRefreshModels) {
                     { ids, names -> workspace.refreshProviderModels(host, ids, names) }
                 } else {

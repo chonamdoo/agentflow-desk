@@ -2,7 +2,9 @@ package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -16,16 +18,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -34,9 +44,18 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.StarterIssueItem
+import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
+import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
+import com.agentflow.mobile.core.model.StarterIssuesListResult
+import com.agentflow.mobile.core.model.StarterIssuesStatus
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
 import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun ProjectEditor(
@@ -51,6 +70,8 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    onLoadStarterIssues: (suspend (String) -> StarterIssuesListResult)? = null,
+    onRevalidateStarterIssue: (suspend (String, Long, String) -> StarterIssueRevalidationResult)? = null,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     onCreateEmptyProject: ((name: String) -> Unit)? = null,
     emptyProjectConflict: EmptyProjectOutcome.AlreadyExists? = null,
@@ -58,7 +79,9 @@ internal fun ProjectEditor(
     onEmptyNameChange: (() -> Unit)? = null,
     busyEmptyProject: Boolean = false,
 ) {
+    val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
+    val coroutineScope = rememberCoroutineScope()
     val id = project?.projectId.orEmpty()
     var input by remember {
         mutableStateOf(
@@ -76,10 +99,35 @@ internal fun ProjectEditor(
     var loaded by remember { mutableStateOf(form != ProjectForm.VISION) }
     var failure by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(0) }
+    var starterResult by remember(id, form) { mutableStateOf<StarterIssuesListResult?>(null) }
+    var loadingIssues by remember(id, form) { mutableStateOf(false) }
+    var issueRetry by remember(id, form) { mutableStateOf(0) }
+    var selectedIssue by remember(id, form) { mutableStateOf<StarterIssueItem?>(null) }
+    var revalidating by remember(id, form) { mutableStateOf(false) }
+    var issueError by remember(id, form) { mutableStateOf<String?>(null) }
     LaunchedEffect(id, retry) {
         if (form == ProjectForm.VISION) {
             failure = null
             loadVision(id).onSuccess { input = it; loaded = true }.onFailure { failure = it.message }
+        }
+    }
+    LaunchedEffect(id, form, writable, issueRetry) {
+        if (form == ProjectForm.START && writable && id.isNotBlank() && onLoadStarterIssues != null) {
+            loadingIssues = true
+            starterResult = try {
+                onLoadStarterIssues(id)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                StarterIssuesListResult(
+                    status = StarterIssuesStatus.SYNC_FAILED,
+                    items = emptyList(),
+                    errorCode = "load_failed",
+                )
+            }
+            loadingIssues = false
+        } else {
+            loadingIssues = false
         }
     }
     val valid = when (form) {
@@ -89,31 +137,75 @@ internal fun ProjectEditor(
         ProjectForm.ENV -> changed || input.trim() != project?.defaultBranch.orEmpty()
         else -> true
     }
+    val inFlight = busy || revalidating
     val confirmAction: () -> Unit = {
-        submit(
-            when (form) {
-                ProjectForm.ADD -> WorkspaceEdit.Add(input, path)
-                ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
-                ProjectForm.START -> {
-                    val targetProject = requireNotNull(project)
-                    val (overrideProvider, overrideAccountId) =
-                        newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
-                    WorkspaceEdit.Start(
+        if (!inFlight) {
+            if (form == ProjectForm.START) {
+                val targetProject = requireNotNull(project)
+                val (overrideProvider, overrideAccountId) =
+                    newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
+                fun buildStartEdit(issue: StarterIssueItem?): WorkspaceEdit.Start {
+                    val validIssue = issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+                    return WorkspaceEdit.Start(
                         project = targetProject,
                         title = input,
                         provider = overrideProvider,
                         accountId = overrideAccountId,
+                        issue = validIssue,
+                        workKey = validIssue?.let { "issue:${it.repo.trim()}#${it.number}" },
                     )
                 }
-                ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
-                ProjectForm.ARCHIVE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, restore = false)
-                ProjectForm.DISCONNECT -> WorkspaceEdit.Git(id, true)
-                ProjectForm.VISION -> WorkspaceEdit.Vision(id, input)
-                ProjectForm.ENV -> WorkspaceEdit.Defaults(id, input, model, changed)
-            },
-        )
+                val chosenIssue = selectedIssue
+                if (chosenIssue != null && onRevalidateStarterIssue != null) {
+                    revalidating = true
+                    issueError = null
+                    coroutineScope.launch {
+                        try {
+                            val revalidation = try {
+                                onRevalidateStarterIssue(id, chosenIssue.number, chosenIssue.repo)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Throwable) {
+                                StarterIssueRevalidationResult(
+                                    valid = false,
+                                    status = StarterIssueRevalidationStatus.SYNC_FAILED,
+                                    number = chosenIssue.number,
+                                    errorCode = "revalidation_failed",
+                                )
+                            }
+                            if (revalidation.valid && revalidation.status == StarterIssueRevalidationStatus.OK) {
+                                submit(buildStartEdit(revalidation.item ?: chosenIssue))
+                            } else {
+                                issueError = ProjectSessionStarterCopy.startSheetBlockedMessage(
+                                    status = revalidation.status,
+                                    conflictKind = revalidation.conflictKind,
+                                    forbiddenKind = revalidation.forbiddenKind,
+                                )
+                            }
+                        } finally {
+                            revalidating = false
+                        }
+                    }
+                } else {
+                    submit(buildStartEdit(chosenIssue))
+                }
+            } else {
+                submit(
+                    when (form) {
+                        ProjectForm.ADD -> WorkspaceEdit.Add(input, path)
+                        ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
+                        ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
+                        ProjectForm.ARCHIVE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, restore = false)
+                        ProjectForm.DISCONNECT -> WorkspaceEdit.Git(id, true)
+                        ProjectForm.VISION -> WorkspaceEdit.Vision(id, input)
+                        ProjectForm.ENV -> WorkspaceEdit.Defaults(id, input, model, changed)
+                        ProjectForm.START -> error("unreachable")
+                    },
+                )
+            }
+        }
     }
-    val confirmLabel = if (busy) {
+    val confirmLabel = if (inFlight) {
         "처리 중"
     } else {
         when (form) {
@@ -145,19 +237,19 @@ internal fun ProjectEditor(
                 cancelLabel = if (writable) "취소" else null,
                 destructive = form == ProjectForm.DISCONNECT,
                 onConfirm = { if (writable) confirmAction() else onClose() },
-                onDismiss = { if (!busy) onClose() },
+                onDismiss = { if (!inFlight) onClose() },
             ),
-            onConfirm = { if (writable && valid && !busy) confirmAction() else if (!writable) onClose() },
-            onDismiss = { if (!busy) onClose() },
+            onConfirm = { if (writable && valid && !inFlight) confirmAction() else if (!writable) onClose() },
+            onDismiss = { if (!inFlight) onClose() },
         )
         return
     }
     NaraSheet(
         title = form.label,
         sheetId = "project-editor:${form.name}",
-        onDismiss = { if (!busy) onClose() },
+        onDismiss = { if (!inFlight) onClose() },
         primaryLabel = if (writable && form != ProjectForm.ADD) confirmLabel else null,
-        primaryEnabled = valid && !busy,
+        primaryEnabled = valid && !inFlight,
         onPrimary = if (writable && form != ProjectForm.ADD) confirmAction else null,
         modifier = Modifier.imePadding(),
     ) {
@@ -170,7 +262,7 @@ internal fun ProjectEditor(
             if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
             when (form) {
                 ProjectForm.VISION -> when {
-                    loaded -> OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), readOnly = !writable || busy, label = { Text("비전") }, minLines = 4)
+                    loaded -> OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), readOnly = !writable || inFlight, label = { Text("비전") }, minLines = 4)
                     failure == null -> Text("비전을 불러오는 중")
                     else -> {
                         NaraNote(title = failure.orEmpty(), actionLabel = "다시 시도", onAction = { retry++ }, isError = true)
@@ -224,16 +316,153 @@ internal fun ProjectEditor(
                         input,
                         { input = it },
                         Modifier.fillMaxWidth(),
-                        enabled = !busy,
+                        enabled = !inFlight,
                         singleLine = true,
                         label = { Text(if (form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") },
                     )
+                    if (form == ProjectForm.START) {
+                        if (!writable) {
+                            Text(
+                                "보기 전용 연결이거나 오프라인 상태에서는 새 대화를 열거나 이슈를 연결할 수 없어요.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg3,
+                            )
+                        } else if (onLoadStarterIssues != null) {
+                            Text(
+                                ProjectSessionStarterCopy.START_SHEET_ISSUES_HEADING,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.fg2,
+                            )
+                            val chosen = selectedIssue
+                            if (chosen != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().testTag("start-issue-selected"),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    StatusPill(text = "#${chosen.number} 이슈 연결됨", tone = StatusTone.RUNNING)
+                                    TextButton(
+                                        onClick = {
+                                            selectedIssue = null
+                                            issueError = null
+                                        },
+                                        enabled = !inFlight,
+                                        modifier = Modifier
+                                            .heightIn(min = AgentFlowComponentSize.controlMd)
+                                            .testTag("start-issue-clear"),
+                                    ) { Text("연결 해제") }
+                                }
+                            }
+                            if (loadingIssues) {
+                                Text(
+                                    "추천 이슈를 불러오는 중이에요.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.fg3,
+                                )
+                            } else {
+                                val result = starterResult
+                                when {
+                                    result == null -> Unit
+                                    result.status == StarterIssuesStatus.OK && result.items.isNotEmpty() -> {
+                                        result.items.forEach { item ->
+                                            val safeTitle = StarterIssuesDraftPolicy.sanitizePlainTitle(item.title)
+                                            val isSelected = chosen?.number == item.number &&
+                                                chosen.repo.equals(item.repo, ignoreCase = true)
+                                            DsCard(
+                                                selected = isSelected,
+                                                onClick = if (!inFlight) {
+                                                    {
+                                                        if (isSelected) {
+                                                            selectedIssue = null
+                                                        } else {
+                                                            selectedIssue = item
+                                                            if (input.isBlank() && safeTitle.isNotEmpty()) {
+                                                                input = safeTitle
+                                                            }
+                                                        }
+                                                        issueError = null
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                                                    .testTag("start-issue-option-${item.number}"),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    StatusPill(
+                                                        text = "#${item.number}",
+                                                        tone = if (isSelected) StatusTone.RUNNING else ProjectSessionStarterCopy.reasonTone(item.reasonKind),
+                                                    )
+                                                    Text(
+                                                        text = safeTitle.ifEmpty { "이슈 #${item.number}" },
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = tokens.fg,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    result.status == StarterIssuesStatus.OK -> {
+                                        Text(
+                                            "연결할 추천 이슈가 없어요.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tokens.fg3,
+                                        )
+                                    }
+                                    else -> {
+                                        val (message, tone) = ProjectSessionStarterCopy.startSheetListStatusNotice(
+                                            status = result.status,
+                                            forbiddenKind = result.forbiddenKind,
+                                            conflictKind = result.conflictKind,
+                                        )
+                                        NoticeBox(
+                                            title = ProjectSessionStarterCopy.START_SHEET_ISSUES_HEADING,
+                                            body = message,
+                                            tone = tone,
+                                            modifier = Modifier.testTag("start-issue-status"),
+                                        )
+                                        if (result.status in setOf(
+                                                StarterIssuesStatus.SYNC_FAILED,
+                                                StarterIssuesStatus.STALE,
+                                                StarterIssuesStatus.OFFLINE,
+                                            )
+                                        ) {
+                                            TextButton(
+                                                onClick = { issueRetry++ },
+                                                enabled = !inFlight,
+                                                modifier = Modifier
+                                                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                                                    .testTag("start-issue-retry"),
+                                            ) { Text("다시 확인") }
+                                        }
+                                    }
+                                }
+                            }
+                            issueError?.let { msg ->
+                                NoticeBox(
+                                    title = "이슈 연결을 확인해 주세요",
+                                    body = msg,
+                                    tone = NoticeTone.WARN,
+                                    modifier = Modifier.testTag("start-issue-error"),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             if (form != ProjectForm.ADD && !error.isNullOrBlank()) {
                 NaraNote(title = "요청 실패", reason = error, isError = true)
             }
-            TextButton(onClose, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            TextButton(onClose, enabled = !inFlight, modifier = Modifier.fillMaxWidth()) {
                 Text(if (writable) "취소" else "닫기")
             }
         }
