@@ -264,7 +264,7 @@ async fn refuse_if_in_use(
     match live_terminal {
         Some(false) => Ok(()),
         Some(true) => Err(conflict(
-            "worktree_active_session",
+            "worktree_open_terminal",
             "이 폴더에 열린 터미널이 있어 지우지 않았습니다. 터미널을 닫은 뒤 다시 시도해 주세요.",
         )),
         None => Err(unknown(
