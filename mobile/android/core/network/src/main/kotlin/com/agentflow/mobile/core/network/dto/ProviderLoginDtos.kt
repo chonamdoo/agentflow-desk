@@ -13,6 +13,7 @@ data class ProviderAccountCapabilitiesDto(
     val perAccountUsageSource: Boolean = false,
     val latestVersionCheck: Boolean = false,
     val optInAutoUpdate: Boolean = false,
+    val readOnly: Boolean = false,
 ) {
     fun toDomain(): ProviderAccountCapabilities = ProviderAccountCapabilities(
         officialLogin = officialLogin,

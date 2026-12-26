@@ -112,9 +112,9 @@ export function normalizeAfModelValue(model: string | null | undefined): string 
   return trimmed;
 }
 
-export const AfWorkflowModelDefault = z
+export const AfWorkflowStepDefault = z
   .object({
-    provider: z.enum(["claude", "codex"]).nullable().default(null),
+    provider: ProviderId.nullable().default(null),
     model: z
       .string()
       .trim()
@@ -123,6 +123,22 @@ export const AfWorkflowModelDefault = z
       .default(null)
       .transform((value) => normalizeAfModelValue(value)),
     effort: ReasoningEffort.nullable().default(null),
+  })
+  .transform((value) => (value.model === null ? { ...value, effort: null } : value));
+export type AfWorkflowStepDefault = z.infer<typeof AfWorkflowStepDefault>;
+
+export const AfWorkflowModelDefault = z
+  .object({
+    provider: ProviderId.nullable().default(null),
+    model: z
+      .string()
+      .trim()
+      .min(1)
+      .nullable()
+      .default(null)
+      .transform((value) => normalizeAfModelValue(value)),
+    effort: ReasoningEffort.nullable().default(null),
+    steps: z.record(z.string(), AfWorkflowStepDefault).optional(),
   })
   .transform((value) => (value.model === null ? { ...value, effort: null } : value));
 export type AfWorkflowModelDefault = z.infer<typeof AfWorkflowModelDefault>;

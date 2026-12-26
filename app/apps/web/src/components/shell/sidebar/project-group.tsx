@@ -1,12 +1,5 @@
-import {
-  type AfRun,
-  isSideChatSession,
-  type Project,
-  type Session,
-  type Snapshot,
-} from "@codeden/contracts";
+import { type AfRun, isSideChatSession, type Project, type Session } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
-import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   Archive,
@@ -18,31 +11,18 @@ import {
   Trash2,
 } from "lucide-react";
 import { type CSSProperties, memo, useCallback, useRef, useState } from "react";
-import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
 import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
-import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
-import { describeWorktreePreservationReason } from "@/lib/worktree-preservation";
 import { useLayoutStore } from "@/stores/layout";
+import { ArchiveSessionDialog } from "./archive-open-work-list";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { ProjectAutomations } from "./project-automations";
@@ -222,6 +202,7 @@ function SessionTaskMenuRow({
       setRenaming(true);
     },
     () => setDeleteOpen(true),
+    onRequestArchive,
   );
 
   const finishRename = (next: string | null, byKey: boolean) => {
@@ -335,12 +316,8 @@ function SessionTaskMenuRow({
 
 export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const { t } = useI18n();
-  const client = useClient();
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const active = useIsActive(task.href, true);
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
   const snapshotSessions = useSnapshotData((s) => s.sessions, []);
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
@@ -352,60 +329,6 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   if (task.kind === "session") {
     const { sessionId, projectId } = task;
     const resolvedSession = task.session ?? snapshotSessions.find((item) => item.id === sessionId);
-    async function handleArchive() {
-      if (busy) return;
-      setBusy(true);
-      try {
-        const archived = await client.archiveSession(sessionId, { force: false });
-        const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
-        queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-          s
-            ? withArchivedSession(
-                s,
-                sessionId,
-                archived?.session ? { ...archived.session, archivedAt } : { archivedAt },
-              )
-            : s,
-        );
-        void queryClient.invalidateQueries({ queryKey: snapshotKey });
-        setConfirming(false);
-        const { worktree } = archived;
-        const kept =
-          worktree.status === "skipped_external" || worktree.status === "kept_changes"
-            ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
-            : undefined;
-        const detail = worktree.message?.trim();
-        let description = kept;
-        if (kept && detail && !worktree.reason) description = detail;
-        const unnamed =
-          worktree.reason === "unsafe_worktree" || worktree.reason === "unapproved_repository";
-        if (kept && detail && unnamed) {
-          description = `${kept} ${detail}`;
-        }
-        toast.success(t("sidebar.archiveChatDone"), {
-          description,
-          action: {
-            label: t("sidebar.openArchive"),
-            onClick: () =>
-              void navigate({
-                to: "/projects/$projectId",
-                params: { projectId },
-                search: { tab: "work", archived: true },
-              }),
-          },
-        });
-        if (active) {
-          void navigate({ to: "/projects/$projectId", params: { projectId } });
-        }
-      } catch (error) {
-        toast.error(t("sidebar.archiveChatFailed"), {
-          description: error instanceof Error ? error.message : String(error),
-        });
-        setConfirming(false);
-      } finally {
-        setBusy(false);
-      }
-    }
 
     return (
       <>
@@ -427,7 +350,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           >
             <Link
               to="/sessions/$sessionId"
-              params={{ sessionId: task.sessionId }}
+              params={{ sessionId }}
               title={task.tooltip}
               data-testid={`sidebar-project-task-${task.id}`}
               data-active={active ? "true" : undefined}
@@ -459,37 +382,15 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             </button>
           </div>
         )}
-        <AlertDialog
+        <ArchiveSessionDialog
+          sessionId={sessionId}
+          projectId={projectId}
+          title={task.title}
+          session={resolvedSession}
+          active={active}
           open={confirming}
-          onOpenChange={(nextOpen) => {
-            if (!busy) setConfirming(nextOpen);
-          }}
-        >
-          <AlertDialogContent data-testid={`delete-task-dialog-${task.sessionId}`}>
-            <AlertDialogHeader>
-              <AlertDialogTitle>{t("sidebar.archiveChat")}</AlertDialogTitle>
-              <AlertDialogDescription>
-                <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
-                  {task.title}
-                </strong>
-                {t("sidebar.archiveChatBody")}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={busy}>{t("project.modeCancel")}</AlertDialogCancel>
-              <AlertDialogAction
-                data-testid="confirm-task-delete-btn"
-                disabled={busy}
-                onClick={(event) => {
-                  event.preventDefault();
-                  void handleArchive();
-                }}
-              >
-                {t("sidebar.archiveChatConfirm")}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+          onOpenChange={setConfirming}
+        />
       </>
     );
   }

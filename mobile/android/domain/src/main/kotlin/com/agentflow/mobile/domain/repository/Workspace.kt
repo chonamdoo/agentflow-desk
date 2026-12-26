@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.StarterIssueItem
 
 enum class ResponseStylePreset(val wire: String, val labelKo: String) {
     DEFAULT("default", "쉬운 설명 · 간결체"),
@@ -41,6 +42,8 @@ sealed interface WorkspaceEdit {
         val title: String,
         val provider: String? = null,
         val accountId: String? = null,
+        val issue: StarterIssueItem? = null,
+        val workKey: String? = null,
     ) : WorkspaceEdit
     data class Rename(val session: String, val title: String) : WorkspaceEdit
     data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
@@ -129,4 +132,6 @@ interface Workspace {
     suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
     suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> =
         edit(host, WorkspaceEdit.Archive(session, restore = false)).map { SessionArchive(it, null) }
+    suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("모델 목록 새로 받기를 지원하지 않습니다."))
 }

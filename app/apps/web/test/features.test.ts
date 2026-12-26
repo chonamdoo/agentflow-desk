@@ -212,17 +212,44 @@ describe("agent configuration helpers", () => {
     expect(parsePairs("A=1\n\nbad\nB = two", "=")).toEqual({ A: "1", B: "two" });
   });
 
-  it("puts new skills and subagents in each provider's folders", () => {
-    expect(newConfigLocation("skill", "codex", "project", "notes", "p1")).toEqual({
+  it("puts new skills and subagents in each provider's descriptor folders", () => {
+    const codex = {
+      id: "codex",
+      skillsDir: ".codex/skills",
+      projectSkillsDir: ".agents/skills",
+      subagentDir: ".codex/agents",
+      subagentFormat: "toml" as const,
+    };
+    const claude = {
+      id: "claude",
+      skillsDir: ".claude/skills",
+      projectSkillsDir: ".claude/skills",
+      subagentDir: ".claude/agents",
+      subagentFormat: "markdown_frontmatter" as const,
+    };
+    const future = {
+      id: "brand-new-cli",
+      skillsDir: ".brand/skills",
+      projectSkillsDir: null,
+      subagentDir: null,
+      subagentFormat: "none" as const,
+    };
+    expect(newConfigLocation("skill", codex, "project", "notes", "p1")).toEqual({
       root: "project",
       projectId: "p1",
       path: ".agents/skills/notes/SKILL.md",
     });
-    expect(newConfigLocation("subagent", "claude", "user", "rev", null)).toEqual({
+    expect(newConfigLocation("subagent", claude, "user", "rev", null)).toEqual({
       root: "home",
       path: ".claude/agents/rev.md",
     });
-    expect(newConfigTemplate("subagent", "codex", "rev", 'Says "hi"')).toContain(
+    expect(newConfigLocation("skill", future, "user", "notes", null)).toEqual({
+      root: "home",
+      path: ".brand/skills/notes/SKILL.md",
+    });
+    expect(newConfigLocation("skill", future, "project", "notes", "p1")).toBeNull();
+    expect(newConfigLocation("subagent", future, "user", "rev", null)).toBeNull();
+    expect(newConfigTemplate("subagent", codex.subagentFormat, "rev", 'Says "hi"')).toContain(
       'description = "Says \\"hi\\""',
     );
   });

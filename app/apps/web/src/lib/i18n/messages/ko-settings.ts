@@ -640,6 +640,16 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.pw.setToast": "비밀번호를 설정했습니다",
   "settings.network.pw.changedToast": "비밀번호를 바꿨고 모든 기기를 로그아웃했습니다",
   "settings.network.pw.failed": "비밀번호를 저장하지 못했습니다",
+  "settings.network.pw.unprotected": "이 비밀번호는 지금 접속을 보호하지 않아요.",
+  "settings.network.pw.delete": "저장된 비밀번호 지우기",
+  "settings.network.pw.deleteTitle": "저장된 비밀번호를 지울까요?",
+  "settings.network.pw.deleteDesc":
+    "저장된 비밀번호가 삭제돼요. 이 비밀번호는 지금 접속을 보호하지 않아요. 휴대폰은 Tailscale로 연결하세요.",
+  "settings.network.pw.deleteConfirm": "지우기",
+  "settings.network.pw.deleteCancel": "취소",
+  "settings.network.pw.deletedToast": "저장된 비밀번호를 지웠어요",
+  "settings.network.pw.deleteUnsupported": "이 서버에서는 지울 수 없어요",
+  "settings.network.pw.deleteFailed": "비밀번호를 지우지 못했어요",
   "settings.network.pw.signsOut": "바꾸면 모든 스마트폰과 태블릿이 로그아웃됩니다.",
   "settings.network.pw.rule":
     "{min}자 이상으로 정하세요. 짧은 문장이나 아무 단어 몇 개를 이으면 좋습니다. 아주 흔한 비밀번호, 반복되는 글자, abcdef… 나 12345… 같은 단순한 순서는 쓸 수 없습니다.",
@@ -653,8 +663,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.addressesOnDesc": "휴대폰에서 Tailscale 주소를 열거나 QR 코드를 스캔하세요.",
   "settings.network.addressesOffDesc":
     "지금은 이 컴퓨터에서만 열 수 있어요. 휴대폰은 Tailscale로 연결하세요.",
-  "settings.network.vpnTip":
-    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 Nara를 열고 '홈 화면에 추가'를 사용하세요.",
+  "settings.network.vpnTip": "Tailscale 모바일 인그레스를 켜면 Tailscale 주소가 여기에 표시돼요.",
   "settings.network.signedInDevices": "로그인된 기기",
   "settings.network.signedInDevicesDesc":
     "각 기기는 로그아웃하기 전까지 90일간 로그인 상태를 유지합니다.",
@@ -879,6 +888,67 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.err.updateInProgress": "CLI 업데이트가 끝난 뒤 다시 시도하세요.",
   "providers.err.switchConflict":
     "다른 변경이 먼저 처리되었습니다. 최신 상태를 확인한 뒤 다시 시도하세요.",
+  "providers.err.autoSwitchForbidden":
+    "다른 계정으로 자동 전환할 수 없습니다. 사용할 계정을 직접 고르세요.",
+  "providers.err.retryTransferForbidden":
+    "다른 계정으로 이전 요청을 넘겨 재시도할 수 없습니다. 계정을 직접 골라 새로 보내세요.",
+  "providers.err.newSessionRequired":
+    "계정을 바꾸려면 새 대화를 열어야 합니다. 기존 대화와 초안은 유지됩니다.",
+  "providers.err.selectionRequired":
+    "이 서비스에 계정이 여러 개 있습니다. 사용할 계정을 직접 선택하세요.",
+  "providers.err.accountUnavailable":
+    "선택한 계정을 사용할 수 없습니다. 다른 계정을 직접 선택하세요.",
+  "providers.err.identityUnverified":
+    "계정 신원을 아직 확인하지 못했습니다. 호스트에서 공식 로그인 상태를 다시 확인하세요.",
+  "providers.err.loginRequired":
+    "로그인이 필요합니다. 호스트에서 공식 CLI 로그인을 마친 뒤 다시 시도하세요.",
+  "providers.err.multiLoginUnsupported":
+    "이 서비스는 현재 환경에서 다중 프로필 격리를 지원하지 않습니다.",
+  "providers.err.concurrentUnsupported":
+    "이 서비스는 서로 다른 계정의 동시 실행을 지원하지 않습니다.",
+  "providers.err.mobileSwitchForbidden":
+    "휴대폰에서 계정 바꾸기가 허용되지 않았거나 허용된 프로젝트가 아닙니다.",
+  "providers.err.forbidden": "이 작업은 호스트에서 소유자 권한으로만 할 수 있습니다.",
+  "providers.login.title": "공식 CLI 로그인",
+  "providers.login.legacyTitle": "공식 CLI 로그인 명령",
+  "providers.login.hostDescription":
+    "호스트의 공식 CLI로 로그인한 뒤 서버가 계정 신원을 확인하면 연결됨으로 표시합니다.",
+  "providers.login.hostOnlyNotice":
+    "보안을 위해 공식 CLI 로그인과 인증 코드는 호스트 기기에서만 진행·표시합니다.",
+  "providers.login.start": "공식 CLI 로그인 시작",
+  "providers.login.starting": "공식 CLI 로그인을 준비하는 중입니다…",
+  "providers.login.awaitingBrowser": "호스트 브라우저에서 공식 로그인을 마쳐 주세요.",
+  "providers.login.awaitingTerminal": "호스트 터미널에서 공식 CLI 로그인을 마쳐 주세요.",
+  "providers.login.awaitingDevice": "호스트 기기의 공식 로그인 화면에 아래 코드를 입력하세요.",
+  "providers.login.awaitingCopy": "아래 공식 CLI 명령을 호스트 터미널에서 실행하세요.",
+  "providers.login.verifying": "실제 계정 신원을 확인하는 중입니다…",
+  "providers.login.succeeded": "계정 신원을 확인했습니다.",
+  "providers.login.unverifiedOutcome":
+    "로그인이 끝났지만 계정 신원이 아직 확인되지 않았습니다. 상태를 다시 확인하세요.",
+  "providers.login.failed": "공식 CLI 로그인을 완료하지 못했습니다.",
+  "providers.login.pollError":
+    "일시적으로 로그인 상태를 확인하지 못했습니다. 잠시 후 다시 확인합니다.",
+  "providers.login.cancelled": "로그인 시도를 취소했습니다. 필요하면 상태를 다시 확인하세요.",
+  "providers.login.expired":
+    "로그인 시간이 만료되었습니다. 자동 로그아웃하지 않았으며 상태를 다시 확인하세요.",
+  "providers.login.deduplicated": "이미 진행 중인 같은 로그인 시도를 이어서 표시합니다.",
+  "providers.login.recheckNotice":
+    "호스트에서 이미 로그인됐을 수 있습니다. 다시 시작하기 전에 상태를 확인하세요.",
+  "providers.login.staleDiscarded":
+    "이전 인증 세대의 응답이 늦게 도착해 무시했습니다. 상태를 다시 확인하세요.",
+  "providers.login.cancel": "취소",
+  "providers.login.copyFallback": "명령 복사 보기",
+  "providers.login.recheck": "상태 다시 확인",
+  "providers.login.copyCmd": "명령 복사",
+  "providers.login.copied": "명령어가 복사되었습니다.",
+  "providers.login.close": "닫기",
+  "providers.login.envVars": "격리 환경 변수:",
+  "providers.login.envRemove": "제거할 환경 변수:",
+  "providers.login.profileDir": "프로필 경로: {path}",
+  "providers.login.deviceCodeLabel": "호스트 전용 일회용 코드",
+  "providers.setDefaultManual": "기본으로",
+  "providers.setDefaultManualFor": "{project} 기본으로",
+  "providers.setDefaultManualAria": "{name}을 {project} 프로젝트 기본 계정으로 수동 전환",
   "providers.probeAllRunning": "점검 중...",
   "providers.probeAllSummary": "전체 점검 완료: 성공 {ok}건, 실패 {failed}건",
   "settings.features.generalTitle": "옵트인 기능",

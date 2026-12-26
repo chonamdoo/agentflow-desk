@@ -19,11 +19,7 @@ import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
 
 const scopeChip = "chip px-2 py-px text-3xs capitalize";
-const providerLabel = { claude: "Claude Code", codex: "Codex", [APP_SENDER]: APP_TITLE };
-const fullProviderLabel: Record<McpServerEntry["provider"], string> = {
-  ...providerLabel,
-  agy: "Antigravity",
-};
+const builtinProviderLabels: Readonly<Record<string, string>> = { [APP_SENDER]: APP_TITLE };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
 
@@ -167,7 +163,7 @@ function McpServerRow({
         <span className="flex items-center gap-1.5 text-2xs text-fg3">
           <ProviderMark provider={s.provider} className="size-5" />
           <span className="hidden lg:inline">
-            {providerName(providers, s.provider, fullProviderLabel)}
+            {providerName(providers, s.provider, builtinProviderLabels)}
           </span>
         </span>
         {s.provider !== "codeden" && (

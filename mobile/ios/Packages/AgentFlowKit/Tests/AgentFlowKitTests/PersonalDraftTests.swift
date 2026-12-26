@@ -1052,6 +1052,30 @@ final class PersonalDraftTests: XCTestCase {
     }
 
     @MainActor
+    func testSameConnectionResyncPreservesDraftWhileReconnectClearsIt() async throws {
+        let client = try await Self.makeClient()
+        let (authority, grant, _) = try await openStyledAuthority(client)
+        authority.discard(grant)
+        let freshGrant = try XCTUnwrap(authority.grant)
+        authority.type("작성 중인 초안", as: freshGrant)
+        authority.typeExample("작성 중인 예문", as: freshGrant)
+
+        authority.handle(.resync)
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .open)
+        XCTAssertTrue(authority.editor.opened)
+        XCTAssertEqual(authority.editor.input, "작성 중인 초안")
+        XCTAssertEqual(authority.exampleText, "작성 중인 예문")
+
+        authority.handle(.reconnected)
+        await finishWork(authority)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertEqual(authority.editor.input, "")
+        XCTAssertEqual(authority.exampleText, "")
+    }
+
+    @MainActor
     func testConnectionGatedAuthorityWaitsForInitialRealtimeConnectRegardlessOfAttachOrder() async throws {
         let client = try await Self.makeClient()
         DraftServer.reset(Self.writeReplies())

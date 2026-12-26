@@ -2218,6 +2218,7 @@ mod tests {
                 id: Some("wi-secret".to_string()),
                 title: "Session B private task".to_string(),
                 verbatim_constraint: Some("Keep private".to_string()),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -2320,7 +2321,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
                         "title": "Own session task",
-                        "verbatimConstraint": "Original constraint"
+                        "verbatimConstraint": "Original constraint",
+                        "expectedRevision": 0
                     }
                 }
             }),
@@ -2367,7 +2369,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
                         "status": "verified_done",
-                        "evidenceRef": "user_confirmed"
+                        "evidenceRef": "user_confirmed",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2395,7 +2398,8 @@ mod tests {
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
-                        "status": "dropped_by_user"
+                        "status": "dropped_by_user",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2421,7 +2425,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
                         "title": "Own session task",
-                        "verbatimConstraint": "Tampered constraint"
+                        "verbatimConstraint": "Tampered constraint",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2450,7 +2455,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
                         "status": "verified_done",
-                        "evidenceRef": "cargo test -p af-desk-db PASS"
+                        "evidenceRef": "cargo test -p af-desk-db PASS",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2480,7 +2486,8 @@ mod tests {
                         "id": "wi-self-done",
                         "title": "Self completed via MCP",
                         "status": "verified_done",
-                        "evidenceRef": "cargo test -p af-desk-db PASS"
+                        "evidenceRef": "cargo test -p af-desk-db PASS",
+                        "expectedRevision": 0
                     }
                 }
             }),
@@ -2501,6 +2508,7 @@ mod tests {
                 af_desk_db::TransitionSessionWorkItemInput {
                     status: Some(af_desk_db::WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                     evidence_ref: Some(Some("user_confirmed".to_string())),
+                    expected_revision: Some(1),
                     actor: af_desk_db::WorkItemActor::UserHost,
                     ..Default::default()
                 },
@@ -2524,7 +2532,8 @@ mod tests {
                     "name": "desk.session.work_items.upsert",
                     "arguments": {
                         "id": "wi-own",
-                        "title": "Tampered after verified_done"
+                        "title": "Tampered after verified_done",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2552,7 +2561,8 @@ mod tests {
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
-                        "status": "open"
+                        "status": "open",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2582,7 +2592,8 @@ mod tests {
                         "itemId": "wi-own",
                         "status": "verified_done",
                         "title": "Tampered title",
-                        "evidenceRef": "tampered"
+                        "evidenceRef": "tampered",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2611,7 +2622,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
                         "title": "Tampered upsert title",
-                        "evidenceRef": "tampered"
+                        "evidenceRef": "tampered",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2813,11 +2825,11 @@ mod tests {
                     "name": "desk.session.work_items.upsert",
                     "arguments": {
                         "items": [
-                            { "id": "wi-1", "originTurnSeq": 1, "title": "Task 1", "verbatimConstraint": "Rule 1" },
-                            { "id": "wi-2", "originTurnSeq": 1, "title": "Task 2" },
-                            { "id": "wi-3", "originTurnSeq": 2, "title": "Task 3", "status": "blocked" },
-                            { "id": "wi-4", "originTurnSeq": 2, "title": "Task 4" },
-                            { "id": "wi-5", "originTurnSeq": 3, "title": "Task 5" }
+                            { "id": "wi-1", "originTurnSeq": 1, "title": "Task 1", "verbatimConstraint": "Rule 1", "expectedRevision": 0 },
+                            { "id": "wi-2", "originTurnSeq": 1, "title": "Task 2", "expectedRevision": 0 },
+                            { "id": "wi-3", "originTurnSeq": 2, "title": "Task 3", "status": "blocked", "expectedRevision": 0 },
+                            { "id": "wi-4", "originTurnSeq": 2, "title": "Task 4", "expectedRevision": 0 },
+                            { "id": "wi-5", "originTurnSeq": 3, "title": "Task 5", "expectedRevision": 0 }
                         ]
                     }
                 }
@@ -2844,8 +2856,8 @@ mod tests {
                     "name": "desk.session.work_items.upsert",
                     "arguments": {
                         "items": [
-                            { "id": "wi-rollback-1", "title": "Should roll back" },
-                            { "id": "wi-rollback-2", "title": "   " }
+                            { "id": "wi-rollback-1", "title": "Should roll back", "expectedRevision": 0 },
+                            { "id": "wi-rollback-2", "title": "   ", "expectedRevision": 0 }
                         ]
                     }
                 }
@@ -2875,7 +2887,8 @@ mod tests {
                     "name": "desk.session.work_items.transition",
                     "arguments": {
                         "itemId": "wi-5",
-                        "status": "in_progress"
+                        "status": "in_progress",
+                        "expectedRevision": 1
                     }
                 }
             }),
