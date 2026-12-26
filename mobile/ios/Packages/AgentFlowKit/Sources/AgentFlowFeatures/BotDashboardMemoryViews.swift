@@ -424,16 +424,26 @@ public final class BotDashboardMemoryViewModel {
         let scopeFilter = memoryScopeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         let scopeRef = scopeFilter.isEmpty ? nil : scopeFilter
         let allowedProjectIds = activeAllowedProjectIds
-        func fetchMemories() async -> Result<[RecallMemory], Error>? {
+        struct MemoryBatchOutcome {
+            let items: [RecallMemory]
+            let firstError: Error?
+            let unauthorizedError: Error?
+        }
+        func fetchMemories() async -> MemoryBatchOutcome? {
             guard let recallClient else { return nil }
             if allowedProjectIds.isEmpty {
-                return await Self.fetchResult {
-                    try await recallClient.listMemories(projectId: nil, excludeMemoryIds: []).items
+                switch await Self.fetchResult({ try await recallClient.listMemories(projectId: nil, excludeMemoryIds: []).items }) {
+                case .success(let items):
+                    return MemoryBatchOutcome(items: items, firstError: nil, unauthorizedError: nil)
+                case .failure(let error):
+                    let unauth: Error? = if case DomainError.unauthorized = error { error } else { nil }
+                    return MemoryBatchOutcome(items: [], firstError: error, unauthorizedError: unauth)
                 }
             }
             var merged: [RecallMemory] = []
             var seenIds: Set<String> = []
             var firstError: Error?
+            var unauthorizedError: Error?
             for projectId in allowedProjectIds {
                 do {
                     let list = try await recallClient.listMemories(projectId: projectId, excludeMemoryIds: [])
@@ -441,15 +451,15 @@ public final class BotDashboardMemoryViewModel {
                         merged.append(item)
                     }
                 } catch {
+                    if case DomainError.unauthorized = error, unauthorizedError == nil {
+                        unauthorizedError = error
+                    }
                     if firstError == nil {
                         firstError = error
                     }
                 }
             }
-            if let firstError, merged.isEmpty {
-                return .failure(firstError)
-            }
-            return .success(merged)
+            return MemoryBatchOutcome(items: merged, firstError: firstError, unauthorizedError: unauthorizedError)
         }
         func fetchAudit() async -> Result<RecallAuditListResponse, Error>? {
             guard let recallClient else { return nil }
@@ -496,17 +506,17 @@ public final class BotDashboardMemoryViewModel {
             return
         }
 
-        switch memoriesResult {
-        case .success(let items):
-            globalApprovedMemories = items
-            globalRecallNotice = nil
-        case .failure(let error):
-            unauthorizedNotifier.notifyIfNeeded(error)
+        if let unauth = memoriesResult.unauthorizedError {
+            unauthorizedNotifier.notifyIfNeeded(unauth)
             guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-            globalApprovedMemories = []
+        }
+        globalApprovedMemories = memoriesResult.items
+        if let displayError = memoriesResult.unauthorizedError ?? memoriesResult.firstError {
             globalRecallNotice = canMutate
-                ? BotDashboardMemoryPolicy.userFacingError(error)
+                ? BotDashboardMemoryPolicy.userFacingError(displayError)
                 : "보기 전용 연결에서는 전역 승인 기억 조회가 서버 정책으로 차단됩니다."
+        } else {
+            globalRecallNotice = nil
         }
 
         guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }

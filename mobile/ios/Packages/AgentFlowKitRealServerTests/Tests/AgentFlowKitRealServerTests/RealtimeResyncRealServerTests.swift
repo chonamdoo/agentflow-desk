@@ -1,6 +1,7 @@
 #if os(macOS)
 @testable import AgentFlowData
 import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -136,6 +137,20 @@ final class RealtimeResyncRealServerTests: XCTestCase {
             }
 
             let botId = try await desk.makeBot("ws-sync-bot")
+            let memoryClient = LiveBotDashboardMemoryClient(apiClient: phone.api, profileStore: phone.profiles)
+            let memoryVM = BotDashboardMemoryViewModel()
+            await memoryVM.load(
+                botId: botId,
+                hostId: phone.profile.id,
+                authContextKey: "\(phone.profile.id):0:standard:1",
+                client: memoryClient,
+                recallClient: nil
+            )
+            XCTAssertTrue(memoryVM.memoryNotes.isEmpty)
+
+            let signals = DeskRealtimeSignalsBox()
+            let memoryBefore = signals.snapshot.botMemoryToken(for: botId)
+
             try await desk.call(
                 "POST",
                 "/api/bots/\(botId)/memory",
@@ -144,11 +159,18 @@ final class RealtimeResyncRealServerTests: XCTestCase {
 
             try await desk.wait("실서버 bot.memory 이벤트 수신") {
                 let events = await collector.snapshot()
-                return events.contains {
-                    if case .botMemory(let id) = $0 { return id == botId }
-                    return false
+                for event in events {
+                    if case .botMemory(let id) = event, id == botId {
+                        signals.apply(event)
+                        return true
+                    }
                 }
+                return false
             }
+
+            XCTAssertNotEqual(signals.snapshot.botMemoryToken(for: botId), memoryBefore)
+            await memoryVM.reloadMemory(client: memoryClient, recallClient: nil)
+            XCTAssertTrue(memoryVM.memoryNotes.contains { $0.title == "실시간 기억" })
         }
     }
 }

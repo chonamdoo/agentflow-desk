@@ -4428,6 +4428,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.loadGeneration += 1
             next.isFetching = false
+            next.isLoading = false
             next.isRealtimeConnected = true
             next.isDeleted = true
             next.isInterrupting = false
