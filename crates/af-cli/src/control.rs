@@ -74,9 +74,13 @@ pub fn canonicalize_uuid(s: &str) -> Option<String> {
     valid_uuid(s).then(|| s.to_ascii_lowercase())
 }
 
-/// Validate `--provider` value (`claude` or `codex`).
-pub fn valid_provider(s: &str) -> bool {
-    af_host::launcher::is_enabled_managed_provider(s)
+/// A recorded provider id. Whether the provider can start a run is decided
+/// at `start`; a later switch of a provider never damages an existing ledger.
+pub fn valid_provider_id(s: &str) -> bool {
+    s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 // --- Control ledger schema & hash chain -----------------------------------------------------
@@ -504,7 +508,7 @@ fn parse_scoped_control_records(
                     )));
                 }
                 if let Some(ref prov) = p.provider
-                    && !valid_provider(prov)
+                    && !valid_provider_id(prov)
                 {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid provider {:?}",
@@ -6011,12 +6015,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_provider_set_is_closed_to_claude_and_codex_while_agy_spawn_is_off() {
-        assert!(valid_provider("claude") && valid_provider("codex"));
-        for other in ["agy", "omp", "pi", "generic", "", "Claude", "claude "] {
-            assert!(!valid_provider(other), "{other:?}");
+    fn a_recorded_provider_id_is_read_whether_or_not_it_can_start_today() {
+        let read = |provider: &str| {
+            let (mut raw, hash) = seal_control_line(
+                1,
+                GENESIS,
+                "control.created",
+                json!({"schema": 1, "scope": "repo"}),
+            );
+            let request = json!({
+                "request_id": "0194b8c0-1234-7000-8000-000000000001", "origin": "card:demo",
+                "run": "0194b8c0-1234-7000-8000-000000000002", "provider": provider, "by": "human",
+            });
+            raw.extend(seal_control_line(2, &hash, "start.requested", request).0);
+            parse_control_bytes(&raw)
+        };
+        for id in ["claude", "codex", "agy", "future_cli-2"] {
+            assert!(read(id).is_ok(), "{id:?}");
         }
-        assert!(!std::hint::black_box(af_host::agy::AGY_SPAWN_ENABLED));
+        for other in ["", "Claude", "claude ", "-x", "../x", "a/b"] {
+            assert!(read(other).is_err(), "{other:?}");
+        }
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--rout
                          --flow <id>@<version> --reason <text>) [--spec <file>] \
                          [--profile <id>[:<root>]] [--model worker=<name>] [--effort worker=<level>] [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
-                         [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex] \
+                         [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider <id>] \
                          [--exec-arg <arg>]… [<task>]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
@@ -2450,8 +2450,9 @@ fn models_table() -> (Vec<String>, BTreeMap<String, String>) {
         .unwrap_or_default();
     let mut families: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in &names {
-        if let Some(family) = name
-            .strip_prefix("claude-")
+        if let Some(family) = af_host::launcher::WORKERS
+            .iter()
+            .find_map(|spec| name.strip_prefix(spec.bare_model_prefix?))
             .and_then(|r| r.split('-').next())
         {
             families
@@ -2466,6 +2467,33 @@ fn models_table() -> (Vec<String>, BTreeMap<String, String>) {
             full.pop().map(|latest| (family, latest))
         }));
     (names, aliases)
+}
+
+fn is_managed_model_pin(pin: &str, families: &BTreeMap<String, String>) -> bool {
+    let Some((provider, full)) = pin.split_once(':') else {
+        return false;
+    };
+    let Some(spec) = af_host::launcher::find(&af_host::launcher::WORKERS, provider)
+        .filter(|spec| spec.launchable())
+    else {
+        return false;
+    };
+    let is_alias = |name: &str| {
+        families
+            .keys()
+            .any(|family| family.eq_ignore_ascii_case(name))
+            || spec
+                .model_aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+    };
+    (3..=128).contains(&full.len())
+        && full.as_bytes()[0].is_ascii_alphanumeric()
+        && full
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        && !is_alias(full)
+        && af_core::secret::secret_shaped(full).is_none()
 }
 
 fn providers(opts: &Options) -> R<Vec<Value>> {
@@ -2497,21 +2525,13 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
             ));
         }
         let full = if opts.managed && role == "worker" && name.contains(':') {
-            let (provider, full) = name.split_once(':').unwrap();
-            let valid = matches!(provider, "claude" | "codex")
-                && (3..=128).contains(&full.len())
-                && full.as_bytes()[0].is_ascii_alphanumeric()
-                && full
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-                && full.contains('-')
-                && full.bytes().any(|b| b.is_ascii_digit())
-                && !aliases.contains_key(full)
-                && af_core::secret::secret_shaped(full).is_none();
-            if !valid {
+            if !is_managed_model_pin(name, &aliases) {
                 return Err(refuse(
                     "unknown_model",
-                    "managed worker model requires provider:full-model-id (claude or codex); no aliases or secret-shaped values",
+                    format!(
+                        "managed worker model requires provider:full-model-id ({}); no aliases or secret-shaped values",
+                        af_host::launcher::enabled_managed_providers().join(" or ")
+                    ),
                 ));
             }
             name.to_owned()
@@ -3604,19 +3624,12 @@ fn carry_registrations(
             host.clone(),
             json!({"file": file, "digest": digest, "carry": carried}),
         );
-        if host == "agy" && carried == "copied" {
+        if carried == "copied"
+            && let Some(trust) =
+                af_host::Host::parse(host).and_then(af_host::caps::copied_hooks_trust)
+        {
             notes.push(format!(
-                "agy: the agent-flow hooks were copied into {} — agy loads workspace hooks only \
-                 once the folder is trusted in agy (unmeasured whether a new workspace path needs \
-                 its own trust); until then agy runs none of them there",
-                ws.join(file).display()
-            ));
-        }
-        if host == "codex" && carried == "copied" {
-            notes.push(format!(
-                "codex: the agent-flow hooks were copied into {} — Codex trusts hooks per path: \
-                 review and trust them there (/hooks) before starting Codex in that workspace; \
-                 until then Codex runs none of them there",
+                "{host}: the agent-flow hooks were copied into {} — {trust}",
                 ws.join(file).display()
             ));
         }
@@ -4721,6 +4734,7 @@ fn plan(
         }
     };
     let providers = providers(opts)?;
+    let worker = worker_choice(opts, &providers, Some(&comp.id))?;
     let skip_ctx = crate::skillset::SkipContext {
         mode: if matches!(comp.id.as_str(), "doc-stage1" | "figure-out") {
             "doc".to_owned()
@@ -5026,6 +5040,7 @@ fn plan(
         "verify_network": if net_errno.is_none() { "none_enforced" } else { "inherit" },
         "verify_network_probe": {"available": net_errno.is_none(), "errno": net_errno},
         "repo_id": repo_id,
+        "worker": worker,
     });
     if opts.managed {
         if opts.reuse {
@@ -5787,7 +5802,7 @@ fn validate_prestart_with_catalog(
         validate_spec_arg(cwd, leader, opts)?;
     }
     let decls = locked_declarations(leader, common)?;
-    let route_and_composition = (|| -> R<(Option<Value>, Option<Composition>)> {
+    let route_and_composition = (|| -> R<(Option<Value>, Option<String>, Option<Composition>)> {
         let embedded;
         let ids = match catalog {
             StartCatalog::Embedded { .. } => {
@@ -5800,7 +5815,7 @@ fn validate_prestart_with_catalog(
         if k7_mode {
             validate_deferred_secrets(opts, route.as_ref())?;
         }
-        let custom_comp: Option<Composition> = match catalog {
+        match catalog {
             StartCatalog::Installed(catalog) => {
                 if let Some(wanted) = opts.composition.as_deref()
                     && !is_builtin_selector(wanted, &catalog.compositions, &catalog.opt_in)
@@ -5815,7 +5830,7 @@ fn validate_prestart_with_catalog(
                         (&custom.id, custom.version, custom.is_custom),
                         ids,
                     )?;
-                    Some(custom)
+                    Ok((route, Some(custom.id.clone()), Some(custom)))
                 } else {
                     let (id, version, _) =
                         resolve_composition(opts, &decls, &catalog.compositions, &catalog.opt_in)?;
@@ -5828,19 +5843,22 @@ fn validate_prestart_with_catalog(
                         (&id, version, false),
                         ids,
                     )?;
-                    None
+                    Ok((route, Some(id), None))
                 }
             }
             StartCatalog::Embedded {
                 defer_unknown_composition,
             } => match start_composition(opts, &decls, route.as_ref(), leader, common, ids, None) {
-                Ok(comp) if comp.is_custom => Some(comp),
-                Ok(_) => None,
-                Err(r) if defer_unknown_composition && r.code == "unknown_composition" => None,
-                Err(r) => return Err(r),
+                Ok(comp) => {
+                    let id = comp.id.clone();
+                    Ok((route, Some(id), comp.is_custom.then_some(comp)))
+                }
+                Err(r) if defer_unknown_composition && r.code == "unknown_composition" => {
+                    Ok((route, None, None))
+                }
+                Err(r) => Err(r),
             },
-        };
-        Ok((route, custom_comp))
+        }
     })();
     let route_and_composition = match route_and_composition {
         Err(r)
@@ -5857,14 +5875,14 @@ fn validate_prestart_with_catalog(
     if !k7_mode {
         validate_spec_arg(cwd, leader, opts)?;
     }
-    let (route, custom_comp) = route_and_composition?;
+    let (route, composition, custom_comp) = route_and_composition?;
     if !k7_mode {
         validate_deferred_secrets(opts, route.as_ref())?;
     }
     if let Some(profile) = &opts.profile {
         explicit_stack(profile)?;
     }
-    providers(opts)?;
+    worker_choice(opts, &providers(opts)?, composition.as_deref())?;
     let (_, limits, _) = start_policy(opts, &decls)?;
     if let Some(comp) = custom_comp {
         load_composition(&comp, leader, &limits)?;
@@ -5987,14 +6005,7 @@ fn validate_start_args(opts: &mut Options) -> R<()> {
             ),
         ));
     }
-    if let Some(provider) = &opts.provider
-        && !crate::control::valid_provider(provider)
-    {
-        return Err(refuse(
-            "invalid_provider",
-            format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
-        ));
-    }
+    check_provider(opts)?;
     if let Some(title) = &opts.title
         && af_core::secret::secret_shaped(title).is_some()
     {
@@ -6089,6 +6100,7 @@ fn validate_spec_arg(cwd: &Path, leader: &Path, opts: &Options) -> R<()> {
 fn validate_step0(
     opts: &Options,
     ctx: &Ctx,
+    replay: bool,
 ) -> Result<Option<ValidatedCustomSnapshot>, StartInputError> {
     validate_text_args_step0(opts)?;
     // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
@@ -6182,7 +6194,10 @@ fn validate_step0(
         return Err(refuse_secret(field).into());
     }
     let comp = plan_inputs(opts, ctx, &decls, route.as_ref(), None)?;
-    providers(opts)?;
+    let providers = providers(opts)?;
+    if !replay {
+        worker_choice(opts, &providers, Some(&comp.id))?;
+    }
     validate_spec_text(opts, ctx)?;
     let (_, limits, _) = start_policy(opts, &decls)?;
     if comp.is_custom {
@@ -6716,6 +6731,39 @@ fn validate_spec_text(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> 
     Ok(())
 }
 
+fn check_provider(opts: &Options) -> R<()> {
+    let refused = opts.provider.as_deref().and_then(|provider| {
+        crate::workers::refused_provider(&af_host::launcher::WORKERS, provider, opts.managed)
+            .map(|names| (provider, names))
+    });
+    match refused {
+        None => Ok(()),
+        Some((provider, names)) => Err(refuse(
+            "invalid_provider",
+            format!("--provider {provider:?} must be {names} — nothing was recorded"),
+        )),
+    }
+}
+
+fn worker_choice(
+    opts: &Options,
+    providers: &[Value],
+    composition: Option<&str>,
+) -> R<af_core::record::WorkerChoice> {
+    let ask = crate::workers::WorkerAsk {
+        provider: opts.provider.as_deref(),
+        model_pin: providers
+            .iter()
+            .find(|p| p["role"] == "worker")
+            .and_then(|p| p["model"].as_str()),
+        managed: opts.managed,
+        composition,
+        exec_args: &opts.exec_args,
+    };
+    crate::workers::choose(&af_host::launcher::WORKERS, &ask)
+        .map_err(|refused| refuse(refused.code, refused.message))
+}
+
 fn validate_text_args_step0(opts: &Options) -> R<()> {
     if let Some(origin) = &opts.origin
         && !crate::control::valid_origin(origin)
@@ -6727,14 +6775,7 @@ fn validate_text_args_step0(opts: &Options) -> R<()> {
             ),
         ));
     }
-    if let Some(provider) = &opts.provider
-        && !crate::control::valid_provider(provider)
-    {
-        return Err(refuse(
-            "invalid_provider",
-            format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
-        ));
-    }
+    check_provider(opts)?;
     if let Some(title) = &opts.title
         && af_core::secret::secret_shaped(title).is_some()
     {
@@ -8213,18 +8254,50 @@ pub fn rewrite_legacy_c0_spec(
     out
 }
 
-pub fn start_kit_requirements(args: &[String], cwd: &Path) -> Result<&'static str, (String, u8)> {
-    let (opts, _) = parse_start_args(args)?;
-    let capability = if is_custom_composition_start(cwd, &opts) {
-        "afdesk/5"
-    } else if !opts.exec_args.is_empty() {
-        "afdesk/3"
-    } else if opts.host.is_some() {
-        "afdesk/2"
-    } else {
-        "afdesk/1"
+fn is_coding_worker_start(opts: &Options) -> bool {
+    let mut pins = opts
+        .models
+        .iter()
+        .filter_map(|model| model.strip_prefix("worker="))
+        .peekable();
+    opts.managed
+        && (pins.peek().is_none()
+            || pins
+                .filter_map(|pin| pin.split_once(':'))
+                .any(|(_, model)| {
+                    !model.contains('-') || !model.bytes().any(|b| b.is_ascii_digit())
+                }))
+}
+
+pub fn needs_coding_workers(opts: &Options, common: Option<&Path>) -> bool {
+    let has_run = |common: &Path| {
+        let id = crate::control::canonicalize_uuid(opts.request_id.as_deref()?)?;
+        let control = crate::control::read(common).ok()??;
+        crate::control::ledger_exists(common, &control.request(&id)?.run).then_some(())
     };
-    Ok(capability)
+    is_coding_worker_start(opts) && common.and_then(has_run).is_none()
+}
+
+pub fn start_kit_requirements(
+    args: &[String],
+    cwd: &Path,
+    common: &Path,
+) -> Result<Vec<&'static str>, (String, u8)> {
+    let (opts, _) = parse_start_args(args)?;
+    let needed = [
+        ("afdesk/1", true),
+        ("afdesk/2", opts.host.is_some()),
+        ("afdesk/3", !opts.exec_args.is_empty()),
+        ("afdesk/5", is_custom_composition_start(cwd, &opts)),
+        (
+            af_install::kitjson::CODING_WORKERS,
+            needs_coding_workers(&opts, Some(common)),
+        ),
+    ];
+    Ok(needed
+        .into_iter()
+        .filter_map(|(capability, needed)| needed.then_some(capability))
+        .collect())
 }
 
 fn parse_start_args(args: &[String]) -> Result<(Options, Vec<String>), (String, u8)> {
@@ -8319,7 +8392,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                 .flatten()
                 .any(|path| Path::new(path).is_relative()))
         .then(|| opts.start_args.clone());
-        let (custom_snapshot, missing_input) = match validate_step0(&opts, &ctx) {
+        let (custom_snapshot, missing_input) = match validate_step0(&opts, &ctx, replay) {
             Ok(snapshot) => (snapshot, None),
             Err(StartInputError::Missing(refusal)) if replay => (None, Some(refusal)),
             Err(error) => return Err(error.into()),
@@ -8784,6 +8857,7 @@ fn report_refusal(mut r: Refusal, k7_mode: bool) -> (String, u8) {
                 | "invalid_request_id"
                 | "invalid_origin"
                 | "invalid_provider"
+                | "provider_model_mismatch"
                 | "composition_invalid"
                 | "kit_upgrade_blocked"
         );
@@ -10975,6 +11049,111 @@ mod tests {
     }
 
     #[test]
+    fn listed_model_id_without_digit_is_accepted() {
+        let start = |pin: &str| {
+            let opts = parse(&args(&["--managed", "--model", &format!("worker={pin}")])).unwrap();
+            providers(&opts)
+        };
+        for pin in [
+            "codex:lumen",
+            "codex:gpt-sol",
+            "claude:claude-next",
+            "codex:gpt-6.1-sol",
+        ] {
+            assert_eq!(
+                start(pin).unwrap(),
+                vec![json!({"role": "worker", "model": pin})]
+            );
+        }
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let long = "m".repeat(129);
+        for refused in [
+            "codex:default",
+            "claude:default",
+            "claude:Default",
+            "claude:best",
+            "claude:haiku",
+            "claude:Haiku",
+            "claude:opusplan",
+            "claude:opus",
+            "claude:OPUS",
+            "codex:sonnet",
+            "codex:lu",
+            "codex:-lumen",
+            "codex:lum en",
+            "codex:lumen/x",
+            "codex:",
+            "agy:lumen",
+            "nova:lumen",
+            &format!("codex:{secret}"),
+            &format!("codex:{long}"),
+        ] {
+            assert_eq!(
+                start(refused).unwrap_err().code,
+                "unknown_model",
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_managed_start_that_earlier_kits_cannot_run_needs_the_coding_worker_capability() {
+        let fixture = std::env::temp_dir().join(format!("af-start-caps-{}", std::process::id()));
+        let common = fixture.join(".git");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let required =
+            |words: &[&str]| start_kit_requirements(&args(words), &fixture, &common).unwrap();
+        let base = ["afdesk/1"];
+        let workers = ["afdesk/1", "afdesk/10"];
+        assert_eq!(required(&["--managed"]), workers);
+        for pin in ["codex:lumen", "claude:claude-next", "codex:gpt5"] {
+            let model = format!("worker={pin}");
+            assert_eq!(
+                required(&["--managed", "--model", &model]),
+                workers,
+                "{pin}"
+            );
+        }
+        for pin in ["codex:gpt-6.1-sol", "claude:claude-opus-5-5", "opus"] {
+            let model = format!("worker={pin}");
+            assert_eq!(required(&["--managed", "--model", &model]), base, "{pin}");
+        }
+        assert_eq!(required(&[]), base);
+        assert_eq!(required(&["--host", "desk"]), ["afdesk/1", "afdesk/2"]);
+        assert_eq!(
+            required(&["--managed", "--host", "desk", "--exec-arg", "-v"]),
+            ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/10"]
+        );
+
+        let run = "0192f3a4-5b6c-7001-8000-000000000053";
+        let request = "7be6d03a-00ed-4834-a196-31e2b8295f53";
+        let lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&common),
+            "start-caps-test",
+            std::time::Duration::from_secs(1),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &common,
+            &lock,
+            "start.requested",
+            json!({"request_id": request, "origin": "card:x", "run": run, "by": "human"}),
+        )
+        .unwrap();
+        drop(lock);
+        let retry = ["--managed", "--request-id", request];
+        assert_eq!(required(&retry), workers);
+        let dir = common.join("agent-flow/runs").join(run);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ledger.jsonl"), b"{}").unwrap();
+        assert_eq!(required(&retry), base);
+        let other = "7be6d03a-00ed-4834-a196-31e2b8295f54";
+        assert_eq!(required(&["--managed", "--request-id", other]), workers);
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
     fn custom_composition_requires_afdesk5_and_validates_at_step0() {
         let root = scratch("start-custom-afdesk5");
         let common = root.join(".git");
@@ -11046,8 +11225,8 @@ routes:
             let caps = crate::required_relay_caps(&root, &cmd);
             assert!(!caps.contains(&"afdesk/5"), "{builtin_name}: {caps:?}");
             assert_eq!(
-                start_kit_requirements(&cmd[1..], &root).unwrap(),
-                "afdesk/1"
+                start_kit_requirements(&cmd[1..], &root, &common).unwrap(),
+                ["afdesk/1"]
             );
         }
 
@@ -11061,8 +11240,8 @@ routes:
             let caps = crate::required_relay_caps(&root, &cmd);
             assert!(caps.contains(&"afdesk/5"), "{custom_arg}: {caps:?}");
             assert_eq!(
-                start_kit_requirements(&cmd[1..], &root).unwrap(),
-                "afdesk/5"
+                start_kit_requirements(&cmd[1..], &root, &common).unwrap(),
+                ["afdesk/1", "afdesk/5"]
             );
             assert!(matches!(
                 af_install::relay_with_caps(&root, &caps),
@@ -11085,8 +11264,8 @@ routes:
                 "malformed selector {malformed} must not trigger afdesk/5 before Step 0: {caps:?}"
             );
             assert_eq!(
-                start_kit_requirements(&cmd[1..], &root).unwrap(),
-                "afdesk/1",
+                start_kit_requirements(&cmd[1..], &root, &common).unwrap(),
+                ["afdesk/1"],
                 "{malformed}"
             );
             let opts = parse(&cmd[1..]).unwrap();
@@ -11450,7 +11629,7 @@ routes:
             opened_checkout: None,
         };
         let opts = parse(&args(&["--composition", "two-phase", "--allow-dirty"])).unwrap();
-        let snapshot = validate_step0(&opts, &ctx)
+        let snapshot = validate_step0(&opts, &ctx, false)
             .expect("Step 0 passes")
             .expect("custom snapshot captured");
 

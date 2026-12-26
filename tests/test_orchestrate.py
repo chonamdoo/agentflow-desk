@@ -939,6 +939,7 @@ finish()
                          ["continue", "--resolve-command", run],
                          ["continue", "--worktree", wt, "--command", str(command_file)],
                          ["continue", "--worktree", wt, "--clear-stale-lock"]],
+            "providers": [["providers", "--json"]],
             "cost": [["cost", "--run", run]],
             "retro": [["retro", "--run", run], ["retro", "--json"]],
             "verify-done": [["verify-done", "--worktree", wt]],

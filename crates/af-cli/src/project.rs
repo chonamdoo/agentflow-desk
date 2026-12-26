@@ -549,8 +549,24 @@ pub fn budget_enforcement(records: &[Record]) -> Option<Value> {
         .controller_budget?;
     Some(json!({
         "coverage": "controller_spawned_only", "billing_hard_cap": false,
-        "provider_cap_support": {"claude": "advisory_flag", "codex": "none"}
+        "provider_cap_support": provider_cap_support(&af_host::launcher::WORKERS)
     }))
+}
+
+fn provider_cap_support(workers: &[af_host::launcher::ManagedLauncherSpec]) -> Value {
+    workers
+        .iter()
+        .filter(|spec| spec.launchable())
+        .map(|spec| {
+            let flagged = matches!(
+                spec.transport,
+                af_host::launcher::ManagedTransport::CliArgs(cli) if cli.budget_flag.is_some()
+            );
+            let support = if flagged { "advisory_flag" } else { "none" };
+            (spec.id.to_owned(), json!(support))
+        })
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
 }
 
 pub(crate) fn finish_pending(records: &[Record], decision: &Decision) -> bool {
@@ -772,22 +788,6 @@ fn human_wait_since(records: &[Record], decision: &Decision) -> u64 {
         .map_or(0, |r| parse_ts_secs(&r.ts))
 }
 
-fn run_provider(records: &[Record], fallback_provider: Option<&str>) -> String {
-    for r in records {
-        if let Payload::RunCreated(created) = &r.payload
-            && let Some(worker) = created.providers.iter().find(|p| p.role == "worker")
-        {
-            if let Some((provider, _)) = worker.model.split_once(':') {
-                return provider.to_owned();
-            }
-            if worker.model.starts_with("claude-") {
-                return "claude".to_owned();
-            }
-        }
-    }
-    fallback_provider.unwrap_or("claude").to_owned()
-}
-
 fn is_ci_waiting(records: &[Record], state: &af_core::next::State, decision: &Decision) -> bool {
     if matches!(decision, Decision::Probe) {
         return true;
@@ -878,7 +878,11 @@ pub fn controller_step_argv(
             );
             let is_fan_out = !state.spawnable().is_empty();
             if is_managed || is_fan_out {
-                let provider = run_provider(records, fallback_provider);
+                let provider = crate::workers::provider_of_run(
+                    &af_host::launcher::WORKERS,
+                    records,
+                    fallback_provider,
+                );
                 Some(vec![
                     "run-tasks".to_owned(),
                     "--run".to_owned(),

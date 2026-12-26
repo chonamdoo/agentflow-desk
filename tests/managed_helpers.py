@@ -36,12 +36,13 @@ print("fixture worker finished")
 '''
 PRELUDE = 'import json, os, subprocess, sys, time\nfrom pathlib import Path\n'
 
-def setup(af_bin: Path, tmp: Path, program: str = FINISH, *, title: str | None = None, configure=None):
+def setup(af_bin: Path, tmp: Path, program: str = FINISH, *, title: str | None = None, configure=None,
+          worker: tuple[str, ...] = ("--model", "worker=codex:gpt-6.1-sol")):
     provider = sh.write(tmp / "provider", PROVIDER)
     provider.chmod(0o755)
     rp = sh.setup(af_bin, tmp, files={"worker.py": PRELUDE + program}, install_args=("--toolchain", f"codex={provider}"))
     if configure is not None: configure(rp)
-    body, _ = sh.ok_start(rp, "--managed", "--profile", "generic", "--model", "worker=codex:gpt-6.1-sol", "--spec", str(sh.spec_file(rp)))
+    body, _ = sh.ok_start(rp, "--managed", "--profile", "generic", *worker, "--spec", str(sh.spec_file(rp)))
     run, ws = body["run"], sh.ws_of(body)
     sh.commit_spec(rp, ws)
     result = sh.cont(rp, run)

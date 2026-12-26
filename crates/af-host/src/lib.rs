@@ -13,6 +13,7 @@
 pub mod agy;
 pub mod agy_acp;
 pub mod caps;
+pub mod cli;
 pub mod collect;
 pub mod decision;
 pub mod event;

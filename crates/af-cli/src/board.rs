@@ -1934,6 +1934,7 @@ fn project_board_with_self<'a>(
                     "argv": waiting.argv,
                 },
                 "worktree": validated_worktree,
+                "worker": recs.and_then(crate::workers::recorded),
                 "actions": actions,
                 "next_command": next_cmd_val,
                 "host": run_host,

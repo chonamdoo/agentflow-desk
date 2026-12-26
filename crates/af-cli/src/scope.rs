@@ -5635,11 +5635,23 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
         return Err(reexec_via_systemd(&repo.common));
     }
 
+    let dir = RunDir::open(&repo.common, &run).map_err(|e| {
+        let code = if e.kind() == io::ErrorKind::NotFound {
+            2
+        } else {
+            1
+        };
+        (format!("run_not_live: cannot open run {run}: {e}"), code)
+    })?;
+
     let (argv, verified_exec) = if opts.argv.is_empty() {
         let req = requested_start_for_run(&repo.common, &run)?;
-        let provider = work_provider_for_request(req.as_ref());
-        let verified =
-            crate::tools::resolve_work_provider_fd(resolved.json.state_root.as_deref(), &provider)?;
+        let bytes = dir
+            .read_ledger()
+            .map_err(|e| (format!("work: cannot read ledger: {e}"), 1))?;
+        let verified = resolve_ledger_worker(&run, &bytes, req.as_ref(), |provider| {
+            crate::tools::resolve_work_provider_fd(resolved.json.state_root.as_deref(), provider)
+        })?;
         let path_str = verified
             .path
             .to_str()
@@ -5657,15 +5669,6 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     } else {
         (opts.argv.clone(), None)
     };
-
-    let dir = RunDir::open(&repo.common, &run).map_err(|e| {
-        let code = if e.kind() == io::ErrorKind::NotFound {
-            2
-        } else {
-            1
-        };
-        (format!("run_not_live: cannot open run {run}: {e}"), code)
-    })?;
 
     sweep_other_runs(&repo.leader, &repo.common, None, Duration::from_secs(2));
 
@@ -5712,11 +5715,30 @@ fn requested_start_for_run(
     Ok(ctl.and_then(|c| c.request_for_run(run).cloned()))
 }
 
-fn work_provider_for_request(req: Option<&crate::control::StartRequested>) -> String {
-    req.and_then(|r| r.provider.as_deref())
-        .filter(|p| !p.is_empty())
-        .unwrap_or("claude")
-        .to_owned()
+fn resolve_ledger_worker<T>(
+    run: &str,
+    bytes: &[u8],
+    req: Option<&crate::control::StartRequested>,
+    resolve: impl FnOnce(&str) -> Result<T, (String, u8)>,
+) -> Result<T, (String, u8)> {
+    let read = af_core::read(bytes, run);
+    if read.error.is_some() {
+        return resolve(&work_provider(&[], req)).map_err(|_| {
+            (
+                format!("work: ledger for run {run} is unreadable or damaged"),
+                1,
+            )
+        });
+    }
+    resolve(&work_provider(&read.ledger.records, req))
+}
+
+fn work_provider(records: &[Record], req: Option<&crate::control::StartRequested>) -> String {
+    crate::workers::provider_of_session(
+        &af_host::launcher::WORKERS,
+        records,
+        req.and_then(|r| r.provider.as_deref()),
+    )
 }
 
 fn build_work_argv(
@@ -11573,8 +11595,45 @@ XDG_CONFIG_HOME=''
     }
 
     #[test]
+    fn a_damaged_ledger_keeps_the_gate_reachable_and_is_named_over_a_missing_provider() {
+        let asked = |provider: &str| Ok::<_, (String, u8)>(provider.to_owned());
+        let missing = |_: &str| Err::<String, _>(("tools_not_resolved".to_owned(), 78));
+        let damaged = b"damaged\n";
+        assert_eq!(
+            resolve_ledger_worker(SAMPLE_RUN, damaged, None, asked),
+            Ok("claude".to_owned())
+        );
+        let refused = resolve_ledger_worker(SAMPLE_RUN, damaged, None, missing).unwrap_err();
+        assert_eq!(refused.1, 1);
+        assert!(refused.0.contains("unreadable or damaged"), "{}", refused.0);
+        let mut genesis = crate::start::record(
+            "run.created",
+            serde_json::json!({
+                "kit_version": "v",
+                "render_format": "r",
+                "pricing_digest": "p",
+                "prompt_protocol_digest": "q",
+                "providers": [],
+                "host_compat": {"host": "generic", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "aaaa",
+                "cost": {"coverage": "controller_spawned_only"},
+            }),
+            serde_json::json!({"kind": "human"}),
+            None,
+            None,
+        );
+        genesis.insert("run".into(), serde_json::json!(SAMPLE_RUN));
+        let clean = af_core::ledger::seal_genesis(SAMPLE_RUN, genesis).unwrap();
+        assert_eq!(
+            resolve_ledger_worker(SAMPLE_RUN, &clean, None, missing),
+            Err(("tools_not_resolved".to_owned(), 78))
+        );
+    }
+
+    #[test]
     fn build_work_argv_appends_recorded_exec_args_and_defaults_provider() {
-        assert_eq!(work_provider_for_request(None), "claude");
+        assert_eq!(work_provider(&[], None), "claude");
         assert_eq!(
             build_work_argv("/bin/claude".to_owned(), None),
             vec!["/bin/claude".to_owned()]
@@ -11594,7 +11653,7 @@ XDG_CONFIG_HOME=''
             exec_args: Some(vec!["--model".to_owned(), "gpt-5.3-codex".to_owned()]),
             by: "human".to_owned(),
         };
-        assert_eq!(work_provider_for_request(Some(&req)), "codex");
+        assert_eq!(work_provider(&[], Some(&req)), "codex");
         assert_eq!(
             build_work_argv("/bin/codex".to_owned(), Some(&req)),
             vec![

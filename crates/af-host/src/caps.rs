@@ -261,6 +261,24 @@ fn extension_decl(file: &'static str) -> Decl {
     }
 }
 
+/// What the user still has to do before `host` runs hooks that were copied
+/// into a new checkout; `None` when it runs them as they are.
+pub fn copied_hooks_trust(host: Host) -> Option<&'static str> {
+    match host {
+        Host::Agy => Some(
+            "agy loads workspace hooks only \
+             once the folder is trusted in agy (unmeasured whether a new workspace path needs \
+             its own trust); until then agy runs none of them there",
+        ),
+        Host::Codex => Some(
+            "Codex trusts hooks per path: \
+             review and trust them there (/hooks) before starting Codex in that workspace; \
+             until then Codex runs none of them there",
+        ),
+        Host::Claude | Host::Omp | Host::Pi | Host::Generic => None,
+    }
+}
+
 fn decl(host: Host) -> Decl {
     use cap::*;
     match host {

@@ -334,12 +334,13 @@ pub struct StartKit {
 }
 
 impl StartKit {
-    pub fn read(common: &Path, leader: &Path, capability: &str) -> Self {
+    pub fn read(common: &Path, leader: &Path, capabilities: &[&str]) -> Self {
         let layout = af_install::kitjson::Layout::new(leader, common);
         let installed = af_install::kitjson::read(&layout);
         let executable = match &installed {
             af_install::kitjson::Installed::Present(record)
-                if record.has_capability("afdesk/1") && record.has_capability(capability) =>
+                if record.has_capability("afdesk/1")
+                    && capabilities.iter().all(|c| record.has_capability(c)) =>
             {
                 verified_kit(common, record)
             }
@@ -388,7 +389,7 @@ impl StartKit {
         &self,
         common: &Path,
         leader: &Path,
-        capability: &str,
+        capabilities: &[&str],
         validate_machine_install: impl FnOnce() -> Result<(), (String, u8)>,
     ) -> Result<Option<TimedLock>, (String, u8)> {
         use af_install::kitjson::Installed;
@@ -396,7 +397,7 @@ impl StartKit {
         check_install_journal(common, leader)?;
         crate::seams::fault("kit.checked")?;
         if installing {
-            check_start_upgrade(common, leader, capability)?;
+            check_start_upgrade(common, leader, capabilities)?;
             validate_machine_install()?;
         }
         let already_running = self
@@ -406,7 +407,7 @@ impl StartKit {
         let lock = (!already_running)
             .then(|| acquire_start_relay_lock(common))
             .transpose()?;
-        let current = Self::read(common, leader, capability);
+        let current = Self::read(common, leader, capabilities);
         let unchanged = match (&self.installed, &current.installed) {
             (Installed::Present(before), Installed::Present(after)) => before.value == after.value,
             (Installed::Missing, Installed::Missing) => true,
@@ -423,7 +424,7 @@ impl StartKit {
         if installing {
             let install_locks = acquire_install_locks(common, "start kit-check")?;
             check_state_root_pin(common, "start", &[])?;
-            check_start_upgrade(common, leader, capability)?;
+            check_start_upgrade(common, leader, capabilities)?;
             auto_install_for_repo(leader, common, &current.installed, install_locks, true)?;
         }
         Ok(lock)
@@ -433,15 +434,18 @@ impl StartKit {
 fn check_start_upgrade(
     common: &Path,
     leader: &Path,
-    required_capability: &str,
+    required: &[&str],
 ) -> Result<(), (String, u8)> {
     let unfinished = unfinished_runs(common, leader)?;
     if !unfinished.is_empty() {
         return Err((kit_upgrade_blocked(&unfinished), 78));
     }
-    if !af_install::kitjson::CURRENT_CAPABILITIES.contains(&required_capability) {
+    if let Some(missing) = required
+        .iter()
+        .find(|c| !af_install::kitjson::CURRENT_CAPABILITIES.contains(c))
+    {
         return Err((
-            format!("kit_too_old: the machine af lacks {required_capability}; upgrade it first"),
+            format!("kit_too_old: the machine af lacks {missing}; upgrade it first"),
             78,
         ));
     }

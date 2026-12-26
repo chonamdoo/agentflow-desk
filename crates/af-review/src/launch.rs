@@ -13,6 +13,9 @@
 //! assigned provider's argv; it never switches the provider (#282: the
 //! shipped profiles pin none, only a project declaration does).
 
+use af_host::cli::{CLAUDE_AUTH_ENV, CLAUDE_ISOLATION, CODEX_AUTH_ENV, CODEX_BASE_ISOLATION};
+pub use af_host::cli::{CODEX_TELEMETRY_ENV, CODEX_TELEMETRY_OFF};
+
 /// The providers that have a reviewer launcher, in pool order.
 pub const PROVIDERS: [&str; 2] = ["claude", "codex"];
 
@@ -25,30 +28,6 @@ pub const FORBIDDEN_FLAGS: [&str; 6] = [
     "--yolo",
     "--full-auto",
 ];
-
-const CLAUDE_ISOLATION: [&str; 7] = [
-    "-p",
-    "--safe-mode",
-    "--permission-mode",
-    "plan",
-    "--no-session-persistence",
-    "--output-format",
-    // The result envelope carries the cost (§21 2026-10-29); the verdict
-    // parser reads its `result` string (`usage::claude_json`).
-    "json",
-];
-
-pub const CODEX_TELEMETRY_OFF: [&str; 6] = [
-    "-c",
-    "analytics.enabled=false",
-    "-c",
-    "otel.metrics_exporter=\"none\"",
-    "-c",
-    "feedback.enabled=false",
-];
-
-pub const CODEX_TELEMETRY_ENV: [(&str, &str); 2] =
-    [("DO_NOT_TRACK", "1"), ("CODEX_DISABLE_TELEMETRY", "1")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexSandbox {
@@ -66,19 +45,6 @@ impl CodexSandbox {
         }
     }
 }
-
-const CODEX_BASE_ISOLATION: [&str; 8] = [
-    "exec",
-    // The checkout is a metadata-free extraction (no `.git`): without this
-    // codex refuses to run in it (PR 12 GitHub review P1).
-    "--skip-git-repo-check",
-    "--ephemeral",
-    "--ignore-user-config",
-    "-c",
-    "project_doc_max_bytes=0",
-    "-c",
-    "skills.include_instructions=false",
-];
 
 /// The G-P20 sentence: what the isolation does and does not switch off.
 pub const ISOLATION_NOTE: &str = "This reviewer runs without project or user hooks and extensions (Claude `--safe-mode`, Codex without project instructions); managed policy hooks set by an organisation administrator still run and are outside this isolation.";
@@ -591,12 +557,8 @@ pub fn auth_env(provider: &str) -> &'static [&'static str] {
         // The reviewer inherits nothing of `continue`'s environment
         // (#111 P1); these keys are handed to it by name when set, so a
         // bearer token still reaches it (#76 r1, #83).
-        "claude" => &[
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        ],
-        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        "claude" => &CLAUDE_AUTH_ENV,
+        "codex" => &CODEX_AUTH_ENV,
         _ => &[],
     }
 }

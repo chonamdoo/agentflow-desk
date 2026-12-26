@@ -645,12 +645,12 @@ fn test_agy_spawn_gate_and_provider_set_are_unchanged() {
     ]);
     assert_eq!(refused.code, 2);
     assert!(refused.stderr.contains("unknown or unsupported command"));
-    assert!(
-        refused
-            .stderr
-            .contains("af run-tasks --run <uuidv7> --provider claude|codex ")
-    );
-    assert!(!refused.stderr.contains("claude|codex|agy"));
+    let usage = refused
+        .stderr
+        .split(" | ")
+        .find(|usage| usage.contains("af run-tasks --run <uuidv7> --provider <id>"))
+        .expect("run-tasks usage");
+    assert!(!usage.contains("agy"), "{usage}");
 }
 
 #[test]

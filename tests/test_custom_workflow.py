@@ -681,6 +681,30 @@ def test_old_kit_lacking_afdesk5_refuses_custom_while_allowing_builtin(af_bin: P
     assert replay_builtin.returncode == 0, replay_builtin.stdout + replay_builtin.stderr
 
 
+def test_managed_custom_start_needs_both_marks_and_upgrades_an_idle_kit(af_bin: Path, tmp_path: Path):
+    """CONTRACTS.md §14 & §53.4: capabilities are a set, so a kit with `afdesk/10` but no `afdesk/5`
+    is upgraded before a managed custom start, and an unfinished run blocks that upgrade."""
+    rp = _repo_with_custom(af_bin, tmp_path)
+    builtin_started, _ = sh.ok_start(rp, composition="core-stage1")
+    kit_json = rp.common / "agent-flow" / "kit" / "kit.json"
+    record = json.loads(kit_json.read_text(encoding="utf-8"))
+    partial = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/10"]
+    record["kit"]["capabilities"] = partial
+    kit_json.write_text(json.dumps(record), encoding="utf-8")
+
+    managed = ("--managed", "--provider", "codex")
+    blocked = sh.start(rp, *managed, composition="two-phase", binary=af_bin)
+    assert blocked.returncode == 78, blocked.stdout + blocked.stderr
+    assert "kit_upgrade_blocked" in blocked.stderr, blocked.stderr
+    assert json.loads(kit_json.read_text(encoding="utf-8"))["kit"]["capabilities"] == partial
+
+    assert sh.af(rp, "abort", "--run", builtin_started["run"]).returncode == 0
+    started, _ = sh.ok_start(rp, *managed, composition="two-phase", binary=af_bin)
+    upgraded = json.loads(kit_json.read_text(encoding="utf-8"))["kit"]["capabilities"]
+    assert {"afdesk/5", "afdesk/10"} <= set(upgraded), upgraded
+    assert sh.one(rp, started["run"], "run.created")["worker"]["path"] == "attached"
+
+
 def test_custom_composition_blocks_worker_self_approval(af_bin: Path, tmp_path: Path):
     """Model 14 I5 & CONTRACTS.md §5.3: worker leaf / non-human principal cannot
     obtain approval actions or self-approve on a custom composition."""

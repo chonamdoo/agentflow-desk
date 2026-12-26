@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 af-core.workspace = true
+af-host.workspace = true
 serde_json.workspace = true
 
 [lints]

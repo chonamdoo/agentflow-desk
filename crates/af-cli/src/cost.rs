@@ -173,6 +173,7 @@ pub(crate) fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String
                 "effort",
                 "kit_version",
                 "reserved_usd",
+                "usd_expected",
             ] {
                 if !previous[key].is_null() && !row[key].is_null() && previous[key] != row[key] {
                     return Err((
@@ -253,6 +254,12 @@ pub(crate) fn stamp_v2(
     });
 }
 
+pub(crate) fn stamp_usd_expected(payload: &mut Value, usd_expected: bool) {
+    if !usd_expected {
+        payload["usd_expected"] = json!(false);
+    }
+}
+
 fn ratio(numerator: u64, denominator: u64) -> Value {
     if denominator == 0 {
         Value::Null
@@ -277,15 +284,24 @@ fn cache_ratio(row: &Value) -> Value {
         .map_or(Value::Null, |total| ratio(read, total))
 }
 
-fn summary(rows: &[Value]) -> Result<Value, (String, u8)> {
+fn usd_known_absent(row: &Value) -> bool {
+    row["kind"] == "worker" && row["usd_expected"] == false
+}
+
+pub(crate) fn summary(rows: &[Value]) -> Result<Value, (String, u8)> {
     let count = rows.len() as u64;
     let missing = rows.iter().filter(|c| c["usd"].is_null()).count() as u64;
+    let missing_unexpected = rows
+        .iter()
+        .filter(|c| c["usd"].is_null() && !usd_known_absent(c))
+        .count() as u64;
     let known_usd: f64 = rows.iter().filter_map(|r| r["usd"].as_f64()).sum();
     if !known_usd.is_finite() {
         return Err(("cost USD total overflow".to_owned(), 2));
     }
     let mut out = json!({"calls": count, "usd": if missing == 0 { json!(known_usd) } else { Value::Null },
-        "known_usd": known_usd, "usd_missing": missing, "usd_null_ratio": ratio(missing, count),
+        "known_usd": known_usd, "usd_missing": missing,
+        "usd_missing_unexpected": missing_unexpected, "usd_null_ratio": ratio(missing, count),
         "node_attribution_ratio": ratio(rows.iter().filter(|r| !r["path"].is_null()).count() as u64, count),
         "task_attribution_ratio": ratio(rows.iter().filter(|r| !r["task"].is_null()).count() as u64, count)});
     for key in [
@@ -673,5 +689,90 @@ mod s3_cost_v2_tests {
             err.0.contains("conflicting cost.call effort_origin"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn only_a_managed_worker_call_may_lack_its_usd() {
+        let call = |id: &str, kind: &str, usd: Value, usd_expected: Option<bool>| {
+            let mut payload = json!({
+                "call_id": id, "kind": kind, "model_requested": null,
+                "kit_version": "x", "status": "observed", "usd": usd,
+            });
+            if let Some(expected) = usd_expected {
+                payload["usd_expected"] = json!(expected);
+            }
+            payload
+        };
+        let unexpected = |payloads: &[Value]| {
+            summary(payloads).unwrap()["usd_missing_unexpected"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(
+            unexpected(&[call("a", "worker", Value::Null, Some(false))]),
+            0
+        );
+        for (kind, mark) in [
+            ("worker", None),
+            ("worker", Some(true)),
+            ("host", None),
+            ("host", Some(false)),
+            ("reviewer", None),
+            ("reviewer", Some(false)),
+        ] {
+            assert_eq!(
+                unexpected(&[call("a", kind, Value::Null, mark)]),
+                1,
+                "{kind} {mark:?}"
+            );
+            assert_eq!(unexpected(&[call("a", kind, json!(0.5), mark)]), 0);
+        }
+        let mixed = summary(&[
+            call("a", "worker", Value::Null, Some(false)),
+            call("b", "host", Value::Null, None),
+            call("c", "worker", json!(0.25), None),
+        ])
+        .unwrap();
+        assert_eq!(mixed["usd_missing"], 2);
+        assert_eq!(mixed["usd_missing_unexpected"], 1);
+        assert_eq!(mixed["known_usd"], 0.25);
+        assert_eq!(mixed["usd"], Value::Null);
+    }
+
+    #[test]
+    fn the_usd_mark_of_the_first_record_covers_the_whole_call() {
+        let mut marked = json!({
+            "call_id": "w", "kind": "worker", "model_requested": null,
+            "kit_version": "x", "status": "incomplete", "usd": null,
+        });
+        let mut plain = marked.clone();
+        stamp_usd_expected(&mut plain, true);
+        assert_eq!(plain, marked);
+        stamp_usd_expected(&mut marked, false);
+        assert_eq!(marked["usd_expected"], false);
+
+        let created = rec(
+            "run.created",
+            json!({
+                "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                "prompt_protocol_digest": "d", "providers": [],
+                "host_compat": {"host": "generic", "registered": true, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "c"}, "security_digest": "S"
+            }),
+        );
+        let mut bytes = seal_genesis(RUN, created).unwrap();
+        let mut closing = plain;
+        closing["status"] = json!("unobserved");
+        for payload in [marked, closing] {
+            let line = seal_next(&bytes, RUN, rec("cost.call", payload)).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let parsed = read(&bytes, RUN);
+        assert_eq!(parsed.error, None);
+        let rows = calls(RUN, &parsed.ledger.records).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["usd_expected"], false);
+        assert_eq!(summary(&rows).unwrap()["usd_missing_unexpected"], 0);
     }
 }

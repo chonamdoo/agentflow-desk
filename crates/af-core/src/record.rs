@@ -260,6 +260,34 @@ pub struct RunCreated {
     /// M0 K7 (CONTRACTS.md §2.1): idempotent start request UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// §8.4: the coding worker chosen at `start`; absent in runs of earlier
+    /// kits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerChoice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPath {
+    Attached,
+    Managed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerModelOrigin {
+    Requested,
+    ProviderDefault,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerChoice {
+    pub provider: String,
+    pub path: WorkerPath,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub model: Option<String>,
+    pub model_origin: WorkerModelOrigin,
 }
 
 /// A network isolation probe: whether it worked, and the errno symbol of
@@ -653,7 +681,9 @@ pub struct ManagedStarted {
     pub invocation: String,
     pub attempt: u64,
     pub provider: String,
-    pub model_requested: String,
+    /// `null` when the provider's default model was launched (§8.4).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub model_requested: Option<String>,
     pub provider_path: String,
     pub provider_version: String,
     pub provider_digest: String,
@@ -2130,6 +2160,10 @@ pub struct CostCall {
     /// Durable pre-spawn reservation (§16.3); omitted on old calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_usd: Option<f64>,
+    /// `false` on a managed worker call whose provider reports no USD
+    /// (§16.2); absent everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_expected: Option<bool>,
     pub status: CostStatus,
     #[serde(default)]
     pub attempt: Option<u64>,
@@ -3040,6 +3074,64 @@ mod tests {
             parsed.error,
             Some(crate::ledger::ReadError::SchemaAhead { line: 2, schema: 3 })
         );
+    }
+
+    #[test]
+    fn worker_records_are_additive_and_old_records_keep_their_bytes() {
+        let round_trip = |kind: &str, body: &Value| {
+            let value = match parse_payload(kind, body.clone()).unwrap() {
+                Payload::RunCreated(p) => serde_json::to_value(p),
+                Payload::ManagedStarted(p) => serde_json::to_value(p),
+                Payload::CostCall(p) => serde_json::to_value(p),
+                other => panic!("unexpected payload {other:?}"),
+            };
+            value.unwrap()
+        };
+        let mut created = json!({
+            "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+            "prompt_protocol_digest": "d", "providers": [],
+            "host_compat": {"host": "generic", "registered": true, "roles": []},
+            "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
+        });
+        assert!(round_trip("run.created", &created).get("worker").is_none());
+        for worker in [
+            json!({"provider": "p", "path": "managed", "model": "m", "model_origin": "requested"}),
+            json!({"provider": "p", "path": "attached", "model": null, "model_origin": "provider_default"}),
+        ] {
+            created["worker"] = worker.clone();
+            assert_eq!(round_trip("run.created", &created)["worker"], worker);
+        }
+        for (key, bad) in [
+            ("path", json!("remote")),
+            ("model_origin", json!("observed")),
+            ("extra", json!(1)),
+        ] {
+            let mut damaged = created.clone();
+            damaged["worker"][key] = bad;
+            assert!(parse_payload("run.created", damaged).is_err(), "{key}");
+        }
+        created["worker"].as_object_mut().unwrap().remove("model");
+        assert!(parse_payload("run.created", created).is_err());
+
+        let mut started = json!({
+            "generation": 1, "invocation": "i1", "attempt": 1, "provider": "p",
+            "model_requested": "m", "provider_path": "/tool", "provider_version": "1",
+            "provider_digest": "d", "argv_digest": "d", "boot_epoch": "boot",
+            "namespace_dev": 1, "namespace_ino": 2, "supervisor_pid": 41, "supervisor_start": 7,
+        });
+        assert_eq!(round_trip("managed.started", &started), started);
+        started["model_requested"] = Value::Null;
+        assert_eq!(round_trip("managed.started", &started), started);
+        started.as_object_mut().unwrap().remove("model_requested");
+        assert!(parse_payload("managed.started", started).is_err());
+
+        let mut call = json!({
+            "call_id": "c1", "kind": "worker", "model_requested": null,
+            "kit_version": "x", "effort": null, "status": "incomplete",
+        });
+        assert!(round_trip("cost.call", &call).get("usd_expected").is_none());
+        call["usd_expected"] = json!(false);
+        assert_eq!(round_trip("cost.call", &call)["usd_expected"], false);
     }
 
     #[test]

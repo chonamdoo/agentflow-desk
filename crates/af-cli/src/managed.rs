@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::gitctl::Ctl;
 use crate::store::{RunDir, RunLock};
-use crate::{VERSION, interp, line, runsel, start, verify};
+use crate::{VERSION, interp, line, runsel, start, verify, workers};
 use crate::{lifecycle, scope};
 
 type Fail = (String, u8);
@@ -881,6 +881,35 @@ fn managed_mcp_capable_values(mcp_attached: bool, afdesk: Option<&str>, af: Opti
     af_core::render::mcp_capable_from_values(mcp_attached, afdesk, af)
 }
 
+fn launch_model(
+    registry: &[af_host::launcher::ManagedLauncherSpec],
+    records: &[Record],
+    provider: &str,
+) -> Result<(Option<String>, Option<String>), Fail> {
+    let pin = records.iter().find_map(|r| match &r.payload {
+        Payload::RunCreated(c) => c.providers.iter().find(|p| p.role == "worker"),
+        _ => None,
+    });
+    let worker = workers::recorded(records);
+    if worker.is_some_and(|w| w.provider != provider) {
+        return Err(fail(
+            "managed provider does not match the worker recorded at start",
+        ));
+    }
+    let Some(pin) = pin else {
+        return match worker {
+            Some(worker) if worker.model.is_none() => Ok((None, None)),
+            _ => Err(fail("managed worker requires start --model worker=<model>")),
+        };
+    };
+    match af_host::launcher::split_model_pin(registry, &pin.model) {
+        Some((owner, model)) if owner == provider => {
+            Ok((Some(model.to_owned()), pin.effort.clone()))
+        }
+        _ => Err(fail("managed provider does not match start model pin")),
+    }
+}
+
 fn launch(
     cx: &Context,
     provider: &str,
@@ -892,16 +921,16 @@ fn launch(
     let spec = managed_host.descriptor();
     if !spec.spawn_enabled {
         return Err(fail(format!(
-            "managed worker provider {provider} is disabled (AGY_SPAWN_ENABLED=false)"
+            "managed worker provider {provider} is disabled in this kit"
         )));
     }
-    if spec.transport == af_host::launcher::ManagedTransport::AcpStdio {
+    let af_host::launcher::ManagedTransport::CliArgs(cli) = spec.transport else {
         return Err(fail(
             "managed ACP worker dispatch is not yet wired to run allocation",
         ));
-    }
+    };
     let backend = af_sandbox::probe();
-    if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {
+    if workers::usable_backend(&spec, backend).is_none() {
         return Err(fail(
             "managed worker unavailable: real Linux Landlock ABI >=6 required; no unconfined fallback",
         ));
@@ -1039,28 +1068,7 @@ fn launch(
     {
         return Err(fail("managed invocation id is not a render file name"));
     }
-    let (model, worker_effort) = records
-        .iter()
-        .find_map(|r| match &r.payload {
-            Payload::RunCreated(c) => c
-                .providers
-                .iter()
-                .find(|p| p.role == "worker")
-                .map(|p| (p.model.clone(), p.effort.clone())),
-            _ => None,
-        })
-        .ok_or_else(|| fail("managed worker requires start --model worker=<model>"))?;
-    let model = if let Some((pinned_provider, full)) = model.split_once(':') {
-        if pinned_provider != provider {
-            return Err(fail("managed provider does not match start model pin"));
-        }
-        full.to_owned()
-    } else {
-        if provider != "claude" || !model.starts_with("claude-") {
-            return Err(fail("managed provider does not match start model pin"));
-        }
-        model
-    };
+    let (model, worker_effort) = launch_model(&af_host::launcher::WORKERS, &records, provider)?;
     let pin = cx
         .kit
         .value
@@ -1077,7 +1085,10 @@ fn launch(
     let provider_path = field("path")?;
     let provider_version = field("version")?;
     let provider_digest = field("sha256")?;
-    for value in [&provider_path, &provider_version, &model] {
+    for value in [&provider_path, &provider_version]
+        .into_iter()
+        .chain(&model)
+    {
         if af_core::secret::secret_shaped(value).is_some() {
             return Err(fail(
                 "secret_shaped provider provenance rejected before allocation",
@@ -1219,41 +1230,14 @@ fn launch(
         .map_err(io_fail)?;
     let prefix = cx.root.join("render").join(&prefix_name);
     let suffix_path = cx.root.join("render").join(&suffix_name);
-    let reviewer = af_review::launch::Reviewer {
-        provider: provider.into(),
-        model: Some(model.clone()),
-        effort: worker_effort.clone(),
-    };
-    // Reuse the pinned provider adapters and their isolation/fallback policy.
-    let mut args = af_review::launch::argv(
-        &reviewer,
-        &a.path,
-        &prefix.display().to_string(),
-        &suffix_path.display().to_string(),
-    );
-    if provider == "claude"
-        && let Some(at) = args.iter().position(|s| s == "--permission-mode")
-    {
-        args[at + 1] = "acceptEdits".into();
-    }
-    // Worker first message is carried directly; the prefix follows the
-    // existing provider's declared placement, never a model-chosen path.
-    if let Some(last) = args.last_mut() {
-        *last = if provider == "codex" {
-            format!(
-                "Read and follow the stable instructions in {} before working.\n{}",
-                prefix.display(),
-                suffix
-            )
-        } else {
-            suffix.clone()
-        };
-    }
-    if provider == "claude"
-        && let Some(cap) = reserved
-    {
-        args.splice(0..0, ["--max-budget-usd".into(), format!("{cap:.6}")]);
-    }
+    let args = cli.argv(&af_host::cli::CliLaunch {
+        checkout: &a.path,
+        model: model.as_deref(),
+        effort: worker_effort.as_deref(),
+        prefix_file: &prefix.display().to_string(),
+        message: &suffix,
+        budget_usd: reserved,
+    });
     let combined = format!("{}{}", render.prefix, suffix);
     cx.dir
         .write_in(&lock, "render", &combined_name, combined.as_bytes())
@@ -1290,7 +1274,7 @@ fn launch(
     }) {
         return Err(fail("managed render_overflow; no worker launched"));
     }
-    let (placement, channel, delivery, _) = af_review::launch::delivery(provider);
+    let (placement, delivery, channel) = cli.prefix.delivery();
     let mut render_payload = json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION});
     if let Some(skipped) = bundle
         .skills_skipped
@@ -1300,10 +1284,10 @@ fn launch(
         render_payload["skipped_skills"] = serde_json::to_value(skipped).expect("serialises");
     }
     launch_facts.push(rec("render.emitted", render_payload, &task, n));
-    if provider == "codex"
+    if cli.argv_rules == af_host::cli::ArgvRules::CodexExec
         && let Err(why) = af_review::launch::validate_codex_exec_argv(&args)
     {
-        return Err(fail(format!("invalid codex worker argv: {why}")));
+        return Err(fail(format!("invalid {provider} worker argv: {why}")));
     }
     if af_core::secret::argv_secret(&args).is_some() {
         return Err(fail("secret_shaped managed argv rejected before launch"));
@@ -1312,7 +1296,7 @@ fn launch(
     let prior_cost = recovery.as_ref().and_then(|pending| pending.cost);
     let mut call = if let Some(cost) = prior_cost {
         if spawn.is_none()
-            || cost.model_requested.as_deref() != Some(&model)
+            || cost.model_requested != model
             || cost.effort != worker_effort
             || cost.reserved_usd != reserved
         {
@@ -1321,14 +1305,15 @@ fn launch(
         let mut recovered = serde_json::to_value(cost).map_err(io_fail)?;
         crate::cost::stamp_v2(
             &mut recovered,
-            Some(&model),
+            model.as_deref(),
             worker_effort.as_deref(),
             cost.effort_observed.as_deref(),
         );
         recovered
     } else {
         let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::now_rfc3339(), "ended": null, "usd": null});
-        crate::cost::stamp_v2(&mut call, Some(&model), worker_effort.as_deref(), None);
+        crate::cost::stamp_v2(&mut call, model.as_deref(), worker_effort.as_deref(), None);
+        crate::cost::stamp_usd_expected(&mut call, spec.usd_expected);
         if let Some(v) = reserved {
             call["reserved_usd"] = json!(v);
         }
@@ -1362,18 +1347,16 @@ fn launch(
     profile
         .env
         .push(("AF_MANAGED_BINDING".into(), launch_binding.to_string()));
-    for key in af_review::launch::auth_env(provider) {
+    for key in cli.auth_env {
         if let Ok(value) = std::env::var(key) {
             profile.env.push(((*key).into(), value));
         }
     }
-    if provider == "codex" {
-        profile.env.extend(
-            af_review::launch::CODEX_TELEMETRY_ENV
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
-        );
-    }
+    profile.env.extend(
+        cli.env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+    );
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));
     let leaf_name = format!("task-{task}-{n}");
@@ -1583,12 +1566,11 @@ fn launch(
                 .is_some_and(|cleanup| cleanup.confirm(&lock, &cx.w.common, &cx.run)));
     let quiescent = cleanup_proven && namespace()? == ns;
     let stopped = json!({"generation": generation, "invocation": inv, "attempt": n, "quiescent": quiescent, "exit_code": outcome.exit_code, "signal": outcome.signal, "interrupted": outcome.interrupted, "timed_out": outcome.timed_out, "escaped": outcome.escaped, "output_truncated": outcome.output_truncated, "spawn_errno": outcome.spawn_errno});
-    let usage = (provider == "claude")
-        .then(|| af_review::usage::claude_json(&outcome.stdout))
-        .flatten();
     call["status"] = json!("unobserved");
     call["ended"] = json!(crate::now_rfc3339());
-    if let Some(u) = usage {
+    if cli.usage == af_host::cli::CliUsage::ClaudeResultJson
+        && let Some(u) = af_review::usage::claude_json(&outcome.stdout)
+    {
         call["status"] = json!("observed");
         call["model_observed"] = json!(u.model);
         call["usd"] = json!(u.usd);
@@ -1598,11 +1580,11 @@ fn launch(
         call["output_tokens"] = json!(u.output_tokens);
         crate::cost::stamp_v2(
             &mut call,
-            Some(&model),
+            model.as_deref(),
             worker_effort.as_deref(),
             u.effort.as_deref(),
         );
-    } else if provider == "codex"
+    } else if cli.usage == af_host::cli::CliUsage::CodexTotalTokens
         && let Some(total) = af_review::usage::codex_total_tokens(&outcome.stderr)
     {
         call["status"] = json!("observed");
@@ -1613,12 +1595,7 @@ fn launch(
         (_, Some(sig)) => af_host::collect::ProcessEnd::Signaled(sig),
         _ => af_host::collect::ProcessEnd::Unobserved,
     };
-    let host = if provider == "claude" {
-        af_host::Host::Claude
-    } else {
-        af_host::Host::Codex
-    };
-    let observed = af_host::collect::collect(host, &outcome.stdout, end);
+    let observed = af_host::collect::collect(managed_host.as_host(), &outcome.stdout, end);
     // Everything the stop receipt needs is computed above; the errors come
     // from `outcome.stdout` before any append. Appends run under the one held
     // run lock, each durable before the next (`append_locked` replaces the
@@ -4253,7 +4230,7 @@ mod tests {
             invocation: "i1".into(),
             attempt: 1,
             provider: "codex".into(),
-            model_requested: "fixture".into(),
+            model_requested: Some("fixture".into()),
             provider_path: "/tool".into(),
             provider_version: "1".into(),
             provider_digest: "d".into(),
@@ -4724,5 +4701,70 @@ mod tests {
             Some("true"),
             Some("false")
         ));
+    }
+
+    #[test]
+    fn a_launch_uses_the_recorded_worker_and_never_another_provider() {
+        use af_host::launcher::WORKERS;
+        use serde_json::{Value, json};
+        let created = |extra: Value| {
+            let mut payload = json!({
+                "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                "prompt_protocol_digest": "d", "providers": [],
+                "host_compat": {"host": "generic", "registered": true, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "c"}, "managed_worker": true,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                payload[key] = value.clone();
+            }
+            vec![Record {
+                seq: 1,
+                ts: String::new(),
+                kind: "run.created".into(),
+                task: None,
+                attempt: None,
+                actor: serde_json::from_value(crate::start::controller_actor()).unwrap(),
+                payload: Payload::RunCreated(serde_json::from_value(payload).unwrap()),
+                hash: String::new(),
+            }]
+        };
+        let launch = |records: &[Record], provider: &str| {
+            super::launch_model(&WORKERS, records, provider).map_err(|e| e.0)
+        };
+        let worker = |model: Value, origin: &str| json!({"provider": "codex", "path": "managed", "model": model, "model_origin": origin});
+
+        let default = created(json!({"worker": worker(Value::Null, "provider_default")}));
+        assert_eq!(launch(&default, "codex"), Ok((None, None)));
+        assert!(
+            launch(&default, "claude")
+                .unwrap_err()
+                .contains("does not match the worker recorded at start")
+        );
+
+        let session_only = created(json!({"worker": worker(json!("gpt-6.1-sol"), "requested")}));
+        assert!(
+            launch(&session_only, "codex")
+                .unwrap_err()
+                .contains("requires start --model")
+        );
+
+        let pin = json!([{"role": "worker", "model": "codex:gpt-6.1-sol", "effort": "high"}]);
+        let expected = Ok((Some("gpt-6.1-sol".to_owned()), Some("high".to_owned())));
+        let requested = created(json!({
+            "worker": worker(json!("gpt-6.1-sol"), "requested"), "providers": pin,
+        }));
+        assert_eq!(launch(&requested, "codex"), expected);
+
+        let earlier = created(json!({"providers": pin}));
+        assert_eq!(launch(&earlier, "codex"), expected);
+        assert!(launch(&earlier, "claude").is_err());
+        let bare = created(json!({"providers": [{"role": "worker", "model": "claude-opus-5-5"}]}));
+        assert_eq!(
+            launch(&bare, "claude"),
+            Ok((Some("claude-opus-5-5".to_owned()), None))
+        );
+        assert!(launch(&bare, "codex").is_err());
+        assert!(launch(&created(json!({})), "claude").is_err());
     }
 }

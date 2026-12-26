@@ -104,6 +104,7 @@ mod test_first;
 mod tools;
 mod verify;
 mod watch;
+mod workers;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -127,7 +128,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
                      | af start (--composition <id> [--route <file>] | --flow <id>@<v> --reason <text>) [--managed] [options] \
                      | af composition list --routing [--brief] \
-                     | af run-tasks --run <uuidv7> --provider claude|codex \
+                     | af run-tasks --run <uuidv7> --provider <id> \
                      | af run-tasks --collect --run <uuidv7> \
                      | af cancel --run <uuidv7> (--task <id>|--all) \
                      | af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>] \
@@ -135,7 +136,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      [--approve <token>] [--clear-stale-lock] [--wait-max <s>] \
                      | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
-                     | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
+                     | af providers --json | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
                      | af retro [--run <uuidv7>] [--json] \
                      | af abort [--run <uuidv7>] \
                      | af pause [--run <uuidv7>] [--cause user|hold|request] \
@@ -174,7 +175,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 52] = [
+const KNOWN: [&str; 53] = [
     "abort",
     "boundary",
     "cancel",
@@ -201,6 +202,7 @@ const KNOWN: [&str; 52] = [
     "plan",
     "policy",
     "project",
+    "providers",
     "remote",
     "render",
     "replay",
@@ -289,6 +291,7 @@ enum Command {
     ReplayExport(String),
     Export(export::ExportOpts),
     Cost(cost::Opts),
+    Providers,
     Retro(retro::Opts),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
@@ -439,6 +442,7 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["export", rest @ ..] => export::parse(rest).map(Command::Export),
         ["cost", rest @ ..] => cost::parse(rest).map(Command::Cost),
+        ["providers", "--json"] => Some(Command::Providers),
         ["retro", rest @ ..] => retro::parse(rest).map(Command::Retro),
         ["run-tasks", rest @ ..] => managed::parse_run(rest).map(Command::Managed),
         ["cancel", rest @ ..] => managed::parse_cancel(rest).map(Command::Managed),
@@ -1353,6 +1357,7 @@ fn run(
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
         Command::Cost(opts) => cost::run(opts),
+        Command::Providers => workers::run_providers(),
         Command::Retro(opts) => retro::run(opts),
         Command::Managed(opts) => managed::run(opts),
         Command::Start(args) => {
@@ -1478,6 +1483,9 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
     if matches!(words.first().copied(), Some("pause" | "resume" | "hold")) {
         return Some("afdesk/2");
     }
+    if words.first().copied() == Some("providers") {
+        return Some(af_install::kitjson::CODING_WORKERS);
+    }
     let needs_afdesk4 = match words.as_slice() {
         ["decl", "check", kind, path] if matches!(*kind, "profile" | "profile-local") => {
             decl::file_uses_gate_mode(kind, &cwd.join(path))
@@ -1530,6 +1538,14 @@ fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
     }
     if decl::relay_needs_afdesk5(cwd, args) {
         caps.push("afdesk/5");
+    }
+    let needs_coding_workers = primary == af_install::kitjson::CODING_WORKERS
+        || (args.first().is_some_and(|verb| verb == "start")
+            && start::parse(&args[1..]).is_ok_and(|opts| {
+                start::needs_coding_workers(&opts, af_git::common_dir(cwd).ok().as_deref())
+            }));
+    if needs_coding_workers {
+        caps.push(af_install::kitjson::CODING_WORKERS);
     }
     caps
 }
@@ -1886,13 +1902,13 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let (start_relay_lock, installed_catalog, required_capability) =
+    let (start_relay_lock, installed_catalog, start_capabilities) =
         if let Some((cwd, common, leader)) = &start_repo {
-            let required_capability = match start::start_kit_requirements(&args[1..], cwd) {
-                Ok(capability) => capability,
+            let capabilities = match start::start_kit_requirements(&args[1..], cwd, common) {
+                Ok(capabilities) => capabilities,
                 Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
             };
-            let kit = registry::StartKit::read(common, leader, required_capability);
+            let kit = registry::StartKit::read(common, leader, &capabilities);
             let read_catalog = kit.catalog_binary(common, leader).map(|file| {
                 |args: &[&str]| {
                     let args = args.iter().map(OsString::from).collect::<Vec<_>>();
@@ -1905,19 +1921,15 @@ fn main() -> ExitCode {
                     Ok(catalog) => catalog,
                     Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
                 };
-            let lock = match kit.prepare(common, leader, required_capability, || {
+            let lock = match kit.prepare(common, leader, &capabilities, || {
                 start::validate_machine_composition(&args[1..], cwd, leader, common)
             }) {
                 Ok(lock) => lock,
                 Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
             };
-            (
-                lock,
-                catalog.map(|catalog| (kit, catalog)),
-                required_capability,
-            )
+            (lock, catalog.map(|catalog| (kit, catalog)), capabilities)
         } else {
-            (None, None, "afdesk/1")
+            (None, None, Vec::new())
         };
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
@@ -1925,11 +1937,12 @@ fn main() -> ExitCode {
         let relay = match std::env::current_dir() {
             Ok(cwd) => {
                 let mut required_caps = required_relay_caps(&cwd, &args);
-                if !seams::disabled("relay_capability")
-                    && required_capability != "afdesk/1"
-                    && !required_caps.contains(&required_capability)
-                {
-                    required_caps.push(required_capability);
+                if !seams::disabled("relay_capability") {
+                    for capability in &start_capabilities {
+                        if *capability != "afdesk/1" && !required_caps.contains(capability) {
+                            required_caps.push(capability);
+                        }
+                    }
                 }
                 af_install::relay_with_caps(&cwd, &required_caps)
             }

@@ -8,8 +8,17 @@ use serde_json::{Map, Value};
 use crate::fsutil;
 
 pub const SCHEMA: u64 = 2;
-pub const CURRENT_CAPABILITIES: &[&str] =
-    &["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"];
+/// `af providers --json`, the worker and cost records, and a managed start
+/// without a model (design §8.4). It enables no provider.
+pub const CODING_WORKERS: &str = "afdesk/10";
+pub const CURRENT_CAPABILITIES: &[&str] = &[
+    "afdesk/1",
+    "afdesk/2",
+    "afdesk/3",
+    "afdesk/4",
+    "afdesk/5",
+    CODING_WORKERS,
+];
 
 /// Paths of one repository's runtime root `<common>/agent-flow/`.
 #[derive(Clone, Debug)]
@@ -246,7 +255,14 @@ mod tests {
 
     #[test]
     fn current_capabilities_include_afdesk_5() {
-        for cap in ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"] {
+        for cap in [
+            "afdesk/1",
+            "afdesk/2",
+            "afdesk/3",
+            "afdesk/4",
+            "afdesk/5",
+            "afdesk/10",
+        ] {
             assert!(CURRENT_CAPABILITIES.contains(&cap), "missing {cap}");
         }
     }

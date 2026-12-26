@@ -154,7 +154,7 @@ def test_start_and_board_relay_to_installed_afdesk_1_kit(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=kit_af, state_root=state, home=home)
     kit_path = repo.common / "agent-flow/kit/kit.json"
     kit = json.loads(kit_path.read_text())
-    assert kit["kit"]["capabilities"] == ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"]
+    assert kit["kit"]["capabilities"] == ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5", "afdesk/10"]
 
     run = harness.start_run(repo, binary=af, env=_with_outer_disable())
     board = harness.run_af_env(
