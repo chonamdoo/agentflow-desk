@@ -511,8 +511,9 @@ public struct ProjectSessionView: View {
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
-        .task(id: "\(hostId ?? "")|\(sessionId)") {
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(connectionStore?.state.pairedGeneration ?? 0)|\(disconnected)") {
             guard followupsSettings == nil,
+                  !disconnected,
                   let workspace = connectionStore?.state.workspace else { return }
             let fetched = try? await workspace.fetchFollowupsSettings()
             guard !Task.isCancelled else { return }
@@ -1182,7 +1183,7 @@ public struct ProjectSessionView: View {
                         index: visible.index,
                         total: visible.total,
                         sendOnClick: effectiveFollowupsSettings.sendOnClick,
-                        busy: state.isSending || isVerifyingQuotes,
+                        busy: state.isSendBusy || isVerifyingQuotes,
                         onCycle: { delta in store.send(.cycleFollowupSuggestion(delta: delta)) },
                         onApply: { forceInsertOnly in
                             store.send(.updateComposer(visible.suggestion.prompt))

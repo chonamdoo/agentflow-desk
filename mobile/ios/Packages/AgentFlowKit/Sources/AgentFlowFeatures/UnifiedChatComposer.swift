@@ -266,7 +266,7 @@ struct ComposerFollowupSuggestionBar: View {
                         .font(AgentFlowFont.xxs.monospacedDigit().weight(.medium))
                         .foregroundStyle(palette.fg3)
                         .padding(.horizontal, AgentFlowSpace.u2_5)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                        .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
                         .background(Capsule(style: .continuous).fill(palette.hov))
                         .contentShape(Capsule(style: .continuous))
                 }
@@ -284,7 +284,7 @@ struct ComposerFollowupSuggestionBar: View {
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg2)
                     .padding(.horizontal, AgentFlowSpace.u3)
-                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
                     .background(Capsule(style: .continuous).fill(palette.hov))
                     .contentShape(Capsule(style: .continuous))
             }
@@ -328,13 +328,13 @@ struct UnifiedChatComposer: View {
     let placeholder: String
     let compactPlaceholder: String?
     private var displayedPlaceholder: String {
-        if let suggestion = followupSuggestion, text.isEmpty {
+        if let suggestion = followupSuggestion, text.isEmpty, !voiceController.state.isListening {
             return suggestion.suggestion.prompt
         }
         return placeholder
     }
     private var prompt: String {
-        if let suggestion = followupSuggestion, text.isEmpty {
+        if let suggestion = followupSuggestion, text.isEmpty, !voiceController.state.isListening {
             return suggestion.suggestion.prompt
         }
         return dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder
@@ -863,23 +863,23 @@ struct UnifiedChatComposer: View {
         if #available(iOS 17.0, macOS 14.0, *) {
             baseField
                 .onKeyPress(keys: [.tab], phases: .down) { press in
-                    guard !press.modifiers.contains(.shift), let followupSuggestion, text.isEmpty else { return .ignored }
+                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty else { return .ignored }
                     followupSuggestion.onApply(true)
                     suggestionCursorToken += 1
                     return .handled
                 }
-                .onKeyPress(.upArrow) {
-                    guard let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
+                .onKeyPress(keys: [.upArrow], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
                     followupSuggestion.onCycle(-1)
                     return .handled
                 }
-                .onKeyPress(.downArrow) {
-                    guard let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
+                .onKeyPress(keys: [.downArrow], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty, followupSuggestion.total > 1 else { return .ignored }
                     followupSuggestion.onCycle(1)
                     return .handled
                 }
-                .onKeyPress(.escape) {
-                    guard let followupSuggestion, text.isEmpty else { return .ignored }
+                .onKeyPress(keys: [.escape], phases: .down) { press in
+                    guard press.modifiers.isEmpty, !voiceController.state.isListening, let followupSuggestion, text.isEmpty else { return .ignored }
                     followupSuggestion.onDismiss()
                     return .handled
                 }
@@ -890,7 +890,8 @@ struct UnifiedChatComposer: View {
 
     @ViewBuilder
     private func composerInputField(palette: AgentFlowPalette, hasFiles: Bool, ink: Color) -> some View {
-        Text(text.isEmpty ? " " : text)
+        let sizingText = text.isEmpty ? (followupSuggestion != nil && !voiceController.state.isListening ? prompt : " ") : text
+        Text(sizingText)
             .lineLimit(textMetrics.lineCount)
             .modifier(ComposerTypography(metrics: textMetrics))
             .frame(

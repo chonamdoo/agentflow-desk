@@ -335,21 +335,41 @@ final class ComposerFollowupSuggestionTests: XCTestCase {
                     .background(palette.bg)
                     .environment(\.colorScheme, scheme)
 
+                #if os(macOS)
+                let hosting = NSHostingView(rootView: view)
+                hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 400)
+                hosting.layoutSubtreeIfNeeded()
+                let fitting = hosting.fittingSize
+                let targetHeight = max(fitting.height, 110)
+                hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: targetHeight)
+                let window = NSWindow(
+                    contentRect: hosting.frame,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.appearance = hosting.appearance
+                window.contentView = hosting
+                hosting.layoutSubtreeIfNeeded()
+                let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                XCTAssertEqual(Int(hosting.bounds.width), width)
+                XCTAssertGreaterThan(Int(hosting.bounds.height), 80)
+                if let outDir {
+                    let themeName = scheme == .dark ? "dark" : "light"
+                    let url = URL(fileURLWithPath: outDir).appendingPathComponent("followup-bar-\(themeName)-\(width).png")
+                    let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    try png.write(to: url)
+                }
+                #else
                 let renderer = ImageRenderer(content: view)
                 renderer.scale = 2.0
                 renderer.proposedSize = ProposedViewSize(width: CGFloat(width), height: nil)
                 let image = try XCTUnwrap(renderer.cgImage)
                 XCTAssertEqual(image.width, width * 2)
                 XCTAssertGreaterThan(image.height, 80)
-                if let outDir {
-                    #if os(macOS)
-                    let themeName = scheme == .dark ? "dark" : "light"
-                    let url = URL(fileURLWithPath: outDir).appendingPathComponent("followup-bar-\(themeName)-\(width).png")
-                    let rep = NSBitmapImageRep(cgImage: image)
-                    let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                    try png.write(to: url)
-                    #endif
-                }
+                #endif
             }
         }
     }

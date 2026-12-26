@@ -798,11 +798,10 @@ final class PhoneActionsRealServerTests: XCTestCase {
             sessionState.followups = firstDetail.followups
             XCTAssertNil(sessionState.visibleFollowupSuggestion(settings: updatedSettings, canCompose: true))
 
-            let userJson = #"{"id":"msg-after-fu","kind":"user_message","text":"직접 입력한 질문"}"#
-            try desk.sql("""
-            INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-            VALUES ('\(sessionId)', 'msg-after-fu', '\(threadId)', 'turn-fu-1', 20, 'user_message', 'completed', '\(userJson)', '2026-12-26T00:00:02Z', '2026-12-26T00:00:02Z');
-            """)
+            let visible = try XCTUnwrap(sessionState.visibleFollowupSuggestion(settings: defaultSettings, canCompose: true))
+            XCTAssertEqual(visible.suggestion.prompt, "첫 추천")
+            _ = try await desk.call("PATCH", "/api/settings", ["followups": ["enabled": true, "sendOnClick": false]])
+            _ = try await repository.sendSessionMessage(sessionId: sessionId, text: visible.suggestion.prompt, model: nil)
             let secondDetail = try await repository.fetchSessionDetail(sessionId: sessionId)
             XCTAssertNil(secondDetail.followups)
         }

@@ -3257,7 +3257,7 @@ public struct ProjectSessionState: Sendable, Equatable {
               !isOffline,
               !accessState.isUnavailable,
               !isTurnInFlight,
-              !isSending,
+              !isSendBusy,
               !isInterrupting,
               session?.isArchived != true,
               composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -4404,6 +4404,12 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = true
+            if let incomingTurnId = followups?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !incomingTurnId.isEmpty,
+               let latestTurnId = next.messages.last(where: { $0.turnId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               incomingTurnId != latestTurnId {
+                return ReduceResult(state: next)
+            }
             if next.followups?.itemId != followups?.itemId {
                 next.followupIndex = 0
             }
@@ -4428,6 +4434,7 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = false
+            next.followups = nil
             Self.stripAndExpireSubagentControls(in: &next)
             return ReduceResult(state: next)
 
