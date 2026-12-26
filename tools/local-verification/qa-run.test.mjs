@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { procedureParts } from '../skill-eval-loop/qa-behavior-replay.mjs'
 import { verifiedRelease } from '../skill-eval-loop/qa-behavior.mjs'
-import { runQa, summary } from './qa-run.mjs'
+import { createPureMemo, runQa, summary } from './qa-run.mjs'
 import { publish, select } from './qa-shadow.mjs'
 
 const digest=value=>createHash('sha256').update(value).digest('hex')
@@ -436,25 +436,74 @@ const release=verifiedRelease('1.1.0').tree.sha256
 const delivered=provider=>({provider,live:false,selected:true,delivered:procedureParts('1.1.0').join('\n\n'),
   loadedReceipt:[{slug:'qa',version:'1.1.0',source:'host_pre_turn_injection',sha256:release,pinnedRef:`qa@sha256:${release}`}]})
 
-test('three providers share pending work, agree, and a finished run is never reused',async t=>{
+test('different providers, runIds, live jobs and mutating handlers never mix pending sessions while same-turn pure work reuses under exact key',async t=>{
   const {cwd,evidence,base,head,calls,handlers,run}=setup(t)
   const record=select({base,head,explicitQa:true},cwd)
   const reports=await Promise.all(['claude','codex','agy'].map(provider=>run(record,{session:delivered(provider)})))
   const outcome=({verdict,reasons,binding,checks})=>
-    ({verdict,reasons,binding,checks:checks.map(({shared:_,...item})=>item)})
+    ({verdict,reasons,binding,checks:checks.map(({id,fingerprint,verdict:v,executed})=>({id,fingerprint,verdict:v,executed}))})
   for (const report of reports) {
     assert.equal(report.verdict,'green',JSON.stringify(report.reasons))
     assert.deepEqual(outcome(report),outcome(reports[0]))
   }
-  assert.deepEqual(reports.map(({counts})=>[counts.started,counts.shared]),[[5,0],[0,5],[0,5]])
-  assert.deepEqual([calls.focused,calls.mutation],[1,1])
+  assert.deepEqual(reports.map(({counts})=>[counts.started,counts.shared]),[[5,0],[5,0],[5,0]])
+  assert.deepEqual([calls.focused,calls.mutation],[3,3])
   assert.equal(readdirSync(evidence).filter(name=>name.startsWith('qa-report-')).length,3)
-  const again=await run(record,{session:delivered('claude')})
-  assert.deepEqual([again.counts.started,calls.focused],[5,2])
-  assert.equal(again.checks[0].fingerprint,reports[0].checks[0].fingerprint)
-  const other=handlersFor(cwd,join(evidence,'..'),calls)
-  other.focused.tools={node:'another'}
-  const [left,right]=await Promise.all([run(record,{handlers}),run(record,{handlers:other})])
+
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+  let pureCalls=0, mutCalls=0
+  const pureHandlers={
+    ...handlers,
+    focused:{...handlers.focused,execution:{mode:'pure',isolation:'none',locks:[],cancellable:true,dedup:true},
+      probes:[{rules:['accept'],run:async()=>{ pureCalls++; await sleep(40); return {checks:{accept:1},failures:[]} }}]},
+    mutation:{...handlers.mutation,execution:{mode:'mutating',isolation:'isolated-copy',locks:[],cancellable:false,dedup:true},
+      probes:[{...handlers.mutation.probes[0],run:async copy=>{ mutCalls++; await sleep(20); return handlers.mutation.probes[0].run(copy) }}]}
+  }
+  const sameTurn={...delivered('claude'),runId:'turn-same-1'}
+  const [first,second]=await Promise.all([
+    run(record,{handlers:pureHandlers,session:sameTurn}),
+    run(record,{handlers:pureHandlers,session:sameTurn})
+  ])
+  assert.deepEqual([first.verdict,second.verdict],['green','green'])
+  assert.equal(pureCalls,1)
+  assert.equal(mutCalls,6)
+  assert.deepEqual([first.counts.shared,second.counts.shared],[0,1])
+  assert.equal(second.execution.duplicateChecksSuppressed,1)
+  assert.notEqual(first.checks[0].artifact.path,second.checks[0].artifact.path)
+
+  const afterTurn=await run(record,{handlers:pureHandlers,session:sameTurn})
+  assert.equal(pureCalls,2)
+  assert.equal(afterTurn.counts.shared,0)
+
+  const [runA,runB]=await Promise.all([
+    run(record,{handlers:pureHandlers,session:{...delivered('claude'),runId:'turn-a'}}),
+    run(record,{handlers:pureHandlers,session:{...delivered('claude'),runId:'turn-b'}})
+  ])
+  assert.equal(pureCalls,4)
+  assert.deepEqual([runA.counts.shared,runB.counts.shared],[0,0])
+
+  const liveSession={...delivered('claude'),runId:'turn-live-1',live:true,
+    turn:{provider:'claude',runId:'turn-live-1',head,phase:'done',isFinal:true,statusCode:null,reasonCode:null}}
+  const [live1,live2]=await Promise.all([
+    run(record,{handlers:pureHandlers,session:liveSession}),
+    run(record,{handlers:pureHandlers,session:liveSession})
+  ])
+  assert.equal(pureCalls,6)
+  assert.deepEqual([live1.counts.shared,live2.counts.shared],[0,0])
+
+  const altEvidence=mkdtempSync(join(evidence,'..','ev-alt-'))
+  const [ev1,ev2]=await Promise.all([
+    run(record,{handlers:pureHandlers,session:{...delivered('claude'),runId:'turn-ev'}}),
+    run(record,{handlers:pureHandlers,session:{...delivered('claude'),runId:'turn-ev'},evidence:altEvidence})
+  ])
+  assert.equal(pureCalls,8)
+  assert.deepEqual([ev1.counts.shared,ev2.counts.shared],[0,0])
+
+  const otherTools={...pureHandlers,focused:{...pureHandlers.focused,tools:{node:'another'}}}
+  const [left,right]=await Promise.all([
+    run(record,{handlers:pureHandlers,session:{...delivered('claude'),runId:'turn-tool'}}),
+    run(record,{handlers:otherTools,session:{...delivered('claude'),runId:'turn-tool'}})
+  ])
   assert.deepEqual([left.counts.shared,right.counts.shared],[0,0])
   assert.notEqual(left.checks[0].fingerprint,right.checks[0].fingerprint)
 })
@@ -554,6 +603,129 @@ test('invalid handlers, sessions and evidence folders are rejected before execut
   mkdirSync(join(cwd,'proof'))
   await assert.rejects(run(record,{evidence:join(cwd,'proof')}),/evidence_inside_checkout/)
   await assert.rejects(run({...record,mode:'final'}),/invalid_shadow_record/)
+  for (const bad of [0,-1,5,1.5,'2',null]) await assert.rejects(run(record,{concurrency:bad}),/invalid_concurrency/)
+  for (const badExec of [{mode:'other',isolation:'none'},{mode:'pure',isolation:'bad'},{mode:'pure',isolation:'none',extra:1},{mode:'pure',isolation:'none',locks:[1]}])
+    await assert.rejects(run(record,{handlers:{...handlers,pair:{...handlers.pair,execution:badExec}}}),/invalid_handler:pair/)
   assert.deepEqual(calls,{})
   assert.equal(existsSync(evidence) && readdirSync(evidence).length,0)
+})
+
+test('bounded concurrency overlaps only isolated read-only probes, enforces locks, keeps order and supports cancellation',async t=>{
+  const {cwd,base,head,handlers,run}=setup(t)
+  const record=select({base,head},cwd)
+  const sleep=(ms,signal)=>new Promise((resolve,reject)=>{
+    const timer=setTimeout(resolve,ms)
+    if (signal) signal.addEventListener('abort',()=>{ clearTimeout(timer); reject(new Error('aborted')) },{once:true})
+  })
+  let active=0, peak=0, mutationSawOther=false
+  const timed=(delay,rule)=>async signal=>{
+    active++
+    if (active>peak) peak=active
+    try { await sleep(delay,signal); return {checks:{[rule]:1},failures:[]} }
+    finally { active-- }
+  }
+  const makeConcurrent=({locks=[]}={})=>({
+    focused:{...handlers.focused,execution:{mode:'read-only',isolation:'per-scratch',locks,cancellable:true,dedup:false},
+      probes:[{rules:['accept'],run:timed(50,'accept')}]},
+    pair:{...handlers.pair,execution:{mode:'pure',isolation:'none',locks,cancellable:true,dedup:true},
+      probes:[{...handlers.pair.probes[0],subjects:{store:async (events,signal)=>{
+        active++
+        if (active>peak) peak=active
+        try { await sleep(25,signal); return await handlers.pair.probes[0].subjects.store(events) }
+        finally { active-- }
+      }}}]},
+    property:{...handlers.property,execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:false},
+      probes:[{rules:['stale'],run:timed(45,'stale')}]},
+    mutation:{...handlers.mutation,execution:{mode:'mutating',isolation:'isolated-copy',locks:[],cancellable:false,dedup:false},
+      probes:[{...handlers.mutation.probes[0],run:async copy=>{
+        if (active>0) mutationSawOther=true
+        return handlers.mutation.probes[0].run(copy)
+      }}]},
+    model:{...handlers.model,execution:{mode:'pure',isolation:'none',locks:[],cancellable:true,dedup:true},
+      probes:[{...handlers.model.probes[0],run:async (model,signal)=>{
+        active++
+        if (active>peak) peak=active
+        try { await sleep(20,signal); return handlers.model.probes[0].run(model) }
+        finally { active-- }
+      }}]}
+  })
+
+  const defaultRun=await run(record,{handlers:makeConcurrent()})
+  assert.equal(defaultRun.verdict,'green',JSON.stringify(defaultRun.reasons))
+  assert.deepEqual(defaultRun.checks.map(c=>c.id),['focused','pair','property','mutation','model'])
+  assert.deepEqual([defaultRun.execution.concurrency,defaultRun.execution.mode,defaultRun.execution.maxOverlap],[2,'bounded',2])
+  assert.ok(defaultRun.execution.overlappedChecks>=2)
+  assert.equal(peak,2)
+  assert.equal(mutationSawOther,false)
+
+  peak=0
+  const wide=await run(record,{handlers:makeConcurrent(),concurrency:4})
+  assert.equal(wide.verdict,'green')
+  assert.deepEqual(wide.checks.map(c=>c.id),['focused','pair','property','mutation','model'])
+  assert.deepEqual([wide.execution.concurrency,wide.execution.maxOverlap,peak],[4,4,4])
+
+  peak=0
+  const serial=await run(record,{handlers:makeConcurrent(),concurrency:1})
+  assert.equal(serial.verdict,'green')
+  assert.deepEqual([serial.execution.concurrency,serial.execution.mode,serial.execution.maxOverlap,serial.execution.overlappedChecks,peak],[1,'serial',1,0,1])
+
+  let lockActive=0, lockPeak=0
+  const lockedHandlers=makeConcurrent({locks:['web-vitest']})
+  lockedHandlers.focused.probes=[{rules:['accept'],run:async signal=>{
+    lockActive++; if (lockActive>lockPeak) lockPeak=lockActive
+    try { await sleep(40,signal); return {checks:{accept:1},failures:[]} } finally { lockActive-- }
+  }}]
+  lockedHandlers.pair.probes=[{...handlers.pair.probes[0],subjects:{store:async (events,signal)=>{
+    lockActive++; if (lockActive>lockPeak) lockPeak=lockActive
+    try { await sleep(20,signal); return await handlers.pair.probes[0].subjects.store(events) } finally { lockActive-- }
+  }}}]
+  const locked=await run(record,{handlers:lockedHandlers,concurrency:4})
+  assert.equal(locked.verdict,'green')
+  assert.equal(lockPeak,1)
+
+  const controller=new AbortController()
+  setTimeout(()=>controller.abort(),15)
+  const cancelled=await run(record,{handlers:makeConcurrent(),concurrency:2,signal:controller.signal})
+  assert.equal(cancelled.verdict,'blocked')
+  assert.ok(cancelled.reasons.includes('run_cancelled'))
+  assert.ok(cancelled.checks.some(c=>c.reason==='cancelled'))
+})
+
+test('stale or conflicting reported evidence cannot pass and observations are separated from model claims',async t=>{
+  const {cwd,base,head,handlers,run}=setup(t)
+  const record=select({base,head},cwd)
+  for (const extra of [{head:'0'.repeat(40)},{build:'0'.repeat(40)},{verdict:'blocked'},{ok:false},{exit:1},{status:'failed'},{executed:0}]) {
+    const report=await run(record,{handlers:probe(handlers,'focused',{run:()=>({checks:{accept:1},failures:[],...extra})})})
+    assert.deepEqual([report.verdict,report.reasons],['blocked',['unavailable:focused']],JSON.stringify(extra))
+    assert.equal(report.observations.verdict,'blocked')
+  }
+  const badTimeout=await run(record,{handlers:probe(handlers,'focused',{timeoutMs:0})})
+  assert.deepEqual([badTimeout.verdict,badTimeout.reasons],['blocked',['unavailable:focused']])
+  const claimedBad=await run(record,{session:{provider:'codex',live:false,selected:false,reported:'request-changes'}})
+  assert.deepEqual([claimedBad.verdict,claimedBad.observations.source,claimedBad.observations.verdict],['green','observed','green'])
+  assert.deepEqual(claimedBad.modelClaim,{source:'model_claim',verdict:'request-changes',matches:false,authoritative:false})
+})
+
+test('pure turn memo enforces exact key, skips live/errors and detects bypass observation conflicts',async()=>{
+  const base='a'.repeat(40), head='b'.repeat(40), environment={node:process.version,platform:'darwin',arch:'arm64',git:'2'}
+  const memo=createPureMemo({session:{provider:'claude',runId:'r1',live:false},base,head,environment,cwd:'/repo',evidence:'/ev'})
+  let n=0
+  const first=await memo.run({input:{k:1},tool:{v:'1'},isolation:'none'},async()=>({ok:true,n:++n}))
+  const second=await memo.run({input:{k:1},tool:{v:'1'},isolation:'none'},async()=>({ok:true,n:++n}))
+  const diffTool=await memo.run({input:{k:1},tool:{v:'2'},isolation:'none'},async()=>({ok:true,n:++n}))
+  const diffIso=await memo.run({input:{k:1},tool:{v:'1'},isolation:'per-scratch'},async()=>({ok:true,n:++n}))
+  assert.deepEqual([first.n,second.n,diffTool.n,diffIso.n],[1,1,2,3])
+  assert.deepEqual(memo.stats(),{executions:3,reuses:1})
+  await assert.rejects(memo.run({input:{k:1},tool:{v:'1'},isolation:'none',bypass:true,verifyMatch:true},async()=>({ok:false,n:99})),/conflicting_observation/)
+  const afterEvict=await memo.run({input:{k:1},tool:{v:'1'},isolation:'none'},async()=>({ok:true,n:++n}))
+  assert.equal(afterEvict.n,4)
+  let errCount=0
+  await assert.rejects(memo.run({input:{k:'err'},tool:{v:'1'},isolation:'none'},async()=>{ errCount++; throw new Error('boom') }),/boom/)
+  const recovered=await memo.run({input:{k:'err'},tool:{v:'1'},isolation:'none'},async()=>({ok:true,n:++errCount}))
+  assert.equal(recovered.n,2)
+  const liveMemo=createPureMemo({session:{provider:'claude',runId:'r1',live:true},base,head,environment,cwd:'/repo',evidence:'/ev'})
+  let liveCalls=0
+  await liveMemo.run({input:{k:1},tool:{v:'1'},isolation:'none'},async()=>++liveCalls)
+  await liveMemo.run({input:{k:1},tool:{v:'1'},isolation:'none'},async()=>++liveCalls)
+  assert.deepEqual([liveCalls,liveMemo.stats().reuses],[2,0])
 })

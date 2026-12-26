@@ -1,4 +1,7 @@
-use super::{Action, DeskDb, Outcome, Provider, Request, Signals, State, digest, skill_hash};
+use super::{
+    Action, Axis, DeskDb, Outcome, Provider, Request, Signals, State, digest, qa_hash, score,
+    skill_hash,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,12 +44,12 @@ fn load(root: &Path, pid: &str) -> Outcome<State> {
         || saved.checksum != digest(&(pid, &saved.state))
         || !saved.state.config.valid()
         || saved.state.history.len() > 12
-        || saved.state.batches.len() > 32
-        || saved
-            .state
-            .batches
-            .iter()
-            .any(|b| b.seal != digest(&(&b.binding, &b.rows)))
+        || saved.state.batches.iter().filter(|b| !b.is_cli()).count() > 32
+        || saved.state.batches.iter().filter(|b| b.is_cli()).count() > 32
+        || saved.state.batches.iter().any(|b| !b.sealed())
+        || saved.state.plan.as_ref().is_some_and(|plan| {
+            plan.axis == Some(Axis::Cli) && !plan.qa_hash.as_deref().is_some_and(score::valid_hash)
+        })
     {
         return Err("storage_error");
     }
@@ -89,6 +92,7 @@ pub(super) fn repeated(db: &DeskDb, pid: &str, provider: Provider) -> Outcome<Op
 fn signals(db: &DeskDb, pid: &str, state: &State, discovered: &Signals) -> Outcome<Signals> {
     let mut signals = Signals {
         skill: skill_hash()?,
+        qa: Some(qa_hash()?),
         ..Default::default()
     };
     for &p in &state.config.providers {

@@ -65,6 +65,8 @@ test('a receipt change requires the documented check command and all five local 
   assert.equal(status,0,JSON.stringify(result?.reasons))
   assert.deepEqual(result.coverage,[{target:'receipts',checks:all}])
   assert.deepEqual([result.metrics.started,result.metrics.passed,result.metrics.modelCalls],[5,5,0])
+  assert.ok(result.metrics.duplicateProbesSuppressed>0)
+  assert.ok(result.metrics.maxOverlap>=2)
   assert.equal(result.authoritative,false)
 })
 
@@ -875,4 +877,34 @@ test('design preview catches async offline leak, wrong positive match, and searc
   assert.equal(searchClearRes.result.state,'held')
   assert.ok(searchClearRes.result.reasons.includes('failed:focused'))
   assert.deepEqual(readFocusedResult(searchClearRes.result).failures,[{rule:'search_negative',kind:'search_negative_failed'}])
+})
+
+test('bounded concurrency and same-turn duplicate suppression work on real product handlers and obey serial and kill-switch overrides',t=>{
+  const {cwd,commit,run,call,args}=setup(t)
+  const head=commit(scope,readFileSync(join(cwd,scope),'utf8')+'\n')
+  const bounded=run(head)
+  assert.equal(bounded.status,0,JSON.stringify(bounded.result?.reasons))
+  assert.equal(bounded.result.metrics.concurrency,2)
+  assert.equal(bounded.result.metrics.maxOverlap,2)
+  assert.ok(bounded.result.metrics.overlappedChecks>=2)
+  const report=JSON.parse(readFileSync(bounded.result.report.path,'utf8'))
+  assert.deepEqual(report.checks.map(item=>item.id),all)
+
+  const serial=run(head,{concurrency:'1'})
+  assert.equal(serial.status,0,JSON.stringify(serial.result?.reasons))
+  assert.deepEqual([serial.result.metrics.concurrency,serial.result.metrics.maxOverlap,serial.result.metrics.overlappedChecks],[1,1,0])
+
+  const wide=run(head,{concurrency:'4'})
+  assert.equal(wide.status,0,JSON.stringify(wide.result?.reasons))
+  assert.equal(wide.result.metrics.concurrency,4)
+  assert.ok(wide.result.metrics.maxOverlap>=2)
+
+  const disabled=run(head,{},{AFDESK_B_OFF:'1'})
+  assert.equal(disabled.status,0,JSON.stringify(disabled.result?.reasons))
+  assert.deepEqual([disabled.result.metrics.concurrency,disabled.result.metrics.maxOverlap,disabled.result.metrics.duplicateProbesSuppressed],[1,1,0])
+
+  for (const bad of ['0','5','abc']) {
+    const invalid=call([...args(head),'--concurrency',bad])
+    assert.deepEqual([invalid.status,invalid.stderr.trim()],[2,'invalid_concurrency'])
+  }
 })

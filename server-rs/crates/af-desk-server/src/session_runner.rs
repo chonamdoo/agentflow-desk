@@ -3305,9 +3305,13 @@ pub fn infer_session_auto_skills_policy(
         .map(|v| v.clamp(1, MAX_AUTO_SKILLS_LIMIT))
         .unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
 
+    let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
     let query_hint = {
         let p = session.purpose.trim();
-        let purpose_part = (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p);
+        let purpose_part = (!p.is_empty()
+            && !p.eq_ignore_ascii_case("session")
+            && !(turn_prompt.is_some() && !prompt_requests_behavior_qa && requests_behavior_qa(p)))
+        .then_some(p);
         let hint = if has_db_intent {
             let prompt_part = turn_prompt.map(str::trim).filter(|s| !s.is_empty());
             match (purpose_part, prompt_part) {
@@ -3319,7 +3323,7 @@ pub fn infer_session_auto_skills_policy(
         } else {
             purpose_part.map(ToString::to_string)
         };
-        if turn_prompt.is_some_and(requests_behavior_qa) {
+        if prompt_requests_behavior_qa {
             Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
         } else {
             hint
@@ -3824,7 +3828,9 @@ async fn prepare_session_turn_context_with_options(
     } else if let Some(dir) = skill_scan_dir {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
-        let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+        let mut turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+        let reserve_behavior_qa_inline =
+            !options.skill_mcp_class_b_off && requests_behavior_qa(prompt);
         tokio::task::spawn_blocking(move || {
             let (delivery_mode, staged_dir) = if allows_staged_skills_index {
                 match ensure_readonly_staged_skills_dir(&data_dir_owned) {
@@ -3839,6 +3845,12 @@ async fn prepare_session_turn_context_with_options(
             } else {
                 (SkillDeliveryMode::InlineBody, None)
             };
+            if matches!(delivery_mode, SkillDeliveryMode::InlineBody)
+                && reserve_behavior_qa_inline
+                && turn_policy.byte_budget > crate::skill_mcp::BEHAVIOR_QA_INLINE_RESERVE_BYTES
+            {
+                turn_policy.byte_budget -= crate::skill_mcp::BEHAVIOR_QA_INLINE_RESERVE_BYTES;
+            }
             let injection = resolve_workspace_auto_skills_injection_with_mode(
                 &data_dir_owned,
                 &dir,
@@ -4127,7 +4139,7 @@ async fn prepare_session_turn_context_with_options(
         };
     };
 
-    let mut behavior_qa_attached = false;
+    let mut behavior_qa_skill = None;
     let skill_mcp = if options
         .skill_mcp_permission
         .is_some_and(|perm| perm.allows_skill_mcp(IsolationScope::Session))
@@ -4164,14 +4176,17 @@ async fn prepare_session_turn_context_with_options(
                 );
             if !compact_section.is_empty() {
                 if requests_behavior_qa(prompt)
-                    && let Some(procedure) = included
+                    && let Some(qa_skill) = included
                         .into_iter()
                         .filter_map(|index| injection.resolution.skills.get(index))
-                        .find_map(crate::skill_mcp::behavior_qa_procedure)
-                    && compact_section.len() + procedure.len() <= MAX_AUTO_SKILLS_PROMPT_BYTES
+                        .find(|skill| skill.id == "qa")
+                    && crate::skill_mcp::attach_behavior_qa_procedure(
+                        &mut compact_section,
+                        qa_skill,
+                        MAX_AUTO_SKILLS_PROMPT_BYTES,
+                    )
                 {
-                    compact_section.push_str(&procedure);
-                    behavior_qa_attached = true;
+                    behavior_qa_skill = Some(qa_skill.clone());
                 }
                 injection.prompt_section = compact_section;
                 staged_skills_dir = None;
@@ -4186,32 +4201,62 @@ async fn prepare_session_turn_context_with_options(
         None
     };
 
+    if skill_mcp.is_none()
+        && !options.auto_skills_class_b_off
+        && !options.skill_mcp_class_b_off
+        && requests_behavior_qa(prompt)
+        && let Some(qa_skill) = injection
+            .resolution
+            .skills
+            .iter()
+            .find(|skill| skill.id == "qa")
+            .cloned()
+        && crate::skill_mcp::attach_behavior_qa_procedure(
+            &mut injection.prompt_section,
+            &qa_skill,
+            MAX_AUTO_SKILLS_PROMPT_BYTES,
+        )
+    {
+        behavior_qa_skill = Some(qa_skill);
+    }
+
     let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
     let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
     let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
+    let resumed_skill_prefix =
+        |injection: &crate::agent_instructions::AutoSkillsInjection, needs_full: bool| -> String {
+            if needs_full {
+                return injection.prompt_section.clone();
+            }
+            let mut reminder = resumed_skill_reminder_section(injection);
+            if let Some(qa_skill) = behavior_qa_skill.as_ref()
+                && !crate::skill_mcp::attach_behavior_qa_procedure(
+                    &mut reminder,
+                    qa_skill,
+                    MAX_AUTO_SKILLS_PROMPT_BYTES,
+                )
+            {
+                return injection.prompt_section.clone();
+            }
+            reminder
+        };
+
     if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
         let needs_full_injection = !has_resume
-            || behavior_qa_attached
             || turn_requires_full_resumed_skill_reinjection(
                 compacted_turn,
                 &current_fp,
                 prior_fp.as_deref(),
             );
-        let reminder_section =
-            (!needs_full_injection).then(|| resumed_skill_reminder_section(&injection));
-        let skill_prefix = if needs_full_injection {
-            Some(injection.prompt_section.as_str())
-        } else {
-            reminder_section.as_deref()
-        };
+        let skill_prefix = resumed_skill_prefix(&injection, needs_full_injection);
         return PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                skill_prefix,
+                Some(skill_prefix.as_str()),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -4243,26 +4288,19 @@ async fn prepare_session_turn_context_with_options(
             skill_mcp,
         }
     } else {
-        let needs_full_reinjection = behavior_qa_attached
-            || turn_requires_full_resumed_skill_reinjection(
-                compacted_turn,
-                &current_fp,
-                prior_fp.as_deref(),
-            );
-        let reminder_section =
-            (!needs_full_reinjection).then(|| resumed_skill_reminder_section(&injection));
-        let skill_prefix = if needs_full_reinjection {
-            Some(injection.prompt_section.as_str())
-        } else {
-            reminder_section.as_deref()
-        };
+        let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
+            compacted_turn,
+            &current_fp,
+            prior_fp.as_deref(),
+        );
+        let skill_prefix = resumed_skill_prefix(&injection, needs_full_reinjection);
         PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                skill_prefix,
+                Some(skill_prefix.as_str()),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -21409,5 +21447,341 @@ sys.stdout.flush()
             .await
             .expect("context after");
         assert_eq!(after, None);
+    }
+
+    struct BehaviorQaTestFixture {
+        root: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        workspace: std::path::PathBuf,
+        db: std::sync::Arc<af_desk_db::DeskDb>,
+        project_id: String,
+        day: chrono::NaiveDate,
+        body: &'static str,
+        guide: &'static str,
+        instructions_md: String,
+    }
+
+    impl BehaviorQaTestFixture {
+        fn new(tag: &str) -> Self {
+            let release = af_skill_bundle::registry::find_reviewed_release("qa", "1.1.0")
+                .expect("registry")
+                .expect("qa@1.1.0");
+            let body = std::str::from_utf8(release.raw_skill_md).expect("qa body");
+            let (_, reference) = release
+                .files
+                .iter()
+                .find(|(rel, _)| *rel == crate::skill_mcp::BEHAVIOR_QA_REFERENCE_PATH)
+                .expect("behavior verification reference");
+            let guide = std::str::from_utf8(reference).expect("guide");
+            let root =
+                std::env::temp_dir().join(format!("af-behavior-qa-{tag}-{}", uuid::Uuid::new_v4()));
+            let data_dir = root.join("data");
+            let workspace = root.join("workspace");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            std::fs::create_dir_all(workspace.join("src")).expect("workspace src");
+            std::fs::write(
+                workspace.join("Cargo.toml"),
+                "[package]\nname = \"qa-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .expect("Cargo.toml");
+            std::fs::write(
+                workspace.join("src/lib.rs"),
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            )
+            .expect("lib.rs");
+            let migrations = af_desk_db::test_support::migrations_dir();
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+            );
+            let (proj, _) = db
+                .create_project(&json!({
+                    "name": "QaFixture",
+                    "path": workspace.display().to_string(),
+                }))
+                .expect("project");
+            Self {
+                root,
+                data_dir,
+                workspace,
+                db,
+                project_id: proj.id,
+                day: chrono::NaiveDate::from_ymd_opt(2026, 12, 26).expect("day"),
+                body,
+                guide,
+                instructions_md: release.parsed.instructions_md.clone(),
+            }
+        }
+
+        fn session(&self, provider: &str, purpose: Option<&str>) -> super::SessionRecord {
+            let mut payload = json!({
+                "projectId": self.project_id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": self.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["coding-and-review-principles"] },
+            });
+            if let Some(purpose) = purpose {
+                payload["purpose"] = json!(purpose);
+            }
+            self.db
+                .create_session(&payload, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("session")
+                .0
+        }
+
+        async fn turn(
+            &self,
+            session: &super::SessionRecord,
+            prompt: &str,
+            opts: super::TurnContextResolveOptions,
+        ) -> (super::PreparedSessionTurnContext, String) {
+            let p = super::prepare_session_turn_context_with_options(
+                &self.db,
+                &self.data_dir,
+                session,
+                &session.cwd,
+                prompt,
+                self.day,
+                opts,
+            )
+            .await;
+            let text = format!(
+                "{}\n{}",
+                p.instructions.as_deref().unwrap_or_default(),
+                p.effective_prompt
+            );
+            (p, text)
+        }
+
+        fn persist(
+            &self,
+            session: &mut super::SessionRecord,
+            prepared: &super::PreparedSessionTurnContext,
+            token: Option<String>,
+        ) {
+            crate::agent_instructions::persist_session_skill_receipts(
+                &self.data_dir,
+                &session.id,
+                &prepared.loaded_receipt,
+            )
+            .expect("persist receipts");
+            if token.is_some() {
+                session.resume_token = token;
+            }
+        }
+
+        fn has_slug(prepared: &super::PreparedSessionTurnContext, slug: &str) -> bool {
+            prepared.loaded_receipt.iter().any(|r| r.slug == slug)
+        }
+
+        fn assert_qa(&self, text: &str, count: usize, ctx: &str) {
+            assert_eq!(text.matches(self.body).count(), count, "{ctx} body");
+            assert_eq!(text.matches(self.guide).count(), count, "{ctx} guide");
+            assert_eq!(
+                text.matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE).count(),
+                count,
+                "{ctx} guidance"
+            );
+        }
+    }
+
+    impl Drop for BehaviorQaTestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn behavior_qa_pre_turn_protects_separate_requests_resumed_compaction_and_inline_fallback()
+     {
+        let fx = BehaviorQaTestFixture::new("fallback");
+        let opts = |mcp_off: bool| super::TurnContextResolveOptions {
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: None,
+            skill_mcp_af_bin_override: None,
+            skill_mcp_class_b_off: mcp_off,
+            host_counter: None,
+        };
+
+        for provider in ["claude", "codex", "agy"] {
+            let mut session = fx.session(provider, Some("이거 검증해줘"));
+
+            let (t1, t1_text) = fx.turn(&session, "이거 검증해줘", opts(false)).await;
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t1, "coding-and-review-principles"),
+                "{provider}: mandatory skill must be preserved"
+            );
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t1, "qa"),
+                "{provider}: qa must be selected on behavior QA turn"
+            );
+            fx.assert_qa(&t1_text, 1, &format!("{provider} turn1"));
+            fx.persist(&mut session, &t1, Some(format!("{provider}-tok-1")));
+
+            let (t2, t2_text) = fx.turn(&session, "테스트해봐", opts(false)).await;
+            assert!(
+                t2.effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+                "{provider}: unchanged resumed QA turn should reuse reminder"
+            );
+            assert!(
+                !t2.effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+                "{provider}: unchanged resumed QA turn must not re-dump full section"
+            );
+            fx.assert_qa(&t2_text, 1, &format!("{provider} turn2"));
+
+            let (t3, t3_text) = fx
+                .turn(&session, "/compact 이거 검증해줘", opts(false))
+                .await;
+            assert!(
+                t3.effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+                "{provider}: compacted QA turn must restore full auto-skills section"
+            );
+            fx.assert_qa(&t3_text, 1, &format!("{provider} turn3"));
+
+            let (t4, t4_text) = fx.turn(&session, "문구를 다듬어줘", opts(false)).await;
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t4, "coding-and-review-principles"),
+                "{provider}: mandatory skill remains on separate turn"
+            );
+            assert!(
+                !BehaviorQaTestFixture::has_slug(&t4, "qa"),
+                "{provider}: QA purpose must not leak into separate user request"
+            );
+            fx.assert_qa(&t4_text, 0, &format!("{provider} turn4"));
+            fx.persist(&mut session, &t4, None);
+
+            let (t5, t5_text) = fx
+                .turn(&session, "/compact 문구를 다듬어줘", opts(false))
+                .await;
+            assert!(
+                !BehaviorQaTestFixture::has_slug(&t5, "qa"),
+                "{provider}: compacted non-QA turn must not inject qa"
+            );
+            fx.assert_qa(&t5_text, 0, &format!("{provider} turn5"));
+
+            let (t6, t6_text) = fx
+                .turn(&session, "/skill:qa 이거 검증해줘", opts(false))
+                .await;
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t6, "coding-and-review-principles"),
+                "{provider}: mandatory skill remains on inline /skill:qa turn"
+            );
+            assert!(
+                !t6_text.contains("qa/SKILL.md\n"),
+                "{provider}: InlineBody must not double-inject qa/SKILL.md"
+            );
+            assert_eq!(
+                t6_text.matches(&fx.instructions_md).count(),
+                1,
+                "{provider}: InlineBody qa instructions must appear once"
+            );
+            assert_eq!(
+                t6_text.matches(fx.guide).count(),
+                1,
+                "{provider} turn6 guide"
+            );
+            assert_eq!(
+                t6_text
+                    .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
+                    .count(),
+                1,
+                "{provider} turn6 guidance"
+            );
+
+            let (_, t7_text) = fx.turn(&session, "이거 검증해줘", opts(true)).await;
+            assert_eq!(
+                t7_text
+                    .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
+                    .count(),
+                0,
+                "{provider}: AF_B_OFF must disable temporary behavior QA guidance"
+            );
+            assert_eq!(
+                t7_text.matches(fx.guide).count(),
+                0,
+                "{provider} turn7 guide"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn behavior_qa_mcp_turn_trims_redundant_bytes_and_preserves_mandatory_mcp_and_compaction()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = BehaviorQaTestFixture::new("mcp");
+        let fake_af = fx.root.join("fake-af");
+        std::fs::write(&fake_af, "#!/bin/sh\necho '--pin-manifest'\n").expect("fake af");
+        std::fs::set_permissions(&fake_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake af");
+        let permission = crate::providers::ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+        let mcp_opts = || super::TurnContextResolveOptions {
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: Some(permission),
+            skill_mcp_af_bin_override: Some(fake_af.clone()),
+            skill_mcp_class_b_off: false,
+            host_counter: None,
+        };
+        let mandatory_header = "### Skill: coding-and-review-principles@sha256:";
+
+        for provider in ["claude", "codex", "agy"] {
+            let mut session = fx.session(provider, None);
+
+            let (t1, t1_text) = fx.turn(&session, "이거 검증해줘", mcp_opts()).await;
+            assert!(t1.skill_mcp.is_some(), "{provider} turn1 mcp");
+            assert!(
+                t1_text.contains(mandatory_header),
+                "{provider} turn1 mandatory"
+            );
+            assert!(
+                t1_text.contains("<<<skill-mcp qa "),
+                "{provider} turn1 qa mcp"
+            );
+            assert!(
+                t1_text.contains("file references/web.md "),
+                "{provider} turn1 web ref"
+            );
+            assert!(
+                !t1_text.contains(&format!(
+                    "file {} ",
+                    crate::skill_mcp::BEHAVIOR_QA_REFERENCE_PATH
+                )),
+                "{provider}: turn1 must remove redundant behavior-verification file line"
+            );
+            fx.assert_qa(&t1_text, 1, &format!("{provider} turn1"));
+            fx.persist(&mut session, &t1, Some(format!("{provider}-mcp-tok-1")));
+
+            let (t2, t2_text) = fx.turn(&session, "테스트해봐", mcp_opts()).await;
+            assert!(t2.skill_mcp.is_some(), "{provider} turn2 mcp");
+            assert!(
+                !t2_text.contains(mandatory_header),
+                "{provider} turn2 no mandatory re-dump"
+            );
+            fx.assert_qa(&t2_text, 1, &format!("{provider} turn2"));
+            assert!(
+                t2_text.len() < t1_text.len(),
+                "{provider} turn2 saves bytes"
+            );
+
+            let (t3, t3_text) = fx.turn(&session, "/compact 테스트해봐", mcp_opts()).await;
+            assert!(t3.skill_mcp.is_some(), "{provider} turn3 mcp");
+            assert!(
+                t3_text.contains(mandatory_header),
+                "{provider} turn3 restores mandatory"
+            );
+            fx.assert_qa(&t3_text, 1, &format!("{provider} turn3"));
+
+            let (t4, t4_text) = fx.turn(&session, "테스트 코드 작성해줘", mcp_opts()).await;
+            assert!(t4.skill_mcp.is_some(), "{provider} turn4 mcp");
+            fx.assert_qa(&t4_text, 0, &format!("{provider} turn4"));
+        }
     }
 }

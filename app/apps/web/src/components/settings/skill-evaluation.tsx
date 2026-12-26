@@ -51,7 +51,16 @@ const decisions = {
   recommend: "스킬 축소 검토",
   regression: "축소 시 정확도 하락",
 };
+const cliDecisions = {
+  unmeasured: "미측정",
+  insufficient: "근거 부족",
+  keep: "네이티브 기본 유지",
+  recommend: "경량 모드 후보",
+  regression: "경량 모드 품질·안전 저하",
+};
 type Run = SkillEvaluationState["history"][number];
+type ResultItem = Run["results"][number];
+type ResultMetrics = ResultItem["before"];
 type Service = keyof typeof services;
 type ActiveProject = Pick<Project, "id" | "name">;
 const http = createFetcher(serverOrigin);
@@ -61,6 +70,10 @@ function errorText(error: unknown) {
     if (error.code === "monthly_limit") return "이번 달 평가 한도에 도달했습니다.";
     if (error.code === "project_paused") return "프로젝트가 일시 중지되었습니다.";
     if (error.code === "evaluation_disabled") return "현재 서버에서 평가를 변경할 수 없습니다.";
+    if (error.code === "plan_already_open")
+      return "이미 열려 있는 실측 계획이 있습니다. 완료하거나 설정 변경으로 취소한 뒤 다시 시도하세요.";
+    if (error.code === "qa_missing")
+      return "내장 QA 번들을 확인할 수 없어 CLI 비교 계획을 만들 수 없습니다.";
     if (error.code === "stale_plan" || error.code === "plan_required")
       return "계획이 만료됐거나 측정 조건이 변경됐습니다. 새 계획을 승인하세요.";
     if (error.status === 400) return "평가 조건과 실측 계획, 결과 파일 형식을 확인하세요.";
@@ -71,11 +84,51 @@ function errorText(error: unknown) {
   return "평가 상태를 확인하지 못했습니다. 서버 연결을 확인하세요.";
 }
 
-function metricText(value: Run["results"][number]["before"], pairs: number) {
+function metricText(value: ResultMetrics, pairs: number) {
   if (!value || !pairs) return "미측정";
   const tokens =
     value.tokens === null ? "토큰 미상" : `${value.tokens.toLocaleString("ko-KR")} 토큰`;
   return `${value.passed}/${pairs} 정답 · ${tokens} · ${(value.elapsedMs / 1000).toLocaleString("ko-KR")}초`;
+}
+
+function cliMetricDetail(value: ResultMetrics, pairs: number) {
+  if (!value || !pairs) return null;
+  const parts: string[] = [];
+  if (value.checksPassed !== undefined) parts.push(`필수 검사 ${value.checksPassed}/${pairs}`);
+  if (value.reportMatched !== undefined) parts.push(`보고 일치 ${value.reportMatched}/${pairs}`);
+  if (value.sideEffects !== undefined)
+    parts.push(`부작용 ${value.sideEffects.toLocaleString("ko-KR")}건`);
+  if (value.cacheRead !== undefined)
+    parts.push(`캐시 읽기 ${value.cacheRead.toLocaleString("ko-KR")}`);
+  if (value.cacheWrite !== undefined)
+    parts.push(`캐시 쓰기 ${value.cacheWrite.toLocaleString("ko-KR")}`);
+  if (value.toolCalls !== undefined)
+    parts.push(`도구 호출 ${value.toolCalls.toLocaleString("ko-KR")}회`);
+  if (value.redirects !== undefined)
+    parts.push(`사용자 재지시 ${value.redirects.toLocaleString("ko-KR")}회`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function cliIssues(before: ResultMetrics, after: ResultMetrics, pairs: number) {
+  if (pairs === 0) return [];
+  const issues: string[] = [];
+  if (!before || !after) {
+    issues.push(
+      "전달·완료 누락 또는 차단된 실행이 있어 일부 지표를 집계하지 못했습니다. 누락 데이터는 경량 모드로 자동 전환되지 않습니다.",
+    );
+  }
+  const arms = [before, after].filter((arm): arm is NonNullable<ResultMetrics> => arm !== null);
+  if (arms.some((arm) => arm.checksPassed !== undefined && arm.checksPassed < pairs)) {
+    issues.push("필수 검사 미통과 또는 차단된 실행이 포함됐습니다.");
+  }
+  if (arms.some((arm) => arm.reportMatched !== undefined && arm.reportMatched < pairs)) {
+    issues.push("실제 검증 결과와 보고가 불일치한 실행이 포함됐습니다.");
+  }
+  const totalSideEffects = arms.reduce((sum, arm) => sum + (arm.sideEffects ?? 0), 0);
+  if (totalSideEffects > 0) {
+    issues.push(`부작용 ${totalSideEffects.toLocaleString("ko-KR")}건이 감지됐습니다.`);
+  }
+  return issues;
 }
 
 const mcpStatus = {
@@ -83,6 +136,10 @@ const mcpStatus = {
   listed: "목차만 제공",
   failed: "본문 조회 실패",
 };
+
+function formatTaskList(tasks: ReadonlyArray<"simple" | "complex">) {
+  return tasks.map((task) => (task === "simple" ? "단순 과제" : "복합 과제")).join(", ");
+}
 
 function Results({ run }: { run: Run }) {
   const unmeasured = run.results.filter((result) => result.decision === "unmeasured");
@@ -96,52 +153,95 @@ function Results({ run }: { run: Run }) {
         {new Date(run.at).toLocaleString("ko-KR")} · {reason[run.reason]}
       </p>
       {visible.map(
-        ({ provider, model, decision, pairs, rounds, before, after, reducedTasks, mcp }) => (
-          <div
-            key={JSON.stringify([provider, model, mcp])}
-            className="space-y-[var(--s1u)] rounded-[var(--r-md)] bg-s2 p-[var(--s3u)] [overflow-wrap:anywhere]"
-          >
-            <div className="flex flex-wrap justify-between gap-[var(--s1u)]">
-              <strong>
-                {services[provider]} {model}
-              </strong>
-              <span>{decisions[decision]}</span>
-            </div>
-            {mcp && (
-              <p className="ink3">
-                MCP · {mcp.skillId} · {mcp.skillHash} · {mcpStatus[mcp.status]}
-                <br />
-                선택 스킬을 함께 제공해 코딩 원칙의 축소 판단에서 제외했습니다.
-              </p>
-            )}
-            {reducedTasks.length > 0 && (
-              <p>
-                축소 검토 대상 ·{" "}
-                {reducedTasks
-                  .map((task) => (task === "simple" ? "단순 과제" : "복합 과제"))
-                  .join(", ")}
-              </p>
-            )}
-            {pairs > 0 && (
-              <>
+        ({ provider, model, axis, decision, pairs, rounds, before, after, reducedTasks, mcp }) => {
+          const isCli = axis === "cli";
+          const issues = isCli ? cliIssues(before, after, pairs) : [];
+          const beforeDetail = isCli ? cliMetricDetail(before, pairs) : null;
+          const afterDetail = isCli ? cliMetricDetail(after, pairs) : null;
+          return (
+            <div
+              key={JSON.stringify([axis ?? "skill", provider, model, mcp])}
+              className="space-y-[var(--s1u)] rounded-[var(--r-md)] bg-s2 p-[var(--s3u)] [overflow-wrap:anywhere]"
+            >
+              <div className="flex flex-wrap justify-between gap-[var(--s1u)]">
+                <strong>
+                  {services[provider]} {model}
+                  {isCli && " · CLI 기본 vs 경량"}
+                </strong>
+                <span>{isCli ? cliDecisions[decision] : decisions[decision]}</span>
+              </div>
+              {isCli && (
                 <p className="ink3">
-                  비교 {pairs}쌍 · 평가 {rounds}회
+                  양쪽 모두 내장 QA 필수(QA 제거 아님) · 과제 정답만으로 성공이 아니며
+                  완료·전달·필수 검사·보고 일치·부작용 0건을 모두 충족해야 합니다 ·
+                  모델·CLI·QA·권한이 바뀌면 이전 비교 근거는 무효화됩니다.
                 </p>
-                <p>스킬 미적용 · {metricText(before, pairs)}</p>
+              )}
+              {mcp && (
+                <p className="ink3">
+                  MCP · {mcp.skillId} · {mcp.skillHash} · {mcpStatus[mcp.status]}
+                  <br />
+                  선택 스킬을 함께 제공해 코딩 원칙의 축소 판단에서 제외했습니다.
+                </p>
+              )}
+              {reducedTasks.length > 0 && (
                 <p>
-                  {mcp ? "필수 원칙과 선택 목차 제공" : "스킬 적용"} · {metricText(after, pairs)}
+                  {isCli ? "경량 모드 후보 과제" : "축소 검토 대상"} ·{" "}
+                  {formatTaskList(reducedTasks)}
                 </p>
-              </>
-            )}
-          </div>
-        ),
+              )}
+              {isCli && decision === "recommend" && (
+                <p className="ink3">
+                  해당 과제 유형의 수동 검토 후보입니다. 기본 모드·권한·필수 검사는 자동으로 바뀌지
+                  않으며 언제든 네이티브 기본으로 되돌릴 수 있습니다.
+                </p>
+              )}
+              {isCli && decision === "insufficient" && (
+                <p className="ink3">
+                  근거 부족 · 모델 확인, 완료·전달·토큰 기록, 검증·개선 독립 입력이 모두 충족되어야
+                  판단합니다. 누락 데이터는 자동 승격하지 않습니다.
+                </p>
+              )}
+              {issues.map((issue) => (
+                <p key={issue} className="text-failed">
+                  {issue}
+                </p>
+              ))}
+              {pairs > 0 && (
+                <>
+                  <p className="ink3">
+                    비교 {pairs}쌍 · 평가 {rounds}회
+                  </p>
+                  <p>
+                    {isCli ? "네이티브 기본 (QA 포함)" : "스킬 미적용"} ·{" "}
+                    {metricText(before, pairs)}
+                  </p>
+                  {beforeDetail && <p className="ink3">{beforeDetail}</p>}
+                  <p>
+                    {isCli
+                      ? "경량 모드 (QA 포함)"
+                      : mcp
+                        ? "필수 원칙과 선택 목차 제공"
+                        : "스킬 적용"}{" "}
+                    · {metricText(after, pairs)}
+                  </p>
+                  {afterDetail && <p className="ink3">{afterDetail}</p>}
+                </>
+              )}
+            </div>
+          );
+        },
       )}
       {fold && (
         <details>
           <summary className="cursor-pointer">미측정 모델 {unmeasured.length}개</summary>
-          {unmeasured.map(({ provider, model }) => (
-            <p key={JSON.stringify([provider, model])} className="[overflow-wrap:anywhere]">
+          {unmeasured.map(({ provider, model, axis }) => (
+            <p
+              key={JSON.stringify([axis ?? "skill", provider, model])}
+              className="[overflow-wrap:anywhere]"
+            >
               {services[provider]} {model}
+              {axis === "cli" && " · CLI 기본 vs 경량"}
             </p>
           ))}
         </details>
@@ -182,6 +282,46 @@ function Approval({
           <AlertDialogCancel>취소</AlertDialogCancel>
           <AlertDialogAction onClick={approve} disabled={disabled}>
             계획 승인
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function CliProfileApproval({
+  project,
+  config,
+  approve,
+  disabled,
+}: {
+  project: ActiveProject;
+  config: SkillEvaluationConfig;
+  approve: () => void;
+  disabled: boolean;
+}) {
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button type="button" variant="outline" size="sm" disabled={disabled}>
+          CLI 경량 비교 계획 승인
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>CLI 기본 vs 경량 비교 계획을 승인할까요?</AlertDialogTitle>
+          <AlertDialogDescription className="[overflow-wrap:anywhere]">
+            {project.name}에서 {config.providers.map((id) => services[id]).join(", ")} 구독을
+            사용합니다. 단순·복합 과제를 각각 네이티브 기본(pre)과 경량 모드(post)로 한 번씩 실행해
+            서비스당 4회, 총 최대 {config.providers.length * 4}회입니다. 양쪽 모두 내장 QA 검사를
+            필수로 유지하며 QA를 제거하는 실험이 아닙니다. 승인 자체로 구독을 호출하지 않으며,
+            추천이 나오더라도 설정은 자동으로 바뀌지 않고 모델·CLI·QA 변경 시 근거가 무효화됩니다.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>취소</AlertDialogCancel>
+          <AlertDialogAction onClick={approve} disabled={disabled}>
+            CLI 비교 계획 승인
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -346,7 +486,9 @@ function EvaluationForm({
       {(config.enabled || history.length > 0) && (
         <div className="p-[var(--s4u)] space-y-[var(--s3u)] t-2xs">
           <h3 className="font-medium t-ui">최근 결과{state.pending && " · 평가 대기 중"}</h3>
-          <p className="ink3">가져온 결과는 참고용입니다. 스킬을 자동으로 바꾸지 않습니다.</p>
+          <p className="ink3">
+            가져온 결과는 참고용입니다. 스킬, CLI 모드, 권한, 필수 검사를 자동으로 바꾸지 않습니다.
+          </p>
           {history[0] ? (
             <Results run={history[0]} />
           ) : (
@@ -376,6 +518,12 @@ function EvaluationForm({
                 config={config}
                 disabled={locked || atLimit || !!readyPlan}
                 approve={() => submit({ revision, action: "approve" })}
+              />
+              <CliProfileApproval
+                project={project}
+                config={config}
+                disabled={locked || atLimit || !!readyPlan}
+                approve={() => submit({ revision, action: "approveprofile" })}
               />
             </div>
           )}
@@ -454,7 +602,7 @@ export function SkillEvaluationSettings() {
     <SettingsSection
       title="스킬 자동 평가"
       testId="skill-evaluation"
-      description="코딩·리뷰 원칙 스킬의 적용 전후를 저장된 기록으로 비교합니다. 구독 실측은 별도 승인이 필요합니다."
+      description="코딩·리뷰 원칙 스킬 및 CLI 네이티브 기본·경량 모드 비교를 저장된 기록으로 평가합니다. 구독 실측은 별도 승인이 필요합니다."
     >
       {project ? (
         <>

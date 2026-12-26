@@ -22,7 +22,7 @@ use crate::mcp_schema_compat::is_class_b_disabled;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{HostModeHandle, json_response_opts};
-use score::{Batch, Row, Summary};
+use score::{Axis, Batch, Bindings, Row, Summary};
 
 type Outcome<T> = Result<T, &'static str>;
 
@@ -99,6 +99,8 @@ impl Config {
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 struct Signals {
     skill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa: Option<String>,
     cli: BTreeMap<Provider, String>,
     models: BTreeMap<Provider, Vec<String>>,
     failures: BTreeMap<Provider, String>,
@@ -109,8 +111,21 @@ impl Signals {
         digest(&(&self.skill, &self.cli))
     }
 
+    fn cli_binding(&self) -> String {
+        digest(&("cli", &self.skill, &self.qa, &self.cli, &self.models))
+    }
+
+    fn binding_for(&self, axis: Option<Axis>) -> String {
+        match axis {
+            None => self.binding(),
+            Some(Axis::Cli) => self.cli_binding(),
+        }
+    }
+
     fn changed(&self, previous: &Self, config: &Config) -> Option<Reason> {
-        if config.on_skill && self.skill != previous.skill {
+        if config.on_skill
+            && (self.skill != previous.skill || (previous.qa.is_some() && self.qa != previous.qa))
+        {
             Some(Reason::Skill)
         } else if config.on_cli && self.cli != previous.cli {
             Some(Reason::Cli)
@@ -157,6 +172,10 @@ struct Plan {
     skill_hash: String,
     expires_at: DateTime<Utc>,
     binding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    axis: Option<Axis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa_hash: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -182,6 +201,8 @@ enum Action {
     Restore {},
     Evaluate {},
     Approve {},
+    #[serde(rename = "approveprofile")]
+    ApproveProfile {},
     Import {
         #[serde(rename = "planId")]
         plan_id: String,
@@ -222,11 +243,17 @@ impl State {
         if !self.has_capacity() {
             return Err("monthly_limit");
         }
+        let skill_binding = self.signals.binding();
+        let cli_binding = self.signals.cli_binding();
         let results = score::evaluate(
             &self.config.providers,
             &self.signals.models,
             &self.batches,
-            &self.signals.binding(),
+            Bindings {
+                skill: &skill_binding,
+                cli: &cli_binding,
+                qa: self.signals.qa.as_deref(),
+            },
         );
         self.history.insert(
             0,
@@ -246,7 +273,10 @@ impl State {
         if let Some(reason) = signals.changed(&self.signals, &self.config) {
             self.pending = Some(reason);
         }
-        if signals.binding() != self.signals.binding() {
+        if self.plan.as_ref().is_some_and(|plan| {
+            signals.binding_for(plan.axis) != self.signals.binding_for(plan.axis)
+                || (plan.axis == Some(Axis::Cli) && plan.qa_hash != signals.qa)
+        }) {
             self.plan = None;
         }
         self.signals = signals;
@@ -282,6 +312,33 @@ impl State {
                     skill_hash: self.signals.skill.clone(),
                     expires_at: now + chrono::Duration::hours(24),
                     binding: self.signals.binding(),
+                    axis: None,
+                    qa_hash: None,
+                });
+                return Ok(());
+            }
+            Action::ApproveProfile {} => {
+                if self.used >= self.config.monthly_limit {
+                    return Err("monthly_limit");
+                }
+                if self.plan.is_some() {
+                    return Err("plan_already_open");
+                }
+                let qa_hash = self
+                    .signals
+                    .qa
+                    .clone()
+                    .filter(|hash| score::valid_hash(hash))
+                    .ok_or("skill_missing")?;
+                self.plan = Some(Plan {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    project_id: pid.into(),
+                    providers: self.config.providers.clone(),
+                    skill_hash: self.signals.skill.clone(),
+                    expires_at: now + chrono::Duration::hours(24),
+                    binding: self.signals.cli_binding(),
+                    axis: Some(Axis::Cli),
+                    qa_hash: Some(qa_hash),
                 });
                 return Ok(());
             }
@@ -291,16 +348,18 @@ impl State {
                     || plan.expires_at <= now
                     || plan.project_id != pid
                     || plan.providers != self.config.providers
-                    || plan.binding != self.signals.binding()
+                    || plan.binding != self.signals.binding_for(plan.axis)
+                    || (plan.axis == Some(Axis::Cli)
+                        && (plan.qa_hash.is_none() || plan.qa_hash != self.signals.qa))
                 {
                     return Err("stale_plan");
                 }
-                let batch = Batch::new(plan.binding.clone(), rows);
-                if !batch.valid(&self.config, &self.batches) {
+                let batch = Batch::new_for_axis(plan.binding.clone(), plan.axis, rows);
+                if !batch.valid(&self.config, &self.batches, plan.qa_hash.as_deref()) {
                     return Err("invalid_evidence");
                 }
                 self.batches.insert(0, batch);
-                self.batches.truncate(32);
+                retain_batches(&mut self.batches);
                 self.plan = None;
                 return self.run(Reason::Records, now);
             }
@@ -311,18 +370,36 @@ impl State {
     }
 }
 
-fn skill_hash() -> Outcome<String> {
+fn retain_batches(batches: &mut Vec<Batch>) {
+    let mut legacy = 0usize;
+    let mut cli = 0usize;
+    batches.retain(|batch| {
+        let count = if batch.is_cli() {
+            &mut cli
+        } else {
+            &mut legacy
+        };
+        *count += 1;
+        *count <= 32
+    });
+}
+
+fn bundled_tree_hash(id: &str) -> Outcome<String> {
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|_| "skill_missing")?;
     let r = releases
         .iter()
         .rev()
-        .find(|r| {
-            r.id == af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                && !r.release.revoked
-                && !r.release.purged
-        })
+        .find(|r| r.id == id && !r.release.revoked && !r.release.purged)
         .ok_or("skill_missing")?;
     Ok(r.release.tree.sha256.clone())
+}
+
+fn skill_hash() -> Outcome<String> {
+    bundled_tree_hash(af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+}
+
+fn qa_hash() -> Outcome<String> {
+    bundled_tree_hash("qa")
 }
 
 fn discovery(cache: &ModelDiscoveryCache) -> Signals {
