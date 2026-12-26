@@ -138,7 +138,7 @@ fn deleted_work_conversation_leaves_nothing_in_the_task_view() {
 
     let late = json!({ "text": "late" });
     let writes = [
-        db.enqueue_session_message("s-task", &late, None, &[], None)
+        db.enqueue_session_message_with_sender("s-task", &late, None, &[], None, None)
             .map(drop),
         db.update_session("s-task", &json!({ "title": "late" }))
             .map(drop),

@@ -3455,11 +3455,12 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
         (&work_sid, "session_archived", "work"),
         (&pm_sid, "role_session_archived", "pm"),
     ] {
-        db.enqueue_session_message(
+        db.enqueue_session_message_with_sender(
             sid,
             &json!({ "text": "waiting before archive" }),
             Some("user"),
             &[],
+            None,
             None,
         )
         .expect("enqueue");
@@ -3494,11 +3495,12 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
             )
             .expect("create read-only worker");
         let (queued, _) = db
-            .enqueue_session_message(
+            .enqueue_session_message_with_sender(
                 &worker.id,
                 &json!({ "text": "waiting before archive" }),
                 Some("user"),
                 &[],
+                None,
                 None,
             )
             .expect("enqueue worker");

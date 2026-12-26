@@ -9097,9 +9097,7 @@ pub fn spawn_session_turn_with_provenance(
                     &db,
                     &state,
                     &realtime,
-                    session.id.clone(),
-                    thread_id.clone(),
-                    turn_id.clone(),
+                    (session.id.clone(), thread_id.clone(), turn_id.clone()),
                     prompt.clone(),
                     provenance,
                 )
@@ -15297,9 +15295,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         db.complete_session_turn(&sess.id, &tid, &t1_id, "first assistant reply", None, None)
             .expect("complete t1");
-        assert!(
-            db.start_queued_session_turn(&sess.id, &tid, &t2_id)
-                .expect("start t2")
+        assert_eq!(
+            db.start_queued_session_turn_checked(
+                (&sess.id, &tid, &t2_id),
+                false,
+                &std::collections::HashSet::new(),
+                false,
+                None,
+            )
+            .expect("start t2")
+            .0,
+            af_desk_db::PreStartTurnOutcome::Ready
         );
 
         let snap = db.session_snapshot(&sess.id, None).expect("snapshot");

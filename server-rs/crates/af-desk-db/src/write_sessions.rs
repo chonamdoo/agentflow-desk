@@ -1608,14 +1608,6 @@ impl DeskDb {
         })
     }
 
-    pub fn put_queued_owner_turn_first(
-        &self,
-        sid: &str,
-        turn_id: &str,
-    ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
-        self.put_queued_owner_turn_first_checked(sid, turn_id, true)
-    }
-
     pub fn put_queued_owner_turn_first_checked(
         &self,
         sid: &str,
@@ -1639,16 +1631,6 @@ impl DeskDb {
                 code: "already_sent",
                 message: "Message is no longer queued".to_string(),
             })
-    }
-
-    pub fn change_queued_owner_turn(
-        &self,
-        sid: &str,
-        turn_id: &str,
-        replacement: Option<&str>,
-    ) -> Result<Vec<QueuedMessageRecord>, DbError> {
-        self.change_queued_owner_turn_checked(sid, turn_id, replacement, true)
-            .map(|(messages, _)| messages)
     }
 
     pub fn change_queued_owner_turn_checked(
@@ -3611,25 +3593,6 @@ impl DeskDb {
         )
     }
 
-    pub fn append_session_turn_narrowing_prior(
-        &self,
-        session_id: &str,
-        action: &str,
-        body: &Value,
-        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
-        origin: TurnOrigin,
-    ) -> Result<Value, DbError> {
-        self.append_session_turn_inner(
-            session_id,
-            action,
-            body,
-            models,
-            (role_guard, Some(prior), publish, None, None, calls_bot),
-            (origin, origin == TurnOrigin::Owner, None),
-        )
-    }
-
     pub(crate) fn append_session_turn_resuming(
         &self,
         session_id: &str,
@@ -4508,7 +4471,6 @@ impl DeskDb {
             })
         })
     }
-
     pub(crate) fn start_queued_turn_on_tx(
         tx: &Connection,
         sid: &str,
@@ -5828,24 +5790,6 @@ impl DeskDb {
         self.create_session(&input, initiator)
     }
 
-    pub fn enqueue_session_message(
-        &self,
-        session_id: &str,
-        input: &Value,
-        sender: Option<&str>,
-        new_artifact_ids: &[String],
-        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
-    ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
-        self.enqueue_session_message_with_sender(
-            session_id,
-            input,
-            sender,
-            new_artifact_ids,
-            None,
-            publish,
-        )
-    }
-
     pub fn enqueue_session_message_with_sender(
         &self,
         session_id: &str,
@@ -5956,7 +5900,6 @@ impl DeskDb {
             publish,
         )
     }
-
     pub fn update_queued_message_checked(
         &self,
         session_id: &str,
@@ -6095,15 +6038,6 @@ impl DeskDb {
         })
     }
 
-    pub fn finish_send_now_queued_message(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        bind_target: Option<(&str, &str)>,
-    ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
-        self.finish_send_now_queued_message_checked(session_id, message_id, bind_target, true)
-    }
-
     pub fn finish_send_now_queued_message_checked(
         &self,
         session_id: &str,
@@ -6175,15 +6109,6 @@ impl DeskDb {
                 Ok(result)
             })
         })
-    }
-
-    pub fn delete_or_send_queued_message(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        send_now: bool,
-    ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
-        self.delete_or_send_queued_message_checked(session_id, message_id, send_now, true)
     }
 
     pub fn delete_or_send_queued_message_checked(
@@ -7094,7 +7019,14 @@ mod tests {
                 }
             ));
             let queue_err = db
-                .enqueue_session_message(target_id, &json!({ "text": "hello" }), None, &[], None)
+                .enqueue_session_message_with_sender(
+                    target_id,
+                    &json!({ "text": "hello" }),
+                    None,
+                    &[],
+                    None,
+                    None,
+                )
                 .unwrap_err();
             assert!(matches!(
                 queue_err,
@@ -7304,11 +7236,12 @@ mod tests {
             }
 
             let queue_err = db
-                .enqueue_session_message(
+                .enqueue_session_message_with_sender(
                     &sess.id,
                     &json!({ "text": "blocked queue" }),
                     None,
                     &[],
+                    None,
                     None,
                 )
                 .expect_err("archived non-role session must reject queue enqueue");
@@ -7498,7 +7431,7 @@ mod tests {
             )
             .expect("queued turn");
         let queued_turn_id = queued["turnId"].as_str().expect("queued turn id");
-        db.change_queued_owner_turn(&queued_sess.id, queued_turn_id, None)
+        db.change_queued_owner_turn_checked(&queued_sess.id, queued_turn_id, None, true)
             .expect("delete queued turn");
         let q_turns = db
             .list_turns(&queued_sess.id)
@@ -7841,8 +7774,15 @@ mod tests {
             }
         ));
         assert!(matches!(
-            db.enqueue_session_message(&pm.id, &json!({"text": "q"}), None, &[], None)
-                .unwrap_err(),
+            db.enqueue_session_message_with_sender(
+                &pm.id,
+                &json!({"text": "q"}),
+                None,
+                &[],
+                None,
+                None
+            )
+            .unwrap_err(),
             crate::DbError::Conflict {
                 code: "role_session_archived",
                 ..
@@ -7856,7 +7796,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            db.change_queued_owner_turn(&pm.id, &queued_tid, Some("edited"))
+            db.change_queued_owner_turn_checked(&pm.id, &queued_tid, Some("edited"), true)
                 .unwrap_err(),
             crate::DbError::Conflict {
                 code: "role_session_archived",
@@ -7864,7 +7804,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            db.put_queued_owner_turn_first(&pm.id, &queued_tid)
+            db.put_queued_owner_turn_first_checked(&pm.id, &queued_tid, true)
                 .unwrap_err(),
             crate::DbError::Conflict {
                 code: "role_session_archived",
@@ -7872,8 +7812,8 @@ mod tests {
             }
         ));
 
-        let remaining = db
-            .change_queued_owner_turn(&pm.id, &queued_tid, None)
+        let (remaining, _) = db
+            .change_queued_owner_turn_checked(&pm.id, &queued_tid, None, true)
             .unwrap();
         assert!(remaining.is_empty());
         assert_eq!(db.get_session(&pm.id).unwrap().status, "archived");
@@ -7945,7 +7885,7 @@ mod tests {
         let agent_q_tid = agent_q["turnId"].as_str().unwrap().to_string();
         db.set_session_archived(&agent.id, true).unwrap();
         assert!(matches!(
-            db.change_queued_owner_turn(&agent.id, &agent_q_tid, None)
+            db.change_queued_owner_turn_checked(&agent.id, &agent_q_tid, None, true)
                 .unwrap_err(),
             crate::DbError::Conflict {
                 code: "session_archived",

@@ -45,11 +45,12 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
     assert!(updated.plan_mode);
 
     let (_, queue) = db
-        .enqueue_session_message(
+        .enqueue_session_message_with_sender(
             &session.id,
             &json!({ "text": "hello" }),
             Some("human"),
             &[],
+            None,
             None,
         )
         .expect("enqueue");
@@ -66,7 +67,7 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
         .expect("edit queue");
     assert_eq!(queue_after_edit[0].input["text"], "edited");
     let (popped, remaining) = db
-        .delete_or_send_queued_message(&session.id, &qid, true)
+        .delete_or_send_queued_message_checked(&session.id, &qid, true, true)
         .expect("send now");
     assert!(popped.is_some());
     assert!(remaining.is_empty());
@@ -962,13 +963,13 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
         narrow: &narrow,
     };
     let append = |body: &serde_json::Value| {
-        db.append_session_turn_narrowing_prior(
+        db.append_session_turn_with_sender(
             &session.id,
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
             (None, &prior, None, false),
-            TurnOrigin::Owner,
+            (TurnOrigin::Owner, true, None),
         )
     };
     let flag = || db.get_policy_flag(&key).expect("read flag");
@@ -1026,13 +1027,13 @@ fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_w
         narrow: &narrow,
     };
     let append = |body: serde_json::Value| {
-        db.append_session_turn_narrowing_prior(
+        db.append_session_turn_with_sender(
             &session.id,
             "messages",
             &body,
             (None, &TurnEffortPatch::Unchanged),
             (None, &prior, None, false),
-            TurnOrigin::Owner,
+            (TurnOrigin::Owner, true, None),
         )
     };
     let flag = || db.get_policy_flag(&key).expect("read flag");
@@ -2166,7 +2167,7 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
     }
 
     let (created, _) = db
-        .enqueue_session_message(
+        .enqueue_session_message_with_sender(
             &sid,
             &json!({
                 "text": "initial queued",
@@ -2183,6 +2184,7 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
                 "art-removed".to_string(),
                 "art-absent".to_string(),
             ],
+            None,
             None,
         )
         .expect("enqueue");
@@ -2251,7 +2253,7 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
     })
     .expect("seed committed turn item");
 
-    db.finish_send_now_queued_message(&sid, &qid, Some((tid, iid)))
+    db.finish_send_now_queued_message_checked(&sid, &qid, Some((tid, iid)), true)
         .expect("finish send-now retry");
 
     let kept = db.get_artifact("art-kept").expect("kept");
@@ -2877,11 +2879,12 @@ fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Resu
         &format!("queued_turn_prov:{sid}:{mobile_id}"),
         "mobile_standard:1",
     )?;
-    db.enqueue_session_message(
+    db.enqueue_session_message_with_sender(
         &sid,
         &json!({ "text": "legacy qm" }),
         Some("user"),
         &[],
+        None,
         None,
     )?;
 

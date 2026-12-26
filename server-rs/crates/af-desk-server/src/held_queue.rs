@@ -148,9 +148,7 @@ pub(crate) async fn start_queued_turn_or_hold(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
-    sid: String,
-    tid: String,
-    trid: String,
+    (sid, tid, trid): (String, String, String),
     prompt: String,
     provenance: TurnProvenance,
 ) -> PreStartStartResult {
@@ -179,9 +177,7 @@ pub(crate) async fn start_queued_turn_or_hold(
             resolve_last: &resolve_last,
         };
         let (outcome, changed) = d.start_queued_session_turn_checked(
-            &sid,
-            &tid,
-            &trid,
+            (&sid, &tid, &trid),
             calls,
             &connected,
             allow_held,

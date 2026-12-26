@@ -954,9 +954,7 @@ impl DeskDb {
 
     pub fn start_queued_session_turn_checked(
         &self,
-        session_id: &str,
-        thread_id: &str,
-        turn_id: &str,
+        (session_id, thread_id, turn_id): (&str, &str, &str),
         calls_bot: bool,
         connected_standard_device_ids: &HashSet<String>,
         allow_held: bool,
