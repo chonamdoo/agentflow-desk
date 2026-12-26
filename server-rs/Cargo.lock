@@ -127,6 +127,7 @@ dependencies = [
  "af-desk-db-base",
  "af-desk-db-core",
  "af-desk-db-delivery",
+ "af-desk-db-sessions",
  "af-desk-db-usage",
  "af-factory-core",
  "af-protocol",
@@ -201,6 +202,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "af-desk-db-sessions"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db-core",
+ "af-protocol",
+ "af-redact",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

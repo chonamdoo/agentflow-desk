@@ -21,7 +21,7 @@ struct RestoreHooks<'a> {
 }
 use af_desk_db_core::{append_event_on_conn, now_millis, with_write_tx};
 
-pub const MAINTENANCE_BATCH_ROWS: usize = 50;
+pub use af_desk_db_core::MAINTENANCE_BATCH_ROWS;
 pub const EVENTS_MIN_RETAIN_ROWS: i64 = 10_000;
 pub const EVENTS_MIN_RETAIN_DAYS: i64 = 7;
 pub const IDLE_SHRINK_MS: i64 = 30_000;
