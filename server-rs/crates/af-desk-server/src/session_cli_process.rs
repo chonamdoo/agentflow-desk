@@ -289,13 +289,9 @@ pub async fn ensure_session_cli_clear_before_turn(
         }
     };
     for row in &rows {
-        if row.unverified_at.is_some() {
-            if reconcile_single_record(db, row, false).await == RestartReapOutcome::UnprovableAlive
-            {
-                return false;
-            }
-        } else if row.turn_id != current_turn_id
-            && reconcile_single_record(db, row, true).await == RestartReapOutcome::UnprovableAlive
+        let allow_signal = row.unverified_at.is_none() && row.turn_id != current_turn_id;
+        if reconcile_single_record(db, row, allow_signal).await
+            == RestartReapOutcome::UnprovableAlive
         {
             return false;
         }

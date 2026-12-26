@@ -731,6 +731,23 @@ fn probe_pid(pid: u32) -> ProcessGroupProbe {
 }
 
 #[cfg(unix)]
+fn leader_gone_outcome(expected: &VerifiedCliProcessIdentity) -> RestartReapOutcome {
+    if !is_safe_child_pgid(expected.pgid) {
+        return RestartReapOutcome::ClearMismatch;
+    }
+    if matches!(current_self_pgid(), Some(self_pgid) if expected.pgid == self_pgid) {
+        return RestartReapOutcome::ClearMismatch;
+    }
+    if matches!(probe_process_group(expected.pgid), ProcessGroupProbe::Gone) {
+        return RestartReapOutcome::AlreadyGone;
+    }
+    if is_process_group_all_zombies_or_gone(expected.pgid) {
+        return RestartReapOutcome::AlreadyGone;
+    }
+    RestartReapOutcome::UnprovableAlive
+}
+
+#[cfg(unix)]
 fn check_cli_process_identity_state(
     expected: &VerifiedCliProcessIdentity,
     current_boot: Option<&str>,
@@ -757,7 +774,7 @@ fn check_cli_process_identity_state(
         return Some(RestartReapOutcome::ClearMismatch);
     }
     if probe_pid(expected.pid) == ProcessGroupProbe::Gone {
-        return Some(RestartReapOutcome::AlreadyGone);
+        return Some(leader_gone_outcome(expected));
     }
     let (Some(_), Some(_)) = (expected_boot, current_boot) else {
         return Some(RestartReapOutcome::UnprovableAlive);
@@ -772,7 +789,7 @@ fn check_cli_process_identity_state(
     };
     let Some(live) = capture_cli_ps(expected.pid) else {
         if probe_pid(expected.pid) == ProcessGroupProbe::Gone {
-            return Some(RestartReapOutcome::AlreadyGone);
+            return Some(leader_gone_outcome(expected));
         }
         return Some(RestartReapOutcome::UnprovableAlive);
     };
@@ -847,17 +864,25 @@ fn check_cli_group_pre_kill_state(
     match check_cli_process_identity_state(expected, current_boot) {
         Some(RestartReapOutcome::AlreadyGone) => {
             if is_process_group_all_zombies_or_gone(expected.pgid) {
-                return Some(RestartReapOutcome::Reaped);
+                Some(RestartReapOutcome::Reaped)
+            } else {
+                Some(RestartReapOutcome::UnprovableAlive)
             }
-            if !is_safe_child_pgid(expected.pgid) {
-                return Some(RestartReapOutcome::ClearMismatch);
-            }
-            match current_self_pgid() {
-                Some(self_pgid) if expected.pgid == self_pgid => {
-                    Some(RestartReapOutcome::ClearMismatch)
+        }
+        Some(RestartReapOutcome::UnprovableAlive) => {
+            if probe_pid(expected.pid) == ProcessGroupProbe::Gone {
+                if !is_safe_child_pgid(expected.pgid) {
+                    return Some(RestartReapOutcome::ClearMismatch);
                 }
-                None => Some(RestartReapOutcome::UnprovableAlive),
-                Some(_) => None,
+                match current_self_pgid() {
+                    Some(self_pgid) if expected.pgid == self_pgid => {
+                        Some(RestartReapOutcome::ClearMismatch)
+                    }
+                    None => Some(RestartReapOutcome::UnprovableAlive),
+                    Some(_) => None,
+                }
+            } else {
+                Some(RestartReapOutcome::UnprovableAlive)
             }
         }
         Some(outcome) => Some(outcome),

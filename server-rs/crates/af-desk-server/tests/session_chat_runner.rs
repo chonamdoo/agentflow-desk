@@ -3839,6 +3839,36 @@ async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_u
         "leftover grandchild group after CLI exit must not receive any signal"
     );
 
+    let (st, blocked_leftover) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_leftover.id),
+        Some(json!({ "text": "blocked while leftover child lives" })),
+    )
+    .await
+    .expect("blocked leftover message");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_leftover}");
+    assert_eq!(
+        blocked_leftover["error"]["code"],
+        PREVIOUS_CLI_UNVERIFIED_CODE
+    );
+    assert!(
+        is_process_group_alive(leftover_pgid),
+        "leftover grandchild group must still be alive and unsignaled while blocked"
+    );
+
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{leftover_pgid}")])
+        .status();
+    let leftover_gone_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_process_group_alive(leftover_pgid) {
+        assert!(
+            tokio::time::Instant::now() < leftover_gone_deadline,
+            "timed out waiting for leftover grandchild group to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let (st, leftover_msg) = http_req(
         port,
         Method::POST,
@@ -3917,7 +3947,7 @@ async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_u
     assert!(st.is_success(), "{st} {unblocked}");
     wait_for_session_idle(port, &s_unprov.id, 1).await;
 
-    for pgid in [reused_pid, wrong_boot_pid, wrong_pgid_pid, leftover_pgid] {
+    for pgid in [reused_pid, wrong_boot_pid, wrong_pgid_pid] {
         let _ = Command::new("/bin/kill")
             .args(["-KILL", "--", &format!("-{pgid}")])
             .status();
@@ -4439,4 +4469,132 @@ async fn resume_after_dropping_waiting_message_keeps_only_the_cut_turns_material
         drop(db);
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
+    use af_desk_db::session_cli_processes::{
+        PREVIOUS_CLI_UNVERIFIED_CODE, PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+    };
+    use af_desk_server::providers::agy_sandbox_profile::AgyPmSandboxHostContext;
+    use af_desk_server::providers::drivers::{
+        CliProcessRecorder, CliProcessTrackFuture, CliProcessTracker, ProviderCli,
+        TrackedCliProcessGuard, TurnExecutionControl, TurnHandles, is_process_group_alive,
+        run_turn_with_live_progress_and_control,
+    };
+    use af_desk_server::providers::login_dirs::LoginDirGuard;
+    use af_desk_server::providers::{
+        IsolationScope, ProcessSpec, StartupTimeout, StreamDialect, SupportedProvider,
+        TurnTransport,
+    };
+    use af_desk_server::session_runner::CliTurnError;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct ConflictRecorder {
+        captured_pid: Arc<AtomicU32>,
+    }
+
+    impl CliProcessRecorder for ConflictRecorder {
+        fn record_spawned(
+            &self,
+            child_pid: u32,
+        ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>> {
+            self.captured_pid.store(child_pid, Ordering::Release);
+            Box::pin(async {
+                Err(CliTurnError::new(
+                    PREVIOUS_CLI_UNVERIFIED_CODE,
+                    PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+                ))
+            })
+        }
+    }
+
+    struct GroupGuard(Arc<AtomicU32>);
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            let pid = self.0.load(Ordering::Acquire);
+            if pid > 1 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    let root = unique_temp_dir("af-record-conflict-reap");
+    let captured_pid = Arc::new(AtomicU32::new(0));
+    let _cleanup = GroupGuard(Arc::clone(&captured_pid));
+
+    let cli = ProviderCli {
+        binary: PathBuf::from("/bin/sh"),
+        path: std::env::var("PATH").unwrap_or_default(),
+        cwd: root.clone(),
+        sandbox_host: AgyPmSandboxHostContext::default(),
+        clear_inherited_env: false,
+        project_ci_env: false,
+        test_exec_env: None,
+    };
+    let transport = TurnTransport::OneShotCli {
+        spawn: ProcessSpec {
+            input: None,
+            args: vec!["-c".to_string(), "sleep 30 & wait".to_string()],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            login_guard: LoginDirGuard::for_turn(
+                SupportedProvider::Claude,
+                IsolationScope::Session,
+                false,
+            ),
+            settings_at: None,
+        },
+        dialect: StreamDialect::ClaudeStreamJson,
+        startup_timeout: StartupTimeout::Standard,
+        interactive_control: None,
+    };
+    let handles = TurnHandles {
+        provider_label: "claude",
+        heartbeat_interval: Duration::from_secs(5),
+        usage_sink: None,
+        file_sink: None,
+        activity_sink: None,
+        launch_gate: None,
+        cancel_rx: None,
+    };
+    let control = TurnExecutionControl {
+        evidence_sink: None,
+        tool_approval: None,
+        live_progress: None,
+        subagent_control: None,
+        chat_id: None,
+        cli_process_tracker: Some(CliProcessTracker::new(Arc::new(ConflictRecorder {
+            captured_pid: Arc::clone(&captured_pid),
+        }))),
+    };
+
+    let err =
+        match run_turn_with_live_progress_and_control(&cli, &transport, handles, control, |_| {})
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("record failure must fail closed"),
+        };
+    assert_eq!(err.code, PREVIOUS_CLI_UNVERIFIED_CODE);
+
+    let spawned_pid = captured_pid.load(Ordering::Acquire);
+    assert!(spawned_pid > 1, "recorder must receive spawned child pid");
+    let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while is_process_group_alive(spawned_pid) {
+        assert!(
+            tokio::time::Instant::now() < gone_deadline,
+            "spawned child group {spawned_pid} must be reaped after record failure"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = fs::remove_dir_all(&root);
 }
