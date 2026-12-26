@@ -2696,6 +2696,9 @@ pub struct DeskApp {
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
+    pip_device_name: Option<String>,
+    pip_device_kind: Option<String>,
+    pip_collapsed: bool,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
     theme_mode: ThemeMode,
@@ -5725,6 +5728,9 @@ impl DeskApp {
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
+            pip_device_name: None,
+            pip_device_kind: None,
+            pip_collapsed: false,
             diff_manual_override: None,
             diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
@@ -16704,6 +16710,18 @@ impl DeskApp {
                 self.ensured_orchestrator = true;
                 self.backend.ensure_orchestrator();
             }
+        } else if self.center_mode == CenterMode::Home
+            && self.active_session_id.is_none()
+            && !self.new_task_draft_mode
+            && !self.initial_session_loaded
+            && !preserve_cli_session
+            && let Some(last_session) = sessions.first()
+        {
+            let sid = last_session.id.clone();
+            self.active_session_id = Some(sid.clone());
+            *session_slot.lock().expect("sid") = Some(sid.clone());
+            self.initial_session_loaded = true;
+            self.load_session_surfaces(&sid, cx);
         } else if self.center_mode == CenterMode::Project
             && self.active_session_id.is_none()
             && !self.new_task_draft_mode
@@ -17729,7 +17747,11 @@ impl DeskApp {
         {
             theme::SHELL_METRICS.sidebar.max_width
         } else if self.show_sidebar {
-            SIDEBAR_WIDTH_PX
+            if viewport <= theme::nara_layout::BREAKPOINT_NARROW_MAX_PX {
+                theme::nara_layout::SIDEBAR_NARROW_PX
+            } else {
+                theme::nara_layout::SIDEBAR_WIDE_PX
+            }
         } else {
             0.
         }
@@ -17802,11 +17824,14 @@ impl DeskApp {
         } else {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
         };
+        let header_height = if self.center_mode == CenterMode::Settings {
+            crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
+        } else {
+            theme::nara_layout::HEADER_HEIGHT_PX
+        };
         let header = div()
             .id("workspace-top-header")
-            .h(px(
-                crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
-            ))
+            .h(px(header_height))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -22553,9 +22578,36 @@ impl DeskApp {
 
         if show_diff_drawer {
             let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
+            let panel = if let (Some(name), Some(kind)) = (
+                self.pip_device_name.as_deref(),
+                self.pip_device_kind.as_deref(),
+            ) {
+                ui_components::nara::nara_rstack(
+                    self.diff_pane.clone().into_any_element(),
+                    Some(
+                        ui_components::nara::nara_pip_frame(
+                            name,
+                            kind,
+                            self.pip_collapsed,
+                            None,
+                            palette,
+                        )
+                        .into_any_element(),
+                    ),
+                    viewport_height - theme::nara_layout::HEADER_HEIGHT_PX,
+                    viewport_height,
+                    theme::nara_layout::ZERO_PX,
+                    self.pip_collapsed,
+                    palette,
+                )
+                .w_full()
+                .into_any_element()
+            } else {
+                self.diff_pane.clone().into_any_element()
+            };
             return wrap_animated_right_drawer(
                 center,
-                self.diff_pane.clone().into_any_element(),
+                panel,
                 layout,
                 palette,
                 "diff-drawer-slide",
@@ -24107,6 +24159,11 @@ impl Render for DeskApp {
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let composing = this.task_pane.read(cx).filter_composer.is_composing()
+                    || this.thread_pane.read(cx).composer.is_composing();
+                if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.dismiss_subscription(window) {
                     cx.stop_propagation();
                     cx.notify();

@@ -1,4 +1,8 @@
-use crate::theme::component_size;
+use crate::theme::{component_size, nara_layout};
+use crate::ui_components::nara::{
+    ConversationFilter, ConversationFilterFlags, FilterCapsuleCounts, NaraDisplayLang, RowState,
+    apply_nara_row_style,
+};
 use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -608,6 +612,9 @@ pub struct TaskListPane {
     pub rooms_overflow_expanded: bool,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
+    pub conversation_filter: ConversationFilter,
+    pub unread_session_ids: BTreeSet<String>,
+    pub display_lang: NaraDisplayLang,
     pub selected_index: usize,
     pub active_session_id: Option<String>,
     pub active_draft_project_id: Option<String>,
@@ -655,6 +662,9 @@ impl TaskListPane {
             rooms_overflow_expanded: false,
             runs: Vec::new(),
             sessions: Vec::new(),
+            conversation_filter: ConversationFilter::All,
+            unread_session_ids: BTreeSet::new(),
+            display_lang: NaraDisplayLang::Ko,
             selected_index: 0,
             active_session_id: None,
             active_draft_project_id: None,
@@ -812,20 +822,57 @@ impl TaskListPane {
         cx.notify();
     }
 
+    pub fn session_filter_flags(&self, session: &TaskSessionItem) -> ConversationFilterFlags {
+        let status = session.status.trim().to_ascii_lowercase();
+        ConversationFilterFlags {
+            running: matches!(
+                status.as_str(),
+                "active" | "working" | "running" | "busy" | "queued" | "starting"
+            ),
+            waiting: matches!(status.as_str(), "waiting" | "needs_you" | "approval"),
+            unread: self.unread_session_ids.contains(&session.id)
+                && self.active_session_id.as_deref() != Some(session.id.as_str()),
+        }
+    }
+
+    pub fn filter_capsule_counts(&self) -> FilterCapsuleCounts {
+        FilterCapsuleCounts::from_flags(
+            self.sessions
+                .iter()
+                .map(|session| self.session_filter_flags(session)),
+        )
+    }
+
+    pub fn set_conversation_filter(&mut self, filter: ConversationFilter, cx: &mut Context<Self>) {
+        if self.conversation_filter != filter {
+            self.conversation_filter = filter;
+            self.clamp_selection();
+            cx.notify();
+        }
+    }
+
     pub fn filtered_entries(&self) -> Vec<TaskEntry> {
         let query = self.filter_composer.text().trim().to_ascii_lowercase();
         let mut out = Vec::with_capacity(self.runs.len() + self.sessions.len());
-        for run in &self.runs {
-            if query.is_empty()
-                || run.run_id.to_ascii_lowercase().contains(&query)
-                || run.card_state.to_ascii_lowercase().contains(&query)
-                || run.desired.to_ascii_lowercase().contains(&query)
-                || run.worktree.to_ascii_lowercase().contains(&query)
-            {
-                out.push(TaskEntry::Run(run.clone()));
+        if self.conversation_filter == ConversationFilter::All {
+            for run in &self.runs {
+                if query.is_empty()
+                    || run.run_id.to_ascii_lowercase().contains(&query)
+                    || run.card_state.to_ascii_lowercase().contains(&query)
+                    || run.desired.to_ascii_lowercase().contains(&query)
+                    || run.worktree.to_ascii_lowercase().contains(&query)
+                {
+                    out.push(TaskEntry::Run(run.clone()));
+                }
             }
         }
         for session in &self.sessions {
+            if !self
+                .session_filter_flags(session)
+                .matches(self.conversation_filter)
+            {
+                continue;
+            }
             let status_label = session_status_spec(&session.status).label;
             if query.is_empty()
                 || session.id.to_ascii_lowercase().contains(&query)
@@ -1428,48 +1475,146 @@ impl Render for TaskListPane {
 }
 
 impl TaskListPane {
+    fn render_filter_capsules(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let counts = self.filter_capsule_counts();
+        let selected = self.conversation_filter;
+        let lang = self.display_lang;
+        let make_capsule = |filter: ConversationFilter, id: &'static str| {
+            let is_selected = selected == filter;
+            let state = if is_selected {
+                RowState::Selected
+            } else {
+                RowState::Normal
+            };
+            let base = div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1U))
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .child(
+                    div()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(filter.label(lang)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(if is_selected {
+                            rgb(palette.fg2)
+                        } else {
+                            rgb(palette.fg4)
+                        })
+                        .child(counts.count_for(filter).to_string()),
+                );
+            apply_nara_row_style(base, state, palette)
+                .id(id)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_conversation_filter(filter, cx);
+                }))
+        };
+        div()
+            .id("sidebar-filter-capsules")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S2U))
+            .pb(px(space::S1_5U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .child(make_capsule(ConversationFilter::All, "sidebar-flt-all"))
+                    .child(make_capsule(ConversationFilter::Running, "sidebar-flt-run")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .child(make_capsule(
+                        ConversationFilter::Waiting,
+                        "sidebar-flt-wait",
+                    ))
+                    .child(make_capsule(ConversationFilter::Unread, "sidebar-flt-new")),
+            )
+    }
+
     pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let on_brand_home = self.callbacks.on_select_home.clone();
 
-        let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
-            crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
+        let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > nara_layout::ZERO_PX {
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
         } else {
             space::S2U
         };
         let brand_header = div()
             .id("sidebar-brand-header")
-            .h(px(crate::theme::SHELL_METRICS.header_height))
+            .h(px(nara_layout::sidebar_header_total_height()))
+            .pt(px(nara_layout::SIDEBAR_TOP_INSET_PX))
             .w_full()
             .flex_shrink_0()
-            .pl(px(brand_header_pad_left))
-            .pr(px(space::S3_5U))
             .bg(palette.sidebar_bg())
             .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .child(
                 div()
-                    .id("sidebar-brand-trigger")
-                    .rounded(px(radius::SM))
+                    .h(px(nara_layout::SIDEBAR_HEADER_HEIGHT_PX))
+                    .w_full()
+                    .pl(px(brand_header_pad_left))
+                    .pr(px(space::S3_5U))
                     .flex()
                     .items_center()
-                    .gap(px(space::S2_5U))
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| on_brand_home())
-                    .child(
-                        crate::icons::brand_logo(crate::theme::SHELL_METRICS.sidebar.logo)
-                            .id("sidebar-brand-logo"),
-                    )
+                    .justify_between()
                     .child(
                         div()
-                            .text_size(px(type_scale::H2))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child("Nara"),
+                            .id("sidebar-brand-trigger")
+                            .rounded(px(radius::SM))
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_brand_home())
+                            .child(
+                                crate::icons::brand_logo(nara_layout::BRAND_ICON_PX)
+                                    .id("sidebar-brand-logo"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::TITLE))
+                                    .line_height(px(type_scale::LH_TITLE))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
+                                    .child("Nara"),
+                            ),
                     ),
             );
 
@@ -1765,7 +1910,93 @@ impl TaskListPane {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .child(search_trigger);
+            .child(search_trigger)
+            .child(self.render_filter_capsules(palette, cx));
+
+        if self.conversation_filter != ConversationFilter::All && !has_query {
+            let entries = self.filtered_entries();
+            let count = entries.len();
+            let selected_ix = self.selected_index;
+            let active_sid = self.active_session_id.clone();
+            let body = if count == 0 {
+                div()
+                    .flex_1()
+                    .min_h(px(nara_layout::ZERO_PX))
+                    .w_full()
+                    .p(px(space::S4U))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg3))
+                            .child("맞는 대화가 없어요."),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-filter-reset")
+                            .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                            .px(px(space::S3U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgba(palette.sel))
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_conversation_filter(ConversationFilter::All, cx);
+                            }))
+                            .child("전체 보기"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h(px(nara_layout::ZERO_PX))
+                    .size_full()
+                    .px(px(space::S2U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::legacy::PX28))
+                    .child(
+                        uniform_list(
+                            "task-filter-capsule-items",
+                            count,
+                            cx.processor(
+                                move |this: &mut Self, range: Range<usize>, _window, cx| {
+                                    let mut out = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(entry) = entries.get(ix) else {
+                                            continue;
+                                        };
+                                        out.push(render_task_row(
+                                            this,
+                                            ix,
+                                            entry,
+                                            ix == selected_ix,
+                                            active_sid.as_deref(),
+                                            palette,
+                                            cx,
+                                        ));
+                                    }
+                                    out
+                                },
+                            ),
+                        )
+                        .track_scroll(self.scroll_handle.clone())
+                        .pb(px(space::legacy::PX36))
+                        .size_full(),
+                    )
+                    .into_any_element()
+            };
+            return root.child(body).child(footer);
+        }
 
         if let Some(err) = &self.error_message {
             root = root.child(
@@ -4495,5 +4726,52 @@ mod tests {
         }
         assert!(!prod_source.contains(concat!("rgb", "(0x")));
         assert!(!prod_source.contains(concat!("rgba", "(0x")));
+    }
+
+    #[test]
+    fn conversation_filter_capsules_count_and_filter_sessions() {
+        let sessions = vec![
+            TaskSessionItem {
+                id: "s-run".into(),
+                title: "Build".into(),
+                status: "running".into(),
+                project_id: None,
+            },
+            TaskSessionItem {
+                id: "s-wait".into(),
+                title: "Review".into(),
+                status: "waiting".into(),
+                project_id: None,
+            },
+            TaskSessionItem {
+                id: "s-idle".into(),
+                title: "Notes".into(),
+                status: "idle".into(),
+                project_id: None,
+            },
+        ];
+        let mut unread = BTreeSet::new();
+        unread.insert("s-idle".to_string());
+        unread.insert("s-run".to_string());
+        let active_sid = Some("s-run");
+        let flags: Vec<ConversationFilterFlags> = sessions
+            .iter()
+            .map(|session| {
+                let status = session.status.trim().to_ascii_lowercase();
+                ConversationFilterFlags {
+                    running: matches!(
+                        status.as_str(),
+                        "active" | "working" | "running" | "busy" | "queued" | "starting"
+                    ),
+                    waiting: matches!(status.as_str(), "waiting" | "needs_you" | "approval"),
+                    unread: unread.contains(&session.id) && active_sid != Some(session.id.as_str()),
+                }
+            })
+            .collect();
+        let counts = FilterCapsuleCounts::from_flags(flags);
+        assert_eq!(counts.all, 3);
+        assert_eq!(counts.running, 1);
+        assert_eq!(counts.waiting, 1);
+        assert_eq!(counts.unread, 1);
     }
 }

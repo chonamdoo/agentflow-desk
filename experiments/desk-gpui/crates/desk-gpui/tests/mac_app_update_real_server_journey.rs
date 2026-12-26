@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use desk_protocol::{DeskClient, DeskConfig, UpdateMode, UpdateStatusResponse};
 use gpui::{
-    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window, WindowBounds,
-    WindowOptions, canvas, point, px, size,
+    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window,
+    WindowBounds, WindowOptions, canvas, point, px, size,
 };
 use serde_json::Value;
 
@@ -428,6 +428,37 @@ fn verify_mac_app_update_real_server_journey(
         );
     }
 
+    let (wide_rail, narrow_rail) = app.update(cx, |a, cx| {
+        a.center_mode = crate::CenterMode::Confirm;
+        a.show_sidebar = true;
+        let counts_before = a.task_pane.read(cx).filter_capsule_counts();
+        a.task_pane.update(cx, |pane, cx| {
+            pane.set_conversation_filter(
+                crate::ui_components::nara::ConversationFilter::Running,
+                cx,
+            );
+        });
+        assert_eq!(
+            a.task_pane.read(cx).conversation_filter,
+            crate::ui_components::nara::ConversationFilter::Running
+        );
+        a.task_pane.update(cx, |pane, cx| {
+            pane.set_conversation_filter(crate::ui_components::nara::ConversationFilter::All, cx);
+        });
+        assert_eq!(a.task_pane.read(cx).filter_capsule_counts(), counts_before);
+        (
+            a.workspace_rail_width(1440.0),
+            a.workspace_rail_width(900.0),
+        )
+    });
+    if wide_rail != crate::theme::nara_layout::SIDEBAR_WIDE_PX
+        || narrow_rail != crate::theme::nara_layout::SIDEBAR_NARROW_PX
+    {
+        return Err(format!(
+            "expected Nara rail widths (248, 216), got ({wide_rail}, {narrow_rail})"
+        ));
+    }
+
     drop(backend);
     server.shutdown();
     println!(
@@ -452,7 +483,9 @@ impl Render for JourneyRoot {
                         std::process::exit(1);
                     }
                     Err(_) => {
-                        eprintln!("FAIL: unexpected panic during mac_app_update_real_server_journey");
+                        eprintln!(
+                            "FAIL: unexpected panic during mac_app_update_real_server_journey"
+                        );
                         std::process::exit(1);
                     }
                 }
