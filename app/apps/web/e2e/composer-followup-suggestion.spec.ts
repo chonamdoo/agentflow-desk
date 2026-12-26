@@ -4,14 +4,17 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-const OUT_DIR = "/Users/namdoo/.agentflow-orch/evidence/web-3221-followups";
+const evidenceDir = process.env.AF_EVIDENCE_DIR;
+
+const LONG_PROMPT =
+  "이번 변경 사항을 바탕으로 프로젝트의 핵심 동작 변경점, 회귀 위험 구간, 그리고 다음 배포 전에 반드시 확인해야 할 사용자 검증 시나리오와 롤백 절차를 한국어로 간결하고 명확하게 정리해서 변경 기록 초안을 작성해 주세요.";
 
 test("empty composer shows server follow-up suggestion with Tab, cycle, Insert, and Esc", async ({
   page,
 }) => {
   const server = await startE2eServer();
   try {
-    mkdirSync(OUT_DIR, { recursive: true });
+    if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
     const headers = { authorization: `Bearer ${server.token}` };
     const req = async (method: string, path: string, data?: object) => {
       const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
@@ -81,6 +84,7 @@ test("empty composer shows server follow-up suggestion with Tab, cycle, Insert, 
           suggestions: [
             { label: "변경 기록 작성", prompt: "이번 변경 사항으로 변경 기록을 써 주세요." },
             { label: "테스트 추가", prompt: "이 수정에 대한 회귀 테스트를 추가해 주세요." },
+            { label: "상세 검증 초안", prompt: LONG_PROMPT },
           ],
         }),
         now,
@@ -102,8 +106,10 @@ test("empty composer shows server follow-up suggestion with Tab, cycle, Insert, 
       "placeholder",
       "이번 변경 사항으로 변경 기록을 써 주세요.",
     );
-    await expect(page.getByTestId("composer-followup-cycle")).toHaveText("1/2");
-    await page.screenshot({ path: join(OUT_DIR, "followup-light-1280.png") });
+    await expect(page.getByTestId("composer-followup-cycle")).toHaveText("1/3");
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "followup-light-1280.png") });
+    }
 
     await req("PATCH", "/settings", {
       appearance: { language: "ko", theme: "dark" },
@@ -111,7 +117,9 @@ test("empty composer shows server follow-up suggestion with Tab, cycle, Insert, 
     });
     await page.reload();
     await expect(bar).toBeVisible();
-    await page.screenshot({ path: join(OUT_DIR, "followup-dark-1280.png") });
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "followup-dark-1280.png") });
+    }
 
     await page.setViewportSize({ width: 320, height: 700 });
     await expect(bar).toBeVisible();
@@ -119,7 +127,9 @@ test("empty composer shows server follow-up suggestion with Tab, cycle, Insert, 
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );
     expect(overflow320).toBe(0);
-    await page.screenshot({ path: join(OUT_DIR, "followup-dark-320.png") });
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "followup-dark-320.png") });
+    }
 
     await composer.focus();
     await page.keyboard.press("Enter");
@@ -131,10 +141,22 @@ test("empty composer shows server follow-up suggestion with Tab, cycle, Insert, 
       "placeholder",
       "이 수정에 대한 회귀 테스트를 추가해 주세요.",
     );
-    await expect(page.getByTestId("composer-followup-cycle")).toHaveText("2/2");
+    await expect(page.getByTestId("composer-followup-cycle")).toHaveText("2/3");
+
+    await page.keyboard.press("ArrowDown");
+    await expect(composer).toHaveAttribute("placeholder", LONG_PROMPT);
+    await expect(page.getByTestId("composer-followup-cycle")).toHaveText("3/3");
+    const longMetrics = await composer.evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(longMetrics.scrollHeight).toBeLessThanOrEqual(longMetrics.clientHeight + 2);
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "followup-long-dark-320.png") });
+    }
 
     await page.keyboard.press("Tab");
-    await expect(composer).toHaveValue("이 수정에 대한 회귀 테스트를 추가해 주세요.");
+    await expect(composer).toHaveValue(LONG_PROMPT);
     await expect(bar).toHaveCount(0);
 
     await composer.fill("");

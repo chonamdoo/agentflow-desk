@@ -143,6 +143,7 @@ export function ThreadView({
   onInterceptSend,
   interceptSending,
   deferClearOnIntercept,
+  suppressFollowups = false,
 }: {
   sessionId: string;
   hideProjectMenu?: boolean;
@@ -161,6 +162,7 @@ export function ThreadView({
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
   deferClearOnIntercept?: boolean;
+  suppressFollowups?: boolean;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -392,7 +394,7 @@ export function ThreadView({
                 deferClearOnIntercept={deferClearOnIntercept}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
                 followup={
-                  followups && !running && !archived && !hasPendingApproval
+                  followups && !running && !archived && !hasPendingApproval && !suppressFollowups
                     ? {
                         suggestions: followups,
                         sendOnClick: followupsSendOnClick,
