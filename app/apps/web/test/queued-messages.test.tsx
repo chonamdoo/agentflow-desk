@@ -44,8 +44,8 @@ describe("QueuedMessages", () => {
         withQueue({ list: async () => items, sendNow }),
       );
       const second = (await screen.findAllByTestId("queued-message"))[1] as HTMLElement;
-      const send = within(second).getByRole("button", { name: "Send now" });
-      expect(send.getAttribute("title")).toBe("Send now");
+      const send = within(second).getByRole("button", { name: /^(Send now|지금 보내기)$/ });
+      expect(send.getAttribute("title")).toMatch(/^(Send now|지금 보내기)$/);
       fireEvent.click(send);
       await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
       expect(sendNow).toHaveBeenCalledExactlyOnceWith("s-q", "b");
@@ -67,15 +67,15 @@ describe("QueuedMessages", () => {
       withQueue({ list: async () => items, edit, remove }),
     );
     const [first] = await screen.findAllByTestId("queued-message");
-    fireEvent.click(within(first as HTMLElement).getByRole("button", { name: "Edit" }));
-    const box = screen.getByRole("textbox", { name: "Edit queued message" });
+    fireEvent.click(within(first as HTMLElement).getByRole("button", { name: /^(Edit|수정)$/ }));
+    const box = screen.getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
     fireEvent.change(box, { target: { value: "first, but better" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Save|저장)$/ }));
     await screen.findByText("first, but better");
     expect(edit).toHaveBeenCalledWith("s-q", "a", "first, but better");
 
     const second = screen.getAllByTestId("queued-message")[1] as HTMLElement;
-    fireEvent.click(within(second).getByRole("button", { name: "Delete" }));
+    fireEvent.click(within(second).getByRole("button", { name: /^(Delete|삭제)$/ }));
     await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
     expect(remove).toHaveBeenCalledWith("s-q", "b");
   });
@@ -91,7 +91,7 @@ describe("QueuedMessages", () => {
       <QueuedMessages session={session()} running />,
       withQueue({ list: async () => items, remove }),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^(Delete|삭제)$/ }));
     await waitFor(() => expect(error).toHaveBeenCalledWith("This message was already sent"));
     await waitFor(() => expect(screen.queryByTestId("queued-message")).toBeNull());
   });

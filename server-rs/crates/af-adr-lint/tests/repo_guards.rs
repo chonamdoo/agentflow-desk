@@ -1910,6 +1910,73 @@ const AFFINITIES: &[SkillAffinity] = &[
     check_repo_guards(&cfg, &mut dup_v).expect("duplicate affinity");
     assert!(has(&dup_v, R::SkillCatalogParity));
 
+    let lock_with_retired = r#"{
+  "schema": 1,
+  "skills": [
+    {"id": "coding-and-review-principles", "releases": [{"version": "1.1.0", "revoked": false}]},
+    {"id": "app-qa", "releases": [{"version": "1.0.0", "revoked": false}]},
+    {"id": "control-desk", "releases": [{"version": "1.0.0", "revoked": false}, {"version": "1.0.3", "revoked": false}]},
+    {"id": "retired-skill", "releases": [{"version": "1.0.0", "revoked": true}, {"version": "1.1.0", "revoked": true}]}
+  ]
+}"#;
+    write_parity_fixture(&repo, lock_with_retired, publish_ok, auto_resolve_ok);
+    let mut retired_ok_v = Vec::new();
+    check_repo_guards(&cfg, &mut retired_ok_v).expect("retired omitted ok");
+    assert!(
+        !has(&retired_ok_v, R::SkillCatalogParity),
+        "fully revoked skill omitted from publish/affinities must pass: {retired_ok_v:?}"
+    );
+
+    let publish_with_retired = r#"{
+  "releases": [
+    "coding-and-review-principles@1.1.0",
+    "app-qa@1.0.0",
+    "control-desk@1.0.3",
+    "retired-skill@1.1.0"
+  ]
+}"#;
+    write_parity_fixture(
+        &repo,
+        lock_with_retired,
+        publish_with_retired,
+        auto_resolve_ok,
+    );
+    let mut retired_pub_v = Vec::new();
+    check_repo_guards(&cfg, &mut retired_pub_v).expect("retired in publish rejected");
+    assert!(has(&retired_pub_v, R::SkillCatalogParity));
+
+    let auto_resolve_with_retired = r#"
+pub const MANDATORY_CODING_PRINCIPLES_SKILL_ID: &str = "coding-and-review-principles";
+struct SkillAffinity { id: &'static str }
+const AFFINITIES: &[SkillAffinity] = &[
+    SkillAffinity { id: MANDATORY_CODING_PRINCIPLES_SKILL_ID },
+    SkillAffinity { id: "app-qa" },
+    SkillAffinity { id: "control-desk" },
+    SkillAffinity { id: "retired-skill" },
+];
+"#;
+    write_parity_fixture(
+        &repo,
+        lock_with_retired,
+        publish_ok,
+        auto_resolve_with_retired,
+    );
+    let mut retired_aff_v = Vec::new();
+    check_repo_guards(&cfg, &mut retired_aff_v).expect("retired in affinities rejected");
+    assert!(has(&retired_aff_v, R::SkillCatalogParity));
+
+    let lock_empty_releases = r#"{
+  "schema": 1,
+  "skills": [
+    {"id": "coding-and-review-principles", "releases": [{"version": "1.1.0", "revoked": false}]},
+    {"id": "empty-skill", "releases": []}
+  ]
+}"#;
+    write_parity_fixture(&repo, lock_empty_releases, publish_ok, auto_resolve_ok);
+    let mut empty_rel_v = Vec::new();
+    check_repo_guards(&cfg, &mut empty_rel_v).expect("empty releases rejected");
+    assert!(has(&empty_rel_v, R::SkillCatalogParity));
+
     let real_repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize()

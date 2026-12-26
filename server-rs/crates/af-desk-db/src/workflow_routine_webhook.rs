@@ -17,7 +17,7 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{get_bot_on_conn, row_to_workflow_run_json};
 use crate::write::{append_event_on_conn, new_uuid, sha256_lower_hex, with_write_tx};
 
-const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 262_144;
+pub const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 262_144;
 const MIN_CLAIM_LEASE_TTL_MS: i64 = 1_000;
 const MAX_CLAIM_LEASE_TTL_MS: i64 = 3_600_000;
 const MAX_DEDUP_KEY_BYTES: usize = 256;

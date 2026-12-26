@@ -91,7 +91,7 @@ fn broken(path: &Path, code: BrokenCode, target: Option<String>) -> BrokenExecut
     }
 }
 
-fn probe_env(root: &Path, dirs: &[PathBuf]) -> SetupProbeEnv {
+pub fn probe_env(root: &Path, dirs: &[PathBuf]) -> SetupProbeEnv {
     let home = sub_dir(root, "home");
     let mut env = SetupProbeEnv::for_isolated_path(dirs[0].clone(), home, Duration::from_secs(5))
         .with_class_b_off(true);

@@ -131,11 +131,11 @@ mutation M03 "$host/providers/claude.rs" \
 mutation M03 "$db/write.rs" \
     '        .is_none_or(|classes| {' \
     '        .is_some_and(|classes| {' \
-    "$server" af-desk-db property_storage p03_action_class_evidence "missing declaration"
+    "$server" af-desk-db all property_storage::p03_action_class_evidence "missing declaration"
 mutation M03 "server-rs/crates/af-desk-db/migrations/20261212000000_reclassify_legacy_mcp_installs/migration.sql" \
     "WHERE risk_tier = 'read_only'" \
     "WHERE 0" \
-    "$server" af-desk-db property_storage p03_legacy_install_tiers_after_reopen "legacy migration"
+    "$server" af-desk-db all property_storage::p03_legacy_install_tiers_after_reopen "legacy migration"
 mutation M04 "$db/write.rs" \
     '                    disabled.retain(|x| x != &canonical);' \
     '                    disabled.clear();' \
@@ -143,11 +143,11 @@ mutation M04 "$db/write.rs" \
 mutation M05 "$db/room_summary.rs" \
     '                    record_room_queue_flag_tx(tx, flags, &pair.0, now)?;' \
     '                    let _ = record_room_queue_flag_tx(tx, flags, &pair.0, now);' \
-    "$server" af-desk-db property_storage p05_room_queue_rollback
+    "$server" af-desk-db all property_storage::p05_room_queue_rollback
 mutation M06 "$db/projection_writer.rs" \
     '            && !is_existing_projection_db_intact(&self.db_path)' \
     '            && !has_valid_sqlite_header(&self.db_path)' \
-    "$server" af-desk-db property_storage p06_projection_recovery
+    "$server" af-desk-db all property_storage::p06_projection_recovery
 mutation M07 "$host/setup_status.rs" \
     '            guard.stale_providers.retain(|entry| !stale.contains(entry));' \
     '            guard.stale_providers.clear();' \

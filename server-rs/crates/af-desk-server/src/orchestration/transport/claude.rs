@@ -1,14 +1,7 @@
+#[cfg(test)]
 use crate::providers::PmSwarmMcpAttachment;
-use crate::providers::claude::append_claude_mcp_attachment;
 
-/// Appends the `afdesk_pm` MCP config and allowed tools to Claude provider args when an attachment is present.
-pub fn append_pm_swarm_mcp_args(args: &mut Vec<String>, pm: Option<&PmSwarmMcpAttachment>) {
-    if let Some(pm) = pm
-        && let Some(config_path) = &pm.mcp_config_path
-    {
-        append_claude_mcp_attachment(args, config_path, &pm.server_name, &pm.allowed_tool_names);
-    }
-}
+pub use crate::pm_swarm_argv::claude::append_pm_swarm_mcp_args;
 
 #[cfg(test)]
 mod tests {
@@ -16,7 +9,7 @@ mod tests {
 
     use super::*;
 
-    fn attachment(config: Option<&str>) -> PmSwarmMcpAttachment {
+    pub fn attachment(config: Option<&str>) -> PmSwarmMcpAttachment {
         PmSwarmMcpAttachment {
             url: "http://127.0.0.1:1/mcp".to_string(),
             token: "tok".to_string(),

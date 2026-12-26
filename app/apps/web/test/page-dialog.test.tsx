@@ -58,7 +58,7 @@ describe("page dialog in the browser panel", () => {
 
     const online = vi.fn(() => true);
     view.rerender(layer([prompt], online));
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: /^(Cancel|취소)$/ }));
     expect(online).toHaveBeenCalledWith("d00000001", false, undefined);
     expect(ok().disabled).toBe(true);
     await user.click(screen.getByRole("button", { name: "OK" }));

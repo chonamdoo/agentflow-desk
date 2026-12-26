@@ -26,15 +26,16 @@ use sha2::{Digest, Sha256};
 
 use crate::chat_attachments::MAX_SINGLE_ATTACHMENT_BYTES;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::{
+    SCOPE_MOBILE_READONLY, SCOPE_QA_NODE, db_error_response_opts, run_db,
+};
 use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 mod turn_input;
 
 pub use turn_input::VerifiedMaterial;
-pub(crate) use turn_input::{
+pub use turn_input::{
     TurnMaterial, TurnRecipient, prepend_turn_references, prompt_with_material, recheck_material,
     withdraw_unused_start,
 };
@@ -233,10 +234,14 @@ pub struct MaterialDetailResponse {
     pub content: Option<String>,
 }
 
+pub trait MaterialGuardHost: crate::mobile_project_guard::DeviceTokens {
+    fn is_material_ref_guard_test_disabled(&self) -> bool;
+}
+
 #[derive(Clone, Copy)]
 pub struct MaterialGuardContext<'a> {
     pub db: &'a Arc<DeskDb>,
-    pub b2: &'a Batch2State,
+    pub b2: &'a dyn MaterialGuardHost,
     pub data_dir: &'a Path,
     pub actor: &'a str,
     pub bearer_token: Option<&'a str>,
@@ -380,7 +385,18 @@ fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp
 }
 
-fn bad_request(message: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+pub struct MaterialRouteContext<'a> {
+    pub db: &'a Arc<DeskDb>,
+    pub actor: &'a str,
+    pub bearer_token: Option<&'a str>,
+    pub data_dir: &'a Path,
+    pub mobile_tokens: &'a dyn crate::mobile_project_guard::DeviceTokens,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub raw_query: Option<&'a str>,
+}
+
+fn bad_request(message: &str, ctx: &MaterialRouteContext<'_>) -> Response<Full<Bytes>> {
     json_error_opts(
         StatusCode::BAD_REQUEST,
         "invalid_request",
@@ -1028,10 +1044,10 @@ fn list_project_materials_on_disk(
 
 fn decode_project_id(
     raw: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
+        .map_err(|_| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
     let trimmed = decoded.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
@@ -1047,7 +1063,7 @@ fn decode_project_id(
 
 fn match_materials_route(
     trimmed: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Option<Result<MaterialsRoute, Box<Response<Full<Bytes>>>>> {
     let rest = trimmed.strip_prefix("/projects/")?;
     let (raw_pid, tail) = rest.split_once('/')?;
@@ -1059,7 +1075,7 @@ fn match_materials_route(
     if let Some(raw_material_id) = tail.strip_prefix("materials/") {
         return Some(decode_project_id(raw_pid, ctx).map(|project_id| {
             let material_id = crate::auth::decode_uri_component_strict(raw_material_id.as_bytes())
-                .unwrap_or_else(|()| raw_material_id.to_string());
+                .unwrap_or_else(|_| raw_material_id.to_string());
             MaterialsRoute::Detail {
                 project_id,
                 material_id,
@@ -1078,7 +1094,7 @@ fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
 
 fn parse_limit_param(
     raw_query: Option<&str>,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<usize, Box<Response<Full<Bytes>>>> {
     let Some(raw) = query_param(raw_query, "limit") else {
         return Ok(DEFAULT_MATERIALS_LIMIT);
@@ -1106,7 +1122,7 @@ fn parse_limit_param(
 fn parse_bool_param(
     raw_query: Option<&str>,
     key: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<bool, Box<Response<Full<Bytes>>>> {
     let Some(raw) = query_param(raw_query, key) else {
         return Ok(false);
@@ -1124,10 +1140,10 @@ fn parse_bool_param(
 fn enforce_project_materials_access(
     project_id: &str,
     for_send: bool,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
     if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
+        let Some(verified) = ctx.mobile_tokens.verify_cds_token(bearer) else {
             return Err(Box::new(json_error_opts(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1186,7 +1202,7 @@ fn enforce_project_materials_access(
 pub async fn handle(
     method: &Method,
     trimmed: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let matched = match_materials_route(trimmed, ctx)?;
     if !matches!(*method, Method::GET | Method::HEAD) {
@@ -1202,7 +1218,6 @@ pub async fn handle(
         Ok(route) => route,
         Err(resp) => return Some(*resp),
     };
-    let b1 = ctx.as_batch1();
 
     match route {
         MaterialsRoute::List { project_id } => {
@@ -1228,7 +1243,7 @@ pub async fn handle(
             .await
             {
                 Ok(p) => p,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(db_error_response_opts(err, ctx.csp_host, ctx.skip_csp)),
             };
             let project_root = PathBuf::from(&project.path);
             let data_dir = ctx.data_dir.to_path_buf();
@@ -1297,7 +1312,7 @@ pub async fn handle(
             .await
             {
                 Ok(p) => p,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(db_error_response_opts(err, ctx.csp_host, ctx.skip_csp)),
             };
             let Some(rel_posix) = decode_material_id(&material_id) else {
                 return Some(json_error_opts(

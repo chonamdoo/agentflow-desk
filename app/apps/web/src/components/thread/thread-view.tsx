@@ -1,16 +1,21 @@
 import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -32,6 +37,7 @@ import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { useUiStore } from "@/stores/ui";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
@@ -42,29 +48,52 @@ import { Transcript } from "./transcript";
 /** Follow-up chips above the composer after a turn completes (§7.5). */
 function FollowupChips({
   sessionId,
+  accountId,
   suggestions,
   onSent,
 }: {
   sessionId: string;
+  accountId: string | null | undefined;
   suggestions: FollowupSuggestion[];
   onSent?: () => void;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const setText = useComposerStore((s) => s.setText);
   const focus = useComposerStore((s) => s.focus);
   const sendInFlightRef = useRef(false);
+  const failedIdsRef = useRef<Map<string, string>>(new Map());
   const send = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: (prompt: string) => {
+    mutationFn: ({
+      prompt,
+      clientMessageId,
+    }: {
+      prompt: string;
+      key: string;
+      clientMessageId: string;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: prompt }, "send");
+      return client.sendMessage(sessionId, { text: prompt }, "send", { clientMessageId });
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSuccess: (_data, { key }) => {
+      failedIdsRef.current.delete(key);
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+    },
+    onError: (e, { key, clientMessageId }) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        failedIdsRef.current.set(key, clientMessageId);
+      } else {
+        failedIdsRef.current.delete(key);
+      }
+      if (reportAccountUnavailable(queryClient, sessionId, accountId, e)) return;
+      toast.error(t("role.sendError"), { description: e.message });
+    },
     onSettled: () => {
       sendInFlightRef.current = false;
     },
@@ -85,9 +114,12 @@ function FollowupChips({
                 toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
                 return;
               }
+              const key = `${sessionId}\0${s.prompt}`;
+              const clientMessageId = failedIdsRef.current.get(key) ?? createClientMessageId();
+              failedIdsRef.current.delete(key);
               sendInFlightRef.current = true;
               onSent?.();
-              send.mutate(s.prompt);
+              send.mutate({ prompt: s.prompt, key, clientMessageId });
             } else {
               setText(sessionId, s.prompt);
               focus();
@@ -222,11 +254,12 @@ export function ThreadView({
   };
 
   if (!session) {
-    // Just started from the draft and not in the snapshot yet: its realtime event is on the way.
     if (firstMessage) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="h-12 shrink-0 border-b border-border" />
+          <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
+            <Skeleton className="h-[var(--s4u)] w-40" />
+          </div>
           <FirstMessage input={firstMessage} status="starting" />
         </div>
       );
@@ -234,7 +267,9 @@ export function ThreadView({
     if (loading) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="h-12 shrink-0 border-b border-border" />
+          <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
+            <Skeleton className="h-[var(--s4u)] w-40" />
+          </div>
           <TranscriptSkeleton />
         </div>
       );
@@ -322,6 +357,7 @@ export function ThreadView({
             {followups && !running && !archived && (
               <FollowupChips
                 sessionId={sessionId}
+                accountId={session.accountId}
                 suggestions={followups}
                 onSent={() => setScrollSignal((n) => n + 1)}
               />

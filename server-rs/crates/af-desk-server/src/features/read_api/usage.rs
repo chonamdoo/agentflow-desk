@@ -188,14 +188,31 @@ pub async fn handle(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let sid = session_id.to_string();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.usage_session_in_range_for_conversation(
+            let mut summary = db.usage_session_in_range_for_conversation(
                 &sid,
                 conversation_id.as_deref(),
                 from.as_deref(),
                 to.as_deref(),
                 tz_offset,
-            )
+            )?;
+            if let Some(context) = summary.context_usage.as_mut() {
+                if crate::mcp_schema_compat::is_class_b_off() {
+                    context.compaction.idle = None;
+                }
+                if let Some(idle) = context.compaction.idle.as_mut() {
+                    af_desk_db::idle_compaction::defer_idle_summary_to_account_change(
+                        idle,
+                        || {
+                            crate::session_runner::next_message_reseeds_for_account_change(
+                                db, &data_dir, &sid,
+                            )
+                        },
+                    )?;
+                }
+            }
+            Ok(summary)
         })
         .await;
         return Some(match res {
@@ -446,7 +463,7 @@ struct ScopedUsageProjects {
 }
 
 impl ScopedUsageProjects {
-    fn resolve(
+    pub fn resolve(
         db: &DeskDb,
         scope: &RecallProjectScope,
         requested: Option<&str>,

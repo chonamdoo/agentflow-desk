@@ -379,9 +379,7 @@ pub struct OncallReproContext<'a> {
     pub class_b_off: bool,
 }
 
-pub fn is_owner_approval_actor(actor: &str) -> bool {
-    actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
-}
+pub use crate::http_primitives::is_owner_approval_actor;
 
 fn dir_locks() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
     static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();

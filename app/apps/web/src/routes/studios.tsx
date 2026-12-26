@@ -1,3 +1,4 @@
+import type { Snapshot } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, Layers, RefreshCw } from "lucide-react";
@@ -19,7 +20,7 @@ import {
 } from "@/lib/api/studios-wire";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "./page-header";
 
 export interface StudiosPageProps {
@@ -32,14 +33,16 @@ interface StudiosWorkspaceData {
   readonly storedRecipeIds: string[];
 }
 
+const EMPTY_PROVIDERS: Snapshot["runner"]["providers"] = [];
+
 export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
   const client = useClient();
   const navigate = useNavigate();
-  const { data: snapshot } = useSnapshot();
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const runnerProviders = useSnapshotData((s) => s.runner.providers, EMPTY_PROVIDERS);
   const { t } = useI18n();
 
-  const capabilities = snapshot?.capabilities;
-  const availableModels = (snapshot?.runner.providers ?? []).flatMap((p) =>
+  const availableModels = runnerProviders.flatMap((p) =>
     p.models.map((m) => ({ id: m.id, label: m.label, provider: p.id })),
   );
   const canVerifyBackup = isCapabilityAvailable(capabilities, "studios.backup_verify");

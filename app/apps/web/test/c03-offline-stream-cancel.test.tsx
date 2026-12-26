@@ -151,6 +151,7 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
       "p-storefront",
       { text: "offline draft must survive", attachments: [] },
       "queue",
+      { clientMessageId: expect.any(String) },
     );
     await waitFor(() => expect(getDraft(useComposerStore.getState(), session.id).text).toBe(""));
   });
@@ -293,10 +294,10 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
       client,
     );
 
-    const deleteBtn = await screen.findByRole("button", { name: "Delete" });
-    const sendNowBtn = await screen.findByRole("button", { name: "Send now" });
+    const deleteBtn = await screen.findByRole("button", { name: /^(Delete|삭제)$/ });
+    const sendNowBtn = await screen.findByRole("button", { name: /^(Send now|지금 보내기)$/ });
     const stopBtn = screen.getByRole("button", { name: "답변 멈추기" });
-    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    const retryBtn = screen.getByRole("button", { name: /^(Retry|다시 시도)$/ });
 
     act(() => setBrowserOnline(false));
     fireEvent.click(stopBtn);

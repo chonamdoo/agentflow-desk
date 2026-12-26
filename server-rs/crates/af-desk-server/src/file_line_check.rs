@@ -227,7 +227,7 @@ mod tests {
     struct TempRoot(PathBuf);
 
     impl TempRoot {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("af-flc-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("create temp root");
             Self(fs::canonicalize(dir).expect("canonical temp root"))

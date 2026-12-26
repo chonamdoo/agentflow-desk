@@ -1,11 +1,13 @@
-import type {
-  BotResultChecklistResponse,
-  Capabilities,
-  MaterialRef,
-  PatchBotResultChecklistItemRequest,
-  Project,
-  ProjectMaterialItem,
-  Session,
+import {
+  type BotResultChecklistResponse,
+  CAPABILITIES_SCHEMA,
+  type Capabilities,
+  type MaterialRef,
+  type PatchBotResultChecklistItemRequest,
+  type Project,
+  type ProjectMaterialItem,
+  type ProjectMaterialsListResponse,
+  type Session,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
@@ -22,6 +24,7 @@ import type {
 } from "@/components/bots/bots-api";
 import { SessionComposer } from "@/components/composer/composer";
 import { roleDraftKey } from "@/components/orchestration/role-chat";
+import { ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
@@ -42,6 +45,21 @@ const SHA_V2 = "b".repeat(64);
 const SHA_NOTES = "c".repeat(64);
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+function makeScopedMaterial(id: string, title: string, shaChar: string): ProjectMaterialItem {
+  return {
+    materialId: id,
+    projectId: "p-materials",
+    relPath: `docs/${id}.md`,
+    title,
+    kind: "document",
+    sizeBytes: 120,
+    mtime: "2026-12-20T00:00:00.000Z",
+    sha256: shaChar.repeat(64),
+    excerpt: `${title} summary`,
+    truncated: false,
+  };
+}
 
 function pasteImage(target: HTMLElement, name = "attachment.png") {
   const bytes = Uint8Array.from(atob(PNG_B64), (c) => c.charCodeAt(0));
@@ -725,7 +743,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       session.id,
       expect.objectContaining({ text: "이 자료 기준으로 정리해 주세요" }),
       "send",
-      { materialRef },
+      { materialRef, clientMessageId: expect.any(String) },
     );
     expect(getDraft(useComposerStore.getState(), session.id).text).toBe(
       "이 자료 기준으로 정리해 주세요",
@@ -1771,5 +1789,84 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
       "forbidden",
     );
+  });
+
+  it("hides the previous login's materials immediately when accountScope changes", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const { github: _github, ...rest } = template as Project & { github?: unknown };
+    useConnectionStore.setState({
+      auth: "ok",
+      disconnected: false,
+      hostInstanceId: "host-a",
+      accountScope: "acct-alpha",
+    });
+    const project: Project = {
+      ...rest,
+      id: "p-materials",
+      name: "Materials",
+      kind: "local",
+      archivedAt: null,
+      killSwitch: false,
+    };
+    const alphaItem = makeScopedMaterial("mat-alpha", "Alpha Secret", "a");
+    const betaItem = makeScopedMaterial("mat-beta", "Beta Doc", "b");
+    const betaPending = Promise.withResolvers<ProjectMaterialsListResponse>();
+    let callCount = 0;
+    const list = vi.fn(async (): Promise<ProjectMaterialsListResponse> => {
+      callCount += 1;
+      if (callCount === 1) {
+        return { projectId: project.id, items: [alphaItem] };
+      }
+      return betaPending.promise;
+    });
+    const client: CodeDenClient = {
+      ...base,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [project],
+        capabilities: {
+          schema: CAPABILITIES_SCHEMA,
+          items: { "projects.materials": { state: "available" } },
+        },
+      }),
+      projectMaterials: {
+        list,
+        preview: async () => {
+          throw new Error("unused");
+        },
+      },
+    };
+
+    renderWithClient(
+      <ProjectMaterialsPanel
+        project={project}
+        draftKey="new:p-materials"
+        lang="ko"
+        selectedMaterial={null}
+        onSelectMaterial={vi.fn()}
+      />,
+      client,
+    );
+
+    expect(await screen.findByTestId("project-materials-card-mat-alpha")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({ accountScope: "acct-beta" });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("project-materials-card-mat-alpha")).toBeNull();
+    });
+
+    await act(async () => {
+      betaPending.resolve({ projectId: project.id, items: [betaItem] });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByTestId("project-materials-card-mat-beta")).toBeTruthy();
+    expect(screen.queryByTestId("project-materials-card-mat-alpha")).toBeNull();
   });
 });

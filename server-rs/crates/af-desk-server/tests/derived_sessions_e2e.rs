@@ -3774,14 +3774,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
             "jobs": { "followups": followups }
         })
     };
-    patch_settings_ok(
-        &harness,
-        json!({
-            "providers": claude_only(),
-            "utilityModel": utility(false)
-        }),
-    )
-    .await;
+    patch_settings_ok(&harness, json!({ "providers": claude_only() })).await;
     let (st, proj) = harness
         .call(
             Method::POST,
@@ -3811,13 +3804,25 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
         completed_turns(detail) == 1 && detail["session"]["status"] == "idle"
     })
     .await;
+    settle_post_turn_jobs().await;
+    let (st, auto_detail) = harness
+        .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{auto_detail}");
+    assert!(followup_items(&auto_detail).is_empty(), "{auto_detail}");
+    assert_eq!(utility_calls(&harness, "followups"), 0);
+
+    patch_settings_ok(&harness, json!({ "utilityModel": utility(false) })).await;
+    send_and_wait(&harness, &sid, 2).await;
+    settle_post_turn_jobs().await;
+    assert_eq!(utility_calls(&harness, "followups"), 0);
 
     patch_settings_ok(
         &harness,
         json!({ "utilityModel": utility(true), "followups": { "enabled": false } }),
     )
     .await;
-    send_and_wait(&harness, &sid, 2).await;
+    send_and_wait(&harness, &sid, 3).await;
     settle_post_turn_jobs().await;
 
     patch_settings_ok(&harness, json!({ "followups": { "enabled": true } })).await;
@@ -3831,7 +3836,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(refused["error"]["code"], "unknown_provider");
     save_unknown_utility_provider(&harness.data_dir);
-    send_and_wait(&harness, &sid, 3).await;
+    send_and_wait(&harness, &sid, 4).await;
     settle_post_turn_jobs().await;
     assert_eq!(utility_calls(&harness, "followups"), 0);
 
@@ -3841,14 +3846,14 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     )
     .await;
     fs::write(harness.root.join("utility-fails"), "").expect("make the utility cli fail");
-    send_and_wait(&harness, &sid, 4).await;
+    send_and_wait(&harness, &sid, 5).await;
     wait_for_session_detail(&harness, &sid, "the failed utility call", |_| {
         utility_calls(&harness, "followups") == 1
     })
     .await;
 
     fs::remove_file(harness.root.join("utility-fails")).expect("let the utility cli work");
-    let last_turn = send_and_wait(&harness, &sid, 5).await;
+    let last_turn = send_and_wait(&harness, &sid, 6).await;
     let detail = wait_for_session_detail(&harness, &sid, "the follow-ups", |detail| {
         !followup_items(detail).is_empty()
     })
@@ -3862,7 +3867,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
         json!([{ "prompt": "Add one more test" }, { "prompt": "Update the guide" }])
     );
     assert_eq!(utility_calls(&harness, "followups"), 2);
-    assert_eq!(completed_turns(&detail), 5);
+    assert_eq!(completed_turns(&detail), 6);
 
     harness.shutdown().await;
 }

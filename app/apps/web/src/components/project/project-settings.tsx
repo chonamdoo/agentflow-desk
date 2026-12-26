@@ -104,6 +104,7 @@ export function ProjectSettings({ project }: { project: Project }) {
         stacked
       >
         <Segmented<AutonomyLevel | typeof SETTINGS_DEFAULT>
+          wrap
           value={project.autonomy ?? SETTINGS_DEFAULT}
           onChange={(v) =>
             void setSessionDefaults(project, { autonomy: v === SETTINGS_DEFAULT ? null : v })
@@ -117,9 +118,14 @@ export function ProjectSettings({ project }: { project: Project }) {
           ]}
         />
         {cap !== "full" && (
-          <p className="mt-2 text-2xs text-muted-foreground" data-testid="project-owner-cap">
-            {t("settings.cap.project", { level: t(`composer.level.${cap}`) })}
-          </p>
+          <>
+            <p className="mt-2 text-2xs text-muted-foreground" data-testid="project-owner-cap">
+              {t("settings.cap.project", { level: t(`composer.level.${cap}`) })}
+            </p>
+            <p className="mt-2 text-2xs text-muted-foreground">
+              {t("settings.cap.codingReadOnly")}
+            </p>
+          </>
         )}
         <SessionsKeepingLevel projectId={project.id} level={level} />
       </SettingRow>

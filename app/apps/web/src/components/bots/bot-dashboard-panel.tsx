@@ -2,12 +2,16 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+import { useConnectionStore } from "@/stores/connection";
+import { ToneBadge, type ToneKey } from "./bot-design-tokens";
 import {
   addBotDashboardDecision,
   applyBotDashboardStarterDraft,
+  type BotDashboardDecisionBlockReason,
   BotDashboardMemoryError,
   confirmBotDashboard,
+  confirmBotDashboardDecision,
   deleteBotDashboard,
   fetchBotDashboard,
   fetchBotDashboardDiagnostics,
@@ -18,6 +22,7 @@ import {
 } from "./dashboard-memory-api";
 import type {
   BotDashboard,
+  BotDashboardDecision,
   BotDashboardDiagnostics,
   BotDashboardMetric,
 } from "./dashboard-memory-schemas";
@@ -41,6 +46,30 @@ function formatMetricValue(metric: BotDashboardMetric): string {
   return metric.unit ? `${formatted} ${metric.unit}` : formatted;
 }
 
+const DECISION_BLOCK_MESSAGE_KEYS: Record<BotDashboardDecisionBlockReason, MessageKey> = {
+  deleted: "bots.dashboard.decisionDeleted",
+  missing: "bots.dashboard.decisionMissing",
+  ambiguous: "bots.dashboard.decisionAmbiguous",
+  status_changed: "bots.dashboard.decisionStatusChanged",
+  content_changed: "bots.dashboard.decisionContentChanged",
+};
+
+function decisionStatusBadge(
+  status: BotDashboardDecision["status"],
+  t: (key: MessageKey) => string,
+): { tone: ToneKey; label: string } {
+  if (status === "resolved") {
+    return { tone: "done", label: t("bots.dashboard.decisionResolved") };
+  }
+  if (status === "dismissed") {
+    return { tone: "idle", label: t("bots.dashboard.decisionDismissed") };
+  }
+  if (status === "open") {
+    return { tone: "needs", label: t("bots.dashboard.decisionOpen") };
+  }
+  return { tone: "idle", label: t("bots.dashboard.decisionUnknown") };
+}
+
 export function BotDashboardPanel({
   botId,
   readOnly = false,
@@ -48,6 +77,8 @@ export function BotDashboardPanel({
   onApplyStarterDraft,
 }: BotDashboardPanelProps) {
   const { t } = useI18n();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const effectiveReadOnly = readOnly || viewOnly;
   const queryClient = useQueryClient();
   const [goalInput, setGoalInput] = useState("");
   const [milestoneTitleInput, setMilestoneTitleInput] = useState("");
@@ -62,6 +93,7 @@ export function BotDashboardPanel({
   const [revokedNotice, setRevokedNotice] = useState(false);
   const [confirmRevokeOpen, setConfirmRevokeOpen] = useState(false);
   const confirmReqRef = useRef<{ previewSha256: string; requestId: string } | null>(null);
+  const decisionConfirmInFlightRef = useRef(false);
 
   const queryKey = botDashboardQueryKey(botId);
 
@@ -82,6 +114,15 @@ export function BotDashboardPanel({
     }
     if (error instanceof BotDashboardMemoryError && error.code === "decision_limit") {
       setStatusMessage(t("bots.dashboard.decisionsFull"));
+      return;
+    }
+    if (
+      error instanceof BotDashboardMemoryError &&
+      error.status === 409 &&
+      error.code === "dashboard_decisions_conflict"
+    ) {
+      setStatusMessage(t("bots.dashboard.decisionConflict"));
+      void queryClient.invalidateQueries({ queryKey });
       return;
     }
     setStatusMessage(error instanceof Error ? error.message : String(error));
@@ -110,9 +151,12 @@ export function BotDashboardPanel({
     mutationFn: () => {
       const trimmedGoal = goalInput.trim();
       const trimmedMilestone = milestoneTitleInput.trim();
+      if (!trimmedMilestone) {
+        throw new Error(t("bots.dashboard.milestoneRequired"));
+      }
       return previewBotDashboard(botId, {
         goal: trimmedGoal,
-        milestones: trimmedMilestone ? [{ title: trimmedMilestone, status: "planned" }] : [],
+        milestones: [{ title: trimmedMilestone, status: "planned" }],
       });
     },
     onSuccess: async () => {
@@ -204,6 +248,37 @@ export function BotDashboardPanel({
     onError: handleDashboardError,
   });
 
+  const confirmDecisionMutation = useMutation({
+    mutationFn: async (item: BotDashboardDecision) => {
+      try {
+        return await confirmBotDashboardDecision(botId, item);
+      } finally {
+        decisionConfirmInFlightRef.current = false;
+      }
+    },
+    onSuccess: async (result) => {
+      if (result.status === "blocked") {
+        queryClient.setQueryData(queryKey, result.latest);
+        setStatusMessage(t(DECISION_BLOCK_MESSAGE_KEYS[result.reason]));
+        return;
+      }
+      queryClient.setQueryData<BotDashboard>(queryKey, (prev) =>
+        prev && prev.state !== "deleted"
+          ? {
+              ...prev,
+              decisionItems: result.response.decisionItems,
+              ...(result.response.decisionsVersion !== undefined
+                ? { decisionsVersion: result.response.decisionsVersion }
+                : {}),
+            }
+          : prev,
+      );
+      setStatusMessage(null);
+      await invalidate();
+    },
+    onError: handleDashboardError,
+  });
+
   const deleteMutation = useMutation({
     mutationFn: () => deleteBotDashboard(botId),
     onSuccess: async () => {
@@ -253,9 +328,16 @@ export function BotDashboardPanel({
     confirmMutation.isPending ||
     metricsMutation.isPending ||
     decisionsMutation.isPending ||
+    confirmDecisionMutation.isPending ||
     deleteMutation.isPending ||
     restoreMutation.isPending ||
     revokeMutation.isPending;
+
+  const handleConfirmDecision = (item: BotDashboardDecision) => {
+    if (busy || effectiveReadOnly || decisionConfirmInFlightRef.current) return;
+    decisionConfirmInFlightRef.current = true;
+    confirmDecisionMutation.mutate(item);
+  };
 
   return (
     <details
@@ -297,7 +379,7 @@ export function BotDashboardPanel({
         ) : dashboard.state === "deleted" ? (
           <div data-testid="bot-dashboard-deleted" className="space-y-2">
             <p className="text-muted-foreground">{t("bots.dashboard.deleted")}</p>
-            {!readOnly && (
+            {!effectiveReadOnly && (
               <div className="flex flex-wrap gap-1.5">
                 <Button
                   type="button"
@@ -321,7 +403,7 @@ export function BotDashboardPanel({
                 </Button>
               </div>
             )}
-            {!readOnly && confirmRevokeOpen && (
+            {!effectiveReadOnly && confirmRevokeOpen && (
               <div
                 data-testid="bot-dashboard-revoke-confirm-box"
                 className="space-y-1.5 rounded-md border border-[var(--failed)]/40 bg-[var(--s1)] p-2"
@@ -386,7 +468,7 @@ export function BotDashboardPanel({
                     size="sm"
                     variant="outline"
                     data-testid={`bot-dashboard-starter-${q.questionId}`}
-                    disabled={busy || readOnly}
+                    disabled={busy || effectiveReadOnly}
                     onClick={() => starterMutation.mutate(q.questionId)}
                   >
                     {q.label}
@@ -418,7 +500,7 @@ export function BotDashboardPanel({
                     ))}
                   </ul>
                 )}
-                {!readOnly && (
+                {!effectiveReadOnly && (
                   <Button
                     type="button"
                     size="sm"
@@ -432,13 +514,13 @@ export function BotDashboardPanel({
               </div>
             )}
 
-            {!readOnly && (
+            {!effectiveReadOnly && (
               <form
                 data-testid="bot-dashboard-preview-form"
                 className="space-y-1.5 rounded-md border border-[var(--line)] bg-[var(--s1)] p-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (!goalInput.trim()) return;
+                  if (!goalInput.trim() || !milestoneTitleInput.trim()) return;
                   previewMutation.mutate();
                 }}
               >
@@ -451,19 +533,28 @@ export function BotDashboardPanel({
                   disabled={busy}
                 />
                 <Input
-                  aria-label="Milestone title"
+                  required
+                  aria-label={t("bots.dashboard.milestoneLabel")}
                   data-testid="bot-dashboard-milestone-input"
-                  placeholder="Milestone (optional)"
+                  placeholder={t("bots.dashboard.milestonePlaceholder")}
                   value={milestoneTitleInput}
                   onChange={(e) => setMilestoneTitleInput(e.target.value)}
                   disabled={busy}
                 />
+                {goalInput.trim() && !milestoneTitleInput.trim() ? (
+                  <p
+                    data-testid="bot-dashboard-milestone-hint"
+                    className="text-2xs text-muted-foreground"
+                  >
+                    {t("bots.dashboard.milestoneRequired")}
+                  </p>
+                ) : null}
                 <Button
                   type="submit"
                   size="sm"
                   variant="outline"
                   data-testid="bot-dashboard-preview-btn"
-                  disabled={busy || !goalInput.trim()}
+                  disabled={busy || !goalInput.trim() || !milestoneTitleInput.trim()}
                 >
                   {t("bots.dashboard.preview")}
                 </Button>
@@ -488,7 +579,7 @@ export function BotDashboardPanel({
                   ))}
                 </ul>
               )}
-              {!readOnly && (
+              {!effectiveReadOnly && (
                 <form
                   data-testid="bot-dashboard-metric-form"
                   className="grid grid-cols-2 gap-1.5"
@@ -548,26 +639,49 @@ export function BotDashboardPanel({
               <div className="font-semibold text-foreground">{t("bots.dashboard.decisions")}</div>
               {dashboard.decisionItems.length > 0 && (
                 <ul className="space-y-1">
-                  {dashboard.decisionItems.map((item) => (
-                    <li
-                      key={item.itemId}
-                      data-testid={`bot-dashboard-decision-${item.itemId}`}
-                      className="rounded border border-[var(--line)] bg-[var(--s1)] px-2 py-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-foreground">{item.title}</span>
-                        <span className="font-mono text-3xs text-muted-foreground">
-                          {item.status}
-                        </span>
-                      </div>
-                      {item.reason && (
-                        <p className="text-2xs text-muted-foreground">{item.reason}</p>
-                      )}
-                    </li>
-                  ))}
+                  {dashboard.decisionItems.map((item) => {
+                    const statusBadge = decisionStatusBadge(item.status, t);
+                    return (
+                      <li
+                        key={item.itemId}
+                        data-testid={`bot-dashboard-decision-${item.itemId}`}
+                        className="rounded border border-[var(--line)] bg-[var(--s1)] px-2 py-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">
+                            {item.title}
+                          </span>
+                          {item.status === "open" && !effectiveReadOnly ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`bot-dashboard-decision-confirm-${item.itemId}`}
+                              disabled={busy}
+                              onClick={() => handleConfirmDecision(item)}
+                            >
+                              {t("bots.dashboard.decisionConfirm")}
+                            </Button>
+                          ) : (
+                            <ToneBadge
+                              tone={statusBadge.tone}
+                              testId={`bot-dashboard-decision-status-${item.itemId}`}
+                            >
+                              {statusBadge.label}
+                            </ToneBadge>
+                          )}
+                        </div>
+                        {item.reason && (
+                          <p className="text-2xs text-muted-foreground [overflow-wrap:anywhere]">
+                            {item.reason}
+                          </p>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
-              {!readOnly && (
+              {!effectiveReadOnly && (
                 <form
                   data-testid="bot-dashboard-decision-form"
                   className="space-y-1.5"
@@ -617,7 +731,7 @@ export function BotDashboardPanel({
               >
                 {t("bots.dashboard.diagnostics")}
               </Button>
-              {!readOnly && dashboard.state !== "empty" && (
+              {!effectiveReadOnly && dashboard.state !== "empty" && (
                 <>
                   <Button
                     type="button"
@@ -643,7 +757,7 @@ export function BotDashboardPanel({
               )}
             </div>
 
-            {!readOnly && confirmRevokeOpen && (
+            {!effectiveReadOnly && confirmRevokeOpen && (
               <div
                 data-testid="bot-dashboard-revoke-confirm-box"
                 className="space-y-1.5 rounded-md border border-[var(--failed)]/40 bg-[var(--s1)] p-2"

@@ -23,6 +23,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 
 /**
  * A person's spot-check of a merge (§10.1): read the change in the PR view, then **Looks good** or
@@ -147,6 +148,7 @@ export function SpotCheckDecision({
   /** Called once the decision is recorded (the PR dialog closes). */
   onDecided?: () => void;
 }) {
+  const { t } = useI18n();
   const { decide } = useSpotCheck(projectId, itemId);
   const [asking, setAsking] = useState(false);
   const [note, setNote] = useState("");
@@ -205,7 +207,7 @@ export function SpotCheckDecision({
           </label>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setAsking(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
             <Button
               onClick={() =>

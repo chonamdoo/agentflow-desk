@@ -12,20 +12,20 @@ use super::tool_calls::{
     file_name, join_blocks, run_title, server_tool, text_at, text_blocks,
 };
 
-pub(crate) struct AcpToolCallReader {
+pub struct AcpToolCallReader {
     tx: UnboundedSender<NormalizedProgressEvent>,
     calls: HashMap<String, Option<Value>>,
 }
 
 impl AcpToolCallReader {
-    pub(crate) fn new(tx: UnboundedSender<NormalizedProgressEvent>) -> Self {
+    pub fn new(tx: UnboundedSender<NormalizedProgressEvent>) -> Self {
         Self {
             tx,
             calls: HashMap::new(),
         }
     }
 
-    pub(crate) fn observe(&mut self, update: &Value, shown_as_another_item: bool) {
+    pub fn observe(&mut self, update: &Value, shown_as_another_item: bool) {
         if !matches!(
             update.get("sessionUpdate").and_then(Value::as_str),
             Some("tool_call" | "tool_call_update")

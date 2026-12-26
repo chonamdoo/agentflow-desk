@@ -12,6 +12,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useBudgets, useSaveUsageSettings, useUsageSettings } from "./api";
@@ -86,6 +87,7 @@ function scrollToBudgets(panel: HTMLDivElement | null) {
 
 /** Daily and monthly spend alerts, globally or per project, raised as inbox items. */
 export function BudgetsPanel() {
+  const { t } = useI18n();
   const budgets = useBudgets();
   const settings = useUsageSettings();
   const save = useSaveUsageSettings();
@@ -210,10 +212,10 @@ export function BudgetsPanel() {
           />
           <div className="col-span-2 flex justify-end gap-1 md:col-span-1">
             <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
             <Button size="sm" onClick={add} disabled={save.isPending}>
-              Save
+              {t("common.save")}
             </Button>
           </div>
         </div>
