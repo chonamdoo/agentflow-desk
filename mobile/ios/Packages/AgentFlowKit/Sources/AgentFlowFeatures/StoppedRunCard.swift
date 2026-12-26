@@ -55,7 +55,9 @@ struct StoppedRunCard: View {
             if let refusal {
                 RefusalNoticeBanner(
                     title: english ? "The request was not processed" : "요청이 처리되지 않았습니다",
-                    detail: UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
+                    detail: english
+                        ? (refusal.message.isEmpty ? "This run was already cancelled or finished." : refusal.message)
+                        : UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
                 )
                 .accessibilityIdentifier("stopped-run-refusal")
             }
