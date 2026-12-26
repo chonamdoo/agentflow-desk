@@ -27,7 +27,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -35,7 +34,12 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraOut
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraView
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -47,6 +51,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -225,31 +230,29 @@ fun EvidenceListScreen(
             }
             items(project.sessions.size, key = { "sess-${project.projectId}-${project.sessions[it].sessionId}" }) { index ->
                 val session = project.sessions[index]
-                DsCard(onClick = { onOpenSession(session, project) }) {
-                    Text(session.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
-                        StatusPill(session.statusLabelKo, session.statusTone)
-                        session.linkedCardState?.let { CardStateBadge(it) }
-                        MonoTag("대화")
-                        session.provider?.let { MonoTag(it) }
-                        session.model?.let { MonoTag(it) }
-                    }
-                }
+                NaraRow(
+                    title = session.title,
+                    subtitle = listOfNotNull("대화", session.provider, session.model).joinToString(" · "),
+                    trailing = session.statusLabelKo,
+                    onClick = { onOpenSession(session, project) },
+                )
             }
             items(projectTargets.size, key = { "run-${project.projectId}-${projectTargets[it].runId}" }) { index ->
                 val target = projectTargets[index]
-                DsCard(onClick = { onOpen(target) }) {
-                    Text(target.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
-                        CardStateBadge(target.cardState)
-                        target.headSha?.let { MonoTag(it.take(7)) }
-                        target.actions.firstOrNull()?.let { MonoTag(it.label) }
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                    NaraRow(
+                        title = target.title,
+                        subtitle = listOfNotNull(
+                            target.headSha?.take(7),
+                            target.actions.firstOrNull()?.label,
+                            target.parallelReview?.quorumSummaryLabel(),
+                        ).joinToString(" · ").ifBlank { null },
+                        trailing = target.cardState.labelKo,
+                        trailingIsWaitingCount = target.cardState == com.agentflow.mobile.core.model.CardState.NEEDS_YOU,
+                        onClick = { onOpen(target) },
+                    )
                     target.stopReason?.let { AttachStopReasonText(it) }
-                    target.parallelReview?.let { review ->
-                        Text(review.quorumSummaryLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
-                        if (review.isSingleIndependence) MonoTag("단일 리뷰")
-                    }
+                    if (target.parallelReview?.isSingleIndependence == true) MonoTag("단일 리뷰")
                 }
             }
         }
@@ -258,18 +261,20 @@ fun EvidenceListScreen(
             item(key = "proj-orphan-$projectId") { SectionLabel(projectId) }
             items(projectTargets.size, key = { "run-orphan-$projectId-${projectTargets[it].runId}" }) { index ->
                 val target = projectTargets[index]
-                DsCard(onClick = { onOpen(target) }) {
-                    Text(target.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
-                        CardStateBadge(target.cardState)
-                        target.headSha?.let { MonoTag(it.take(7)) }
-                        target.actions.firstOrNull()?.let { MonoTag(it.label) }
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                    NaraRow(
+                        title = target.title,
+                        subtitle = listOfNotNull(
+                            target.headSha?.take(7),
+                            target.actions.firstOrNull()?.label,
+                            target.parallelReview?.quorumSummaryLabel(),
+                        ).joinToString(" · ").ifBlank { null },
+                        trailing = target.cardState.labelKo,
+                        trailingIsWaitingCount = target.cardState == com.agentflow.mobile.core.model.CardState.NEEDS_YOU,
+                        onClick = { onOpen(target) },
+                    )
                     target.stopReason?.let { AttachStopReasonText(it) }
-                    target.parallelReview?.let { review ->
-                        Text(review.quorumSummaryLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
-                        if (review.isSingleIndependence) MonoTag("단일 리뷰")
-                    }
+                    if (target.parallelReview?.isSingleIndependence == true) MonoTag("단일 리뷰")
                 }
             }
         }
@@ -353,17 +358,22 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     onLoadImage: (VisualEvidence) -> Unit,
 ) {
     item {
-        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
-            FilterPill("Unified", state.mode == DiffMode.UNIFIED, { onSetMode(DiffMode.UNIFIED) })
-            FilterPill("Split", state.mode == DiffMode.SPLIT, { onSetMode(DiffMode.SPLIT) })
-            MonoTag("${detail.files.size}개 파일", Modifier.padding(start = AgentFlowSpacing.s1u))
+        NaraView(
+            name = "${detail.files.size}개 파일",
+            subtitle = if (state.mode == DiffMode.UNIFIED) "Unified" else "Split",
+            state = if (detail.files.isEmpty()) NaraLoadState.EMPTY else NaraLoadState.READY,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
+                FilterPill("Unified", state.mode == DiffMode.UNIFIED, { onSetMode(DiffMode.UNIFIED) })
+                FilterPill("Split", state.mode == DiffMode.SPLIT, { onSetMode(DiffMode.SPLIT) })
+            }
         }
     }
     if (detail.files.isEmpty()) {
         item {
-            NoticeBox(
+            NaraNote(
                 title = "표시할 Diff가 없습니다",
-                body = detail.diffUnavailableReason ?: "이 작업에는 연결된 변경 내용이 없습니다.",
+                reason = detail.diffUnavailableReason ?: "이 작업에는 연결된 변경 내용이 없습니다.",
             )
         }
     }
@@ -372,30 +382,41 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     }
     item { SectionLabel("시각 증거") }
     if (detail.visual.isEmpty()) {
-        item { NoticeBox("서명된 시각 증거가 없습니다", "검증 캡처가 남으면 여기에 표시됩니다.", emphasized = false) }
+        item { NaraNote(title = "서명된 시각 증거가 없습니다", reason = "검증 캡처가 남으면 여기에 표시됩니다.") }
     }
     items(detail.visual.size, key = { "vis-" + detail.visual[it].artifactId }) { index ->
         val v = detail.visual[index]
         androidx.compose.runtime.LaunchedEffect(v.artifactId) { onLoadImage(v) }
-        DsCard {
-            when (val image = state.images[v.artifactId]) {
-                is EvidenceViewModel.ImageState.Loaded -> {
+        val imageState = state.images[v.artifactId]
+        NaraOut(
+            name = v.kindLabel,
+            creator = v.capturedAt.ifBlank { "검증 캡처" },
+            badge = when (imageState) {
+                is EvidenceViewModel.ImageState.Loaded -> "무결성 확인됨"
+                is EvidenceViewModel.ImageState.Failed -> "열 수 없음"
+                else -> "불러오는 중"
+            },
+            state = when (imageState) {
+                is EvidenceViewModel.ImageState.Loaded -> NaraLoadState.DONE
+                is EvidenceViewModel.ImageState.Failed -> NaraLoadState.FAILED
+                else -> NaraLoadState.LOADING
+            },
+            onClick = { onLoadImage(v) },
+            thumbnail = if (imageState is EvidenceViewModel.ImageState.Loaded) {
+                {
                     Image(
-                        bitmap = image.bitmap,
+                        bitmap = imageState.bitmap,
                         contentDescription = "시각 증거 · ${v.kindLabel}",
                         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(AgentFlowLegacyRadius.dp10)),
                         contentScale = ContentScale.FillWidth,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        StatusPill("무결성 확인됨", StatusTone.DONE)
-                    }
                 }
-                is EvidenceViewModel.ImageState.Failed ->
-                    NoticeBox("이미지를 표시하지 못했습니다", image.message, tone = NoticeTone.DANGER)
-                else -> Text("이미지를 불러오는 중", style = MaterialTheme.typography.bodyMedium, color = AgentFlowTokens.colors.fg3)
-            }
-            KeyValueRow("종류", v.kindLabel)
-            if (v.capturedAt.isNotBlank()) KeyValueRow("캡처", v.capturedAt)
+            } else {
+                null
+            },
+        )
+        if (imageState is EvidenceViewModel.ImageState.Failed) {
+            NaraNote(title = "이미지를 표시하지 못했습니다", reason = imageState.message, isError = true)
         }
     }
     item { SectionLabel("검증 결과") }
@@ -465,7 +486,7 @@ private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
             DiffCountChip("+${file.additions}", tokens.diffAdd)
             DiffCountChip("−${file.deletions}", tokens.diffDel)
         }
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         val lines = file.lines.take(MAX_RENDERED_LINES)
         Column(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(vertical = AgentFlowSpacing.s1_5u)) {
             if (mode == DiffMode.UNIFIED) {
@@ -473,8 +494,8 @@ private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
             } else {
                 UnifiedPatchParser.toSplitRows(lines).forEach { row ->
                     Row {
-                        DiffLineRow(row.left, width = 180)
-                        DiffLineRow(row.right, width = 180)
+                        DiffLineRow(row.left, splitColumn = true)
+                        DiffLineRow(row.right, splitColumn = true)
                     }
                 }
             }
@@ -505,7 +526,7 @@ private fun DiffCountChip(label: String, tone: Color) {
 }
 
 @Composable
-private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
+private fun DiffLineRow(line: RunDiffLine?, splitColumn: Boolean = false) {
     val tokens = AgentFlowTokens.colors
     val (bg, fg, marker) = when (line?.kind) {
         DiffLineKind.ADD -> Triple(tokens.diffAdd.copy(alpha = 0.14f), tokens.diffAdd, "+")
@@ -513,7 +534,7 @@ private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
         DiffLineKind.CONTEXT -> Triple(Color.Transparent, tokens.fg2, " ")
         null -> Triple(Color.Transparent, tokens.fg4, " ")
     }
-    val base = if (width != null) Modifier.androidxWidth(width) else Modifier
+    val base = if (splitColumn) Modifier.width(AgentFlowComponentSize.composerPanel / 2) else Modifier
     Row(
         modifier = base.background(bg).padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowLegacySpacing.dp1),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -531,8 +552,6 @@ private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
         )
     }
 }
-
-private fun Modifier.androidxWidth(dp: Int): Modifier = this.then(Modifier.width(dp.dp))
 
 @Composable
 private fun ParallelReviewProgressCard(review: ParallelReviewProgress) {

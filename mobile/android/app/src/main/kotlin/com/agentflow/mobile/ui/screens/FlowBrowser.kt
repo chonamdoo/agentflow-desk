@@ -10,7 +10,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,6 +31,11 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFlow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFlowStep
+import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -115,22 +119,23 @@ private fun FlowEditor(draft: FlowDraft, close: () -> Unit, apply: (FlowDraft) -
     var name by remember { mutableStateOf(draft.name) }
     var steps by remember { mutableStateOf(draft.steps.joinToString("\n")) }
     val lines = steps.lines().map(String::trim).filter(String::isNotEmpty)
-    AlertDialog(
-        onDismissRequest = close,
+    NaraSheet(
+        title = "작업 흐름 편집",
+        sheetId = "flow-editor",
+        onDismiss = close,
+        primaryLabel = "초안에 적용",
+        primaryEnabled = lines.isNotEmpty() && name.isNotBlank(),
+        onPrimary = { apply(FlowDraft(name.trim(), lines)) },
         modifier = Modifier.imePadding(),
-        title = { Text("작업 흐름 편집") },
-        text = {
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("작업 흐름 이름") })
                 OutlinedTextField(steps, { steps = it }, label = { Text("단계마다 한 줄씩 입력하세요.") })
                 Text("이 화면의 초안만 바뀝니다. 서버에 저장하거나 실행하지 않습니다.")
             }
-        },
-        dismissButton = { TextButton(close) { Text("취소") } },
-        confirmButton = {
-            TextButton({ apply(FlowDraft(name.trim(), lines)) }, enabled = lines.isNotEmpty() && name.isNotBlank()) { Text("초안에 적용") }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -169,6 +174,15 @@ internal fun FlowBrowser(
                     item {
                         SectionLabel(draft.name + " · " + draft.steps.size + "단계")
                         Text("이 화면에서만 편집하는 초안입니다.")
+                        NaraFlow(
+                            steps = draft.steps.mapIndexed { idx, step ->
+                                NaraFlowStep(
+                                    title = step,
+                                    owner = "${idx + 1}단계",
+                                    state = if (idx == 0) NaraLoadState.RUNNING else NaraLoadState.READY,
+                                )
+                            },
+                        )
                         SecondaryActionButton("작업 흐름 편집", { editor = true })
                     }
                     itemsIndexed(draft.steps) { index, step ->

@@ -13,10 +13,8 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,9 +28,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.LayerHeader
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPick
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPickItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProviderEntry
@@ -42,7 +46,6 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
-import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
@@ -106,14 +109,19 @@ internal fun SettingsLayerList(
         return
     }
     Column(modifier.fillMaxSize().background(AgentFlowTokens.colors.bg)) {
-        LayerHeader(
+        NaraHead(
             title = backLabel,
-            action = action,
-            closeLabel = "설정 닫기",
-            onClose = onClose,
             onBack = onBack,
-            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
+            actions = buildList {
+                add(NaraHeadAction(contentDescription = "설정 닫기", icon = DsIcons.Close, onClick = onClose))
+            },
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
         )
+        if (action != null) {
+            Column(Modifier.padding(horizontal = AgentFlowSpacing.s4u)) {
+                action()
+            }
+        }
         ScreenList(modifier = Modifier.weight(1f).then(listModifier), spacing = spacing, content = content)
     }
 }
@@ -133,12 +141,16 @@ internal fun SettingsIndex(
     }
     SettingsLayerList(onClose, modifier, spacing = Dp.Hairline) {
         item { SearchInput("설정 검색", query, update) }
-        if (groups.isEmpty()) item { Text("검색 결과가 없습니다") }
+        if (groups.isEmpty()) item { NaraRow(title = "검색 결과가 없습니다", state = NaraLoadState.EMPTY) }
         groups.forEach { (area, pages) ->
             item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s3u)) }
-            pages.forEachIndexed { index, page ->
+            pages.forEach { page ->
                 item(key = page.name) {
-                    NavigationGroupRow(page.title, page.detail, page.icon, index, pages.size, onClick = { open(page) })
+                    NaraRow(
+                        title = page.title,
+                        subtitle = page.detail,
+                        onClick = { open(page) },
+                    )
                 }
             }
         }
@@ -153,19 +165,25 @@ internal fun QuietRangeDialog(prefs: DevicePrefsState, dismiss: () -> Unit, save
     fun choose(value: LocalTime, onSet: (LocalTime) -> Unit) {
         TimePickerDialog(context, { _, hour, minute -> onSet(LocalTime.of(hour, minute)) }, value.hour, value.minute, DateFormat.is24HourFormat(context)).show()
     }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("조용한 시간") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                SettingsRow("시작", subtitle = start.toString(), onClick = { choose(start) { start = it } })
-                SettingsRow("종료", subtitle = end.toString(), onClick = { choose(end) { end = it } })
+    NaraSheet(
+        title = "조용한 시간",
+        sheetId = "settings-quiet-range",
+        onDismiss = dismiss,
+        primaryLabel = "저장",
+        primaryEnabled = start != end,
+        onPrimary = {
+            save(start, end)
+            dismiss()
+        },
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                NaraRow(title = "시작", subtitle = start.toString(), onClick = { choose(start) { start = it } })
+                NaraRow(title = "종료", subtitle = end.toString(), onClick = { choose(end) { end = it } })
                 Text(if (start == end) "시작과 종료는 달라야 합니다." else "이 시간에는 이 기기의 작업 알림을 보내지 않습니다.")
             }
-        },
-        confirmButton = { TextButton({ save(start, end); dismiss() }, enabled = start != end) { Text("저장") } },
-        dismissButton = { TextButton(dismiss) { Text("취소") } },
-    )
+        }
+    }
 }
 
 @Composable
@@ -179,29 +197,32 @@ private fun PreferenceDialog(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    AlertDialog(
+    NaraSheet(
+        title = title,
+        sheetId = "settings-pref:$title",
+        onDismiss = { if (!busy) close() },
+        primaryLabel = if (busy) "저장 중" else "저장",
+        primaryEnabled = enabled && !busy,
+        onPrimary = {
+            if (busy) return@NaraSheet
+            busy = true
+            scope.launch {
+                try {
+                    save().onSuccess { close() }.onFailure { error = it.message }
+                } finally {
+                    busy = false
+                }
+            }
+        },
         modifier = Modifier.imePadding(),
-        onDismissRequest = { if (!busy) close() },
-        title = { Text(title) },
-        text = {
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 content(busy)
                 error?.let { Text(it) }
             }
-        },
-        confirmButton = {
-            TextButton(enabled = enabled && !busy, onClick = {
-                if (busy) return@TextButton
-                busy = true
-                scope.launch {
-                    try {
-                        save().onSuccess { close() }.onFailure { error = it.message }
-                    } finally { busy = false }
-                }
-            }) { Text(if (busy) "저장 중" else "저장") }
-        },
-        dismissButton = { TextButton(close, enabled = !busy) { Text("취소") } },
-    )
+        }
+    }
 }
 
 @Composable
@@ -236,14 +257,22 @@ internal fun AccountFields(
     onName: (String) -> Unit,
 ) {
     Text("새 프로필은 비활성 상태로 추가됩니다. 연결된 컴퓨터에서 로그인하고 사용을 허용하세요.")
-    if (providers.isEmpty()) Text("연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.")
-    providers.forEach { option ->
-        val reason = if (option.usesLogin) null else "이 프로바이더는 로그인 계정을 쓰지 않습니다."
-        SettingsRow(
-            option.displayName,
-            subtitle = reason ?: if (provider == option.id.wire) "선택됨" else null,
-            onClick = if (busy || reason != null) null else ({ onProvider(option.id.wire) }),
-        )
+    if (providers.isEmpty()) {
+        Text("연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.")
+    } else {
+        val selectable = providers.filter { it.usesLogin }
+        selectable.forEach { option ->
+            val selected = provider == option.id.wire
+            NaraRow(
+                title = option.displayName,
+                selected = selected,
+                trailing = if (selected) "선택됨" else null,
+                onClick = if (busy) null else ({ onProvider(option.id.wire) }),
+            )
+        }
+        providers.filterNot { it.usesLogin }.forEach { option ->
+            NaraRow(title = option.displayName, subtitle = "이 프로바이더는 로그인 계정을 쓰지 않습니다.")
+        }
     }
     OutlinedTextField(name, onName, Modifier.fillMaxWidth(), label = { Text("계정 표시 이름") }, singleLine = true, enabled = !busy)
 }
@@ -261,18 +290,23 @@ internal fun ImageDialog(host: HostProfile, workspace: WorkspaceViewModel, writa
     PreferenceDialog("이미지와 보조 모델", writable && selected != null, close,
         { workspace.apply(host, WorkspaceEdit.Image(requireNotNull(selected))) }) { busy ->
         when {
-            failure != null -> SettingsRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
+            failure != null -> NaraRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
             engines == null -> Text("이미지 모델 확인 중")
             else -> {
-                SettingsRow("자동 선택", subtitle = if (selected == "auto") "선택됨" else null,
-                    onClick = if (writable && !busy) ({ selected = "auto" }) else null)
-                engines.orEmpty().forEach { engine ->
-                    SettingsRow(engine.label, subtitle = when {
-                        !engine.available -> "사용할 수 없음"
-                        selected == engine.id -> "선택됨"
-                        engine.active -> "사용 중"
-                        else -> null
-                    }, onClick = if (writable && !busy && engine.available) ({ selected = engine.id }) else null)
+                val options = buildList {
+                    add(NaraPickItem(id = "auto", title = "자동 선택"))
+                    engines.orEmpty().filter { it.available }.forEach { engine ->
+                        add(NaraPickItem(id = engine.id, title = engine.label, subtitle = if (engine.active) "사용 중" else null))
+                    }
+                }
+                NaraPick(
+                    items = options,
+                    selectedId = selected,
+                    onSelect = { if (writable && !busy) selected = it.id },
+                    searchPlaceholder = "이미지 모델 찾기",
+                )
+                engines.orEmpty().filterNot { it.available }.forEach { engine ->
+                    NaraRow(title = engine.label, subtitle = "사용할 수 없음")
                 }
             }
         }
