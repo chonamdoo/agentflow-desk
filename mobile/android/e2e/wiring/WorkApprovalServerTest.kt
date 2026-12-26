@@ -386,6 +386,45 @@ class WorkApprovalServerTest : WiringServerCase() {
         runBlocking { ownerRepo.rejectBatch(projectId, planId, revised.planSha).getOrThrow() }
         vm.refresh()
         await { vm.state.value.batches.firstOrNull { it.batchId == planId }?.state == SwarmBatchState.REJECTED }
+
+        val retryRejectedErr = runBlocking {
+            ownerRepo.retryBatch(projectId, planId, revised.planSha, listOf("s1"))
+        }.exceptionOrNull() as SwarmPlanException
+        assertTrue(retryRejectedErr.httpStatus in setOf(400, 409))
+        val readonlyRetryErr = runBlocking {
+            readonlyRepo.retryBatch(projectId, planId, revised.planSha, listOf("s1"))
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(403, readonlyRetryErr.httpStatus)
+        assertEquals("forbidden", readonlyRetryErr.errorCode)
+
+        val approvePlanId = "plan-3281-approve"
+        val approveBody = """{"baseOid":"$baseOid","slices":[{"ref":"s1","task":"Approve slice","ownedPaths":["a.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":null,"composition":null}]}"""
+        val approveSha = MessageDigest.getInstance("SHA-256")
+            .digest(approveBody.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val approveSqlBody = approveBody.replace("'", "''")
+        sqlite(
+            """
+            INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, plan_sha, created_at, updated_at)
+            VALUES ('note-3281-approve', '$projectId', 'plan', '$approveSqlBody', '$approvePlanId', '$approveSha', '$now', '$now');
+            INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, created_at, updated_at)
+            VALUES ('$approvePlanId:s1:1', '$projectId', 'plan', 'scoped', 'user', '["a.txt"]', '$approvePlanId', '$approveSha', 0, 0, '$approvePlanId:attempt-0:s1', 'claude', 'sonnet', NULL, '$now', '$now');
+            """.trimIndent(),
+        )
+        val approveResult = runBlocking {
+            ownerRepo.approveBatch(projectId, approvePlanId, approveSha, compositionsShown = true)
+        }
+        assertTrue(
+            "expected approveBatch success or structured SwarmPlanException, got ${approveResult.exceptionOrNull()}",
+            approveResult.isSuccess || approveResult.exceptionOrNull() is SwarmPlanException,
+        )
+        val retryAfterApprove = runBlocking {
+            ownerRepo.retryBatch(projectId, approvePlanId, approveSha, listOf("s1"))
+        }
+        assertTrue(
+            "expected retryBatch success or structured SwarmPlanException, got ${retryAfterApprove.exceptionOrNull()}",
+            retryAfterApprove.isSuccess || retryAfterApprove.exceptionOrNull() is SwarmPlanException,
+        )
     }
 
     private fun repository(token: String, phone: Device): AfActionRepositoryImpl {

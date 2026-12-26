@@ -1021,6 +1021,24 @@ fun AgentFlowAppShell(
                             swarmPlanViewModel.clear()
                         }
                     }
+                    LaunchedEffect(settingsViewModel, pmSessionProjectId) {
+                        if (pmSessionProjectId != null) {
+                            settingsViewModel.swarmBatchRefreshSignals.collect { targetProjectId ->
+                                if (targetProjectId.isEmpty() || targetProjectId == pmSessionProjectId) {
+                                    swarmPlanViewModel.refresh()
+                                }
+                            }
+                        }
+                    }
+                    DisposableEffect(lifecycle, key.sessionId, pmSessionProjectId) {
+                        val swarmObserver = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_START && pmSessionProjectId != null) {
+                                swarmPlanViewModel.refresh()
+                            }
+                        }
+                        lifecycle.addObserver(swarmObserver)
+                        onDispose { lifecycle.removeObserver(swarmObserver) }
+                    }
                     LaunchedEffect(projectSessionState.isConnectionLost) {
                         if (!projectSessionState.isConnectionLost && homeState.isHostOffline) {
                             homeViewModel.refresh()

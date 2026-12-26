@@ -72,6 +72,22 @@ data class PlanCompositionInfo(
 }
 
 @Immutable
+data class SwarmScopeDrift(
+    val runId: String,
+    val sliceId: String? = null,
+    val path: String,
+    val kind: String,
+)
+
+@Immutable
+data class SwarmRuntimeConflict(
+    val runA: String,
+    val runB: String,
+    val overlappingPaths: ImmutableList<String> = persistentListOf(),
+    val declaredOverlaps: ImmutableList<Pair<String, String>> = persistentListOf(),
+)
+
+@Immutable
 data class SwarmSlice(
     val ref: String,
     val sliceId: String = ref,
@@ -99,17 +115,17 @@ data class SwarmSlice(
     val declaredOwnedPaths: ImmutableList<String> = persistentListOf(),
     val actualChangedPaths: ImmutableList<String> = persistentListOf(),
     val scopeMatchesApproved: Boolean? = null,
-    val scopeDrift: ImmutableList<String> = persistentListOf(),
+    val scopeDrift: ImmutableList<SwarmScopeDrift> = persistentListOf(),
     val includedInIntegration: Boolean = false,
     val retryable: Boolean = false,
 )
 
 @Immutable
 data class SwarmBatchScope(
-    val conflicts: ImmutableList<String> = persistentListOf(),
-    val scopeDrift: ImmutableList<String> = persistentListOf(),
+    val conflicts: ImmutableList<SwarmRuntimeConflict> = persistentListOf(),
+    val scopeDrift: ImmutableList<SwarmScopeDrift> = persistentListOf(),
     val completionWithheld: Boolean = false,
-    val degraded: Boolean = false,
+    val degraded: String? = null,
 )
 
 @Immutable
@@ -165,10 +181,10 @@ data class SwarmDispatchError(
 data class SwarmBatchDecisionOutcome(
     val slices: ImmutableList<SwarmSlice> = persistentListOf(),
     val dispatchError: SwarmDispatchError? = null,
-    val retried: ImmutableList<String> = persistentListOf(),
-    val preserved: ImmutableList<String> = persistentListOf(),
-    val unknown: ImmutableList<String> = persistentListOf(),
-    val excludedCancelled: ImmutableList<String> = persistentListOf(),
+    val retried: ImmutableList<SwarmSlice> = persistentListOf(),
+    val preserved: ImmutableList<SwarmSlice> = persistentListOf(),
+    val unknown: ImmutableList<SwarmSlice> = persistentListOf(),
+    val excludedCancelled: ImmutableList<SwarmSlice> = persistentListOf(),
 )
 
 sealed interface OptionalFieldPatch<out T> {

@@ -269,7 +269,15 @@ class SwarmBatchRepositoryImplTest {
             val stdRepo = SwarmBatchRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"slices":[],"retried":["s1"],"preserved":["s2"],"unknown":[],"excludedCancelled":[]}""",
+                    """
+                    {
+                      "slices": [],
+                      "retried": [{"sliceId":"plan-1:s1:2","projectId":"proj-1","mode":"plan","state":"approved","pinnedProvider":"claude","pinnedModel":"sonnet","pinnedEffort":"high"}],
+                      "preserved": [{"sliceId":"plan-1:s2:1","projectId":"proj-1","mode":"plan","state":"submitted","pinnedProvider":"claude","pinnedModel":"sonnet"}],
+                      "unknown": [],
+                      "excludedCancelled": []
+                    }
+                    """.trimIndent(),
                 ),
             )
             val retried = stdRepo.retryBatch("proj-1", "batch-1", "sha-1", listOf("s1")).getOrThrow()
@@ -278,7 +286,56 @@ class SwarmBatchRepositoryImplTest {
             assertEquals("/api/projects/proj-1/swarm/batches/batch-1/retry", retryReq.path)
             val retryBody = Json.parseToJsonElement(retryReq.body.readUtf8()).jsonObject
             assertEquals("s1", retryBody["sliceRefs"]!!.jsonArray[0].jsonPrimitive.content)
-            assertEquals(listOf("s1"), retried.retried)
+            assertEquals(listOf("plan-1:s1:2"), retried.retried.map { it.sliceId })
+            assertEquals("claude", retried.retried.single().provider)
+            assertEquals(listOf("plan-1:s2:1"), retried.preserved.map { it.sliceId })
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "batches": [
+                        {
+                          "batchId": "batch-conflict",
+                          "planSha": "sha-c",
+                          "state": "conflict",
+                          "slices": [
+                            {
+                              "ref": "s1",
+                              "sliceId": "batch-conflict:s1:1",
+                              "state": "submitted",
+                              "status": "running",
+                              "task": "Edit shared file",
+                              "scopeDrift": [
+                                {"run_id": "run-1", "slice_id": "batch-conflict:s1:1", "path": "src/shared.kt", "kind": "outside_owned_paths"}
+                              ]
+                            }
+                          ],
+                          "scope": {
+                            "conflicts": [
+                              {"run_a": "run-1", "run_b": "run-2", "overlapping_paths": ["src/shared.kt"], "declared_overlaps": [["a.kt", "b.kt"]]}
+                            ],
+                            "scopeDrift": [
+                              {"run_id": "run-1", "slice_id": "batch-conflict:s1:1", "path": "src/shared.kt", "kind": "outside_owned_paths"}
+                            ],
+                            "completionWithheld": true,
+                            "degraded": "git_timeout"
+                          }
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val conflictBatch = stdRepo.listBatches("proj-1").getOrThrow().single()
+            server.takeRequest()
+            assertEquals("git_timeout", conflictBatch.scope.degraded)
+            assertEquals("run-1", conflictBatch.scope.conflicts.single().runA)
+            assertEquals("run-2", conflictBatch.scope.conflicts.single().runB)
+            assertEquals(listOf("src/shared.kt"), conflictBatch.scope.conflicts.single().overlappingPaths)
+            assertEquals(listOf("a.kt" to "b.kt"), conflictBatch.scope.conflicts.single().declaredOverlaps)
+            assertEquals("src/shared.kt", conflictBatch.scope.scopeDrift.single().path)
+            assertEquals("outside_owned_paths", conflictBatch.slices.single().scopeDrift.single().kind)
 
             server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"owner_required","message":"no"}}"""))
             val ownerErr = stdRepo.rejectBatch("proj-1", "batch-1", "sha-1").exceptionOrNull() as SwarmPlanException
@@ -303,7 +360,7 @@ class SwarmBatchRepositoryImplTest {
                 .exceptionOrNull() as SwarmPlanException
             assertEquals(403, roErr.httpStatus)
             assertEquals("forbidden", roErr.errorCode)
-            assertEquals(0, server.requestCount - 4)
+            assertEquals(0, server.requestCount - 5)
         } finally {
             server.shutdown()
         }

@@ -1,5 +1,16 @@
 package com.agentflow.mobile.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -12,7 +23,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -20,9 +33,12 @@ import com.agentflow.mobile.core.model.OptionalFieldPatch
 import com.agentflow.mobile.core.model.PlanCompositionInfo
 import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchDecisionOutcome
+import com.agentflow.mobile.core.model.SwarmBatchScope
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmDispatchError
 import com.agentflow.mobile.core.model.SwarmPlanException
+import com.agentflow.mobile.core.model.SwarmRuntimeConflict
+import com.agentflow.mobile.core.model.SwarmScopeDrift
 import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
 import com.agentflow.mobile.core.model.SwarmSliceStatus
@@ -31,6 +47,8 @@ import com.agentflow.mobile.domain.repository.SwarmBatchRepository
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +67,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -424,5 +443,73 @@ class SwarmPlanApprovalTest {
         composeRule.onNodeWithTag("swarm-plan-load-error").assertIsDisplayed()
         composeRule.onNodeWithTag("swarm-plan-blocked-note").assertIsDisplayed()
         composeRule.onNodeWithTag("swarm-plan-retry-batch-1").assertIsNotEnabled()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureSwarmPlanScreenshotsWhenRequested() {
+        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val outDir = File(dirPath)
+        val batch = sampleBatch().copy(
+            scope = SwarmBatchScope(
+                conflicts = persistentListOf(
+                    SwarmRuntimeConflict("run-1", "run-2", persistentListOf("a.kt")),
+                ),
+                scopeDrift = persistentListOf(
+                    SwarmScopeDrift("run-1", "slice-1", "src/extra.kt", "outside_owned_paths"),
+                ),
+                completionWithheld = true,
+                degraded = "git_timeout",
+            ),
+        )
+        var darkTheme by mutableStateOf(false)
+        var hostView: View? = null
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                ProvideNaraSheetHost {
+                    hostView = LocalView.current
+                    Box(
+                        modifier = Modifier
+                            .background(AgentFlowTokens.colors.bg)
+                            .padding(AgentFlowSpacing.s3u),
+                    ) {
+                        SwarmPlanSection(
+                            state = SwarmPlanUiState(
+                                projectId = "proj-1",
+                                canEdit = true,
+                                batches = persistentListOf(batch),
+                            ),
+                            canEdit = true,
+                            authExpired = false,
+                            isOffline = false,
+                            estopActive = false,
+                            hostMode = HostMode.NORMAL,
+                            actions = SwarmPlanActions(),
+                        )
+                    }
+                }
+            }
+        }
+        savePng(renderView { hostView }, File(outDir, "swarm-plan-light-320.png"))
+        composeRule.runOnIdle { darkTheme = true }
+        savePng(renderView { hostView }, File(outDir, "swarm-plan-dark-320.png"))
+    }
+
+    private fun renderView(provider: () -> View?): Bitmap {
+        composeRule.waitForIdle()
+        val view = requireNotNull(provider()).rootView
+        val bitmap = Bitmap.createBitmap(
+            view.width.coerceAtLeast(1),
+            view.height.coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888,
+        )
+        view.draw(Canvas(bitmap))
+        return bitmap
+    }
+
+    private fun savePng(bitmap: Bitmap, target: File) {
+        target.parentFile?.mkdirs()
+        FileOutputStream(target).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 }

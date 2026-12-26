@@ -387,6 +387,15 @@ object DeskRealtimeEventParser {
             "bots.estop.updated" -> (payload.optionalBoolean("estop") ?: payload.optionalBoolean("active"))
                 ?.let { DeskRealtimeEvent.EstopChanged(it, timestampMs) }
 
+            "swarm_batch" -> DeskRealtimeEvent.SwarmBatchUpdated(
+                action = payload.optionalString("action"),
+                projectId = payload.optionalString("projectId"),
+                batchId = payload.optionalString("batchId"),
+                planSha = payload.optionalString("planSha"),
+                state = payload.optionalString("state"),
+                timestampEpochMs = timestampMs,
+            )
+
             "personal_assist.style_changed" -> DeskRealtimeEvent.PersonalStyleChanged(timestampMs)
 
             "personal_assist.access_revoked" -> DeskRealtimeEvent.PersonalAccessRevoked(timestampMs)

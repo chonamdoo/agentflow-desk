@@ -377,11 +377,22 @@ private fun SwarmPlanCard(
             )
         }
 
-        if (batch.scope.conflicts.isNotEmpty() || batch.scope.scopeDrift.isNotEmpty()) {
+        val scopeIssues = buildList {
+            batch.scope.degraded?.let { add("측정 저하: $it") }
+            batch.scope.conflicts.forEach { conflict ->
+                val paths = conflict.overlappingPaths.joinToString(", ")
+                add(if (paths.isNotEmpty()) "${conflict.runA}↔${conflict.runB}: $paths" else "${conflict.runA}↔${conflict.runB}")
+            }
+            batch.scope.scopeDrift.forEach { drift ->
+                add("${drift.path} (${drift.kind})")
+            }
+        }
+        if (scopeIssues.isNotEmpty()) {
             NoticeBox(
                 title = "변경 범위 확인 필요",
-                body = (batch.scope.conflicts + batch.scope.scopeDrift).joinToString(", "),
+                body = scopeIssues.joinToString("\n"),
                 tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("swarm-plan-scope-warn-${batch.batchId}"),
             )
         }
 

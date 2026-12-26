@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.api
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import retrofit2.Response
@@ -19,6 +20,22 @@ data class PlanCompositionDto(
 )
 
 @Serializable
+data class SwarmScopeDriftDto(
+    @SerialName("run_id") val runId: String = "",
+    @SerialName("slice_id") val sliceId: String? = null,
+    val path: String = "",
+    val kind: String = "",
+)
+
+@Serializable
+data class SwarmRuntimeConflictDto(
+    @SerialName("run_a") val runA: String = "",
+    @SerialName("run_b") val runB: String = "",
+    @SerialName("overlapping_paths") val overlappingPaths: List<String> = emptyList(),
+    @SerialName("declared_overlaps") val declaredOverlaps: List<List<String>> = emptyList(),
+)
+
+@Serializable
 data class SwarmSliceDto(
     val ref: String = "",
     val sliceId: String? = null,
@@ -34,6 +51,9 @@ data class SwarmSliceDto(
     val acceptanceCommand: String = "",
     val provider: String = "",
     val model: String = "",
+    val pinnedProvider: String? = null,
+    val pinnedModel: String? = null,
+    val pinnedEffort: String? = null,
     val observedModel: String? = null,
     val modelObservationStatus: String = "",
     val effort: String? = null,
@@ -46,17 +66,17 @@ data class SwarmSliceDto(
     val declaredOwnedPaths: List<String> = emptyList(),
     val actualChangedPaths: List<String> = emptyList(),
     val scopeMatchesApproved: Boolean? = null,
-    val scopeDrift: List<String> = emptyList(),
+    val scopeDrift: List<SwarmScopeDriftDto> = emptyList(),
     val includedInIntegration: Boolean = false,
     val retryable: Boolean = false,
 )
 
 @Serializable
 data class SwarmBatchScopeDto(
-    val conflicts: List<String> = emptyList(),
-    val scopeDrift: List<String> = emptyList(),
+    val conflicts: List<SwarmRuntimeConflictDto> = emptyList(),
+    val scopeDrift: List<SwarmScopeDriftDto> = emptyList(),
     val completionWithheld: Boolean = false,
-    val degraded: Boolean = false,
+    val degraded: String? = null,
 )
 
 @Serializable
@@ -107,10 +127,10 @@ data class SwarmBatchDecisionResponseDto(
 @Serializable
 data class SwarmBatchRetryResponseDto(
     val slices: List<SwarmSliceDto> = emptyList(),
-    val retried: List<String> = emptyList(),
-    val preserved: List<String> = emptyList(),
-    val unknown: List<String> = emptyList(),
-    val excludedCancelled: List<String> = emptyList(),
+    val retried: List<SwarmSliceDto> = emptyList(),
+    val preserved: List<SwarmSliceDto> = emptyList(),
+    val unknown: List<SwarmSliceDto> = emptyList(),
+    val excludedCancelled: List<SwarmSliceDto> = emptyList(),
     val dispatchError: SwarmDispatchErrorDto? = null,
 )
 

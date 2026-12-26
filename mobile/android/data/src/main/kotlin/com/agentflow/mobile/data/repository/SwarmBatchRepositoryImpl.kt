@@ -10,6 +10,8 @@ import com.agentflow.mobile.core.model.SwarmBatchScope
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmDispatchError
 import com.agentflow.mobile.core.model.SwarmPlanException
+import com.agentflow.mobile.core.model.SwarmRuntimeConflict
+import com.agentflow.mobile.core.model.SwarmScopeDrift
 import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
 import com.agentflow.mobile.core.model.SwarmSliceStatus
@@ -20,6 +22,8 @@ import com.agentflow.mobile.core.network.api.SwarmBatchDto
 import com.agentflow.mobile.core.network.api.SwarmBatchIntegrationDto
 import com.agentflow.mobile.core.network.api.SwarmBatchScopeDto
 import com.agentflow.mobile.core.network.api.SwarmDispatchErrorDto
+import com.agentflow.mobile.core.network.api.SwarmRuntimeConflictDto
+import com.agentflow.mobile.core.network.api.SwarmScopeDriftDto
 import com.agentflow.mobile.core.network.api.SwarmSliceDto
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
@@ -138,10 +142,10 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         SwarmBatchDecisionOutcome(
             slices = body.slices.map(::mapSlice).toImmutableList(),
             dispatchError = body.dispatchError?.let(::mapDispatchError),
-            retried = body.retried.toImmutableList(),
-            preserved = body.preserved.toImmutableList(),
-            unknown = body.unknown.toImmutableList(),
-            excludedCancelled = body.excludedCancelled.toImmutableList(),
+            retried = body.retried.map(::mapSlice).toImmutableList(),
+            preserved = body.preserved.map(::mapSlice).toImmutableList(),
+            unknown = body.unknown.map(::mapSlice).toImmutableList(),
+            excludedCancelled = body.excludedCancelled.map(::mapSlice).toImmutableList(),
         )
     }
 
@@ -192,36 +196,55 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         integration = dto.integration?.let(::mapIntegration) ?: SwarmBatchIntegration(),
     )
 
-    private fun mapSlice(dto: SwarmSliceDto): SwarmSlice = SwarmSlice(
-        ref = dto.ref,
-        sliceId = dto.sliceId?.takeIf { it.isNotBlank() } ?: dto.ref,
-        attemptCount = dto.attemptCount,
-        state = dto.state,
-        status = SwarmSliceStatus.fromWire(dto.status ?: dto.state),
-        task = dto.task,
-        title = dto.title,
+    private fun mapSlice(dto: SwarmSliceDto): SwarmSlice {
+        val resolvedRef = dto.ref.takeIf { it.isNotBlank() } ?: dto.sliceId.orEmpty()
+        return SwarmSlice(
+            ref = resolvedRef,
+            sliceId = dto.sliceId?.takeIf { it.isNotBlank() } ?: resolvedRef,
+            attemptCount = dto.attemptCount,
+            state = dto.state,
+            status = SwarmSliceStatus.fromWire(dto.status ?: dto.state),
+            task = dto.task,
+            title = dto.title,
+            kind = dto.kind,
+            completion = dto.completion,
+            dependsOn = dto.dependsOn.toImmutableList(),
+            ownedPaths = dto.ownedPaths.toImmutableList(),
+            acceptanceCommand = dto.acceptanceCommand,
+            provider = dto.provider.takeIf { it.isNotBlank() } ?: dto.pinnedProvider.orEmpty(),
+            model = dto.model.takeIf { it.isNotBlank() } ?: dto.pinnedModel.orEmpty(),
+            observedModel = dto.observedModel,
+            modelObservationStatus = dto.modelObservationStatus,
+            effort = dto.effort ?: dto.pinnedEffort,
+            composition = dto.composition?.let(::mapComposition),
+            afRunId = dto.afRunId,
+            boardProvider = dto.boardProvider,
+            boardCardState = dto.boardCardState,
+            boardDesired = dto.boardDesired,
+            completedAt = dto.completedAt,
+            declaredOwnedPaths = dto.declaredOwnedPaths.toImmutableList(),
+            actualChangedPaths = dto.actualChangedPaths.toImmutableList(),
+            scopeMatchesApproved = dto.scopeMatchesApproved,
+            scopeDrift = dto.scopeDrift.map(::mapScopeDrift).toImmutableList(),
+            includedInIntegration = dto.includedInIntegration,
+            retryable = dto.retryable,
+        )
+    }
+
+    private fun mapScopeDrift(dto: SwarmScopeDriftDto): SwarmScopeDrift = SwarmScopeDrift(
+        runId = dto.runId,
+        sliceId = dto.sliceId,
+        path = dto.path,
         kind = dto.kind,
-        completion = dto.completion,
-        dependsOn = dto.dependsOn.toImmutableList(),
-        ownedPaths = dto.ownedPaths.toImmutableList(),
-        acceptanceCommand = dto.acceptanceCommand,
-        provider = dto.provider,
-        model = dto.model,
-        observedModel = dto.observedModel,
-        modelObservationStatus = dto.modelObservationStatus,
-        effort = dto.effort,
-        composition = dto.composition?.let(::mapComposition),
-        afRunId = dto.afRunId,
-        boardProvider = dto.boardProvider,
-        boardCardState = dto.boardCardState,
-        boardDesired = dto.boardDesired,
-        completedAt = dto.completedAt,
-        declaredOwnedPaths = dto.declaredOwnedPaths.toImmutableList(),
-        actualChangedPaths = dto.actualChangedPaths.toImmutableList(),
-        scopeMatchesApproved = dto.scopeMatchesApproved,
-        scopeDrift = dto.scopeDrift.toImmutableList(),
-        includedInIntegration = dto.includedInIntegration,
-        retryable = dto.retryable,
+    )
+
+    private fun mapRuntimeConflict(dto: SwarmRuntimeConflictDto): SwarmRuntimeConflict = SwarmRuntimeConflict(
+        runA = dto.runA,
+        runB = dto.runB,
+        overlappingPaths = dto.overlappingPaths.toImmutableList(),
+        declaredOverlaps = dto.declaredOverlaps
+            .mapNotNull { pair -> if (pair.size >= 2) pair[0] to pair[1] else null }
+            .toImmutableList(),
     )
 
     private fun mapComposition(dto: PlanCompositionDto): PlanCompositionInfo = PlanCompositionInfo(
@@ -232,10 +255,10 @@ class SwarmBatchRepositoryImpl @Inject constructor(
     )
 
     private fun mapScope(dto: SwarmBatchScopeDto): SwarmBatchScope = SwarmBatchScope(
-        conflicts = dto.conflicts.toImmutableList(),
-        scopeDrift = dto.scopeDrift.toImmutableList(),
+        conflicts = dto.conflicts.map(::mapRuntimeConflict).toImmutableList(),
+        scopeDrift = dto.scopeDrift.map(::mapScopeDrift).toImmutableList(),
         completionWithheld = dto.completionWithheld,
-        degraded = dto.degraded,
+        degraded = dto.degraded?.trim()?.takeIf { it.isNotEmpty() },
     )
 
     private fun mapIntegration(dto: SwarmBatchIntegrationDto): SwarmBatchIntegration = SwarmBatchIntegration(

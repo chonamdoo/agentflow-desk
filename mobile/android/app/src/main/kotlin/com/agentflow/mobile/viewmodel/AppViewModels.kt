@@ -3561,6 +3561,9 @@ class SettingsViewModel @Inject constructor(
     private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
     val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
 
+    private val swarmBatchRefreshChannel = Channel<String>(Channel.CONFLATED)
+    val swarmBatchRefreshSignals: Flow<String> = swarmBatchRefreshChannel.receiveAsFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
@@ -3593,6 +3596,8 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
                     is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
+                    is DeskRealtimeEvent.SwarmBatchUpdated -> swarmBatchRefreshChannel.trySend(event.projectId.orEmpty())
+                    is DeskRealtimeEvent.Reconnected -> swarmBatchRefreshChannel.trySend("")
                     else -> Unit
                 }
             }
