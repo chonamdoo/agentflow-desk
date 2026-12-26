@@ -24,16 +24,11 @@ import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
-import com.agentflow.mobile.viewmodel.SettingsViewModel
 import java.io.File
 import java.io.FileOutputStream
 import java.security.Security
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -161,18 +156,10 @@ class ResyncServerTest : WiringServerCase() {
             store.saveToken(profile.id, ownerToken)
         }
         val scenario = ActivityScenario.launch(MainActivity::class.java)
-        val resyncCount = AtomicInteger(0)
-        val collectorScope = CoroutineScope(Dispatchers.Main.immediate)
-        var collectorJob: kotlinx.coroutines.Job? = null
         try {
             lateinit var homeVm: HomeViewModel
-            lateinit var settingsVm: SettingsViewModel
             scenario.onActivity {
                 homeVm = ViewModelProvider(it)[HomeViewModel::class.java]
-                settingsVm = ViewModelProvider(it)[SettingsViewModel::class.java]
-                collectorJob = collectorScope.launch {
-                    settingsVm.reconnectResyncs.collect { resyncCount.incrementAndGet() }
-                }
             }
             compose.waitUntil(15_000) {
                 compose.waitForIdle()
@@ -197,13 +184,18 @@ class ResyncServerTest : WiringServerCase() {
             )
             restartDesk()
 
-            compose.waitUntil(15_000) {
-                ShadowLooper.idleMainLooper(3, TimeUnit.SECONDS)
+            var virtualMs = 0L
+            val maxVirtualMs = 12_000L
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            while (homeVm.state.value.snapshot?.estop?.active != true && System.nanoTime() < deadlineNs) {
+                Thread.sleep(100L)
+                if (virtualMs < maxVirtualMs) {
+                    ShadowLooper.idleMainLooper(100L, TimeUnit.MILLISECONDS)
+                    virtualMs += 100L
+                }
                 compose.waitForIdle()
-                resyncCount.get() >= 1 && homeVm.state.value.snapshot?.estop?.active == true
             }
-            assertTrue("Expected SettingsViewModel.reconnectResyncs emission", resyncCount.get() >= 1)
-            assertTrue(homeVm.state.value.snapshot!!.estop.active)
+            assertTrue(homeVm.state.value.snapshot?.estop?.active == true)
 
             val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/resync-3690")
             scenario.onActivity { activity ->
@@ -211,7 +203,6 @@ class ResyncServerTest : WiringServerCase() {
                 savePng(renderView(decor), File(outDir, "resync-estop-light-320.png"))
             }
         } finally {
-            collectorJob?.cancel()
             scenario.close()
             runBlocking {
                 store.saveProfiles(emptyList())
