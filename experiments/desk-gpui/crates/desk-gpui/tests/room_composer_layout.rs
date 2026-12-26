@@ -459,9 +459,7 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 check_inside(&tag, "reply_picker", reply, card, failures);
                 check_inside(&tag, "model_picker", model, card, failures);
                 if bots_pane.read(cx).usage_display().is_none() {
-                    failures.push(format!(
-                        "{tag}: room usage lost after stale bot response"
-                    ));
+                    failures.push(format!("{tag}: room usage lost after stale bot response"));
                 }
                 let usage =
                     open_context_bounds.expect("room usage retained after stale bot response");
@@ -668,7 +666,7 @@ fn sample_stop_unify_bots() -> Vec<BotListItemView> {
 fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
     let thread_pane =
         cx.new(|cx| ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {})));
-    let thread_callbacks = ThreadPane::build_working_card_callbacks(thread_pane);
+    let thread_callbacks = ThreadPane::build_working_card_callbacks_for_provider(thread_pane, None);
     if thread_callbacks.on_stop.is_some() {
         failures.push("stop_unify: thread WorkingCardCallbacks.on_stop must be None".to_string());
     }
@@ -1358,13 +1356,7 @@ fn verify_folded_context_controls_wide_and_narrow(
             });
             let paint_thread = |window: &mut Window, cx: &mut App| {
                 probe.lock().expect("clear thread probe").clear();
-                prepaint_sized(
-                    pane.clone().into_any_element(),
-                    width,
-                    height,
-                    window,
-                    cx,
-                );
+                prepaint_sized(pane.clone().into_any_element(), width, height, window, cx);
                 probe.lock().expect("read thread probe").clone()
             };
 

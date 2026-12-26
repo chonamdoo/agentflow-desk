@@ -1,14 +1,18 @@
+import type { SnapshotProviderDescriptor } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type SetStateAction, useMemo, useState } from "react";
 import { z } from "zod";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { type SideChatSlashCommand, withSideChatCommands } from "./side-chat-command";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
+
+const EMPTY_PROVIDERS: readonly SnapshotProviderDescriptor[] = [];
 
 const BOTS_STALE_TIME_MS = 60_000;
 const MENTIONS_STALE_TIME_MS = 30_000;
@@ -73,6 +77,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const client = useClient();
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
+  const providers = useOptionalSnapshotData((s) => s.providers ?? EMPTY_PROVIDERS, EMPTY_PROVIDERS);
   const trigger: Trigger | null = useMemo(() => detectTrigger(text, caret), [text, caret]);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const sourceKey =
@@ -106,9 +111,23 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         ? Boolean(source.provider)
         : Boolean(source.projectId || client.listGlobalSlashCommands);
 
+  const roleTargetProvider =
+    source.kind === "role" && source.projectId
+      ? (source.provider ?? providers[0]?.id ?? null)
+      : null;
   const mentionQuery = trigger?.kind === "mention" ? trigger.query : null;
   const botsQueryKey = ["composer-bots", authScope] as const;
-  const commandsQueryKey = ["commands", ...sourceKey, authScope] as const;
+  const commandsQueryKey =
+    source.kind === "role" && source.projectId
+      ? ([
+          "commands",
+          "role",
+          source.role,
+          source.projectId,
+          roleTargetProvider,
+          authScope,
+        ] as const)
+      : (["commands", ...sourceKey, authScope] as const);
 
   const fetchCommands = (signal?: AbortSignal) => {
     if (source.kind === "session") return client.listSlashCommands(source.sessionId, signal);
@@ -118,7 +137,9 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         : Promise.resolve([]);
     }
     if (source.projectId) {
-      return client.listProjectSlashCommands(source.projectId, source.provider ?? "claude", signal);
+      return roleTargetProvider
+        ? client.listProjectSlashCommands(source.projectId, roleTargetProvider, signal)
+        : Promise.resolve([]);
     }
     return client.listGlobalSlashCommands
       ? client.listGlobalSlashCommands(source.provider ?? undefined, signal)

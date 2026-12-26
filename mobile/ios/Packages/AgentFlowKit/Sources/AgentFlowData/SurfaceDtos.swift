@@ -68,13 +68,6 @@ public struct AfStateDTO: Decodable, Sendable {
     public let hold: HoldDTO?
 }
 
-public struct AfActRequestDTO: Encodable, Sendable {
-    public let project: String
-    public let run: String
-    public let op: String
-    public let index: Int
-}
-
 public struct AfOperationResultDTO: Decodable, Sendable {
     public let code: Int
     public let stdout: String?
@@ -1079,7 +1072,7 @@ enum SurfaceMapper {
             cards.append(
                 BoardCard(
                     id: "approval:\(approval.id)",
-                    title: approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
+                    title: approval.skillScript != nil || approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
                     cardState: .needsYou,
                     waitingKind: .human,
                     kindTag: "approval",
@@ -1122,21 +1115,9 @@ enum SurfaceMapper {
             rawKind: dto.kind,
             isApproval: dto.kind == "approval",
             sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
-            projectId: dto.projectId
+            projectId: dto.projectId,
+            isOpen: dto.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open"
         )
-    }
-
-    static func actions(from run: AfStateDTO.Run?) -> [RunAction] {
-        guard let run, let actions = run.actions else { return [] }
-        var result: [RunAction] = []
-        for (index, entry) in actions.enumerated() {
-            guard case .string(let op)? = entry["op"],
-                  ["approve", "spec_approve", "spec_confirm"].contains(op) else { continue }
-            var label = op
-            if case .string(let text)? = entry["label"], !text.isEmpty { label = text }
-            result.append(RunAction(index: index, op: op, label: label, actionKey: ""))
-        }
-        return result
     }
 
     static func usage(

@@ -2892,7 +2892,6 @@ impl DeskDb {
         Ok((self.get_session(id)?, seq))
     }
 
-    /// Lists non-removed session worktrees inactive since `cutoff_iso` without open pull requests.
     pub fn list_stale_inactive_session_worktrees(
         &self,
         cutoff_iso: &str,

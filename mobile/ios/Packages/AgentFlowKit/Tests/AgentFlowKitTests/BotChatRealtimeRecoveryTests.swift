@@ -680,7 +680,7 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
 
         var cursor = DeskRealtimeReconnectState()
         _ = cursor.handleHello(headSeq: 898)
-        _ = cursor.recordFrame(maxEventSeq: 899, isResyncRequired: false)
+        cursor.recordFrame(maxEventSeq: 899)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 0.75, accuracy: 0.001)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 1.5, accuracy: 0.001)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 3.0, accuracy: 0.001)

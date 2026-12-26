@@ -921,11 +921,6 @@ pub fn run_rust_hotpaths_with_fixture(
     })
 }
 
-pub fn run_rust_hotpaths(iterations: usize) -> Result<RustHotpathResult, String> {
-    let fixture = TempHotpathFixture::create()?;
-    run_rust_hotpaths_with_fixture(&fixture, iterations)
-}
-
 fn require_valid_timing(obj: &Map<String, Value>, key: &str, runtime: &str) -> Result<f64, String> {
     let val = obj
         .get(key)

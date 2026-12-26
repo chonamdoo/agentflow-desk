@@ -340,6 +340,16 @@ async fn authorize(
                 db, &data_dir, &session, provenance,
             );
         crate::policy_shadow::seed_provider_policy_logged(db, &data_dir, "usage_limit_retry");
+        let requested_account = crate::policy_shadow::precheck_account(
+            db,
+            &session.provider,
+            session.account_id.as_deref(),
+        );
+        let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+            db,
+            &session.provider,
+            requested_account,
+        )?;
         let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
             crate::policy_shadow::ProviderPolicyStopParams {
                 stop: StopInput {
@@ -356,12 +366,8 @@ async fn authorize(
                 ),
                 requested_provider: &session.provider,
                 requested_model: session.model.as_deref(),
-                requested_account: crate::policy_shadow::precheck_account(
-                    db,
-                    &session.provider,
-                    session.account_id.as_deref(),
-                ),
-                account_ready: true,
+                requested_account,
+                account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy,

@@ -85,9 +85,17 @@ struct AccountFailoverSectionView: View {
                     onAction: onRetryLoad
                 )
             }
+            if state.slices.isEmpty && !state.isLoading && state.errorMessage == nil && !state.isProviderListMissing {
+                Text("연결된 컴퓨터에 등록된 계정이 없습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("connected-accounts-empty")
+            }
             ForEach(state.slices) { slice in
                 ProviderConnectedAccountsCardView(
                     slice: slice,
+                    multiAccountLoginAvailable: state.multiAccountLoginAvailable,
                     selectedAccountId: state.selectedNewChatAccounts[slice.provider],
                     onSelectAccount: { account in
                         let id = "account-detail-\(account.id)"
@@ -185,6 +193,8 @@ struct AccountFailoverHeaderView: View, Equatable {
                 Spacer(minLength: 0)
                 Button("연결 문제 확인", action: onTroubleshoot)
                     .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .fixedSize()
+                    .layoutPriority(1)
                     .accessibilityIdentifier("mobile-troubleshoot-btn")
             }
             InlineNotice(tone: .idle, icon: "info.circle", title: noticeTitle, detail: noticeBody)
@@ -196,10 +206,13 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accountFailoverBodyObserver) private var bodyObserver
     let slice: ProviderFailoverSlice
+    let multiAccountLoginAvailable: Bool
     let selectedAccountId: String?
     let onSelectAccount: (ProviderAccountItem) -> Void
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && lhs.selectedAccountId == rhs.selectedAccountId
+        lhs.slice == rhs.slice
+            && lhs.multiAccountLoginAvailable == rhs.multiAccountLoginAvailable
+            && lhs.selectedAccountId == rhs.selectedAccountId
     }
 
     private func quotaSummaryLine(for account: ProviderAccountItem) -> String {
@@ -219,9 +232,27 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let accounts = slice.allAccounts
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                Text("\(slice.providerName) (\(accounts.count))").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                Text("호스트 연결 안내 · 모바일에서 등록/로그아웃 불가").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            HStack(spacing: AgentFlowSpace.u2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text("\(slice.providerName) (\(accounts.count))")
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("호스트 연결 안내 · 모바일에서 등록/로그아웃 불가")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if slice.hasReportedCapabilities {
+                    let multiUnlocked = multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount
+                    StatusPill(
+                        text: multiUnlocked ? "다중 계정 지원" : "단일 로그인",
+                        tone: multiUnlocked ? .done : .idle
+                    )
+                    .fixedSize()
+                    .layoutPriority(1)
+                }
             }
             if let err = slice.errorMessage { Text(err).font(AgentFlowFont.xxs).foregroundStyle(palette.failed) }
             Rectangle().fill(palette.line).frame(height: 1)
@@ -229,6 +260,7 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                 Text(slice.usesLogin ? "연결된 컴퓨터에 등록된 계정이 없습니다." : ProviderDirectory.noLoginNotice)
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("connected-accounts-empty")
             } else {
                 ForEach(accounts) { account in
                     let recovery = AccountRecoveryClassifier.classify(account)
@@ -236,16 +268,27 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     HStack(spacing: AgentFlowSpace.u2) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             HStack(spacing: AgentFlowSpace.u1) {
-                                Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
+                                Text(account.displayLabel)
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 if selectedAccountId == account.id {
                                     StatusPill(text: "새 대화 선택됨", tone: .done)
+                                        .fixedSize()
+                                        .layoutPriority(1)
                                 }
                             }
-                            Text(subtitle).font(AgentFlowFont.monoSmall).foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
+                            Text(subtitle)
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
                         Button("상세") { onSelectAccount(account) }
                             .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .fixedSize()
+                            .layoutPriority(1)
                             .accessibilityIdentifier("connected-account-detail-\(account.provider.wire)-\(account.id)")
                     }
                     .frame(minHeight: 44)

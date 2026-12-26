@@ -387,7 +387,9 @@ function StudioCommandDialogBody({
                 {result.session.title} ({result.session.id}) — {result.session.status}
               </p>
               <p className="text-[length:var(--t-2xs)] text-status-waiting">
-                {t("studios.command.runningSessionNote")}
+                {result.session.status === "not_executed"
+                  ? t("studios.command.notExecutedSessionNote")
+                  : t("studios.command.runningSessionNote")}
               </p>
               <ul className="flex flex-col gap-0.5 font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                 {result.artifacts.map((art) => (

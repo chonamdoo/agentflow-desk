@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
-use futures_util::{FutureExt, StreamExt};
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
     TRANSFER_ENCODING,
@@ -4468,8 +4467,10 @@ async fn handle_http_request(
             return Ok(ws_capability_rejected_response(resp, is_head));
         }
         let is_live_surface = live_surface_verified.is_some();
+        let live_surface_subscription = is_live_surface.then(|| ws_subscription.clone()).flatten();
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                session: (!is_live_surface).then_some(ws_subscription).flatten(),
                 personal: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         crate::personal_access::PersonalSocket::register(
@@ -4504,9 +4505,7 @@ async fn handle_http_request(
                 realtime: &state.batch4_state,
                 live_browser: state.live_browser.as_ref(),
                 live_surfaces: &state.batch3_state.live_surfaces,
-                live_surface_subscription: (live_surface_verified.is_some())
-                    .then(|| ws_subscription.clone())
-                    .flatten(),
+                live_surface_subscription,
                 live_surface_allowed_projects: (live_surface_verified.is_some()).then(|| {
                     let b2 = Arc::clone(&state.batch2_state);
                     Arc::new(move |mobile_sid: &str| {
@@ -4522,14 +4521,6 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let fut: NativeWsFuture = match ws_subscription {
-                    Some(session) if !is_live_surface => Box::pin(async move {
-                        let guarded = session.guard(fut.into_stream());
-                        tokio::pin!(guarded);
-                        let _ = guarded.next().await;
-                    }),
-                    _ => fut,
-                };
                 let _ = ctx.native_ws_tx.send(fut);
                 return Ok(resp);
             }

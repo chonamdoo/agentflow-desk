@@ -29,6 +29,14 @@ async function snapshotResponse(state: AfProjectState) {
   const snapshot = await createMockClient().getSnapshot();
   return {
     ...snapshot,
+    providers: snapshot.runner.providers.map((entry) => ({
+      id: entry.id,
+      displayName: entry.displayName,
+      enabled: true,
+      capabilities: {
+        afCodingDelegation: entry.id === "claude" || entry.id === "codex",
+      },
+    })),
     af: { projects: [state], cards: state.cards, runs: state.runs },
   };
 }

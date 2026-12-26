@@ -67,14 +67,33 @@ public struct CreateRoomSheetView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        NavigationStack {
+        VStack(spacing: 0) {
+            Capsule(style: .continuous)
+                .fill(palette.line2)
+                .frame(width: AgentFlowSpace.u7, height: AgentFlowSpace.u1)
+                .padding(.top, AgentFlowSpace.u2)
+                .accessibilityHidden(true)
+            NaraHead(
+                title: UserFacingCopy.createRoomTitle,
+                actions: [
+                    NaraHeadAction(
+                        id: "create-room-close",
+                        systemImage: "xmark",
+                        label: NaraCopy.closeAction,
+                        action: { dismiss() }
+                    )
+                ]
+            )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if let errorMessage {
-                        RefusalNoticeBanner(title: "그룹 대화를 만들지 못했습니다", detail: errorMessage)
+                        NaraNote(message: "그룹 대화를 만들지 못했어요", reason: errorMessage, tone: .failed)
                     }
 
-                    SectionHeading(text: "추천 그룹")
+                    Text("추천 그룹")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AgentFlowSpace.u2) {
                             ForEach(recommendedRoomPresets) { preset in
@@ -92,17 +111,23 @@ public struct CreateRoomSheetView: View {
                         }
                     }
 
-                    SectionHeading(text: "그룹 이름")
+                    Text("그룹 이름")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     TextField("예: 릴리스 점검 그룹", text: $name)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
                         .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(minHeight: 44)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                         .accessibilityIdentifier("create-room-name-field")
 
-                    SectionHeading(text: "진행 방식")
+                    Text("진행 방식")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     HStack(spacing: AgentFlowSpace.u2) {
                         ForEach([RoomMode.coordinator, .pipeline, .standup], id: \.rawValue) { mode in
                             FilterChip(
@@ -114,94 +139,86 @@ public struct CreateRoomSheetView: View {
                         }
                     }
 
-                    SectionHeading(text: "참여 봇 (2명 이상 선택 · 현재 \(selectedBotIds.count)명)")
+                    Text("참여 봇 (2명 이상 선택 · 현재 \(selectedBotIds.count)명)")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     if bots.count < 2 {
-                        InlineNotice(
-                            tone: .needs,
-                            icon: "person.2",
-                            title: "봇이 2명 이상 필요합니다",
-                            detail: "현재 등록된 봇이 \(bots.count)명입니다. Nara에서 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."
+                        NaraNote(
+                            message: "봇이 2명 이상 필요해요",
+                            reason: "현재 등록된 봇이 \(bots.count)명입니다. Nara에서 봇을 추가한 뒤 그룹 대화를 만들 수 있어요.",
+                            tone: .neutral
                         )
                     } else {
-                        VStack(spacing: AgentFlowSpace.u2) {
+                        VStack(spacing: AgentFlowSpace.u1) {
                             ForEach(bots) { bot in
                                 let isSelected = selectedBotIds.contains(bot.id)
-                                Button {
-                                    toggleSelection(bot.id)
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u3) {
-                                        RemoteAvatarView(
-                                            url: bot.avatarURL,
-                                            seed: bot.slug,
-                                            preset: bot.avatarPreset,
-                                            state: bot.state,
-                                            size: 32,
-                                            groundColor: palette.s1
-                                        )
-                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                            Text(bot.displayName)
-                                                .font(AgentFlowFont.ui.weight(.semibold))
-                                                .foregroundStyle(palette.fg)
-                                            Text(UserFacingCopy.botRoleLabelKo(bot.role))
-                                                .font(AgentFlowFont.xxs)
-                                                .foregroundStyle(palette.fg3)
-                                        }
-                                        Spacer(minLength: 0)
-                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
-                                            .foregroundStyle(palette.selectionMark(selected: isSelected))
-                                    }
-                                    .padding(AgentFlowSpace.u3)
-                                    .agentFlowCard(borderColor: isSelected ? palette.action : nil)
+                                NaraRow(
+                                    title: bot.displayName,
+                                    subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                    trailingText: isSelected ? "선택됨" : nil,
+                                    state: isSelected ? .selected : .normal,
+                                    action: { toggleSelection(bot.id) }
+                                ) {
+                                    NaraRemoteBotFace(
+                                        url: bot.avatarURL,
+                                        seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
+                                        preset: bot.avatarPreset,
+                                        state: bot.state,
+                                        size: AgentFlowComponentSize.avatarMd,
+                                        groundColor: isSelected ? palette.sel : palette.s1
+                                    )
                                 }
-                                .buttonStyle(TactileCardButtonStyle())
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                                 .accessibilityIdentifier("create-room-bot-\(bot.id)")
                             }
                         }
                     }
 
-                    SectionHeading(text: "시작 안내 (선택)")
+                    Text("시작 안내 (선택)")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     TextField("그룹에서 다룰 주제나 목표", text: $starterPrompt)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
                         .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(minHeight: 44)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-
-                    Button {
-                        let prompt = starterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onCreate(
-                            name.trimmingCharacters(in: .whitespacesAndNewlines),
-                            selectedMode.rawValue,
-                            selectedBotIds,
-                            prompt.isEmpty ? nil : prompt
-                        )
-                    } label: {
-                        Text(isCreating ? "만드는 중…" : "그룹 대화 만들기")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(!canSubmit)
-                    .padding(.top, AgentFlowSpace.u2)
-                    .accessibilityIdentifier("create-room-submit")
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u4)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
+                .padding(.top, AgentFlowSpace.u3)
+                .padding(.bottom, AgentFlowSpace.u4)
             }
-            .screenBackground(palette)
-            .navigationTitle(UserFacingCopy.createRoomTitle)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { dismiss() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(spacing: 0) {
+                Divider().overlay(palette.line)
+                Button {
+                    let prompt = starterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    onCreate(
+                        name.trimmingCharacters(in: .whitespacesAndNewlines),
+                        selectedMode.rawValue,
+                        selectedBotIds,
+                        prompt.isEmpty ? nil : prompt
+                    )
+                } label: {
+                    Text(isCreating ? "만드는 중…" : "그룹 대화 만들기")
+                        .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(!canSubmit)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u3)
+                .accessibilityIdentifier("create-room-submit")
             }
+            .background(palette.s1)
         }
+        .background(palette.s1.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
+        .presentationDragIndicator(.hidden)
     }
 
     private func toggleSelection(_ botId: String) {
@@ -250,19 +267,41 @@ public struct EditRoomMembersSheetView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        NavigationStack {
+        VStack(spacing: 0) {
+            Capsule(style: .continuous)
+                .fill(palette.line2)
+                .frame(width: AgentFlowSpace.u7, height: AgentFlowSpace.u1)
+                .padding(.top, AgentFlowSpace.u2)
+                .accessibilityHidden(true)
+            NaraHead(
+                title: UserFacingCopy.editRoomMembersTitle,
+                actions: [
+                    NaraHeadAction(
+                        id: "edit-room-members-close",
+                        systemImage: "xmark",
+                        label: NaraCopy.closeAction,
+                        action: { dismiss() }
+                    )
+                ]
+            )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    SectionHeading(text: "그룹 이름")
+                    Text("그룹 이름")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     TextField("그룹 이름", text: $name)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
                         .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(minHeight: 44)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
 
-                    SectionHeading(text: "진행 방식")
+                    Text("진행 방식")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
                     HStack(spacing: AgentFlowSpace.u2) {
                         ForEach([RoomMode.coordinator, .pipeline, .standup], id: \.rawValue) { mode in
                             FilterChip(
@@ -274,78 +313,65 @@ public struct EditRoomMembersSheetView: View {
                         }
                     }
 
-                    SectionHeading(text: "구성원 선택 (2명 이상 · 현재 \(selectedBotIds.count)명)")
-                    VStack(spacing: AgentFlowSpace.u2) {
+                    Text("구성원 선택 (2명 이상 · 현재 \(selectedBotIds.count)명)")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: AgentFlowSpace.u1) {
                         ForEach(allBots) { bot in
                             let isSelected = selectedBotIds.contains(bot.id)
-                            Button {
-                                toggleSelection(bot.id)
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    RemoteAvatarView(
-                                        url: bot.avatarURL,
-                                        seed: bot.slug,
-                                        preset: bot.avatarPreset,
-                                        state: bot.state,
-                                        size: 32,
-                                        groundColor: palette.s1
-                                    )
-                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                        Text(bot.displayName)
-                                            .font(AgentFlowFont.ui.weight(.semibold))
-                                            .foregroundStyle(palette.fg)
-                                        Text(UserFacingCopy.botRoleLabelKo(bot.role))
-                                            .font(AgentFlowFont.xxs)
-                                            .foregroundStyle(palette.fg3)
-                                    }
-                                    Spacer(minLength: 0)
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
-                                        .foregroundStyle(palette.selectionMark(selected: isSelected))
-                                }
-                                .padding(AgentFlowSpace.u3)
-                                .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
-                                .agentFlowCard(borderColor: isSelected ? palette.action : nil)
-                                .contentShape(Rectangle())
+                            NaraRow(
+                                title: bot.displayName,
+                                subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                trailingText: isSelected ? "선택됨" : nil,
+                                state: isSelected ? .selected : .normal,
+                                action: { toggleSelection(bot.id) }
+                            ) {
+                                NaraRemoteBotFace(
+                                    url: bot.avatarURL,
+                                    seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
+                                    preset: bot.avatarPreset,
+                                    state: bot.state,
+                                    size: AgentFlowComponentSize.avatarMd,
+                                    groundColor: isSelected ? palette.sel : palette.s1
+                                )
                             }
-                            .buttonStyle(TactileCardButtonStyle())
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .accessibilityIdentifier("edit-room-member-\(bot.id)")
                         }
                     }
-
-                    Button {
-                        onSave(
-                            name.trimmingCharacters(in: .whitespacesAndNewlines),
-                            selectedBotIds,
-                            selectedMode.rawValue
-                        )
-                        dismiss()
-                    } label: {
-                        Text(isUpdating ? "저장 중…" : "구성원 저장")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(!canSave)
-                    .padding(.top, AgentFlowSpace.u2)
-                    .accessibilityIdentifier("edit-room-members-save")
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u4)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
+                .padding(.top, AgentFlowSpace.u3)
+                .padding(.bottom, AgentFlowSpace.u4)
             }
-            .screenBackground(palette)
-            .navigationTitle(UserFacingCopy.editRoomMembersTitle)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { dismiss() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(spacing: 0) {
+                Divider().overlay(palette.line)
+                Button {
+                    onSave(
+                        name.trimmingCharacters(in: .whitespacesAndNewlines),
+                        selectedBotIds,
+                        selectedMode.rawValue
+                    )
+                    dismiss()
+                } label: {
+                    Text(isUpdating ? "저장 중…" : "구성원 저장")
+                        .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(!canSave)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u3)
+                .accessibilityIdentifier("edit-room-members-save")
             }
+            .background(palette.s1)
         }
+        .background(palette.s1.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
+        .presentationDragIndicator(.hidden)
     }
 
     private func toggleSelection(_ botId: String) {
@@ -375,6 +401,7 @@ public struct RoomDetailView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @State private var editSheetPresented = false
     @State private var choosingMaterial = false
     @FocusState private var composerFocused: Bool
@@ -497,6 +524,7 @@ public struct RoomDetailView: View {
                         accessibilityLabel: UserFacingCopy.editRoomMembersTitle,
                         accessibilityIdentifier: "room-edit-members-button"
                     ) {
+                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
                         editSheetPresented = true
                     }
                 } else {
@@ -783,6 +811,7 @@ public struct RoomDetailView: View {
             } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
+                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
                         editSheetPresented = true
                     }
                     .accessibilityIdentifier("room-edit-members-button")
@@ -793,7 +822,10 @@ public struct RoomDetailView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composerBar(room: room, candidates: candidates, palette: palette)
         }
-        .sheet(isPresented: $editSheetPresented) {
+        .sheet(
+            isPresented: $editSheetPresented,
+            onDismiss: { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
+        ) {
             if let room {
                 EditRoomMembersSheetView(
                     room: room,
@@ -802,6 +834,7 @@ public struct RoomDetailView: View {
                 ) { nextName, nextBotIds, nextMode in
                     store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode))
                 }
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
             }
         }
         .onAppear {
@@ -861,11 +894,14 @@ public struct RoomDetailView: View {
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
                         let isSpeaking = room.isActive && room.turnOwner == member.botId
                         HStack(spacing: AgentFlowLegacySpace.v5) {
-                            BotCharacterView(
-                                seed: member.slug ?? botById[member.botId]?.slug ?? member.botId,
+                            NaraBotFace(
+                                seed: NaraBotFaceMapper.canonicalSeed(
+                                    slug: member.slug ?? botById[member.botId]?.slug ?? "",
+                                    id: member.botId
+                                ),
                                 preset: botById[member.botId]?.avatarPreset,
                                 state: memberCharacterState(for: member, in: room),
-                                size: 16,
+                                size: AgentFlowComponentSize.avatarSm,
                                 groundColor: palette.s2
                             )
                             Text(resolvedName)
@@ -949,11 +985,14 @@ public struct RoomDetailView: View {
             } else {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
-                    BotCharacterView(
-                        seed: memberDetail?.slug ?? matchedBot?.slug ?? botId,
+                    NaraBotFace(
+                        seed: NaraBotFaceMapper.canonicalSeed(
+                            slug: memberDetail?.slug ?? matchedBot?.slug ?? "",
+                            id: botId
+                        ),
                         preset: matchedBot?.avatarPreset,
                         state: message.isFailed ? .blocked : .idle,
-                        size: 24,
+                        size: AgentFlowComponentSize.avatarSm,
                         groundColor: palette.s1
                     )
                     .fixedSize()
@@ -1425,7 +1464,10 @@ public struct RoomDetailView: View {
                         id: "room-edit-members-button",
                         title: UserFacingCopy.editRoomMembersTitle,
                         systemImage: "person.2",
-                        action: { editSheetPresented = true }
+                        action: {
+                            guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
+                            editSheetPresented = true
+                        }
                     )
                 )
             }
@@ -1466,8 +1508,8 @@ public struct RoomDetailView: View {
                         }
                         if isOfflineError {
                             Button("다시 연결") { store.send(.refresh) }
-                                .foregroundStyle(palette.accent)
-                                .frame(minHeight: 44)
+                                .foregroundStyle(palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
                                 .accessibilityIdentifier("room-offline-reconnect")
                         }
                         Button("기록 지우기", role: .destructive) { store.send(.discardDelivery(record)) }
@@ -1721,7 +1763,13 @@ public struct RoomDetailView: View {
             id: "\(progress.roomId)-\(progress.botId)",
             isPlain: false,
             botName: botName,
-            botIdentity: botById[progress.botId]?.visualIdentity ?? BotVisualIdentity.derived(from: progress.botId),
+            botIdentity: NaraBotFaceMapper.identity(
+                for: NaraBotFaceMapper.canonicalSeed(
+                    slug: botById[progress.botId]?.slug ?? "",
+                    id: progress.botId
+                ),
+                preset: botById[progress.botId]?.avatarPreset
+            ),
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,
@@ -1818,11 +1866,11 @@ struct RoomOfflineReconnectButton: View {
             HStack(spacing: AgentFlowSpace.u3) {
                 Text(statusText)
                     .font(AgentFlowFont.xxs.weight(.medium))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.fg2)
                     .lineLimit(1)
                 Text("다시 연결")
                     .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.fg)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }

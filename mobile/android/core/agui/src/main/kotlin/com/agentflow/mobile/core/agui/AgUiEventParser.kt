@@ -224,6 +224,11 @@ object AgUiEventParser {
                 fallbackTimestamp = timestamp,
             )
 
+            BotBrowserEventMapper.EVENT_WALL_RESOLVED -> BotBrowserEventMapper.parseWallResolved(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                fallbackTimestamp = timestamp,
+            )
+
             EVENT_AGENT_TURN_PROGRESS -> parseTurnProgress(
                 obj = (root["payload"] as? JsonObject) ?: root,
                 fallbackSessionId = root.optionalString("sessionId"),
