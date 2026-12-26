@@ -905,6 +905,15 @@ data class RegisteredProject(
 )
 
 @Immutable
+enum class SessionMessageTurnState {
+    SENT,
+    QUEUED,
+    CANCELLED;
+
+    val isSent: Boolean get() = this == SENT
+}
+
+@Immutable
 data class ProjectSessionMessage(
     val messageId: String,
     val role: BotChatRole,
@@ -914,6 +923,9 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
+    val hasAttachments: Boolean = false,
+    val rawUserText: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)

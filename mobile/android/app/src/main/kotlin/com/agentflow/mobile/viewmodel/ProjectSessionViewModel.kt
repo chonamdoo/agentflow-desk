@@ -192,13 +192,19 @@ data class ProjectSessionUiState(
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
+    val lastSentMessageIndex: Int
+        get() = messages.indexOfLast { it.turnState.isSent }
+
+    val lastSentMessage: ProjectSessionMessage?
+        get() = messages.lastOrNull { it.turnState.isSent }
+
     val canSubmitChoice: Boolean
         get() = !isSending &&
-            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
+            lastSentMessage?.messageId != submittedChoiceMessageId &&
             session?.isActiveTurn != true &&
             session?.isArchived != true &&
             liveProgressLabel.isNullOrBlank() &&
-            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+            lastSentMessage?.role == BotChatRole.ASSISTANT
 }
 
 @HiltViewModel

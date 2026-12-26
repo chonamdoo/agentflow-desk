@@ -1056,10 +1056,22 @@ object DeskMappers {
                     { it.turnId },
                 ),
             )
+        val turnStatesById = dto.turns
+            .filter { it.id.isNotBlank() }
+            .associate { turn ->
+                val state = when (turn.status.trim().lowercase()) {
+                    "queued" -> com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
+                    "cancelled", "canceled" -> com.agentflow.mobile.core.model.SessionMessageTurnState.CANCELLED
+                    else -> com.agentflow.mobile.core.model.SessionMessageTurnState.SENT
+                }
+                turn.id to state
+            }
         val seenIds = mutableSetOf<String>()
-        val messages = sortedItems
+        val rawMessages = sortedItems
             .mapIndexedNotNull { index, item ->
-                mapSessionItem(item)?.let { mapped ->
+                val turnState = turnStatesById[item.turnId]
+                    ?: com.agentflow.mobile.core.model.SessionMessageTurnState.SENT
+                mapSessionItem(item, turnState)?.let { mapped ->
                     val uniqueId = if (seenIds.add(mapped.messageId)) {
                         mapped.messageId
                     } else {
@@ -1068,7 +1080,10 @@ object DeskMappers {
                     if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
                 }
             }
-            .toImmutableList()
+        val (queuedUserMessages, regularMessages) = rawMessages.partition {
+            it.role == BotChatRole.USER && it.turnState == com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
+        }
+        val messages = (regularMessages + queuedUserMessages).toImmutableList()
         val threadsById = dto.threads
             .filter { it.id.isNotBlank() && (it.sessionId.isBlank() || it.sessionId == session.sessionId) }
             .associateBy { it.id }
@@ -1177,7 +1192,10 @@ object DeskMappers {
         }
     }
 
-    private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
+    private fun mapSessionItem(
+        entry: SessionItemDto,
+        turnState: com.agentflow.mobile.core.model.SessionMessageTurnState = com.agentflow.mobile.core.model.SessionMessageTurnState.SENT,
+    ): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
         val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
         val id = obj["id"].primitiveContentOrNull()?.takeIf { it.isNotBlank() }
@@ -1190,15 +1208,20 @@ object DeskMappers {
                     inputObj?.get("text").primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
                 )
+                val attachmentsElem = inputObj?.get("attachments") ?: obj["attachments"]
+                val hasAttachments = (attachmentsElem as? JsonArray)?.isNotEmpty() == true
                 val content = formatSessionMessageContent(
                     text = text,
-                    attachmentsElement = inputObj?.get("attachments") ?: obj["attachments"],
+                    attachmentsElement = attachmentsElem,
                 ) ?: return null
                 ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.USER,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
+                    turnState = turnState,
+                    hasAttachments = hasAttachments,
+                    rawUserText = text.takeIf { it.isNotBlank() },
                 )
             }
             "assistant_message", "agent_message" -> {
