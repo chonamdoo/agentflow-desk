@@ -999,7 +999,6 @@ export function NetworkSettings() {
                     {t("settings.network.pw.deleteCancel")}
                   </AlertDialogCancel>
                   <AlertDialogAction
-                    variant="destructive"
                     className="pointer-coarse:min-h-11"
                     data-testid="network-password-delete-confirm"
                     disabled={deletePassword.isPending}

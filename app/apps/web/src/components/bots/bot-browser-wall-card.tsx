@@ -60,6 +60,8 @@ export function BotBrowserWallCard({
   return (
     <article
       data-testid="bot-browser-wall-card"
+      data-part="ask"
+      data-state="waiting"
       className="rounded-[var(--r-xl)] bg-[var(--s2)] p-4 text-xs text-foreground"
       style={{
         boxShadow:

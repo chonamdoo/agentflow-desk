@@ -1,10 +1,20 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowUp, Loader2 } from "lucide-react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
+import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
+import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { buildTimeline, rowIndexOfItem, type TimelineRow } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
@@ -27,9 +37,9 @@ const FOCUS_HIGHLIGHT_MS = 2400;
 /** Scrolled this close to the top, the page of earlier turns loads. */
 const LOAD_EARLIER_PX = 160;
 
-function scrollElementToBottom(el: HTMLDivElement, smooth = false) {
+function scrollElementToBottom(el: HTMLDivElement, behavior: ScrollBehavior = "auto") {
   if (typeof el.scrollTo === "function") {
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    el.scrollTo({ top: el.scrollHeight, behavior });
   } else {
     el.scrollTop = el.scrollHeight;
   }
@@ -51,6 +61,7 @@ export function Transcript({
   earlier,
   showTimestamps = false,
   scrollToBottomSignal,
+  hideScrollToEnd = false,
   className,
   contentClassName,
 }: {
@@ -63,6 +74,7 @@ export function Transcript({
   earlier?: EarlierTurns;
   showTimestamps?: boolean;
   scrollToBottomSignal?: number;
+  hideScrollToEnd?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -93,7 +105,8 @@ export function Transcript({
     return settled ? (rows[last]?.key ?? null) : null;
   }, [rows]);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [atBottom, setAtBottom] = useState(true);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [awayFromEnd, setAwayFromEnd] = useState(false);
   const stick = useRef(true);
   // The row opened from search while it is highlighted, and the item it was opened for.
   const [focus, setFocus] = useState<{ key: string } | null>(null);
@@ -124,11 +137,23 @@ export function Transcript({
     overscan: 8,
   });
 
-  const scrollToEnd = (smooth = false) => {
-    const el = scrollRef.current;
-    if (!el) return;
-    scrollElementToBottom(el, smooth);
-  };
+  const attachScroller = useCallback((scroller: HTMLDivElement) => {
+    scrollRef.current = scroller;
+    const content = contentRef.current;
+    const stopObserving = content
+      ? observeScrollEnd({
+          scroller,
+          content,
+          distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+          isFollowing: () => stick.current,
+          onChange: setAwayFromEnd,
+        })
+      : undefined;
+    return () => {
+      stopObserving?.();
+      scrollRef.current = null;
+    };
+  }, []);
 
   // Jump to the end on first render of a thread, unless it opens at a search hit.
   useLayoutEffect(() => {
@@ -138,7 +163,7 @@ export function Transcript({
     stick.current = true;
     const snap = () => {
       const el = scrollRef.current;
-      if (el) scrollElementToBottom(el, false);
+      if (el) scrollElementToBottom(el);
     };
     requestAnimationFrame(snap);
     const t = setTimeout(snap, 120);
@@ -153,7 +178,6 @@ export function Transcript({
     if (!row) return;
     focusedItem.current = focusItemId;
     stick.current = false;
-    setAtBottom(false);
     setFocus({ key: row.key });
   }, [focusItemId, rows]);
 
@@ -185,18 +209,17 @@ export function Transcript({
   useEffect(() => {
     if (stick.current && total > 0) {
       const el = scrollRef.current;
-      if (el) scrollElementToBottom(el, false);
+      if (el) scrollElementToBottom(el);
     }
   }, [total]);
 
   useEffect(() => {
     if (!scrollToBottomSignal) return;
     stick.current = true;
-    setAtBottom(true);
     setFocus(null);
     const snap = () => {
       const el = scrollRef.current;
-      if (el) scrollElementToBottom(el, false);
+      if (el) scrollElementToBottom(el);
     };
     snap();
     const frame = requestAnimationFrame(snap);
@@ -206,20 +229,19 @@ export function Transcript({
   return (
     <div className={cn("relative flex min-h-0 flex-1 flex-col", className)}>
       <div
-        ref={scrollRef}
+        ref={attachScroller}
         data-testid="transcript-scroll"
         className="min-h-0 flex-1 overflow-y-auto scroll-thin [scrollbar-gutter:stable]"
         onScroll={(e) => {
           const el = e.currentTarget;
-          const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-          stick.current = bottom;
-          if (bottom !== atBottom) setAtBottom(bottom);
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
           // Not while a search hit is being centred: it may sit near the top.
           if (el.scrollTop < LOAD_EARLIER_PX && !focus) loadEarlier();
         }}
       >
         {/* Safety net: long words wrap, and nothing that still overflows can scroll sideways. */}
         <div
+          ref={contentRef}
           className={cn(
             "mx-auto w-full max-w-[808px] overflow-x-clip px-6 pt-6 pb-[var(--s8u)] wrap-break-word",
             contentClassName,
@@ -292,25 +314,17 @@ export function Transcript({
           {footer}
         </div>
       </div>
-      {!atBottom && (
-        <div
-          data-testid="transcript-latest-bar"
-          className="flex shrink-0 justify-center border-t border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-[var(--s3u)] py-[var(--s1_5u)]"
-        >
-          <Button
-            size="xs"
-            variant="secondary"
-            data-testid="transcript-latest-btn"
-            className="nara-focus-inset rounded-full bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] hover:bg-[var(--hov)]"
-            onClick={() => {
-              stick.current = true;
-              scrollToEnd(true);
-            }}
-          >
-            <ArrowDown /> {t("transcript.latest")}
-          </Button>
-        </div>
-      )}
+      <ScrollToEndPill
+        visible={awayFromEnd && !hideScrollToEnd}
+        testId="transcript-latest-btn"
+        className="bottom-2"
+        onSelect={() => {
+          const el = scrollRef.current;
+          if (!el) return;
+          stick.current = true;
+          jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
+        }}
+      />
     </div>
   );
 }

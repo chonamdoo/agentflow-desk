@@ -166,7 +166,7 @@ test("work board retries a failed load, pages without duplicates and fits both t
       document.documentElement.dataset.theme = mode;
       document.documentElement.classList.toggle("dark", mode === "dark");
     }, theme);
-    for (const width of [1440, 390]) {
+    for (const width of [1440, 390, 360, 320]) {
       await page.setViewportSize({ width, height: 900 });
       const panel = page.getByTestId("work-board-panel");
       await expect(panel).toBeVisible();
@@ -186,7 +186,7 @@ test("work board retries a failed load, pages without duplicates and fits both t
         page.getByTestId("work-board-toggle"),
         page.getByTestId("work-board-fsm-summary").locator("summary"),
       ];
-      if (width === 390) {
+      if (width < 768) {
         targets.push(
           page.getByTestId("work-board-tab-closed"),
           rows.first().getByRole("button", { name: "봇 보기" }),
@@ -195,6 +195,12 @@ test("work board retries a failed load, pages without duplicates and fits both t
       for (const target of targets) {
         expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(44);
       }
+      const header = await page.getByTestId("work-board-toggle").evaluate((el) => ({
+        height: el.getBoundingClientRect().height,
+        clipped: el.scrollWidth - el.clientWidth,
+      }));
+      expect(header.height).toBeLessThanOrEqual(45);
+      expect(header.clipped).toBeLessThanOrEqual(0);
       await page.getByTestId("bots-content-scroll").evaluate((el) => el.scrollTo({ top: 0 }));
       await page.screenshot({ path: testInfo.outputPath(`work-board-${theme}-${width}.png`) });
     }

@@ -1,5 +1,6 @@
 import type { Project } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertCircle } from "lucide-react";
 import { useState } from "react";
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
@@ -240,7 +241,8 @@ function CompletionChecksSettingsBody({ project }: { project: Project }) {
               data-testid="completion-checks-error"
               className="flex flex-wrap items-center gap-2"
             >
-              <span className="t-ui text-[var(--failed)]">
+              <AlertCircle className="size-4 shrink-0 text-[var(--failed)]" aria-hidden="true" />
+              <span className="t-ui text-[var(--fg)]">
                 {isEn ? "Failed to load completion checks." : "완료 검사 설정을 불러오지 못했어요."}
               </span>
               <Button
@@ -402,9 +404,13 @@ function CompletionChecksSettingsBody({ project }: { project: Project }) {
             <p
               role="alert"
               data-testid="completion-checks-error"
-              className="t-ui text-[var(--failed)]"
+              className="flex items-start gap-2 t-ui text-[var(--fg)]"
             >
-              {actionNotice}
+              <AlertCircle
+                className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 break-words">{actionNotice}</span>
             </p>
           )}
         </div>

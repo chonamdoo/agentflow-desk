@@ -40,7 +40,7 @@
   min-height: 65px;
   width: auto;
   padding: 0;
-  margin: var(--s3u) calc(var(--s2u) - var(--border-hairline)) var(--s2_5u);
+  margin: var(--s3u) var(--s3u) var(--s2_5u);
   font: inherit;
   font-size: var(--s4u);
   line-height: 1.56;
@@ -209,7 +209,7 @@
     --voice-inset: 9px;
   }
   .voice-composer .message-body {
-    margin: var(--s2_5u) var(--s1_5u);
+    margin: var(--s2_5u) var(--s3u);
   }
   .voice-toolbar {
     gap: var(--s1u);

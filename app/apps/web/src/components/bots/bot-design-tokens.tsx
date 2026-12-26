@@ -35,10 +35,10 @@ export const AF_SURFACE_WELL = "rounded-[var(--r-lg)] border border-[var(--line)
 export const AF_SURFACE_LIST = "ds-lift-1 overflow-hidden rounded-[var(--r-lg)] bg-[var(--s1)]";
 
 export const AF_BTN_ACTION =
-  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border-0 bg-[var(--action)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border-0 bg-[var(--action)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:border-transparent disabled:bg-[var(--s2)] disabled:text-[var(--fg4)] disabled:shadow-none dark:disabled:bg-[var(--s2)]";
 
 export const AF_BTN_SECONDARY =
-  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:bg-[var(--s3)] hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-foreground hover:bg-[var(--s3)] dark:bg-[var(--s3)] dark:hover:bg-[color-mix(in_oklch,var(--s3)_88%,var(--fg))] disabled:cursor-not-allowed disabled:border-transparent disabled:bg-[var(--s2)] disabled:text-[var(--fg4)] disabled:shadow-none dark:disabled:bg-[var(--s2)]";
 
 export function BotFilterButton({
   active,
@@ -59,8 +59,7 @@ export function BotFilterButton({
   );
 }
 
-export const AF_BTN_DANGER =
-  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+export const AF_BTN_DANGER = AF_BTN_SECONDARY;
 
 export const AF_INPUT_CLASS =
   "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] disabled:opacity-[var(--op-muted)]";
@@ -270,11 +269,10 @@ export function tonePillStyle(tone: ToneKey): CSSProperties {
   };
 }
 
-export function toneSurfaceStyle(tone: ToneKey): CSSProperties {
-  const color = TONE_VARS[tone];
+export function toneSurfaceStyle(): CSSProperties {
   return {
-    background: `color-mix(in oklch, ${color} 9%, transparent)`,
-    boxShadow: `inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, ${color} 42%, transparent)`,
+    background: "var(--s1)",
+    boxShadow: "inset 0 0 0 1px var(--line)",
   };
 }
 

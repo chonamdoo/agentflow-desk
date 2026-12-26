@@ -1,13 +1,11 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
-test("find loaded messages only in this bot, without posting or changing the draft", async ({
-  page,
-}, info) => {
-  const server = await startE2eServer({
+function startChatServer() {
+  return startE2eServer({
     pinPath: true,
     env: (base, env) => {
       const provider = join(base, "chat-search-answer");
@@ -28,15 +26,25 @@ test("find loaded messages only in this bot, without posting or changing the dra
       return { ...withClaudeDiscovery(base, env), AFDESK_TEST_PROVIDER_BIN: provider };
     },
   });
+}
+
+function chatApi(page: Page, server: Awaited<ReturnType<typeof startChatServer>>) {
+  return async (method: string, path: string, data: object) => {
+    const res = await page.request.fetch(`${server.url}/api/${path}`, {
+      method,
+      data,
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect(res.ok(), `${path} ${res.status()}`).toBe(true);
+  };
+}
+
+test("find loaded messages only in this bot, without posting or changing the draft", async ({
+  page,
+}, info) => {
+  const server = await startChatServer();
   try {
-    const request = async (method: string, path: string, data: object) => {
-      const res = await page.request.fetch(`${server.url}/api/${path}`, {
-        method,
-        data,
-        headers: { authorization: `Bearer ${server.token}` },
-      });
-      expect(res.ok(), `${path} ${res.status()}`).toBe(true);
-    };
+    const request = chatApi(page, server);
     await request("POST", "setup/complete", {});
     await request("PATCH", "settings", {
       providers: {
@@ -168,6 +176,81 @@ test("find loaded messages only in this bot, without posting or changing the dra
     await page.getByRole("button", { name: "대화 검색 닫기" }).click();
     await expect(input).toHaveCount(0);
     expect(writes).toEqual([]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("return to the end of a long bot chat with one button", async ({ page }, info) => {
+  const server = await startChatServer();
+  try {
+    const request = chatApi(page, server);
+    await request("POST", "setup/complete", {});
+    await request("PATCH", "settings", {
+      providers: {
+        allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+      },
+    });
+    await request("POST", "bots", {
+      botId: "long",
+      slug: "long",
+      displayName: "긴 대화",
+      role: "assistant",
+      agentHarness: "claude",
+      model: discoveredModel,
+    });
+    await request("POST", "bots/long/messages", {
+      content: Array.from({ length: 1000 }, (_, line) => `${line + 1}번째 줄`).join("\n\n"),
+      clientMessageId: "long-qa",
+    });
+    await page.goto(server.launchUrl);
+    const longMessage = page.locator('li[data-message-role="user"]').first();
+    const toEnd = page.getByTestId("bot-chat-latest-btn");
+    const placements = [];
+    for (const [theme, width] of [
+      ["light", 320],
+      ["light", 360],
+      ["light", 390],
+      ["light", 768],
+      ["light", 1024],
+      ["light", 1440],
+      ["dark", 320],
+      ["dark", 1440],
+    ] as const) {
+      await request("PATCH", "settings", { appearance: { language: "ko", theme } });
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(`${server.url}/bots/long`);
+      await expect(page.locator('li[data-message-role="assistant"]')).toBeInViewport();
+      await expect(toEnd).toBeHidden();
+      await longMessage.evaluate((el) => el.scrollIntoView({ block: "start" }));
+      await expect(toEnd).toBeVisible();
+      await page.screenshot({
+        path: info.outputPath(`to-end-${theme}-${width}.png`),
+        animations: "disabled",
+      });
+      const placement = await toEnd.evaluate((el) => {
+        const form = document.querySelector('[data-testid="bot-run-form"]');
+        if (!form) throw new Error("Missing composer");
+        const pill = el.getBoundingClientRect();
+        const dock = form.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return {
+          height: pill.height,
+          gap: dock.top - pill.bottom,
+          centerOffset: Math.abs((pill.left + pill.right - dock.left - dock.right) / 2),
+          paddingX: [style.paddingLeft, style.paddingRight],
+          overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+      placements.push({ theme, width, ...placement });
+      expect(placement.gap).toBeCloseTo(8, 0);
+      expect(placement.centerOffset).toBeLessThanOrEqual(1);
+      expect(placement.overflowX).toBeLessThanOrEqual(0);
+      await toEnd.click();
+      await expect(toEnd).toBeHidden();
+      await expect(page.locator('li[data-message-role="assistant"]')).toBeInViewport();
+    }
+    writeFileSync(info.outputPath("to-end-placements.json"), JSON.stringify(placements, null, 2));
   } finally {
     await server.stop();
   }

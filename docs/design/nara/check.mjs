@@ -585,6 +585,18 @@ const uxPatterns = async ([device, width, height, light]) => {
       show("결과 파일과 실행 가드", { ls }); click(".ofr:nth-of-type(2) .rw"); expect(S.pan === "out" && !Z.al, "보통 파일이 안 열림");
       expect(["a.sh", "a.app", "a.command", "A.SH"].every(x => EXE.test(x)) && !["a.csv", "sh", "a.sh.txt"].some(x => EXE.test(x)), "실행 파일 구분이 다름");
 
+      show("결과 파일과 실행 가드", { ls });
+      const [log, pill] = [$$(".log")[0], $$(".toe")[0]];
+      const shown = top => { log.scrollTop = top; ovf(); return !pill.disabled; };
+      const end = log.scrollHeight - log.clientHeight;
+      expect(!shown(end), "맨 아래인데 맨 아래로가 보임");
+      if (end >= 160 && log.clientHeight >= 160) {
+        expect(!shown(end - 159) && shown(end - 160) && shown(end - 49) && !shown(end - 48), "맨 아래로가 160에서 나타나 48에서 숨지 않음");
+        shown(0); look("맨 아래로");
+        const [face, area] = [pill.firstElementChild.getBoundingClientRect(), $$(".foot > div")[0].getBoundingClientRect()];
+        expect(face.height === (ph() ? 36 : 32) && Math.abs(area.top - face.bottom - 8) <= .5 && Math.abs(face.left + face.right - area.left - area.right) <= 1, `맨 아래로의 자리가 다름 ${face.height}, ${area.top - face.bottom}`);
+      } else expect(!shown(0), "대화가 낮거나 짧은데 맨 아래로가 보임");
+
       if (ph()) {
         show("카드 덱 접음", { ls }); expect($$(".dkc").length === 1 && $$(".dks")[0].innerText.includes("외 2"), "접은 덱이 한 장이 아님");
         const before = $$(".log")[0].clientHeight;
@@ -842,7 +854,8 @@ const suggestions = async () => {
   const show = device => page.evaluate(d => { HD.sxgo(SIT.findIndex(x => x.sg)); S.dev = d; draw(); }, device);
   const value = () => page.inputValue("#msg");
   await show("Mac");
-  const first = await page.innerText(".gh p");
+  const first = await page.innerText(".gh");
+  assert.equal(await page.locator(".ghn, .ghk").count(), 0);
   await page.focus("#msg");
   await page.keyboard.press("Enter");
   assert.equal(await value(), "");
@@ -865,15 +878,20 @@ const suggestions = async () => {
   }
   await page.reload();
   await show("Mac");
+  await page.click(".gh");
+  assert.equal(await value(), first);
+  await page.reload();
+  await show("Mac");
   await page.focus("#msg");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".gh").count(), 0);
   for (const device of ["iPhone", "Android", "모바일 웹"]) {
     await page.reload();
     await show(device);
-    const box = await page.locator(".ghk").boundingBox();
+    assert.equal(await page.locator(".ghn, .ghk").count(), 0);
+    const box = await page.locator(".gh").boundingBox();
     assert.ok(box.width >= 44 && box.height >= 44);
-    await page.click(".ghk");
+    await page.click(".gh");
     assert.equal(await value(), first);
   }
   await page.close();

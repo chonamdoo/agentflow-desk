@@ -73,7 +73,7 @@ import {
   isSendKey,
 } from "./composer-box";
 import { ComposerSubmitButton } from "./composer-frame";
-import { type FollowupControl, FollowupSuggestionBar } from "./followup-suggestion";
+import { type FollowupControl, FollowupSuggestionRow } from "./followup-suggestion";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
@@ -256,7 +256,7 @@ export function Composer({
       voiceStop={onStop}
       voiceStopping={stopping}
       draftKey={draftKey}
-      placeholder={activeFollowup ? activeFollowup.prompt : placeholder}
+      placeholder={placeholder}
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
@@ -270,21 +270,14 @@ export function Composer({
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
       pinnedBanner={pinnedBanner}
-      suggestionBar={
+      suggestionRow={
         activeFollowup && followup ? (
-          <FollowupSuggestionBar
+          <FollowupSuggestionRow
             suggestion={activeFollowup}
             index={followupIndex}
             total={followupList.length}
             sendOnClick={followup.sendOnClick}
             busy={followup.busy}
-            onCycle={() =>
-              setFollowupState({
-                signature: followupSignature,
-                index: (followupIndex + 1) % followupList.length,
-                dismissed: false,
-              })
-            }
             onApply={() => {
               if (followup.sendOnClick) {
                 followup.onSend(activeFollowup.prompt);

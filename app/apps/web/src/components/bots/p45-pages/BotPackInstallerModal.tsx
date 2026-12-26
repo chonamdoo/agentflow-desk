@@ -193,7 +193,7 @@ export function BotPackInstallerModal({
           <div
             role="alert"
             data-testid="loss-report-topology"
-            style={toneSurfaceStyle("needs")}
+            style={toneSurfaceStyle()}
             className="rounded-[var(--r-md)] px-3 py-2 text-xs font-medium"
           >
             <span style={{ color: TONE_VARS.needs }}>
@@ -218,7 +218,7 @@ export function BotPackInstallerModal({
           <ul
             role="alert"
             data-testid="install-blockers"
-            style={toneSurfaceStyle("failed")}
+            style={toneSurfaceStyle()}
             className="flex flex-col gap-1 rounded-[var(--r-md)] px-3 py-2 font-mono text-[length:var(--t-2xs)]"
           >
             {keyedBlockers.map((item) => (

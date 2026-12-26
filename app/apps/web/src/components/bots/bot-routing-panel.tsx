@@ -849,7 +849,7 @@ export function BotRoutingPanel({
               <div
                 role="note"
                 data-testid="binding-shared-warning"
-                style={toneSurfaceStyle("needs")}
+                style={toneSurfaceStyle()}
                 className="flex items-start gap-2 rounded-[9px] px-2.5 py-2 text-[11px] leading-[1.45] text-foreground"
               >
                 <StatusGlyph

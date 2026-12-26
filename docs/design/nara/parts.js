@@ -8,7 +8,7 @@ const ld=(k,x)=>`<i class="ld ${k}">${x??(k=='run'?'<i class="spin" role="img" a
 const lk=(a,t,c)=>`<button class="lk" data-a="${a}">${t}${c?i('r',16):''}</button>`
 const kv=L=>`<dl class="kv">${L.map(l=>`<dt>${l[0]}</dt><dd class="num ${l[2]||''}">${l[1]}</dd>`).join('')}</dl>`
 const li0=(l,t,s,v,b,k)=>`<div class="rw">${l}<span class="tx"><b>${t}</b>${s?`<small class="num">${s}</small>`:''}</span>${v?`<em class="${k||''}">${v}</em>`:''}${b||''}</div>`
-const GH=(t,g)=>{if(!g||!g.length)return`<textarea aria-label="메시지" id="msg" placeholder="${t}"></textarea>`;const n=(S.sgi||0)%g.length,now=S.dev&&Z.v['conv//추천 문구를 누르면']=='바로 보내기';return`<div class="tw"><textarea aria-label="메시지" id="msg" aria-description="추천: ${g[n]}"></textarea><div class="gh"><p id="sgh" aria-hidden="true">${g[n]}</p>${g.length>1?`<button class="ghn num" data-a="sgn" aria-label="다른 추천 보기, ${g.length}개 중 ${n+1}번째">${n+1}/${g.length}</button>`:''}<button class="ghk" data-a="sga" aria-label="${now?'추천 문구 바로 보내기':'추천 문구 넣기'}">${now?'보내기':ph()?'넣기':'Tab'}</button></div></div>`}
+const GH=(t,g)=>{if(!g||!g.length)return`<textarea aria-label="메시지" id="msg" placeholder="${t}"></textarea>`;const n=(S.sgi||0)%g.length,now=S.dev&&Z.v['conv//추천 문구를 누르면']=='바로 보내기';return`<div class="tw"><button type="button" class="gh" id="sgh" data-a="sga" aria-label="${now?'추천 문구 바로 보내기':'추천 문구 넣기'}: ${g[n]}">${g[n]}</button><textarea aria-label="메시지" id="msg" placeholder="${t}" aria-description="추천: ${g[n]}"></textarea></div>`}
 const pt=(p,h,c='',t='div',x='')=>`<${t} data-part="${p}" class="${c} ${S.mark==p?'hit':''}" ${x}>${h}</${t}>`
 const act=(a,t,c='',x='')=>`<button class="b ${c}" data-a="${a}" ${x}>${t}</button>`
 const sk=n=>`<div class="sk" role="status" aria-label="불러오는 중">${'<i></i>'.repeat(n||3)}</div>`
@@ -16,6 +16,7 @@ const C={
 head:(t,sub,acts,back)=>pt('head',`${back||''}<div class="ti"><h1>${t}</h1>${sub?`<small>${sub}</small>`:''}</div>${acts}`,'head','header'),
 me:t=>pt('msg',t,'me','p'),
 msg:(w,t,o={})=>pt('msg',`${wi(w,20)}<div><div class="nm">${wn(w)}<button class="ib mm" data-a="sheet:n_c_msg" aria-label="이 답으로 할 일">${i('dots',16)}</button></div>${t}${o.src?lk('pan:'+o.src,'근거 '+(o.n||''),1):''}</div>`,'say0'),
+toe:()=>pt('msg',`<span>${i('up',16)}맨 아래로</span>`,'toe','button','data-a="toe" data-shape="맨 아래로" disabled'),
 sure:(k,t)=>`<div class="cl"><span class="mk ${k}">${i({y:'ok',g:'spark',n:'warn',x:'x'}[k],16)}${{y:'확인함',g:'추측',n:'확인 안 됨',x:'틀림'}[k]}</span><p>${t}</p></div>`,
 run:(w,t,time,st='done',d='')=>{const id='r'+t,op=S.open[id];return pt('run',`<button class="rl0" data-a="open:${esc(id)}" ${d?`aria-expanded="${!!op}"`:'disabled'}>${ld(st=='done'?'ok':st)}<span class="rt">${t}${d?i('r',16):''}</span><time class="num">${time}</time>${who(w)}</button>${op&&d?`<div class="rd">${d}</div>`:''}`,'run '+st)},
 team:(t,a,b,left,L)=>{const id='t'+t,op=S.open[id];return pt('run',`<button class="rl0" data-a="open:${esc(id)}" aria-expanded="${!!op}">${ld(a<b?'run':'ok')}<span class="rt">${t}${i('r',16)}</span><time class="num">${a}/${b}${left?` · ${left}`:''}</time>${who(L.slice(0,3).map(x=>x[0]))}</button>${a<b?`<div class="br"><i style="width:${a/b*100}%"></i></div>`:''}${op?`<div class="rd">${L.map(x=>`<div class="sh"><span>${x[1]}</span><b class="num">${x[2]}</b>${who(x[0])}</div>`).join('')}</div>`:''}`,'run team'+(a<b?' going':''))},

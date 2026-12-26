@@ -58,7 +58,6 @@ export function DeleteSessionDialog({
         <AlertDialogFooter>
           <AlertDialogCancel disabled={actions.deleting}>{t("ambient.cancel")}</AlertDialogCancel>
           <AlertDialogAction
-            variant="destructive"
             data-testid="confirm-permanent-delete-btn"
             disabled={actions.deleteBlocked !== null}
             onClick={(event) => {

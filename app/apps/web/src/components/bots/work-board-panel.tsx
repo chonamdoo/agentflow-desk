@@ -454,15 +454,17 @@ export function CollapsibleWorkBoard({
         aria-expanded={open}
         aria-controls="work-board-collapsible-body"
         onClick={() => setOpen((prev) => !prev)}
-        className={`flex min-h-11 w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs ${AF_SURFACE_CARD}`}
+        className={`flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-xs whitespace-nowrap max-md:px-3 ${AF_SURFACE_CARD}`}
       >
-        <span className="flex flex-wrap items-center gap-2">
+        <span className="flex min-w-0 items-center gap-2 max-md:gap-1.5">
           {open ? (
             <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           ) : (
             <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           )}
-          <span className="font-semibold text-foreground">{t("bots.board.title")}</span>
+          <span className="min-w-0 truncate font-semibold text-foreground">
+            {t("bots.board.title")}
+          </span>
           {ready ? (
             <>
               <ToneBadge tone="running" glyph="working" className="text-foreground">
@@ -483,7 +485,7 @@ export function CollapsibleWorkBoard({
             </span>
           ) : null}
         </span>
-        <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+        <span className="shrink-0 text-[length:var(--t-2xs)] text-muted-foreground max-md:hidden">
           {t(open ? "bots.board.collapse" : "bots.board.expand")}
         </span>
       </button>

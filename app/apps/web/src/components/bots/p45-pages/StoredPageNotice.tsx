@@ -81,7 +81,7 @@ export function StoredPageNotice({
       ) : (
         <div
           className="flex flex-col gap-(--s1u) rounded-lg px-(--s3u) py-(--s2_5u) text-[length:var(--t-ui)] wrap-anywhere"
-          style={toneSurfaceStyle(tone)}
+          style={toneSurfaceStyle()}
         >
           <strong>{text.message}</strong>
           <span>{text.detail ?? error}</span>

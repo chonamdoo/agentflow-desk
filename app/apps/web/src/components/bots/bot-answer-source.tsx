@@ -78,7 +78,7 @@ function AnswerChangeItem({ change }: { readonly change: BotAnswerChange }) {
   return (
     <li
       data-testid="bot-answer-change"
-      style={change.blocked ? toneSurfaceStyle("needs") : undefined}
+      style={change.blocked ? toneSurfaceStyle() : undefined}
       className="flex flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border border-line bg-[var(--sunk)] px-[var(--s3u)] py-[var(--s2_5u)] text-[length:var(--t-ui)]"
     >
       <span className="break-words font-semibold text-foreground">{change.displayName}</span>

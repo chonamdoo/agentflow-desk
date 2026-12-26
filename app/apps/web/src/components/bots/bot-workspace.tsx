@@ -84,6 +84,7 @@ import {
   type RoomState,
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
+import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
 import { type CodeDenClient, useOptionalClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
@@ -104,6 +105,8 @@ import {
 } from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
+import { cn } from "@/lib/utils";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { useBotConversationSendStore, useBotSendPending } from "@/stores/bot-conversation-send";
 import {
@@ -1320,6 +1323,12 @@ function findOuterScrollParent(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
+function botChatScroller(listEl: HTMLElement): HTMLElement | null {
+  return hasOverflowScrollY(listEl) && listEl.scrollHeight > listEl.clientHeight
+    ? listEl
+    : findOuterScrollParent(listEl);
+}
+
 function computeOuterScrollTop(
   parent: HTMLElement,
   listEl: HTMLElement,
@@ -1424,11 +1433,13 @@ export function BotWorkspace({
   const [botFilesBusy, setBotFilesBusy] = useState(false);
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
+  const botThreadContentRef = useRef<HTMLDivElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const messageSearchRef = useRef<BotMessageSearchHandle>(null);
   const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
+  const [botAwayFromEnd, setBotAwayFromEnd] = useState(false);
   const olderScrollAnchorRef = useRef<{
     readonly botId: string;
     readonly firstId: string | null;
@@ -3558,12 +3569,12 @@ export function BotWorkspace({
     setMentionDismissedAt(null);
   }, [activeHandle]);
 
-  const scrollBotChatToBottom = useCallback(() => {
+  const scrollBotChatToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
     const listEl = botRunsListRef.current;
     if (!listEl) return;
     const scrollTarget = (el: HTMLElement, top: number) => {
       if (typeof el.scrollTo === "function") {
-        el.scrollTo({ top, behavior: "auto" });
+        el.scrollTo({ top, behavior });
       } else {
         el.scrollTop = top;
       }
@@ -3582,20 +3593,32 @@ export function BotWorkspace({
     if (selectedView !== "bot" || !activeBot?.botId) return;
     const listEl = botRunsListRef.current;
     if (!listEl) return;
-    const scrollEl =
-      hasOverflowScrollY(listEl) && listEl.scrollHeight > listEl.clientHeight
-        ? listEl
-        : findOuterScrollParent(listEl);
+    const scrollEl = botChatScroller(listEl);
     if (!scrollEl) return;
+    const distanceToEnd = () =>
+      (scrollEl === listEl
+        ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+        : computeOuterScrollTop(scrollEl, listEl, botRunFormRef.current)) - scrollEl.scrollTop;
     const onScroll = () => {
-      const targetTop =
-        scrollEl === listEl
-          ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
-          : computeOuterScrollTop(scrollEl, listEl, botRunFormRef.current);
-      botScrollStickRef.current = Math.abs(targetTop - scrollEl.scrollTop) < 48;
+      botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
     };
     scrollEl.addEventListener("scroll", onScroll, { passive: true });
-    return () => scrollEl.removeEventListener("scroll", onScroll);
+    const contentEl =
+      botThreadContentRef.current && scrollEl.contains(botThreadContentRef.current)
+        ? botThreadContentRef.current
+        : listEl;
+    const stopObserving = observeScrollEnd({
+      scroller: scrollEl,
+      content: contentEl,
+      distanceToEnd,
+      isFollowing: () => botScrollStickRef.current,
+      onChange: setBotAwayFromEnd,
+    });
+    return () => {
+      scrollEl.removeEventListener("scroll", onScroll);
+      stopObserving();
+      setBotAwayFromEnd(false);
+    };
   }, [activeBot?.botId, selectedView]);
 
   const lastBotMessage = chronologicalMessages.at(-1);
@@ -3690,7 +3713,7 @@ export function BotWorkspace({
     }
     botScrollStickRef.current = true;
     scrollBotChatToBottom();
-    requestAnimationFrame(scrollBotChatToBottom);
+    requestAnimationFrame(() => scrollBotChatToBottom());
     const submittedBotId = activeBot.botId;
     const attachedBotMaterial = botMaterialRef;
     const submittedModelEntry =
@@ -4324,7 +4347,7 @@ export function BotWorkspace({
         {botHoldsScreen ? (
           <div
             data-testid="live-computer-banner"
-            style={toneSurfaceStyle(activeComputerMeta?.tone ?? "running")}
+            style={toneSurfaceStyle()}
             className="flex flex-col gap-3 rounded-[var(--r-md)] p-3 text-xs"
           >
             <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -4379,7 +4402,7 @@ export function BotWorkspace({
                 className="ds-card-enter flex flex-col gap-3 border-t border-[var(--line,var(--border))] pt-3"
               >
                 <div
-                  style={toneSurfaceStyle(activeComputerMeta?.tone ?? "idle")}
+                  style={toneSurfaceStyle()}
                   className="flex flex-wrap items-center gap-3 rounded-[var(--r-md)] p-3"
                 >
                   <BotAvatar
@@ -5039,6 +5062,8 @@ export function BotWorkspace({
           {activeBotCards.length > 0 ? (
             <div
               data-testid="bot-inline-approvals"
+              data-part="ask"
+              data-state="waiting"
               className="flex flex-col gap-2.5 border-t border-[var(--line,var(--border))] pt-3"
             >
               <div className="flex items-center justify-between gap-2">
@@ -5070,13 +5095,25 @@ export function BotWorkspace({
         ref={botRunFormRef}
         data-testid="bot-run-form"
         onSubmit={handleDirectRunSubmit}
-        className={renderBotChrome ? "message-dock" : "message-dock mt-auto"}
+        className={cn("message-dock relative", !renderBotChrome && "mt-auto")}
       >
+        <ScrollToEndPill
+          visible={botAwayFromEnd}
+          testId="bot-chat-latest-btn"
+          className="bottom-full mb-2"
+          onSelect={() => {
+            const listEl = botRunsListRef.current;
+            const scrollEl = listEl && botChatScroller(listEl);
+            if (!scrollEl) return;
+            botScrollStickRef.current = true;
+            jumpToEnd(scrollEl, scrollBotChatToBottom);
+          }}
+        />
         {viewOnly ? (
           <p
             role="status"
             data-testid="bot-view-only-notice"
-            style={toneSurfaceStyle("needs")}
+            style={toneSurfaceStyle()}
             className="mx-3.5 mt-3 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
           >
             {VIEW_ONLY_SEND_REASON}
@@ -5930,10 +5967,7 @@ export function BotWorkspace({
               ) : null}
 
               {activeRoomHalted ? (
-                <div
-                  style={toneSurfaceStyle("taint")}
-                  className="rounded-[var(--r-md)] p-3.5 text-xs"
-                >
+                <div style={toneSurfaceStyle()} className="rounded-[var(--r-md)] p-3.5 text-xs">
                   <p
                     className="flex items-center gap-1.5 font-semibold"
                     style={{ color: TONE_VARS.taint }}
@@ -6329,7 +6363,7 @@ export function BotWorkspace({
                     <p
                       role="status"
                       data-testid="room-view-only-notice"
-                      style={toneSurfaceStyle("needs")}
+                      style={toneSurfaceStyle()}
                       className="mx-3.5 mt-3 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
                     >
                       {VIEW_ONLY_SEND_REASON}
@@ -6867,7 +6901,7 @@ export function BotWorkspace({
           {viewOnly ? (
             <p
               data-testid="inspector-view-only-notice"
-              style={toneSurfaceStyle("needs")}
+              style={toneSurfaceStyle()}
               className="rounded-[var(--r-md)] px-3 py-2 text-xs"
             >
               {VIEW_ONLY_CHANGE_REASON}
@@ -6970,7 +7004,7 @@ export function BotWorkspace({
                   <div
                     data-testid="bot-subagent-config-corrupt-banner"
                     role="alert"
-                    style={toneSurfaceStyle("failed")}
+                    style={toneSurfaceStyle()}
                     className="mt-2.5 rounded-[var(--r-md)] p-2.5 text-xs"
                   >
                     <p className="font-semibold" style={{ color: TONE_VARS.failed }}>
@@ -7304,7 +7338,7 @@ export function BotWorkspace({
                   </div>
                   {activeBot.usageSummary.detectorAlert ? (
                     <div
-                      style={toneSurfaceStyle("needs")}
+                      style={toneSurfaceStyle()}
                       className="rounded-[var(--r-md)] p-2.5 text-xs font-medium"
                     >
                       <span style={{ color: TONE_VARS.needs }}>
@@ -7649,7 +7683,10 @@ export function BotWorkspace({
       selectedView === "empty" ? (
         emptySectionNode
       ) : selectedView === "bot" && activeBot ? (
-        <div className="mx-auto flex min-h-full w-full max-w-[var(--sz-composer-max-width)] shrink-0 flex-col gap-[var(--s3_5u)]">
+        <div
+          ref={botThreadContentRef}
+          className="mx-auto flex min-h-full w-full max-w-[var(--sz-composer-max-width)] shrink-0 flex-col gap-[var(--s3_5u)]"
+        >
           {botThreadBeforeForm}
           {botThreadAfterForm}
         </div>
@@ -7710,7 +7747,10 @@ export function BotWorkspace({
                 {botHeaderRow}
               </div>
             </div>
-            <div className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-1 flex-col gap-[var(--s3_5u)]">
+            <div
+              ref={botThreadContentRef}
+              className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-1 flex-col gap-[var(--s3_5u)]"
+            >
               {botThreadBeforeForm}
               {botRunFormNode}
               {botThreadAfterForm}

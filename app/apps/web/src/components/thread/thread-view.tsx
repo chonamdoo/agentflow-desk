@@ -314,6 +314,9 @@ export function ThreadView({
           earlier={history ? undefined : earlier}
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
+          hideScrollToEnd={
+            !history && !isArchivedRole(session) && Boolean(pinnedQuestion || suppressFollowups)
+          }
           contentClassName="pb-12"
           footer={history ? undefined : <SessionToolApprovalsList sessionId={sessionId} />}
         />

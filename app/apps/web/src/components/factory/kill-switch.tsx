@@ -310,10 +310,7 @@ export function KillSwitchButton({
             )}
             <AlertDialogFooter>
               <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={() => act(confirm)}
-                variant={confirm === "now" ? "destructive" : "default"}
-              >
+              <AlertDialogAction onClick={() => act(confirm)}>
                 {confirm === "release"
                   ? "Release"
                   : confirm === "drain"

@@ -8,13 +8,12 @@ export interface FollowupControl {
   readonly onSend: (prompt: string) => void;
 }
 
-export function FollowupSuggestionBar({
+export function FollowupSuggestionRow({
   suggestion,
   index,
   total,
   sendOnClick,
   busy,
-  onCycle,
   onApply,
 }: {
   readonly suggestion: FollowupSuggestion;
@@ -22,53 +21,26 @@ export function FollowupSuggestionBar({
   readonly total: number;
   readonly sendOnClick: boolean;
   readonly busy: boolean;
-  readonly onCycle: () => void;
   readonly onApply: () => void;
 }) {
   const { t } = useI18n();
-  const actionLabel = t(sendOnClick ? "composer.followup.send" : "composer.followup.insert");
-  const actionAria = t(
-    sendOnClick ? "composer.followup.sendAria" : "composer.followup.insertAria",
-    { label: suggestion.label ?? suggestion.prompt },
-  );
+  const { prompt } = suggestion;
   return (
-    <div
-      data-testid="composer-followup-suggestion"
-      className="flex flex-wrap items-center justify-end gap-1.5 px-3 pb-1.5"
-    >
+    <div data-testid="composer-followup-suggestion" className="min-w-0">
       <span role="status" className="sr-only">
-        {t("composer.followup.status", {
-          current: index + 1,
-          total,
-          prompt: suggestion.prompt,
-        })}
+        {t("composer.followup.status", { current: index + 1, total, prompt })}
       </span>
-      {total > 1 ? (
-        <button
-          type="button"
-          data-testid="composer-followup-cycle"
-          aria-label={t("composer.followup.cycleAria", { current: index + 1, total })}
-          onClick={onCycle}
-          className="nara-focus-inset inline-flex min-h-7 items-center rounded-[var(--r-pill)] bg-[var(--s2)] px-2.5 text-2xs font-medium text-[var(--fg3)] tabular-nums transition-colors hover:bg-[var(--s3)] hover:text-[var(--fg)] pointer-coarse:min-h-11 pointer-coarse:px-3"
-        >
-          {index + 1}/{total}
-        </button>
-      ) : null}
       <button
         type="button"
         data-testid="composer-followup-apply"
-        title={suggestion.prompt}
-        aria-label={actionAria}
+        aria-label={t(sendOnClick ? "composer.followup.sendAria" : "composer.followup.insertAria", {
+          prompt,
+        })}
         disabled={sendOnClick && busy}
         onClick={onApply}
-        className="nara-focus-inset inline-flex min-h-7 items-center gap-1.5 rounded-[var(--r-pill)] bg-[var(--s2)] px-2.5 text-2xs font-medium text-[var(--fg2)] transition-colors hover:bg-[var(--s3)] hover:text-[var(--fg)] disabled:opacity-[var(--op-disabled)] pointer-coarse:min-h-11 pointer-coarse:px-3"
+        className="nara-focus-inset block max-h-[min(260px,45dvh)] min-h-11 w-full overflow-y-auto rounded-[var(--r-md)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-left wrap-anywhere whitespace-pre-wrap text-[var(--fg3)] transition-colors scroll-thin enabled:hover:bg-[var(--s3)] enabled:hover:text-[var(--fg)] disabled:cursor-not-allowed"
       >
-        <span>{actionLabel}</span>
-        {!sendOnClick ? (
-          <kbd className="hidden rounded bg-[var(--s1)] px-1 font-mono text-3xs text-[var(--fg3)] sm:inline">
-            Tab
-          </kbd>
-        ) : null}
+        {prompt}
       </button>
     </div>
   );

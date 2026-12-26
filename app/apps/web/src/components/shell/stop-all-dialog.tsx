@@ -301,7 +301,6 @@ export function StopAllDialog({ live = LIVE_BOTS_STATUS }: { live?: boolean }) {
           {!active ? (
             <Button
               type="button"
-              variant="destructive"
               data-testid="ambient-estop-confirm"
               pending={busy}
               onClick={() => void toggle(true)}

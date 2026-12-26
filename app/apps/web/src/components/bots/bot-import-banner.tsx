@@ -44,7 +44,7 @@ export function BotImportBanner({ candidates, onApplyImport }: BotImportBannerPr
   return (
     <div
       data-testid="bring-it-over-banner"
-      style={toneSurfaceStyle("needs")}
+      style={toneSurfaceStyle()}
       className="flex flex-col gap-2 rounded-[var(--r-md)] px-3 py-2.5 text-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">

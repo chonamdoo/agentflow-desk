@@ -203,6 +203,8 @@ async function measureHitTargets(
   return results;
 }
 
+const SCROLLED_UP_HEIGHT = 680;
+
 async function measureLatestVisibleAndSettled(
   page: Page,
   rootFontPx: number,
@@ -226,7 +228,6 @@ async function measureLatestVisibleAndSettled(
     const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
     const card = document.querySelector(`[data-testid="${tid}"]`);
-    const latestRect = latestBtn ? latestBtn.getBoundingClientRect() : null;
     const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
     const cardRect = card ? card.getBoundingClientRect() : null;
     const cardVisibleHeight =
@@ -237,45 +238,6 @@ async function measureLatestVisibleAndSettled(
               Math.max(cardRect.top, scrollerRect.top),
           )
         : 0;
-    const intersects = (a: DOMRect, b: DOMRect) =>
-      a.width > 0 &&
-      a.height > 0 &&
-      b.width > 0 &&
-      b.height > 0 &&
-      a.left < b.right &&
-      a.right > b.left &&
-      a.top < b.bottom &&
-      a.bottom > b.top;
-
-    let overlappingSelectors: string[] = [];
-    if (latestRect && scrollerRect && card) {
-      const targets = card.querySelectorAll(
-        "p, dd, dt, span, pre, input, button, [data-testid='approval-scope-mismatch-notice'], [data-testid='approval-blocked-reason']",
-      );
-      overlappingSelectors = Array.from(targets)
-        .filter((el) => {
-          const r = el.getBoundingClientRect();
-          const clippedTop = Math.max(r.top, scrollerRect.top);
-          const clippedBottom = Math.min(r.bottom, scrollerRect.bottom);
-          if (clippedBottom <= clippedTop) return false;
-          const visibleRect = new DOMRect(r.left, clippedTop, r.width, clippedBottom - clippedTop);
-          return intersects(latestRect, visibleRect);
-        })
-        .map((el) => el.getAttribute("data-testid") || el.tagName.toLowerCase());
-    }
-
-    let latestHitSelf = false;
-    if (latestBtn && latestRect && latestRect.width > 0 && latestRect.height > 0) {
-      const topEl = document.elementFromPoint(
-        latestRect.left + latestRect.width / 2,
-        latestRect.top + latestRect.height / 2,
-      );
-      latestHitSelf = Boolean(topEl && (topEl === latestBtn || latestBtn.contains(topEl)));
-    }
-
-    const latestOverlapsScroller =
-      latestRect && scrollerRect ? latestRect.top < scrollerRect.bottom - 0.5 : false;
-
     return {
       viewportWidth: window.innerWidth,
       rootFontSize: getComputedStyle(document.documentElement).fontSize,
@@ -284,13 +246,7 @@ async function measureLatestVisibleAndSettled(
       bodyBg: getComputedStyle(document.body).backgroundColor,
       cardPresent: Boolean(card),
       cardVisibleHeight: Math.round(cardVisibleHeight),
-      latestVisible: Boolean(latestRect && latestRect.height > 0),
-      latestLabel: latestBtn?.textContent?.trim() ?? "",
-      latestHitSelf,
-      latestTop: latestRect ? Math.round(latestRect.top) : null,
-      scrollerBottom: scrollerRect ? Math.round(scrollerRect.bottom) : null,
-      latestOverlapsScroller,
-      latestOverlapsCardTargets: overlappingSelectors.length,
+      latestVisible: Boolean(latestBtn && getComputedStyle(latestBtn).visibility === "visible"),
     };
   }, cardTestId);
 
@@ -298,9 +254,44 @@ async function measureLatestVisibleAndSettled(
     await page.screenshot({ path: screenshotPath });
   }
 
+  const viewport = page.viewportSize();
+  if (!viewport) throw new Error("viewport size is required");
   const latestBtnLoc = page.getByTestId("transcript-latest-btn");
+  await page.setViewportSize({ width: viewport.width, height: SCROLLED_UP_HEIGHT });
+  await page.getByTestId("transcript-scroll").evaluate((el) => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  await expect(page.getByTestId(cardTestId)).not.toBeInViewport();
   await expect(latestBtnLoc).toBeVisible();
+  await expect(latestBtnLoc).toHaveText("맨 아래로");
+  const pill = await latestBtnLoc.evaluate((el) => {
+    const scroller = document.querySelector('[data-testid="transcript-scroll"]');
+    if (!scroller) throw new Error("transcript scroller is missing");
+    const rect = el.getBoundingClientRect();
+    const area = scroller.getBoundingClientRect();
+    return {
+      gap: area.bottom - rect.bottom,
+      centerOffset: Math.abs((rect.left + rect.right - area.left - area.right) / 2),
+      distance: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop,
+    };
+  });
+  if (screenshotPath) {
+    await page.screenshot({
+      path: screenshotPath.replace(/\.png$/, "-scrolled-up.png"),
+      animations: "disabled",
+    });
+  }
   await latestBtnLoc.click();
+  await expect(latestBtnLoc).toBeHidden();
+  await expect
+    .poll(() =>
+      page
+        .getByTestId("transcript-scroll")
+        .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),
+    )
+    .toBeLessThanOrEqual(48);
+  await page.setViewportSize(viewport);
   await page.waitForTimeout(160);
 
   const bottomSettledState = await page.evaluate((tid) => {
@@ -318,7 +309,7 @@ async function measureLatestVisibleAndSettled(
           )
         : 0;
     return {
-      latestVisible: Boolean(latestBtn),
+      latestVisible: Boolean(latestBtn && getComputedStyle(latestBtn).visibility === "visible"),
       cardPresent: Boolean(card),
       cardVisibleHeight: Math.round(cardVisibleHeight),
       overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
@@ -326,10 +317,10 @@ async function measureLatestVisibleAndSettled(
   }, cardTestId);
 
   const hitTargets = await measureHitTargets(page, cardTestId, controlTestIds);
-  return { latestVisibleState, bottomSettledState, hitTargets };
+  return { latestVisibleState, pill, bottomSettledState, hitTargets };
 }
 
-test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit blocked (actionHash != version) + 320px real touch toggle/revision/deny, Bash approve 1x execution, non-overlapping Latest bar", async ({
+test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit blocked (actionHash != version) + 320px real touch toggle/revision/deny, Bash approve 1x execution, scroll-to-end pill hidden while the card is on screen", async ({
   browser,
 }) => {
   test.setTimeout(150_000);
@@ -622,11 +613,10 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(narrow320Dark.latestVisibleState.overflowX).toBe(0);
     expect(narrow320Dark.latestVisibleState.cardPresent).toBe(true);
     expect(narrow320Dark.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
-    expect(narrow320Dark.latestVisibleState.latestVisible).toBe(true);
-    expect(narrow320Dark.latestVisibleState.latestLabel).toBe("최신으로");
-    expect(narrow320Dark.latestVisibleState.latestHitSelf).toBe(true);
-    expect(narrow320Dark.latestVisibleState.latestOverlapsScroller).toBe(false);
-    expect(narrow320Dark.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(narrow320Dark.latestVisibleState.latestVisible).toBe(false);
+    expect(narrow320Dark.pill.gap).toBeCloseTo(12, 0);
+    expect(narrow320Dark.pill.centerOffset).toBeLessThanOrEqual(1);
+    expect(narrow320Dark.pill.distance).toBeGreaterThanOrEqual(160);
     expect(narrow320Dark.bottomSettledState.latestVisible).toBe(false);
     expect(narrow320Dark.bottomSettledState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
     for (const tid of editControls) {
@@ -661,11 +651,10 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(narrow320Light.latestVisibleState.overflowX).toBe(0);
     expect(narrow320Light.latestVisibleState.cardPresent).toBe(true);
     expect(narrow320Light.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
-    expect(narrow320Light.latestVisibleState.latestVisible).toBe(true);
-    expect(narrow320Light.latestVisibleState.latestLabel).toBe("최신으로");
-    expect(narrow320Light.latestVisibleState.latestHitSelf).toBe(true);
-    expect(narrow320Light.latestVisibleState.latestOverlapsScroller).toBe(false);
-    expect(narrow320Light.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(narrow320Light.latestVisibleState.latestVisible).toBe(false);
+    expect(narrow320Light.pill.gap).toBeCloseTo(12, 0);
+    expect(narrow320Light.pill.centerOffset).toBeLessThanOrEqual(1);
+    expect(narrow320Light.pill.distance).toBeGreaterThanOrEqual(160);
     expect(narrow320Light.bottomSettledState.latestVisible).toBe(false);
     for (const tid of editControls) {
       expect(narrow320Light.hitTargets[tid]?.hit).toBe(true);
@@ -738,11 +727,10 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(wide1280Dark.latestVisibleState.overflowX).toBe(0);
     expect(wide1280Dark.latestVisibleState.cardPresent).toBe(true);
     expect(wide1280Dark.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
-    expect(wide1280Dark.latestVisibleState.latestVisible).toBe(true);
-    expect(wide1280Dark.latestVisibleState.latestLabel).toBe("최신으로");
-    expect(wide1280Dark.latestVisibleState.latestHitSelf).toBe(true);
-    expect(wide1280Dark.latestVisibleState.latestOverlapsScroller).toBe(false);
-    expect(wide1280Dark.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(wide1280Dark.latestVisibleState.latestVisible).toBe(false);
+    expect(wide1280Dark.pill.gap).toBeCloseTo(8, 0);
+    expect(wide1280Dark.pill.centerOffset).toBeLessThanOrEqual(1);
+    expect(wide1280Dark.pill.distance).toBeGreaterThanOrEqual(160);
     expect(wide1280Dark.bottomSettledState.latestVisible).toBe(false);
     for (const tid of bashControls) {
       expect(wide1280Dark.hitTargets[tid]?.hit).toBe(true);
@@ -760,11 +748,10 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(wide1280Light.latestVisibleState.overflowX).toBe(0);
     expect(wide1280Light.latestVisibleState.cardPresent).toBe(true);
     expect(wide1280Light.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
-    expect(wide1280Light.latestVisibleState.latestVisible).toBe(true);
-    expect(wide1280Light.latestVisibleState.latestLabel).toBe("최신으로");
-    expect(wide1280Light.latestVisibleState.latestHitSelf).toBe(true);
-    expect(wide1280Light.latestVisibleState.latestOverlapsScroller).toBe(false);
-    expect(wide1280Light.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(wide1280Light.latestVisibleState.latestVisible).toBe(false);
+    expect(wide1280Light.pill.gap).toBeCloseTo(8, 0);
+    expect(wide1280Light.pill.centerOffset).toBeLessThanOrEqual(1);
+    expect(wide1280Light.pill.distance).toBeGreaterThanOrEqual(160);
     expect(wide1280Light.bottomSettledState.latestVisible).toBe(false);
     for (const tid of bashControls) {
       expect(wide1280Light.hitTargets[tid]?.hit).toBe(true);

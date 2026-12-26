@@ -111,6 +111,7 @@ import {
   onLiveEvent,
   onRoomProgressEvent,
 } from "@/lib/realtime";
+import { cn } from "@/lib/utils";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
 import { subscribeBotConversationAuthAndScope } from "@/stores/bot-conversation-scope";
@@ -2425,7 +2426,13 @@ function ScopedBotsPage({
   };
 
   const collapsibleWorkBoard = (
-    <div className="shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0">
+    <div
+      className={cn(
+        "shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0",
+        activeView === "bot" && "short-phone:hidden",
+        activeView === "room" && "max-md:hidden short-viewport:hidden",
+      )}
+    >
       <CollapsibleWorkBoard
         projection={workBoard.projection}
         filter={workBoard.filter}

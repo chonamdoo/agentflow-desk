@@ -428,6 +428,8 @@ export function BotBrowserCard({
       {state.pendingApproval ? (
         <article
           data-testid="bot-browser-approval-card"
+          data-part="ask"
+          data-state="waiting"
           className="rounded-[var(--r-xl,16px)] border-l-[3px] border-l-[var(--ember)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
           style={{
             boxShadow:

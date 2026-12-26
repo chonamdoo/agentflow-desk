@@ -94,12 +94,7 @@ function RestoreDialog({ backup, onClose }: { backup: BotBackup; onClose: () => 
               {t("settings.backup.copy")}
             </Button>
           ) : (
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={check.isPending}
-              onClick={() => check.mutate()}
-            >
+            <Button type="button" disabled={check.isPending} onClick={() => check.mutate()}>
               {t(check.isPending ? "settings.backup.checking" : "settings.backup.confirm")}
             </Button>
           )}

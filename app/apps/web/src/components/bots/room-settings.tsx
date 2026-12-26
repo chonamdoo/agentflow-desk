@@ -302,7 +302,6 @@ export function EndRoomButton({
         <AlertDialogFooter>
           <AlertDialogCancel disabled={ending}>{t("ambient.cancel")}</AlertDialogCancel>
           <AlertDialogAction
-            variant="destructive"
             disabled={ending}
             onClick={(event) => {
               event.preventDefault();
