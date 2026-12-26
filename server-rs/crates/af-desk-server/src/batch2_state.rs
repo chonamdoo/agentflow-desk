@@ -242,6 +242,15 @@ impl Batch2State {
         self.direct_api.set_keystore(keystore);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_provider_login_sessions(
+        mut self,
+        manager: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
+    ) -> Self {
+        self.provider_login_sessions = manager;
+        self
+    }
+
     pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {
         let id = new_uuid();
         let now = Instant::now();

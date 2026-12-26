@@ -192,6 +192,17 @@ const REGISTRATION: &ProviderRegistration = ProviderId::Codex.registration();
 
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
+    const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+        af_protocol::ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: true,
+            concurrent_multi_account: true,
+            per_account_usage_source: true,
+            latest_version_check: true,
+            opt_in_auto_update: false,
+        };
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: REGISTRATION.id,
         aliases: REGISTRATION.aliases,
@@ -294,6 +305,135 @@ impl ProviderAdapter for CodexAdapter {
             install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
         },
     };
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        let mut payload = super::build_default_login_command_payload(
+            &Self::DESCRIPTOR,
+            account_id,
+            data_dir,
+            validated_profile_dir,
+        )?;
+        if let (Some(pdir), Some(login_command)) = (
+            validated_profile_dir,
+            Self::DESCRIPTOR.setup.sign_in_command(),
+        ) && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "command".to_string(),
+                Value::String(super::codex_auth::format_codex_isolated_login_command(
+                    pdir,
+                    login_command,
+                )),
+            );
+        }
+        Some(payload)
+    }
+
+    async fn probe_account_identity(
+        &self,
+        ctx: &super::AccountIdentityProbeContext<'_>,
+    ) -> super::AccountIdentityProbeOutcome {
+        let desc = &Self::DESCRIPTOR;
+        let Some(bin) = crate::setup_status::find_executable(desc.binary_name, ctx.probe_env)
+        else {
+            let snap = crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+            ));
+            return super::AccountIdentityProbeOutcome {
+                verification_state:
+                    crate::account_auth_runtime::AccountVerificationState::Unverified,
+                isolation_status: crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+                identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+                error_message: snap.error_message.clone(),
+                snapshot: Some(snap),
+            };
+        };
+        let isolated =
+            ctx.account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+        if isolated && ctx.profile_dir.is_none() {
+            let snap = crate::provider_secrets_store::AccountProbeSnapshot::error(
+                "격리된 프로필 경로가 누락되었습니다".to_string(),
+            );
+            return super::AccountIdentityProbeOutcome {
+                verification_state:
+                    crate::account_auth_runtime::AccountVerificationState::Unverified,
+                isolation_status: crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+                identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+                error_message: snap.error_message.clone(),
+                snapshot: Some(snap),
+            };
+        }
+        let prev_map = crate::provider_secrets_store::read_probes_map(ctx.data_dir);
+        let prev_snap = prev_map.get(ctx.account_id);
+        let snap = super::codex_auth::probe_codex_account_for_route(
+            super::codex_auth::CodexRouteProbeInput {
+                bin: &bin,
+                data_dir: ctx.data_dir,
+                account: ctx.account,
+                profile_dir: ctx.profile_dir,
+                probe_env: ctx.probe_env,
+                previous_snapshot: prev_snap,
+                quota_status: None,
+                refresh_token: false,
+            },
+        )
+        .await
+        .snapshot;
+        let verification_state = match snap.verification_state.as_deref() {
+            Some("verified") => crate::account_auth_runtime::AccountVerificationState::Verified,
+            Some("needs_login") => {
+                crate::account_auth_runtime::AccountVerificationState::NeedsLogin
+            }
+            Some("unsupported") => {
+                crate::account_auth_runtime::AccountVerificationState::Unsupported
+            }
+            _ => crate::account_auth_runtime::AccountVerificationState::Unverified,
+        };
+        let isolation_status = match snap.isolation_status.as_deref() {
+            Some("isolated_verified") => {
+                crate::account_auth_runtime::AccountIsolationStatus::IsolatedVerified
+            }
+            Some("host_shared") => crate::account_auth_runtime::AccountIsolationStatus::HostShared,
+            Some("unsupported") => crate::account_auth_runtime::AccountIsolationStatus::Unsupported,
+            _ => crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+        };
+        let identity_source = match snap.identity_source.as_deref() {
+            Some("official_cli") | Some("cli_status") => {
+                crate::account_auth_runtime::AccountIdentitySource::CliStatus
+            }
+            _ => crate::account_auth_runtime::AccountIdentitySource::None,
+        };
+        super::AccountIdentityProbeOutcome {
+            verification_state,
+            isolation_status,
+            identity_source,
+            identity_subject: snap.identity_subject.clone(),
+            identity_org: snap.identity_org.clone(),
+            failure_class: snap
+                .failure_class
+                .as_deref()
+                .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+            error_message: snap.error_message.clone(),
+            snapshot: Some(snap),
+        }
+    }
 }
 
 impl CodexAdapter {
