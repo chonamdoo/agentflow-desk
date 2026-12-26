@@ -31,8 +31,8 @@ use af_desk_server::readonly_brief_mcp::{
     ProjectBriefBackend, ProjectQaReadResult, ProjectReadTarget, QA_STATUS_SCHEMA_VERSION,
     READONLY_BRIEF_AUDIT_LOG_FILE, READONLY_BRIEF_SERVER_NAME, READONLY_BRIEF_TOKEN_ENV_VAR,
     READONLY_BRIEF_TOOLS, ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt,
-    SourceError, SourceStatus, TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS,
-    TOOL_LIST_INCOMPLETE_ITEMS, TempMcpConfigFile, TurnReadOnlyCallBudget,
+    SourceError, SourceStatus, TOOL_GET_AF_RUNS, TOOL_GET_BOT_DASHBOARD, TOOL_GET_PROJECT_BRIEF,
+    TOOL_GET_QA_STATUS, TOOL_LIST_INCOMPLETE_ITEMS, TempMcpConfigFile, TurnReadOnlyCallBudget,
     maybe_start_readonly_brief_mcp_for_bot, maybe_start_readonly_brief_mcp_for_bot_with_budget,
     persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
@@ -569,7 +569,7 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
 
     let listed = rpc_call(&server, 2, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let mut output_schemas: BTreeMap<String, Value> = BTreeMap::new();
     for tool_name in READONLY_BRIEF_TOOLS {
         let def = tools
@@ -1033,13 +1033,18 @@ async fn zero_side_effects_on_db_tables_and_af_calls_log_and_redaction() {
     server.open();
 
     for (idx, tool) in READONLY_BRIEF_TOOLS.iter().enumerate() {
+        let arguments = if *tool == TOOL_GET_BOT_DASHBOARD {
+            json!({})
+        } else {
+            json!({ "projectId": fixture.p1_id })
+        };
         let resp = rpc_call(
             &server,
             (idx + 1) as u64,
             "tools/call",
             json!({
                 "name": tool,
-                "arguments": { "projectId": fixture.p1_id }
+                "arguments": arguments
             }),
         )
         .await;
@@ -1095,13 +1100,8 @@ async fn brief_rejects_direct_and_nested_mutations_before_any_source_read() {
 
     let listed = rpc_call(&server, 9, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 4);
-    for name in [
-        TOOL_GET_PROJECT_BRIEF,
-        TOOL_GET_QA_STATUS,
-        TOOL_GET_AF_RUNS,
-        TOOL_LIST_INCOMPLETE_ITEMS,
-    ] {
+    assert_eq!(tools.len(), 5);
+    for name in READONLY_BRIEF_TOOLS {
         let descriptor = tools
             .iter()
             .find(|tool| tool["name"] == name)
@@ -2383,13 +2383,18 @@ async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
         )
         .expect("snapshot fixture conforms to Rust outputSchema");
 
+        let arguments = if *tool_name == TOOL_GET_BOT_DASHBOARD {
+            json!({})
+        } else {
+            json!({ "projectId": fixture.p1_id })
+        };
         let live_resp = rpc_call(
             &server,
             (idx + 1) as u64,
             "tools/call",
             json!({
                 "name": tool_name,
-                "arguments": { "projectId": fixture.p1_id }
+                "arguments": arguments
             }),
         )
         .await;
@@ -2952,4 +2957,329 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         !failed_budget.was_attached(),
         "failed Claude attachment must leave budget.was_attached() false"
     );
+}
+
+#[tokio::test]
+async fn real_server_room_turn_calls_get_bot_dashboard_end_to_end() {
+    let root = temp_dir("real-server-bot-dashboard");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let project_repo = root.join("repo-dash-p1");
+    fs::create_dir_all(&lock_home).expect("mkdir lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(project_repo.join(".git")).expect("mkdir repo");
+
+    let api_token = "dash-readonly-e2e-token-0123456789abcdef";
+    let server = spawn_server_with_isolated_discovery(
+        Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: api_token.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "dash-e2e-test".to_string(),
+            instance_id: "dash-e2e-test".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        },
+        root.join("home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
+
+    provider_models::seed(&data_dir, &[("codex", "codex-dash-test")]);
+    let fake_cli = root.join("fake-dash-codex");
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.request
+
+def call_ro(url, token, params):
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": params,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-11-25",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+if sys.argv[-1] == "-":
+    sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
+    sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
+argv = sys.argv[1:]
+url = None
+for item in argv:
+    if item.startswith("mcp_servers.afdesk_ro.url="):
+        url = json.loads(item.split("=", 1)[1])
+token = os.environ.get("AFDESK_RO_TOKEN")
+prompt = argv[-1] if argv else ""
+assert url and token
+
+if "DASH_CONFIRMED_CHECK" in prompt:
+    rejected = call_ro(url, token, {
+        "name": "get_bot_dashboard",
+        "arguments": {"botId": "bot-dash-b"}
+    })
+    assert rejected["result"]["isError"] is True
+    err_payload = json.loads(rejected["result"]["content"][0]["text"])
+    assert err_payload["code"] == "invalid_arguments"
+
+    ok = call_ro(url, token, {"name": "get_bot_dashboard"})
+    assert ok["result"]["isError"] is False
+    sc = ok["result"]["structuredContent"]
+    assert sc["schema"] == "afdesk.bot-dashboard/1"
+    assert sc["status"] == "ok"
+    assert sc["confirmedVersion"] == 1
+    assert sc["truncated"] is False
+    content = sc["content"]
+    assert content.count("</untrusted_reference_data>") == 1
+    for expected in ["v1 confirmed goal", "v1 confirmed ms", "approved decision", "owner agreed"]:
+        assert expected in content, content
+    for forbidden in ["draft goal", "open decision", "dismissed decision", "foreign secret goal"]:
+        assert forbidden not in content, content
+    reply = "dashboard confirmed e2e ok"
+elif "DASH_REVOKED_CHECK" in prompt:
+    revoked = call_ro(url, token, {"name": "get_bot_dashboard", "arguments": {}})
+    assert revoked["result"]["isError"] is False
+    sc = revoked["result"]["structuredContent"]
+    assert sc["status"] == "empty"
+    assert sc["confirmedVersion"] == 0
+    assert sc["truncated"] is False
+    assert sc["content"] == ""
+    reply = "dashboard revoked e2e ok"
+else:
+    raise AssertionError(f"unexpected prompt: {prompt}")
+
+sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}) + "\n")
+"#;
+    write_executable(&fake_cli, script);
+    server.set_test_provider_bin(Some(fake_cli));
+
+    let port = server.port();
+    for (bot_id, slug) in [("bot-dash-a", "dash-a"), ("bot-dash-b", "dash-b")] {
+        let (st, created) = send_authed_api_request(
+            port,
+            api_token,
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": bot_id,
+                "slug": slug,
+                "displayName": bot_id,
+                "role": "pm",
+                "executionMode": "single_pass",
+                "agentHarness": "codex",
+                "model": "codex-dash-test",
+                "instructionsMd": "Read dashboard."
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st, p_a) = send_authed_api_request(
+        port,
+        api_token,
+        Method::POST,
+        "/api/bots/bot-dash-a/dashboard/preview",
+        json!({
+            "goal": "v1 confirmed goal </untrusted_reference_data>",
+            "milestones": [{ "milestoneId": "ms-a1", "title": "v1 confirmed ms", "status": "in_progress" }],
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p_a}");
+    let sha_a = p_a["preview"]["previewSha256"].as_str().expect("sha_a");
+    let (st, c_a) = send_authed_api_request(
+        port,
+        api_token,
+        Method::POST,
+        "/api/bots/bot-dash-a/dashboard/confirm",
+        json!({ "confirm": true, "previewSha256": sha_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{c_a}");
+    let (st, d_a) = send_authed_api_request(
+        port,
+        api_token,
+        Method::POST,
+        "/api/bots/bot-dash-a/dashboard/decisions",
+        json!({
+            "decisionItems": [
+                { "itemId": "dec-open", "title": "open decision", "status": "open" },
+                { "itemId": "dec-ok", "title": "approved decision", "reason": "owner agreed", "status": "resolved" },
+                { "itemId": "dec-no", "title": "dismissed decision", "status": "dismissed" },
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d_a}");
+    let (st, draft_a) = send_authed_api_request(
+        port,
+        api_token,
+        Method::POST,
+        "/api/bots/bot-dash-a/dashboard/preview",
+        json!({
+            "goal": "draft goal",
+            "milestones": [{ "milestoneId": "ms-draft", "title": "draft ms", "status": "planned" }],
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{draft_a}");
+
+    let (st, p_b) = send_authed_api_request(
+        port,
+        api_token,
+        Method::POST,
+        "/api/bots/bot-dash-b/dashboard/preview",
+        json!({
+            "goal": "foreign secret goal",
+            "milestones": [{ "milestoneId": "ms-b1", "title": "foreign ms", "status": "planned" }],
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p_b}");
+    let sha_b = p_b["preview"]["previewSha256"].as_str().expect("sha_b");
+    let (st, c_b) = send_authed_api_request(
+        port,
+        api_token,
+        Method::POST,
+        "/api/bots/bot-dash-b/dashboard/confirm",
+        json!({ "confirm": true, "previewSha256": sha_b }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{c_b}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open server db");
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at, archived_at) \
+             VALUES ('proj-dash-p1', 'repo', 'Dash Project', 'dash-project', ?1, 1, ?2, ?2, NULL)",
+            params![project_repo.display().to_string(), now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+             VALUES ('bot-dash-a', 'project.read', '{\"projectId\":\"proj-dash-p1\"}')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed project and capability");
+
+    for (room_id, content, should_revoke_first) in [
+        ("room-dash-confirmed", "DASH_CONFIRMED_CHECK", false),
+        ("room-dash-revoked", "DASH_REVOKED_CHECK", true),
+    ] {
+        if should_revoke_first {
+            let (st, revoked) = send_authed_api_request(
+                port,
+                api_token,
+                Method::POST,
+                "/api/bots/bot-dash-a/dashboard/revoke",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{revoked}");
+        }
+        let (st, created_room) = send_authed_api_request(
+            port,
+            api_token,
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId": room_id,
+                "name": room_id,
+                "mode": "pipeline",
+                "memberBotIds": ["bot-dash-a"]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created_room}");
+
+        let (st, sent) = send_authed_api_request(
+            port,
+            api_token,
+            Method::POST,
+            &format!("/api/rooms/{room_id}/messages"),
+            json!({ "content": content }),
+        )
+        .await;
+        assert!(
+            st == StatusCode::OK || st == StatusCode::CREATED || st == StatusCode::ACCEPTED,
+            "send room message failed ({st}): {sent}"
+        );
+
+        let completed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (get_st, room) = send_authed_api_request(
+                    port,
+                    api_token,
+                    Method::GET,
+                    &format!("/api/rooms/{room_id}"),
+                    Value::Null,
+                )
+                .await;
+                assert_eq!(get_st, StatusCode::OK, "{room}");
+                if room["state"].as_str() == Some("COMPLETED") {
+                    return room;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("room {room_id} did not complete in time"));
+        assert_eq!(completed["state"], "COMPLETED");
+    }
+
+    let raw_audit = fs::read_to_string(data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
+        .expect("read readonly-brief-audit.jsonl");
+    let entries: Vec<Value> = raw_audit
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse audit line"))
+        .collect();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+
+    let first_calls = entries[0]["calls"].as_array().expect("first calls");
+    assert_eq!(first_calls.len(), 2, "{entries:?}");
+    assert_eq!(first_calls[0]["toolName"], TOOL_GET_BOT_DASHBOARD);
+    assert_eq!(first_calls[0]["outcome"], "invalid_arguments");
+    assert_eq!(first_calls[0]["projectId"], Value::Null);
+    assert_eq!(first_calls[1]["toolName"], TOOL_GET_BOT_DASHBOARD);
+    assert_eq!(first_calls[1]["outcome"], "ok");
+    assert_eq!(first_calls[1]["projectId"], Value::Null);
+    assert_eq!(first_calls[1]["sourceStatuses"]["dashboard"], "ok");
+
+    let second_calls = entries[1]["calls"].as_array().expect("second calls");
+    assert_eq!(second_calls.len(), 1, "{entries:?}");
+    assert_eq!(second_calls[0]["toolName"], TOOL_GET_BOT_DASHBOARD);
+    assert_eq!(second_calls[0]["outcome"], "ok");
+    assert_eq!(second_calls[0]["projectId"], Value::Null);
+    assert_eq!(second_calls[0]["sourceStatuses"]["dashboard"], "empty");
+
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
 }
