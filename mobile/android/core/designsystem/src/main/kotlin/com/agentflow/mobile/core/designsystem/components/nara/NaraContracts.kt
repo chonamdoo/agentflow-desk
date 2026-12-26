@@ -1,18 +1,13 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
 import androidx.compose.foundation.border
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -22,34 +17,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
-enum class NaraPartId(val wire: String) {
-    SHELL("shell"),
-    HEAD("head"),
-    DOCK("dock"),
-    SHEET("sheet"),
-    MSG("msg"),
-    INPUT("input"),
-    ASK("ask"),
-    RUN("run"),
-    FLOW("flow"),
-    OUT("out"),
-    NOTE("note"),
-    ROW("row"),
-    VIEW("view"),
-    SIFT("sift"),
-    SENT("sent"),
-    HIST("hist"),
-    NUM("num"),
-    CAL("cal"),
-    PICK("pick"),
-    FORM("form"),
-    STOP("stop"),
-}
-
 enum class NaraLoadState {
     READY,
     EMPTY,
     LOADING,
+    RUNNING,
     WAITING,
     FAILED,
     OFFLINE,
@@ -167,18 +139,11 @@ class NaraSheetController {
     }
 }
 
-fun Modifier.naraFocusRing(
+fun Modifier.naraFocusBorder(
+    focused: Boolean,
     shape: Shape,
-    interactionSource: MutableInteractionSource? = null,
 ): Modifier = composed {
     val tokens = AgentFlowTokens.colors
-    var focused by remember { mutableStateOf(false) }
     val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
-    val source = interactionSource ?: remember { MutableInteractionSource() }
-    this
-        .onFocusChanged { focused = it.isFocused }
-        .focusable(interactionSource = source)
-        .let { base ->
-            if (focused && keyboard) base.border(AgentFlowBorder.focus, tokens.ring, shape) else base
-        }
+    if (focused && keyboard) border(AgentFlowBorder.focus, tokens.ring, shape) else this
 }

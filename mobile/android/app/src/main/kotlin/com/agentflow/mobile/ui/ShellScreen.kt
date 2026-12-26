@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
@@ -71,7 +73,15 @@ internal fun ShellScreen(
         val direction = LocalLayoutDirection.current
         val width = maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)
         val splitProjects = width >= AgentFlowProjectMetrics.splitMinWidth
-        ProvideNaraSheetHost {
+        val sheetController = remember { NaraSheetController() }
+        BackHandler(
+            enabled = sheetController.activeAlert != null ||
+                sheetController.hasActiveSheet ||
+                sheetController.hasActiveOverlay,
+        ) {
+            sheetController.handleBack()
+        }
+        ProvideNaraSheetHost(sheetController) {
             ShellScaffold(state, onAction, snackbarHostState, splitProjects, topNotice) { content(splitProjects) }
         }
     }

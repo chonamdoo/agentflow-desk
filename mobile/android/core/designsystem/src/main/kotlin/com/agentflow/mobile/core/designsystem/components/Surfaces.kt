@@ -11,8 +11,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -76,7 +76,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -842,7 +841,7 @@ private fun FloatingDockTabItem(
     val itemShape = RoundedCornerShape(AgentFlowRadius.dockTab)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    var focused by remember { mutableStateOf(false) }
+    val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
         animationSpec = AgentFlowMotion.springSpec(),
@@ -866,8 +865,6 @@ private fun FloatingDockTabItem(
             .clip(itemShape)
             .background(indicatorColor, itemShape)
             .then(focusRing)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable(interactionSource = interactionSource)
             .semantics {
                 this.selected = selected
                 if (tab.badgeCount > 0) stateDescription = tab.badgeDescription ?: "${tab.badgeCount}건"

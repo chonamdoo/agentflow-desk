@@ -2,7 +2,8 @@ package com.agentflow.mobile.core.designsystem.components.nara
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,24 +18,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -45,7 +55,6 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -109,6 +118,32 @@ fun NaraShell(
 }
 
 @Composable
+private fun NaraHeadIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        interactionSource = interactionSource,
+        modifier = Modifier
+            .size(NaraTouchMetrics.touchTarget)
+            .naraFocusBorder(focused, RoundedCornerShape(AgentFlowRadius.md)),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) tokens.fg2 else tokens.fg4,
+        )
+    }
+}
+
+@Composable
 fun NaraHead(
     title: String,
     modifier: Modifier = Modifier,
@@ -120,7 +155,10 @@ fun NaraHead(
 ) {
     val tokens = AgentFlowTokens.colors
     val visibleActions = actions.take(3)
-    val overflowNeeded = actions.size > 3 || onOverflow != null
+    val overflowActions = actions.drop(3)
+    val showOverflow = overflowActions.isNotEmpty() || onOverflow != null
+    var overflowExpanded by remember { mutableStateOf(false) }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -131,14 +169,11 @@ fun NaraHead(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
         if (onBack != null) {
-            IconButton(
+            NaraHeadIconButton(
+                icon = DsIcons.Back,
+                contentDescription = "뒤로",
                 onClick = onBack,
-                modifier = Modifier
-                    .size(NaraTouchMetrics.touchTarget)
-                    .naraFocusRing(RoundedCornerShape(AgentFlowRadius.md)),
-            ) {
-                Icon(DsIcons.Back, contentDescription = "뒤로", tint = tokens.fg2)
-            }
+            )
         }
         Column(
             modifier = Modifier
@@ -175,28 +210,53 @@ fun NaraHead(
             }
         }
         visibleActions.forEach { action ->
-            IconButton(
-                onClick = action.onClick,
+            NaraHeadIconButton(
+                icon = action.icon,
+                contentDescription = action.contentDescription,
                 enabled = action.enabled,
-                modifier = Modifier
-                    .size(NaraTouchMetrics.touchTarget)
-                    .naraFocusRing(RoundedCornerShape(AgentFlowRadius.md)),
-            ) {
-                Icon(
-                    imageVector = action.icon,
-                    contentDescription = action.contentDescription,
-                    tint = if (action.enabled) tokens.fg2 else tokens.fg4,
-                )
-            }
+                onClick = action.onClick,
+            )
         }
-        if (overflowNeeded && onOverflow != null) {
-            IconButton(
-                onClick = onOverflow,
-                modifier = Modifier
-                    .size(NaraTouchMetrics.touchTarget)
-                    .naraFocusRing(RoundedCornerShape(AgentFlowRadius.md)),
-            ) {
-                Icon(DsIcons.Dots, contentDescription = "더 보기", tint = tokens.fg2)
+        if (showOverflow) {
+            Box {
+                NaraHeadIconButton(
+                    icon = DsIcons.Dots,
+                    contentDescription = "더 보기",
+                    onClick = {
+                        if (overflowActions.isNotEmpty()) {
+                            overflowExpanded = true
+                        } else {
+                            onOverflow?.invoke()
+                        }
+                    },
+                )
+                if (overflowActions.isNotEmpty()) {
+                    DropdownMenu(
+                        expanded = overflowExpanded,
+                        onDismissRequest = { overflowExpanded = false },
+                        containerColor = tokens.s1,
+                    ) {
+                        overflowActions.forEach { action ->
+                            DropdownMenuItem(
+                                text = { Text(action.contentDescription, color = tokens.fg) },
+                                enabled = action.enabled,
+                                onClick = {
+                                    overflowExpanded = false
+                                    action.onClick()
+                                },
+                            )
+                        }
+                        if (onOverflow != null) {
+                            DropdownMenuItem(
+                                text = { Text("더 보기", color = tokens.fg2) },
+                                onClick = {
+                                    overflowExpanded = false
+                                    onOverflow()
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -209,6 +269,7 @@ fun NaraDock(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    overlayId: String = "dock:$title",
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (!visible) return
@@ -216,6 +277,7 @@ fun NaraDock(
         title = title,
         subtitle = subtitle,
         onDismiss = onDismiss,
+        overlayId = overlayId,
         modifier = modifier.testTag("nara-part-dock"),
         content = content,
     )
@@ -227,16 +289,30 @@ fun NaraOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    overlayId: String = "overlay:$title",
     actions: List<NaraHeadAction> = emptyList(),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val controller = LocalNaraSheetController.current
+    DisposableEffect(controller, overlayId) {
+        controller?.openOverlay(overlayId)
+        onDispose { controller?.closeOverlay(overlayId) }
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.bg)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .onPreviewKeyEvent {
+                if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
+                    onDismiss()
+                    true
+                } else {
+                    false
+                }
+            }
             .testTag("nara-part-overlay"),
     ) {
         NaraHead(
@@ -263,14 +339,32 @@ fun NaraSheet(
     title: String,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    sheetId: String = title,
     primaryLabel: String? = null,
     primaryEnabled: Boolean = true,
     onPrimary: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val controller = LocalNaraSheetController.current
+    var admitted by remember(controller, sheetId) { mutableStateOf(controller == null) }
+    DisposableEffect(controller, sheetId) {
+        if (controller != null) {
+            admitted = controller.openSheet(sheetId)
+        }
+        onDispose {
+            if (controller != null && admitted) {
+                controller.closeSheet(sheetId)
+            }
+        }
+    }
+    if (!admitted) return
+
     val tokens = AgentFlowTokens.colors
     AgentFlowModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            controller?.closeSheet(sheetId)
+            onDismiss()
+        },
         modifier = modifier.testTag("nara-part-sheet"),
     ) {
         Column(
@@ -293,14 +387,14 @@ fun NaraSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(NaraTouchMetrics.touchTarget)
-                        .naraFocusRing(RoundedCornerShape(AgentFlowRadius.md)),
-                ) {
-                    Icon(DsIcons.Close, contentDescription = "닫기", tint = tokens.fg2)
-                }
+                NaraHeadIconButton(
+                    icon = DsIcons.Close,
+                    contentDescription = "닫기",
+                    onClick = {
+                        controller?.closeSheet(sheetId)
+                        onDismiss()
+                    },
+                )
             }
             content()
             if (primaryLabel != null && onPrimary != null) {

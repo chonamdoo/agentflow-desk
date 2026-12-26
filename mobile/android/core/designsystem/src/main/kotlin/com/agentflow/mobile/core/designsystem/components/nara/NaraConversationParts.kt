@@ -4,11 +4,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -21,7 +22,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,7 +41,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -185,7 +185,10 @@ fun NaraInput(
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    offline: Boolean = false,
     hasAttachments: Boolean = false,
+    recipient: String? = null,
+    modelLabel: String? = null,
     suggestion: String? = null,
     onInsertSuggestion: ((String) -> Unit)? = null,
     onOpenTools: (() -> Unit)? = null,
@@ -193,14 +196,49 @@ fun NaraInput(
 ) {
     val tokens = AgentFlowTokens.colors
     val cardShape = RoundedCornerShape(AgentFlowRadius.xl)
-    val actionMode = resolveNaraInputAction(value, hasAttachments, isRunning, enabled)
+    val interactive = enabled && !offline
+    val actionMode = resolveNaraInputAction(value, hasAttachments, isRunning, interactive)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .testTag("nara-part-input"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
-        if (!suggestion.isNullOrBlank() && value.isEmpty() && !isRunning && enabled && onInsertSuggestion != null) {
+        if (!recipient.isNullOrBlank() || !modelLabel.isNullOrBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!recipient.isNullOrBlank()) {
+                    Text(
+                        text = recipient,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                            .background(tokens.s2)
+                            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
+                    )
+                }
+                if (!modelLabel.isNullOrBlank()) {
+                    Text(
+                        text = modelLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                            .background(tokens.s2)
+                            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
+                    )
+                }
+            }
+        }
+        if (!suggestion.isNullOrBlank() && value.isEmpty() && !isRunning && interactive && onInsertSuggestion != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -218,13 +256,18 @@ fun NaraInput(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                val insertSource = remember { MutableInteractionSource() }
+                val insertFocused by insertSource.collectIsFocusedAsState()
                 Text(
                     text = "넣기",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = tokens.fg,
                     modifier = Modifier
                         .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                        .clickable(role = Role.Button) { onInsertSuggestion(suggestion) }
+                        .naraFocusBorder(insertFocused, RoundedCornerShape(AgentFlowRadius.sm))
+                        .clickable(interactionSource = insertSource, indication = null, role = Role.Button) {
+                            onInsertSuggestion(suggestion)
+                        }
                         .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2_5u),
                 )
             }
@@ -240,14 +283,17 @@ fun NaraInput(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             if (onOpenTools != null) {
+                val toolsSource = remember { MutableInteractionSource() }
+                val toolsFocused by toolsSource.collectIsFocusedAsState()
                 IconButton(
                     onClick = onOpenTools,
-                    enabled = enabled,
+                    enabled = interactive,
+                    interactionSource = toolsSource,
                     modifier = Modifier
                         .size(NaraTouchMetrics.minTouchTarget)
-                        .naraFocusRing(CircleShape),
+                        .naraFocusBorder(toolsFocused, CircleShape),
                 ) {
-                    Icon(DsIcons.Plus, contentDescription = "도구 열기", tint = if (enabled) tokens.fg2 else tokens.fg4)
+                    Icon(DsIcons.Plus, contentDescription = "도구 열기", tint = if (interactive) tokens.fg2 else tokens.fg4)
                 }
             }
             Box(
@@ -270,19 +316,23 @@ fun NaraInput(
                     value = value,
                     onValueChange = onValueChange,
                     enabled = enabled,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = if (enabled) tokens.fg else tokens.fg4),
+                    readOnly = offline,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = if (interactive) tokens.fg else tokens.fg3),
                     cursorBrush = SolidColor(tokens.ring),
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth().testTag("nara-input-field"),
                 )
             }
             if (onToggleVoice != null) {
+                val voiceSource = remember { MutableInteractionSource() }
+                val voiceFocused by voiceSource.collectIsFocusedAsState()
                 IconButton(
                     onClick = onToggleVoice,
-                    enabled = enabled && !isRunning,
+                    enabled = interactive && !isRunning,
+                    interactionSource = voiceSource,
                     modifier = Modifier
                         .size(NaraTouchMetrics.minTouchTarget)
-                        .naraFocusRing(CircleShape),
+                        .naraFocusBorder(voiceFocused, CircleShape),
                 ) {
                     Icon(Icons.Outlined.Mic, contentDescription = "음성 입력", tint = tokens.fg3)
                 }
@@ -295,14 +345,18 @@ fun NaraInput(
                 NaraInputActionMode.SEND_ENABLED, NaraInputActionMode.STOP -> tokens.actionInk
                 NaraInputActionMode.SEND_DISABLED -> tokens.fg4
             }
+            val actionSource = remember { MutableInteractionSource() }
+            val actionFocused by actionSource.collectIsFocusedAsState()
             Box(
                 modifier = Modifier
                     .size(NaraTouchMetrics.minTouchTarget)
                     .clip(CircleShape)
                     .background(buttonBg, CircleShape)
-                    .naraFocusRing(CircleShape)
+                    .naraFocusBorder(actionFocused, CircleShape)
                     .clickable(
                         enabled = actionMode != NaraInputActionMode.SEND_DISABLED,
+                        interactionSource = actionSource,
+                        indication = null,
                         role = Role.Button,
                     ) {
                         if (actionMode == NaraInputActionMode.STOP) onStop() else onSend()
@@ -332,6 +386,9 @@ fun NaraAsk(
     modifier: Modifier = Modifier,
     pageLabel: String? = null,
     state: NaraLoadState = NaraLoadState.WAITING,
+    unknowns: String? = null,
+    scopeSummary: String? = null,
+    reversibleLabel: String? = null,
     collapsedSummary: String? = null,
     onOpenEvidence: (() -> Unit)? = null,
 ) {
@@ -375,6 +432,14 @@ fun NaraAsk(
             }
         }
         Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+        val details = listOfNotNull(
+            scopeSummary?.takeIf { it.isNotBlank() },
+            unknowns?.takeIf { it.isNotBlank() }?.let { "확인 못 한 것: $it" },
+            reversibleLabel?.takeIf { it.isNotBlank() },
+        )
+        details.forEach { line ->
+            Text(line, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+        }
         if (state == NaraLoadState.OFFLINE) {
             Text("연결이 끊겨 답을 보낼 수 없어요.", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
         }
@@ -404,7 +469,7 @@ fun NaraRun(
     summary: String,
     timeLabel: String,
     modifier: Modifier = Modifier,
-    state: NaraLoadState = NaraLoadState.READY,
+    state: NaraLoadState = NaraLoadState.RUNNING,
     detail: String? = null,
     progressFraction: Float? = null,
     leading: (@Composable () -> Unit)? = null,
@@ -412,14 +477,28 @@ fun NaraRun(
     val tokens = AgentFlowTokens.colors
     var expanded by rememberSaveable(summary) { mutableStateOf(false) }
     val expandable = !detail.isNullOrBlank()
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val rowShape = RoundedCornerShape(AgentFlowRadius.md)
     Column(modifier = modifier.fillMaxWidth().testTag("nara-part-run")) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                .naraFocusRing(RoundedCornerShape(AgentFlowRadius.md))
-                .clickable(enabled = expandable, role = Role.Button) { expanded = !expanded }
+                .clip(rowShape)
+                .then(
+                    if (expandable) {
+                        Modifier
+                            .naraFocusBorder(focused, rowShape)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                role = Role.Button,
+                            ) { expanded = !expanded }
+                    } else {
+                        Modifier
+                    },
+                )
                 .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1_5u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
@@ -430,12 +509,19 @@ fun NaraRun(
                 val icon = when (state) {
                     NaraLoadState.DONE -> DsIcons.Check
                     NaraLoadState.FAILED -> DsIcons.Warning
+                    NaraLoadState.WAITING -> DsIcons.Hourglass
+                    NaraLoadState.OFFLINE -> DsIcons.Warning
                     else -> DsIcons.Spinner
+                }
+                val tint = when (state) {
+                    NaraLoadState.FAILED -> tokens.failed
+                    NaraLoadState.WAITING -> tokens.needs
+                    else -> tokens.fg3
                 }
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = if (state == NaraLoadState.FAILED) tokens.failed else tokens.fg3,
+                    tint = tint,
                     modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                 )
             }
@@ -514,12 +600,21 @@ fun NaraFlow(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
-                        modifier = Modifier
-                            .size(AgentFlowSpacing.s2u)
-                            .clip(CircleShape)
-                            .background(dotColor, CircleShape),
-                    )
+                    if (step.state == NaraLoadState.DONE) {
+                        Icon(
+                            imageVector = DsIcons.Check,
+                            contentDescription = "완료",
+                            tint = tokens.fg3,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(AgentFlowSpacing.s2u)
+                                .clip(CircleShape)
+                                .background(dotColor, CircleShape),
+                        )
+                    }
                     if (index < steps.lastIndex) {
                         Box(
                             modifier = Modifier
@@ -556,14 +651,16 @@ fun NaraOut(
     if (state == NaraLoadState.EMPTY) return
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     Column(
         modifier = modifier
             .widthIn(min = AgentFlowSpacing.s9u * 2)
             .clip(shape)
             .background(tokens.s1, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .naraFocusRing(shape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .naraFocusBorder(focused, shape)
+            .clickable(interactionSource = interactionSource, indication = null, role = Role.Button, onClick = onClick)
             .padding(AgentFlowSpacing.s2u)
             .testTag("nara-part-out"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),

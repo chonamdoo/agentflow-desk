@@ -3,6 +3,8 @@ package com.agentflow.mobile.core.designsystem.components.nara
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -137,14 +139,18 @@ fun NaraCal(
                         else -> tokens.fg2
                     }
                     val shape = RoundedCornerShape(AgentFlowRadius.md)
+                    val cellSource = remember { MutableInteractionSource() }
+                    val cellFocused by cellSource.collectIsFocusedAsState()
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = NaraTouchMetrics.minTouchTarget)
                             .clip(shape)
                             .background(cellBg, shape)
-                            .naraFocusRing(shape)
-                            .clickable(role = Role.Button) { onSelectDay(day.dayNumber) },
+                            .naraFocusBorder(cellFocused, shape)
+                            .clickable(interactionSource = cellSource, indication = null, role = Role.Button) {
+                                onSelectDay(day.dayNumber)
+                            },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {

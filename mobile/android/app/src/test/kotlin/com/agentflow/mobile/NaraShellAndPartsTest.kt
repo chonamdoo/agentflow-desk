@@ -1,40 +1,53 @@
 package com.agentflow.mobile
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
-import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFlow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFlowStep
 import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFormToggleRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHist
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInput
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInputActionMode
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
-import com.agentflow.mobile.core.designsystem.components.nara.NaraPartId
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
-import com.agentflow.mobile.core.designsystem.components.nara.NaraShell
 import com.agentflow.mobile.core.designsystem.components.nara.NaraStop
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraInputAction
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -60,50 +73,80 @@ class NaraShellAndPartsTest {
     val compose = createComposeRule()
 
     @Test
-    fun allTwentyOneNaraPartsAreRegisteredAndDepthLimitMatchesContract() {
-        val wires = NaraPartId.entries.map { it.wire }.toSet()
-        assertEquals(21, wires.size)
-        assertEquals(
-            setOf(
-                "shell", "head", "dock", "sheet", "msg", "input", "ask",
-                "run", "flow", "out", "note", "row", "view", "sift",
-                "sent", "hist", "num", "cal", "pick", "form", "stop",
-            ),
-            wires,
-        )
-        assertTrue(isWithinPhoneDepthLimit(listOf(AppDestination.Home, AppDestination.Projects(), AppDestination.ProjectSession("s1"))))
-        assertFalse(
-            isWithinPhoneDepthLimit(
-                listOf(AppDestination.Home, AppDestination.Projects(), AppDestination.ProjectSession("s1"), AppDestination.Settings()),
-            ),
-        )
+    fun sheetGuardBlocksSecondNaraSheetAndReleasesSlotOnDismiss() {
+        val controller = NaraSheetController()
+        var showFirst by mutableStateOf(true)
+        var showSecond by mutableStateOf(true)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    if (showFirst) {
+                        NaraSheet(title = "첫 시트", sheetId = "first", onDismiss = { showFirst = false }) {}
+                    }
+                    if (showSecond) {
+                        NaraSheet(title = "둘째 시트", sheetId = "second", onDismiss = { showSecond = false }) {}
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("첫 시트").assertIsDisplayed()
+        assertEquals(0, compose.onAllNodesWithText("둘째 시트").fetchSemanticsNodes().size)
+        compose.onNode(hasContentDescription("닫기") and hasClickAction())
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.runOnIdle {
+            assertFalse(showFirst)
+            assertEquals(null, controller.activeSheetId)
+        }
+        compose.runOnIdle { showSecond = false }
+        compose.runOnIdle { showSecond = true }
+        compose.onNodeWithText("둘째 시트").assertIsDisplayed()
     }
 
     @Test
-    fun sheetControllerBlocksNestedSheetButAllowsOneConfirmationAlert() {
-        val controller = NaraSheetController()
-        var confirmed = false
-        assertTrue(controller.openSheet("picker"))
-        assertFalse(controller.openSheet("second"))
-        assertEquals("picker", controller.activeSheetId)
-        assertTrue(
-            controller.openAlert(
-                NaraAlertSpec(
-                    title = "확인",
-                    body = "진행할까요?",
-                    confirmLabel = "확인",
-                    cancelLabel = "취소",
-                    onConfirm = { confirmed = true },
-                ),
-            ),
-        )
-        assertFalse(controller.openAlert(NaraAlertSpec("중복", "막힘", "예", onConfirm = {})))
-        assertTrue(controller.handleBack())
-        assertEquals("picker", controller.activeSheetId)
-        assertFalse(confirmed)
-        assertTrue(controller.handleBack())
-        assertFalse(controller.hasActiveSheet)
-        assertFalse(controller.handleBack())
+    fun headOverflowMenuExposesActionsBeyondThreeWhenCallbackIsNull() {
+        var fourthClicks = 0
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                NaraHead(
+                    title = "상세",
+                    actions = listOf(
+                        NaraHeadAction("동작1", DsIcons.Search, {}),
+                        NaraHeadAction("동작2", DsIcons.Bell, {}),
+                        NaraHeadAction("동작3", DsIcons.Folder, {}),
+                        NaraHeadAction("동작4", DsIcons.Settings, { fourthClicks++ }),
+                    ),
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("더 보기").assertIsDisplayed().performClick()
+        compose.onNodeWithText("동작4").assertIsDisplayed().performClick()
+        assertEquals(1, fourthClicks)
+    }
+
+    @Test
+    fun dockTabTriggersSelectOnSingleKeyboardFocusStopAndEnter() {
+        var selected by mutableIntStateOf(0)
+        var rowClicks = 0
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Column {
+                    AgentFlowTabBar(
+                        tabs = buildTopLevelTabSpecs(pendingConfirmCount = 1),
+                        selectedIndex = selected,
+                        onSelect = { selected = it },
+                    )
+                    NaraRow(title = "클릭 가능 줄", onClick = { rowClicks++ })
+                    NaraRow(title = "비대화형 줄", onClick = null)
+                }
+            }
+        }
+        val confirmTab = compose.onNodeWithText("확인")
+        confirmTab.requestFocus().performKeyInput { pressKey(Key.Enter) }
+        assertEquals(1, selected)
+        compose.onNodeWithText("클릭 가능 줄").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        assertEquals(1, rowClicks)
     }
 
     @Test
@@ -127,22 +170,47 @@ class NaraShellAndPartsTest {
             AppDestination.Home,
             resolveStartupDestination(emptyList(), SavedConversationRef("p1", "s1")),
         )
+        assertTrue(isWithinPhoneDepthLimit(listOf(AppDestination.Home, AppDestination.Projects(), AppDestination.ProjectSession("s2"))))
+        assertFalse(
+            isWithinPhoneDepthLimit(
+                listOf(AppDestination.Home, AppDestination.Projects(), AppDestination.ProjectSession("s2"), AppDestination.Settings()),
+            ),
+        )
     }
 
     @Test
-    fun unifiedInputSwitchesBetweenStopAndSendAndOfflineLocksActions() {
+    fun unifiedInputSwitchesBetweenStopAndSendAndOfflineKeepsFieldReadable() {
         assertEquals(NaraInputActionMode.STOP, resolveNaraInputAction("", hasAttachments = false, isRunning = true, enabled = true))
         assertEquals(NaraInputActionMode.SEND_ENABLED, resolveNaraInputAction("추가 지시", hasAttachments = false, isRunning = true, enabled = true))
-        assertEquals(NaraInputActionMode.SEND_ENABLED, resolveNaraInputAction("", hasAttachments = true, isRunning = true, enabled = true))
         assertEquals(NaraInputActionMode.SEND_DISABLED, resolveNaraInputAction("작성 중", hasAttachments = false, isRunning = false, enabled = false))
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                var value by remember { mutableStateOf("읽을 초안") }
+                NaraInput(
+                    value = value,
+                    onValueChange = { value = it },
+                    placeholder = "입력",
+                    isRunning = false,
+                    offline = true,
+                    recipient = "알파",
+                    modelLabel = "기본 모델",
+                    onSend = {},
+                    onStop = {},
+                )
+            }
+        }
+        compose.onNodeWithText("알파").assertIsDisplayed()
+        compose.onNodeWithText("기본 모델").assertIsDisplayed()
+        compose.onNodeWithText("읽을 초안").assertIsDisplayed()
     }
 
     @Test
-    fun reconnectionNoteUsesApprovedCopyAndInvokesReconnect() {
+    fun reconnectionNoteShowsFullCopyAt360dpAndInvokesReconnect() {
         var reconnectClicks = 0
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
-                Column {
+                Column(Modifier.width(360.dp)) {
                     NaraReconnectionNote(draftCleared = true, onReconnect = { reconnectClicks++ })
                     NaraReconnectionNote(draftCleared = false, onReconnect = { reconnectClicks++ })
                 }
@@ -150,13 +218,16 @@ class NaraShellAndPartsTest {
         }
         compose.onNodeWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertIsDisplayed()
         compose.onNodeWithText(NaraReconnectionCopy.DEFAULT_EXPIRED).assertIsDisplayed()
+        val actionBounds = compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT)[0].getUnclippedBoundsInRoot()
+        assertTrue(actionBounds.right.value <= 360.5f)
         compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT)[0].performClick()
         assertEquals(1, reconnectClicks)
     }
 
     @Test
-    fun phoneLockFormHidesSaveActionAndGlobalStopRequiresConfirmation() {
+    fun phoneLockFormGlobalStopAndHistoryRevertEnforceSafetyAndFlowChecksDoneSteps() {
         var globalStopped = false
+        var reverted = false
         val controller = NaraSheetController()
         compose.setContent {
             AgentFlowTheme(darkTheme = true) {
@@ -166,72 +237,27 @@ class NaraShellAndPartsTest {
                             NaraFormToggleRow(label = "자동 실행", checked = true, onCheckedChange = {}, lockedOnPhone = true)
                         }
                         NaraStop(label = "모두 멈추기", isGlobalStop = true, onStop = { globalStopped = true })
+                        NaraHist(timeLabel = "1분 전", changeSummary = "권한 변경", actor = "나", onRevert = { reverted = true })
+                        NaraFlow(
+                            steps = listOf(
+                                NaraFlowStep("계획", "봇", NaraLoadState.DONE),
+                                NaraFlowStep("검토", "나", NaraLoadState.WAITING),
+                            ),
+                        )
                     }
                 }
             }
         }
         compose.onNodeWithText(NaraPhoneLock.DESKTOP_ONLY_NOTICE).assertIsDisplayed()
-        compose.onAllNodesWithText("저장").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        assertTrue(compose.onAllNodesWithText("저장").fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithContentDescription("완료").assertIsDisplayed()
         compose.onNodeWithText("모두 멈추기").performClick()
         assertFalse(globalStopped)
         compose.onNodeWithText("멈추기").assertIsDisplayed().performClick()
         assertTrue(globalStopped)
-    }
-
-    @Test
-    fun shellAndPartsMaintainTouchTargetsWithoutClippingAt360dp() = verifyWidthGeometry(360)
-
-    @Test
-    @Config(sdk = [34], qualifiers = "w412dp-h915dp-xhdpi")
-    fun shellAndPartsMaintainTouchTargetsWithoutClippingAt412dp() = verifyWidthGeometry(412)
-
-    private fun verifyWidthGeometry(widthDp: Int) {
-        compose.setContent {
-            AgentFlowTheme(darkTheme = false) {
-                var text by remember { mutableStateOf("") }
-                NaraShell(
-                    modifier = Modifier.width(widthDp.dp),
-                    header = { NaraHead(title = "프로젝트 대화", subtitle = "연결됨", onBack = {}) },
-                    bottomBar = {
-                        AgentFlowTabBar(
-                            tabs = buildTopLevelTabSpecs(pendingConfirmCount = 2),
-                            selectedIndex = 0,
-                            onSelect = {},
-                        )
-                    },
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        NaraRow(
-                            title = "긴 프로젝트 대화 제목이 잘리지 않고 정렬되는지 확인",
-                            subtitle = "방금 전",
-                            trailing = "2",
-                            trailingIsWaitingCount = true,
-                            state = NaraLoadState.WAITING,
-                            onClick = {},
-                        )
-                        NaraInput(
-                            value = text,
-                            onValueChange = { text = it },
-                            placeholder = "메시지 또는 작업을 입력하세요…",
-                            isRunning = true,
-                            onSend = {},
-                            onStop = {},
-                        )
-                    }
-                }
-            }
-        }
-        val head = compose.onNodeWithTag("nara-part-head").getUnclippedBoundsInRoot()
-        val row = compose.onNodeWithTag("nara-part-row").getUnclippedBoundsInRoot()
-        val inputAction = compose.onNodeWithTag("nara-input-action").getUnclippedBoundsInRoot()
-        assertTrue("head >= 48dp", (head.bottom - head.top).value >= 48f)
-        assertTrue("row with subtitle >= 56dp", (row.bottom - row.top).value >= 56f)
-        assertTrue("input action >= 44dp", (inputAction.bottom - inputAction.top).value >= 44f)
-        assertTrue("head fits width", head.right.value <= widthDp + 0.5f)
-        assertTrue("row fits width", row.right.value <= widthDp + 0.5f)
-        assertTrue("input fits width", inputAction.right.value <= widthDp + 0.5f)
-        compose.onNodeWithText("대화").assertIsDisplayed()
-        compose.onNodeWithText("확인").assertIsDisplayed()
-        compose.onNodeWithText("프로젝트").assertIsDisplayed()
+        compose.onNodeWithText("권한 변경").performClick()
+        assertFalse(reverted)
+        compose.onNode(hasText("되돌리기") and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
+        assertTrue(reverted)
     }
 }

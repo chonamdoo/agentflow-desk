@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BoardProjection
@@ -149,6 +150,7 @@ fun AgentFlowAppShell(
     incomingNotificationRoute: com.agentflow.mobile.core.model.NotificationDeepLinkGateState.ReadyToRoute? = null,
     onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
+    devicePrefs: DevicePrefs? = null,
 ) {
     val backStack = rememberNavBackStack(AppDestination.Home)
     val snackbarHostState = remember { SnackbarHostState() }
@@ -466,41 +468,56 @@ fun AgentFlowAppShell(
     val realtimeConnected = connected && !homeState.authExpired
     val actionScope = homeState.actionScope(qaState.activeScope)
     val allowEdit = MobileScope.isMobileOwner(actionScope)
-    val lastConversationContext = androidx.compose.ui.platform.LocalContext.current
-    val lastConversationPrefs = remember(lastConversationContext) {
-        lastConversationContext.getSharedPreferences("agentflow_device_prefs", android.content.Context.MODE_PRIVATE)
-    }
-    val openSession: (String, String) -> Unit = { id, title ->
+    val prefsContext = androidx.compose.ui.platform.LocalContext.current
+    val resolvedDevicePrefs = devicePrefs ?: remember(prefsContext) { DevicePrefs(prefsContext.applicationContext) }
+    val recordLastConversation: (String, String) -> Unit = { sessionId, projectName ->
         val hostId = activeHost?.id
         val projectId = snapshot?.projects.orEmpty().firstOrNull { project ->
-            project.sessions.any { it.sessionId == id }
-        }?.projectId
+            project.sessions.any { it.sessionId == sessionId }
+        }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
         if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank()) {
-            lastConversationPrefs.edit().putString("last_conversation:$hostId", "$projectId\t$id").apply()
+            resolvedDevicePrefs.setLastConversation(hostId, projectId, sessionId)
         }
+    }
+    val openSession: (String, String) -> Unit = { id, title ->
+        recordLastConversation(id, title)
         push(AppDestination.ProjectSession(id, title))
     }
+    LaunchedEffect(activeHost?.id, currentKey, snapshot?.projects) {
+        val sessionKey = currentKey as? AppDestination.ProjectSession ?: return@LaunchedEffect
+        recordLastConversation(sessionKey.sessionId, sessionKey.projectName)
+    }
     var restoredHostId by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(activeHost?.id, snapshot?.projects, realtimeConnected, incomingPairingUri, incomingQaAnchor, incomingNotificationRoute) {
+    LaunchedEffect(
+        activeHost?.id,
+        snapshot?.projects,
+        realtimeConnected,
+        incomingPairingUri,
+        incomingQaAnchor,
+        incomingNotificationRoute,
+        briefingState.input,
+    ) {
         val hostId = activeHost?.id ?: return@LaunchedEffect
         if (!realtimeConnected || restoredHostId == hostId) return@LaunchedEffect
         val projects = snapshot?.projects ?: return@LaunchedEffect
+        if (projects.isEmpty() || projects.all { it.sessions.all { session -> session.isArchived } }) {
+            return@LaunchedEffect
+        }
         if (incomingPairingUri != null || incomingQaAnchor != null || incomingNotificationRoute != null) {
             restoredHostId = hostId
             return@LaunchedEffect
         }
+        if (briefingState.input.isNotBlank()) return@LaunchedEffect
         if (backStack.size != 1 || backStack.first() != AppDestination.Home) {
             restoredHostId = hostId
             return@LaunchedEffect
         }
-        restoredHostId = hostId
-        val raw = lastConversationPrefs.getString("last_conversation:$hostId", null)
-        val saved = raw?.let {
-            val sep = it.indexOf('\t')
-            if (sep > 0 && sep < it.lastIndex) SavedConversationRef(it.substring(0, sep), it.substring(sep + 1)) else null
+        val saved = resolvedDevicePrefs.lastConversation(hostId)?.let { (projectId, sessionId) ->
+            SavedConversationRef(projectId, sessionId)
         }
         val target = resolveStartupDestination(projects, saved)
         if (target is AppDestination.ProjectSession) {
+            restoredHostId = hostId
             backStack.add(target)
         }
     }
@@ -570,6 +587,7 @@ fun AgentFlowAppShell(
     ) && currentKey !is AppDestination.ProjectSession &&
         currentKey !is AppDestination.BotThread &&
         currentKey !is AppDestination.RoomThread &&
+        currentKey !is AppDestination.Approval &&
         currentKey !is AppDestination.Projects
     ShellScreen(
         state = shellUiState(
@@ -768,9 +786,11 @@ fun AgentFlowAppShell(
                     } else {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) homeState.errorMessage?.let { Text(it) }
-                            if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
-                            else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                            if (!realtimeConnected && !homeState.authExpired) {
+                                TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
+                            } else if (realtimeConnected) {
+                                TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                            }
                         }
                     }
                 }
@@ -1041,10 +1061,12 @@ fun AgentFlowAppShell(
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
                     if (activeHost == null || homeState.authExpired) {
-                        androidx.compose.foundation.layout.Column {
-                            TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) Text("세션이 만료되었습니다")
-                            TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
+                        Column(Modifier.padding(AgentFlowSpacing.s4u)) {
+                            BackHeader(onBack = ::pop, label = "그룹")
+                            NaraReconnectionNote(
+                                draftCleared = true,
+                                onReconnect = { push(AppDestination.Pairing) },
+                            )
                         }
                         return@entry
                     }
@@ -1270,6 +1292,7 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
+                        onReconnect = { push(AppDestination.Pairing) },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

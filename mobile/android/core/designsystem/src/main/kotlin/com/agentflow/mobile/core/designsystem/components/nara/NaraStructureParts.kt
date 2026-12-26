@@ -4,6 +4,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +21,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,7 +37,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -74,30 +79,29 @@ fun NaraNote(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                 color = tokens.fg,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
             )
             if (!reason.isNullOrBlank()) {
                 Text(
                     text = reason,
                     style = MaterialTheme.typography.labelMedium,
                     color = tokens.fg3,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
         if (actionLabel != null && onAction != null) {
+            val actionShape = RoundedCornerShape(AgentFlowRadius.md)
+            val actionSource = remember { MutableInteractionSource() }
+            val actionFocused by actionSource.collectIsFocusedAsState()
             Text(
                 text = actionLabel,
                 style = MaterialTheme.typography.labelLarge,
                 color = tokens.fg,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(AgentFlowRadius.md))
+                    .clip(actionShape)
                     .background(tokens.s2)
                     .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                    .naraFocusRing(RoundedCornerShape(AgentFlowRadius.md))
-                    .clickable(role = Role.Button, onClick = onAction)
+                    .naraFocusBorder(actionFocused, actionShape)
+                    .clickable(interactionSource = actionSource, indication = null, role = Role.Button, onClick = onAction)
                     .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2_5u),
                 maxLines = 1,
             )
@@ -152,10 +156,39 @@ fun NaraRow(
     onClick: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    if (state == NaraLoadState.LOADING) {
+        Column(
+            modifier = modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u).testTag("nara-part-row"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            repeat(3) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(if (it == 2) 0.6f else 0.9f)
+                        .height(AgentFlowSpacing.s3u)
+                        .clip(RoundedCornerShape(AgentFlowRadius.sm))
+                        .background(tokens.s2),
+                )
+            }
+        }
+        return
+    }
+    if (state == NaraLoadState.EMPTY) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)
+                .testTag("nara-part-row"),
+        )
+        return
+    }
     val shape = RoundedCornerShape(AgentFlowRadius.md)
     val bg = if (selected) tokens.sel else tokens.bg.copy(alpha = 0f)
     val titleColor = when {
-        state == NaraLoadState.DONE -> tokens.fg3
+        state == NaraLoadState.DONE || state == NaraLoadState.OFFLINE -> tokens.fg3
         selected -> tokens.fg
         else -> tokens.fg2
     }
@@ -164,14 +197,22 @@ fun NaraRow(
         state == NaraLoadState.FAILED -> tokens.failed
         else -> tokens.fg3
     }
+    val interactionModifier = if (onClick != null) {
+        val interactionSource = remember { MutableInteractionSource() }
+        val focused by interactionSource.collectIsFocusedAsState()
+        Modifier
+            .naraFocusBorder(focused, shape)
+            .clickable(interactionSource = interactionSource, indication = null, role = Role.Button, onClick = onClick)
+    } else {
+        Modifier
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = if (subtitle != null) NaraTouchMetrics.rowWithSubtitleMinHeight else NaraTouchMetrics.touchTarget)
             .clip(shape)
             .background(bg, shape)
-            .naraFocusRing(shape)
-            .let { base -> if (onClick != null) base.clickable(role = Role.Button, onClick = onClick) else base }
+            .then(interactionModifier)
             .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u)
             .testTag("nara-part-row"),
         verticalAlignment = Alignment.CenterVertically,
@@ -260,18 +301,20 @@ fun NaraGraphLine(
         val maxVal = points.maxOrNull() ?: 1f
         val span = (maxVal - minVal).takeIf { it > 0f } ?: 1f
         val stepX = size.width / (points.size - 1).coerceAtLeast(1)
+        val strokeWidth = AgentFlowBorder.thick.toPx()
+        val dotRadius = AgentFlowBorder.thick.toPx()
         val path = Path()
         points.forEachIndexed { index, value ->
             val x = index * stepX
             val normalized = (value - minVal) / span
             val y = size.height - (normalized * size.height)
             if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-            drawCircle(color = tokens.needs, radius = 4f, center = Offset(x, y))
+            drawCircle(color = tokens.needs, radius = dotRadius, center = Offset(x, y))
         }
         drawPath(
             path = path,
             color = tokens.needs,
-            style = Stroke(width = 4f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
     }
 }
@@ -350,11 +393,52 @@ fun NaraHist(
     onRevert: (() -> Unit)? = null,
     cannotRevertReason: String? = null,
 ) {
+    val controller = LocalNaraSheetController.current
+    var showConfirm by remember { mutableStateOf(false) }
+    val requestRevert: (() -> Unit)? = if (onRevert != null && cannotRevertReason == null) {
+        {
+            if (controller != null) {
+                controller.openAlert(
+                    NaraAlertSpec(
+                        title = "되돌리기",
+                        body = "$changeSummary 변경을 되돌릴까요?",
+                        confirmLabel = "되돌리기",
+                        cancelLabel = "취소",
+                        onConfirm = onRevert,
+                    ),
+                )
+            } else {
+                showConfirm = true
+            }
+        }
+    } else {
+        null
+    }
     NaraRow(
         title = changeSummary,
         subtitle = cannotRevertReason ?: "$actor · $timeLabel",
-        trailing = if (onRevert != null && cannotRevertReason == null) "되돌리기" else null,
-        onClick = if (cannotRevertReason == null) onRevert else null,
+        trailing = if (requestRevert != null) "되돌리기" else null,
+        onClick = requestRevert,
         modifier = modifier.testTag("nara-part-hist"),
     )
+    if (showConfirm && onRevert != null) {
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = "되돌리기",
+                body = "$changeSummary 변경을 되돌릴까요?",
+                confirmLabel = "되돌리기",
+                cancelLabel = "취소",
+                onConfirm = {
+                    showConfirm = false
+                    onRevert()
+                },
+                onDismiss = { showConfirm = false },
+            ),
+            onConfirm = {
+                showConfirm = false
+                onRevert()
+            },
+            onDismiss = { showConfirm = false },
+        )
+    }
 }
