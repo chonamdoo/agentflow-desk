@@ -421,7 +421,7 @@ fun ProjectSessionScreen(
                 SessionMessageRow(
                     message = state.messages[index],
                     onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
-                    isSessionActive = isTurnActive,
+                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
                     onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
                         val nextInput = appendUnsentTextToDraft(state.inputText, text)
                         onEditInput(nextInput)

@@ -1214,12 +1214,18 @@ object DeskMappers {
                     text = text,
                     attachmentsElement = attachmentsElem,
                 ) ?: return null
+                val itemStatus = obj["status"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
+                val resolvedTurnState = when (itemStatus) {
+                    "cancelled", "canceled" -> com.agentflow.mobile.core.model.SessionMessageTurnState.CANCELLED
+                    "queued" -> com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
+                    else -> turnState
+                }
                 ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.USER,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
-                    turnState = turnState,
+                    turnState = resolvedTurnState,
                     hasAttachments = hasAttachments,
                     rawUserText = text.takeIf { it.isNotBlank() },
                 )

@@ -1612,6 +1612,7 @@ class ProjectSessionViewModel internal constructor(
                         queueNoticeMessage = cancelNotice,
                     )
                     saveCurrentSessionDraft()
+                    refresh()
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
@@ -2898,7 +2899,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         if (!current.canSubmitChoice) return
         val answer = optionText.trim()
-        val questionId = current.messages.last().messageId
+        val questionId = (current.lastSentMessage ?: return).messageId
         send(
             sentText = answer,
             sentAttachments = persistentListOf(),
