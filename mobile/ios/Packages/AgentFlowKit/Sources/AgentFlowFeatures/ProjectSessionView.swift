@@ -533,7 +533,7 @@ public struct ProjectSessionView: View {
             || sessionScope == nil
             || choiceSession?.isArchived == true
             || isTurnInFlight
-            || state.isSending
+            || state.isSendBusy
             || state.isAwaitingReply
         let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
         questionCards(after: nil, state: state, isConnected: !disconnected)
@@ -549,7 +549,7 @@ public struct ProjectSessionView: View {
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
-        if state.isSending {
+        if state.isSendBusy {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
                 : "메시지 전송 중…"
@@ -908,7 +908,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
             let notice = estopActive

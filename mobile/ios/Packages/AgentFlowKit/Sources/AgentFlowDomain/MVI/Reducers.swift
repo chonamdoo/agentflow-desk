@@ -3004,6 +3004,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var nextSendToken: Int
     public var activeSendIsChoice: Bool
     public var activeSendDefaultReset: Bool
+    public var sessionsSendingElsewhere: Set<String> = []
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
 
@@ -3089,6 +3090,14 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.errorMessage = errorMessage
     }
 
+    public var sessionsSendingHere: Set<String> {
+        Set(pendingSubmissionsBySessionId.keys).union(isSending ? [sessionId] : [])
+    }
+
+    public var isSendBusy: Bool {
+        isSending || sessionsSendingElsewhere.contains(sessionId)
+    }
+
     public var isTurnInFlight: Bool {
         (session?.isActiveTurn ?? false)
             || isAwaitingReply
@@ -3145,6 +3154,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case clearAttachedMaterial
     case adoptDraft(sessionId: String, draft: ComposerDraftSnapshot)
     case reconcileSentDraft(sessionId: String, submission: PendingComposerSubmission)
+    case adoptSendingElsewhere(Set<String>)
     case dismissMaterialRefusal
     case attachQuote(AttachedQuoteDraft)
     case removeQuote(sessionId: String, itemId: String)
@@ -3662,6 +3672,10 @@ public struct ProjectSessionReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
+        case .adoptSendingElsewhere(let sessionIds):
+            next.sessionsSendingElsewhere = sessionIds
+            return ReduceResult(state: next)
+
         case .reconcileSentDraft(let sessionId, let submission):
             Self.removeSentContent(submission, in: &next, sessionId: sessionId)
             return ReduceResult(state: next)
@@ -3713,7 +3727,7 @@ public struct ProjectSessionReducer: MviReducer {
             guard !next.sessionId.isEmpty,
                   !next.accessState.isUnavailable,
                   (!trimmed.isEmpty || !next.attachments.isEmpty),
-                  !next.isSending else {
+                  !next.isSendBusy else {
                 return ReduceResult(state: next)
             }
             next.nextSendToken += 1
@@ -3784,7 +3798,7 @@ public struct ProjectSessionReducer: MviReducer {
             guard !next.sessionId.isEmpty,
                   !next.accessState.isUnavailable,
                   (!trimmed.isEmpty || !next.attachments.isEmpty),
-                  !next.isSending else {
+                  !next.isSendBusy else {
                 return ReduceResult(state: next)
             }
             next.nextSendToken += 1
@@ -3850,7 +3864,7 @@ public struct ProjectSessionReducer: MviReducer {
             guard !next.sessionId.isEmpty,
                   !next.accessState.isUnavailable,
                   !trimmed.isEmpty,
-                  !next.isSending,
+                  !next.isSendBusy,
                   !next.isTurnInFlight else {
                 return ReduceResult(state: next)
             }
