@@ -1167,6 +1167,7 @@ public final class AppStores {
         self.searchHitSessionStore = Self.searchHitStores(sharingDraftsWith: sharedSession) { fetchDetail in
             Self.makeProjectSessionStore(
                 projectRepo: projectRepo,
+                currentHost: currentHost,
                 notifyIfUnauthorized: notifyIfUnauthorized,
                 onClearRealtimeConnectionId: clearRealtimeConnectionId,
                 fetchDetail: fetchDetail

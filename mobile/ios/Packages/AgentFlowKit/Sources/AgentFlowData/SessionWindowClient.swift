@@ -49,7 +49,8 @@ extension WorkspaceClient {
                     URLQueryItem(name: "item", value: itemId),
                 ],
                 bearerToken: context.token,
-                accept: "application/json"
+                accept: "application/json",
+                classifySessionRead: true
             ).data
             let stored = GenUiActivityMapper.storedBlocks(inSessionDetail: body)
             let envelope = stored?.envelope ?? body
@@ -154,7 +155,9 @@ extension WorkspaceClient {
             messages: detail.messages,
             hasResolvedCardState: resolved,
             reportedTodoLists: detail.reportedTodoLists,
-            observedSubagents: detail.observedSubagents
+            observedSubagents: detail.observedSubagents,
+            userQuestions: detail.userQuestions,
+            queuedMessages: detail.queuedMessages
         )
     }
 }

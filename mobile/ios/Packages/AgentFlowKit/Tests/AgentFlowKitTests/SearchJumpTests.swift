@@ -347,7 +347,7 @@ final class SearchJumpTests: XCTestCase {
             opened.screen.settle()
             return opened.stores.last?.state.accessState.isUnavailable == true
         }
-        XCTAssertEqual(opened.stores.last?.state.accessState, .unavailable(statusCode: nil, code: "forbidden"))
+        XCTAssertEqual(opened.stores.last?.state.accessState, .unavailable(statusCode: 403, code: "forbidden"))
         XCTAssertTrue(opened.stores.last?.state.messages.isEmpty == true)
         XCTAssertTrue(opened.desk.server.requests(whole).isEmpty)
     }
@@ -360,6 +360,23 @@ final class SearchJumpTests: XCTestCase {
         XCTAssertEqual(result.anchor, .sameTurn("m-112"))
         XCTAssertNil(result.resumesAtMessageId)
         XCTAssertFalse(result.hasEarlierTurns)
+    }
+
+    func testWindowPreservesUserQuestionsAndQueuedMessages() async throws {
+        let desk = try await ScreenActionDesk(scope: .readonly)
+        let question = #"{"turnId":"t120","position":121,"item":{"id":"q-1","kind":"user_question","requestId":"req-1","status":"in_progress","questions":[{"id":"where","header":"위치","question":"어디에 둘까요?","options":[{"id":"a","label":"위"}],"multiSelect":false,"allowFreeText":true}]}}"#
+        let body = """
+        {"session":{"id":"s","projectId":"p","title":"회의","status":"idle","role":"pm","provider":"unheard-of","afRun":"run-1"},
+         "items":[\(latest(extra: [question]).joined(separator: ","))],
+         "queuedMessages":[{"id":"qm-1","sessionId":"s","input":{"text":"대기 메시지"},"editable":true}],
+         "focused":null,"hasMoreTurns":false,"earlierTurns":0}
+        """
+        desk.server.reply(window, body)
+        desk.server.reply("GET /api/snapshot", #"{"af":{"runs":[]}}"#)
+        let result = try await desk.repository.workspace(for: desk.profile).sessionWindow(sessionId: "s", itemId: "m-112")
+        XCTAssertEqual(result.detail.userQuestions.map(\.id), ["q-1"])
+        XCTAssertEqual(result.detail.queuedMessages.map(\.id), ["qm-1"])
+        XCTAssertTrue(result.detail.hasResolvedCardState)
     }
 }
 #endif

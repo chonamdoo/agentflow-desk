@@ -44,7 +44,8 @@ extension SearchHitHost {
                     workItemsRepository: connection.workspace?.workItemsRepository(),
                     projectsStore: stores.projects,
                     connectionStore: stores.connection,
-                    recallClient: connection.workspace?.conversationRecallClient()
+                    recallClient: connection.workspace?.conversationRecallClient(),
+                    hostResourcesStore: stores.hostResources
                 )
             }
         )
