@@ -41,7 +41,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
@@ -54,6 +53,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -159,7 +159,7 @@ fun BotBrowserActivityCard(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(16.dp))
+                    Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd))
                     Text(
                         text = "NARA 검증 요약 · 내장 브라우저",
                         style = MaterialTheme.typography.labelLarge.copy(letterSpacing = 0.8.sp),
@@ -229,7 +229,7 @@ fun BotBrowserActivityCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
                             .clickable(role = Role.Button) { stepsExpanded = !stepsExpanded }
                             .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -247,7 +247,7 @@ fun BotBrowserActivityCard(
                             if (stepsExpanded) DsIcons.ChevronDown else DsIcons.Chevron,
                             contentDescription = if (stepsExpanded) "단계 접기" else "단계 펼치기",
                             tint = tokens.fg3,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                         )
                     }
                     AnimatedVisibility(visible = stepsExpanded) {
@@ -336,7 +336,7 @@ fun BotBrowserActivityCard(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 460.dp)
+                                .heightIn(max = AgentFlowComponentSize.composerPanel)
                                 .clip(RoundedCornerShape(AgentFlowRadius.lg)),
                         )
                     }
@@ -345,7 +345,7 @@ fun BotBrowserActivityCard(
                     }
                     else -> {
                         Box(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowSpacing.s9u * 2),
                             contentAlignment = Alignment.Center,
                         ) {
                             CircularProgressIndicator()
@@ -373,7 +373,7 @@ private fun BrowserThumbnailBox(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 120.dp, max = 180.dp)
+            .heightIn(min = AgentFlowSpacing.s9u * 2, max = AgentFlowSpacing.s9u * 2 + AgentFlowSpacing.s8u)
             .clip(thumbShape)
             .background(tokens.sunk, thumbShape)
             .border(AgentFlowBorder.hairline, tokens.line, thumbShape)
@@ -386,7 +386,7 @@ private fun BrowserThumbnailBox(
                     bitmap = imageState.bitmap,
                     contentDescription = "브라우저 화면 캡처 (눌러서 크게 보기)",
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 180.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowSpacing.s9u * 2, max = AgentFlowSpacing.s9u * 2 + AgentFlowSpacing.s8u),
                 )
             }
             is EvidenceViewModel.ImageState.Failed -> {
@@ -471,7 +471,7 @@ private fun BotBrowserWallCard(
     ) {
         Box(
             modifier = Modifier
-                .width(3.dp)
+                .width(AgentFlowBorder.thick)
                 .fillMaxHeight()
                 .background(tokens.needs),
         )

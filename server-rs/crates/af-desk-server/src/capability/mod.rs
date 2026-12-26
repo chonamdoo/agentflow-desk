@@ -707,6 +707,7 @@ mod tests {
             skip_csp: true,
             proxy_only: false,
             has_upstream: false,
+            host_resources: None,
         };
         let status_resp =
             crate::routes_wave0::try_handle_wave0(&Method::GET, "/api/host/status", &ctx)
@@ -718,11 +719,17 @@ mod tests {
             .await
             .expect("status body")
             .to_bytes();
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&status_bytes).expect("status json");
+        assert!(status_val.get("hostResources").is_none());
+        assert!(status_val.get("servers").is_none());
         let status_dto: HostStatusResponse =
             serde_json::from_slice(&status_bytes).expect("decode HostStatusResponse");
         assert_eq!(status_dto.mode, HostMode::BootHold);
         assert!(status_dto.headless_host && status_dto.can_resume);
         assert_eq!(status_dto.instance_id, "inst-wire-1");
+        assert!(status_dto.host_resources.is_none());
+        assert!(status_dto.servers.is_none());
 
         let resume_resp =
             crate::routes_wave0::try_handle_wave0(&Method::POST, "/api/host/resume", &ctx)

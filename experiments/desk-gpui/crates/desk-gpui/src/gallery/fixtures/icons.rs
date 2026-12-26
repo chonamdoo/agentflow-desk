@@ -5,7 +5,7 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{ThemePalette, radius, space, type_scale};
 
-const SOURCES: &[&str] = &["icons.rs"];
+const SOURCES: &[&str] = &["desk-ui-kit/src/icons.rs", "icons.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(IconsCatalog, SOURCES;
     "typical", Typical, typical, || sv(&["아이콘 카탈로그", "Nara", "icons/settings.svg", "icons/bots.svg"]), None;

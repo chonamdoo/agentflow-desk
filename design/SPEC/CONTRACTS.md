@@ -4041,7 +4041,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `stoppedBy`: `reason`이 `"stopped"`일 때만 §51.3 표의 값(`"user_message"` | `"cancel"` | `"estop"` | `"project_paused"` | `"provider_disabled"` | `"usage_limit"` | `"policy_denied"` | `"approval_changed"` | `"feature_disabled"`), 그 밖에는 `null`.
 - `stopDetail`: `reason`이 `"stopped"`, `"retry_unavailable"`, `"interrupted"`일 때의 세부 사유(예: `"model_not_allowed"`, `"protected_path"`, `"unattended_write_unavailable"`, `"auto_retry_off"`, `"queued_turn_missing"`, `"check_group_unverified"`), 또는 열려 있는 연쇄가 §51.3 규칙 C로 미확인 생존 그룹 때문에 대기 중일 때 `"check_group_unverified"`, 그 밖에는 `null`.
 - `maxReturns`: 이 대화의 상한이다(1–3, §51.4.1). 진행 중에 상한을 낮춰 이미 돌려준 횟수보다 작아지면 `returnedCount`와 같은 값을 보낸다.
-- `autoTurnIds`: 이 연쇄의 자동 턴이다(`completion_check_chains.auto_turn_ids_json`에 저장). 자동 턴의 사용량은 기존 `usage_ledger` 표에 새 열을 더하지 않고 기존 `turn_kind` 열(`server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/migration.sql:1`, `server-rs/crates/af-desk-db/src/write_usage.rs:109`·`:612-613`·`:646`·`:666`·`:694`; `server-rs/crates/af-desk-db/src/read.rs:2462`)에 `"completion_check"`를 기록해 따로 합산한다(`usage_ledger`에는 `origin` 열이 없고, 현재 `server-rs/crates/af-desk-server/src/session_runner.rs:6639`는 `turn_kind: None`을 넘긴다). 이 값은 비용 분리 표시 전용이며 `usage_ledger.initiator_kind`(§26.7)나 `effective_policy` 판정 입력을 바꾸지 않는다.
+- `autoTurnIds`: 이 연쇄의 자동 턴이다(`completion_check_chains.auto_turn_ids_json`에 저장). 자동 턴의 사용량은 기존 `usage_ledger` 표에 새 열을 더하지 않고 기존 `turn_kind` 열(`server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/migration.sql:1`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:110`·`:620-621`·`:656`·`:676`·`:704`; `server-rs/crates/af-desk-db/src/read.rs:2462`)에 `"completion_check"`를 기록해 따로 합산한다(`usage_ledger`에는 `origin` 열이 없고, 현재 `server-rs/crates/af-desk-server/src/session_runner.rs:6639`는 `turn_kind: None`을 넘긴다). 이 값은 비용 분리 표시 전용이며 `usage_ledger.initiator_kind`(§26.7)나 `effective_policy` 판정 입력을 바꾸지 않는다.
 - **자동 턴 사용량 조회.** `GET /api/usage/sessions/:sessionId`의 응답에 선택 필드 `completionChecks`를 더한다. 이 대화에서 시작한 자동 턴이 없으면 필드가 없다. 조회 기간(`from`, `to`)을 그대로 따른다. `totals`의 모양은 응답의 최상위 `totals`와 같고, 최상위 합계는 지금처럼 자동 턴도 포함한다.
 
 ```json
@@ -4653,7 +4653,66 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 57. 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`hostResources`·`servers`, `#45-be`)
+
+- 기준 시안은 `docs/design/nara/README.md`와 `docs/design/nara/host.js`다. 네 앱은 서버가 보낸 값만 그리고 주소를 직접 조합하지 않는다.
+- `GET /api/host/status` 응답(`HostStatusResponse`)에 선택 필드 `hostResources`와 `servers`를 더한다. 두 필드는 `Option`이며 값이 없으면 JSON에서 생략해 기존 응답과 하위 호환을 유지한다.
+- `hostResources`(`HostResourcesSnapshot`):
+  - `hostName: string | null`: OS 호스트 이름(macOS `scutil --get ComputerName` 캐시, 실패 시 `hostname`; Linux `/proc/sys/kernel/hostname`, 실패 시 `hostname`).
+  - `cpuCores: number`: 논리 CPU 수(`available_parallelism`).
+  - `loadAvg1m: number | null`: 1분 load average.
+  - `cpuBusyRatio: number | null`: `(loadAvg1m / cpuCores)`를 `0.0..=1.0`으로 자른 값.
+  - `overloaded: boolean`: `cpuBusyRatio >= 0.85 || loadAvg1m >= cpuCores`.
+  - `pressureKind: "cpu" | "memory" | "disk" | null`: 결정적 우선순위는 `cpu`(`overloaded`) > `memory`(`memoryUsedBytes / memoryTotalBytes >= 0.90`) > `disk`(`diskLow`) > `null`.
+  - `memoryTotalBytes: number | null`, `memoryUsedBytes: number | null`.
+  - `diskTotalBytes: number | null`, `diskFreeBytes: number | null`: `diskFreeBytes`는 서버 `DiskGuard` 값을 재사용한다(테스트 override 포함).
+  - `diskLow: boolean`: `diskFreeBytes < MIN_FREE_DISK_BYTES`(2 GiB).
+  - `waitingTasksCount: number`: 현재 서버에 대기(`turns.status = 'queued'`, 미보관 세션) 중인 턴 수.
+  - `sampledAt: string`: RFC 3339 표본 시각.
+- `servers`(`HostLocalServer[]`):
+  - `{ port, host, url, label, source: "project" | "agent" | "host", projectId? }`.
+  - 서버 자체 리스닝 포트는 제외하고, 4초 TTL 캐시와 `spawn_blocking`으로 가볍게 수집한다.
+  - `source` 분류: `"project"`는 등록된 프로젝트 경로와 프로세스 `cwd`를 최장 경계 일치로 먼저 대조하고 `cwd`가 없을 때만 명령줄 인자 경로 토큰 경계 일치로 판별한다(`projectId` 포함, 파일 경로 미노출). 알려진 에이전트·빌드 도우미(`sccache` 등)면 `"agent"`, 그 밖의 로컬 개발·DB 서버는 `"host"`.
+  - 정렬: `source` 순위(`project` → `agent` → `host`) 다음 오름차순 `port`.
+  - `host`는 `"localhost"`, `url`은 `"http://localhost:{port}"`.
+- **표본 시각(`sampledAt`)과 연결 끊김**: `sampledAt`은 정보성 RFC 3339 표본 시각이다. `docs/design/nara/README.md` 기준에 따라 클라이언트는 서버와 연결이 끊기거나 오프라인일 때 자원 부족 알림을 숨긴다(연결이 유지되는 동안 `sampledAt` 경과만으로 알림을 자동 숨기지 않는다).
+- **실시간 이벤트**: `host.resources.changed`는 비영속(ephemeral) WebSocket 도메인 이벤트이며 페이로드는 `{ hostResources, servers? }`(`HostResourcesChangedPayload`)다. `servers`는 선택 필드이며 `pressureKind`, `overloaded`, `diskLow`, `waitingTasksCount`, `servers` 가운데 하나라도 실제로 바뀔 때만 발행해 동일 페이로드 반복 전송을 막는다. 일시적인 포트 스캔 실패 시 직전 정상 `servers`가 있으면 압박 상태가 바뀔 때만 이를 유지해 발행한다. 직전 정상 표본이 없을 때 초기 유휴 상태(`pressureKind == null`, `!overloaded`, `!diskLow`, `waitingTasksCount == 0`)면 빈 `servers: []` 이벤트를 발행하지 않고, 압박 상태가 활성 상태이거나 바뀌면 `servers` 필드를 생략(JSON 미포함)해 압박 알림만 발행한다.
+- **인증 및 모바일 프로젝트 스코프 필터**:
+  - 비인증 호출자: 라이브 HTTP `GET /api/host/status`는 기존과 동일하게 `401`을 반환하며, 어떤 비인증 경로에서도 `hostResources`와 `servers`를 생략한다(호스트·프로세스 정보 노출 0건).
+  - 인증된 소유자·데스크톱·웹·무제한 호출자: 전체 `hostResources`와 모든 `servers`를 받는다.
+  - 프로젝트 제한 모바일 토큰: 비민감 `hostResources`와 **`source == "project"`이면서 `projectId`가 허용 목록에 있는 서버만** 받는다. `agent`·`host` 서버, 파일 경로, 원본 프로세스 이름은 절대 포함하지 않는다.
+  - `host.resources.changed` WebSocket 브로드캐스트는 소켓별로 같은 모바일 프로젝트 스코프 필터를 적용한다. 페이로드에 `servers` 필드가 없으면 그대로 생략을 유지하고(빈 배열을 주입하지 않음), 배열이 있을 때만 허용된 프로젝트 서버만 남긴다.
+
+---
+
+## 58. 실행 가능 파일 표시 메타 (`isExecutable`, `#46-exec`)
+
+- 기준 시안은 `docs/design/nara/README.md`의 "턴 요약과 만든 파일"이다. 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않고 알럿으로 이유를 보여 주며, 컴퓨터는 `Finder에서 보기`, 휴대폰은 `내용 보기`를 제공한다.
+- 판정 함수는 `af-protocol::file_guard` 한 곳에 둔다(`EXECUTABLE_EXTENSIONS`, `is_executable_name_and_mode`, `is_executable_file`).
+- **확장자·번들 검사(OS 무관, 대소문자 무시, 파일이 없거나 심볼릭 링크가 막혀도 항상 수행)**:
+  - `.sh`, `.command`, `.app`, `.bash`, `.zsh`, `.csh`, `.ksh`, `.fish`, `.tool`, `.pkg`, `.dmg`, `.mpkg`, `.action`, `.workflow`, `.terminal`, `.scpt`, `.jar`, `.exe`, `.bat`, `.cmd`, `.com`, `.msi`, `.ps1`, `.vbs`, `.scr`, `.appimage`, `.run`, `.bin`, `.deb`, `.rpm`.
+  - 경로 구성 요소 중 어느 하나라도 `.app`으로 끝나면(예: `Foo.app/Contents/MacOS/Foo`) 실행 가능으로 본다.
+- **OS 실행 권한 비트 검사(Unix, containment·비추적 `symlink_metadata`)**:
+  - 안전한 containment 검사를 통과한 `resolved_disk_path`가 있고 `symlink_metadata`로 일반 파일(`is_file() == true`)임이 확인될 때만 `(mode & 0o111) != 0`을 검사한다.
+  - 디렉터리는 `.app` 번들이 아니면 항상 `false`로 본다. `stat` 실패는 요청을 실패시키지 않고 확장자 검사 결과로 폴백하며, containment 밖 심볼릭 링크는 따라가지 않는다.
+- **HTTP 응답(하위 호환 추가 필드 `isExecutable: boolean`)**:
+  - `GET /api/artifacts`, `GET /api/artifacts/:id/meta`: 기존 `ArtifactRecord` 필드를 유지하고 `isExecutable`을 추가한다(`artifact.name`·`artifact.path` 및 안전한 `data_dir` containment 경로 기준).
+  - `GET /api/files`: `exists` 여부와 관계없이 `isExecutable`을 추가한다. 기존 `403 forbidden_file`·`400 invalid_path` 응답은 바꾸지 않는다.
+  - `GET /api/sessions/:id/files/content`: `isExecutable`을 추가한다.
+  - `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`: 각 항목(`FolderFileEntry` / `SessionFileEntry`)에 `isExecutable`을 추가한다. 일반 파일은 이미 조회한 `metadata()`의 Unix `+x` 비트를 재사용하고, 디렉터리와 심볼릭 링크는 추가 `stat` 없이 이름·번들 검사만 수행한다.
+- `app/packages/contracts`의 `Artifact`, `FileContent`, `SessionFileEntry`, `SessionFileContent`는 `isExecutable: z.boolean().optional()`로 하위 호환을 유지한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-26 · #46-exec 실행 가능 파일 표시 메타 (`isExecutable`)
+
+`docs/design/nara/README.md` 기준에 맞춰 `§58`을 신설했다. `af-protocol`의 `file_guard`에 단일 판정 함수(`is_executable_name_and_mode`, `is_executable_file`)를 두고 `GET /api/artifacts`, `GET /api/artifacts/:id/meta`, `GET /api/files`, `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`, `GET /api/sessions/:id/files/content` 응답에 하위 호환 `isExecutable: boolean` 필드를 더했다. `app/packages/contracts`의 `Artifact`, `FileContent`, `SessionFileEntry`, `SessionFileContent`에는 선택 필드 `isExecutable?: boolean`을 추가했다. DB 스키마와 `Cargo.toml`·`Cargo.lock`은 바꾸지 않는다.
+
+### 2026-12-26 · #45-be 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`hostResources`·`servers`)
+
+`docs/design/nara/README.md`·`host.js` 기준에 맞춰 `§57`을 신설했다. `GET /api/host/status`에 하위 호환 선택 필드 `hostResources`·`servers`를 추가하고, 변경 시에만 발행하는 `host.resources.changed` 비영속 WebSocket 이벤트, 연결 끊김 시 숨김 규칙(`sampledAt`은 정보성 RFC 3339 표본 시각), 비인증 생략 및 모바일 프로젝트 스코프 서버 필터(`source == "project"` && 허용 `projectId`)를 계약으로 고정했다. 영향 범위는 `af-protocol`, `desk-protocol`, `af-desk-server`, `af-desk-tools`, `app/packages/contracts`다.
 
 ### 2026-12-26 · #39 턴 중단 사유 구분 (`turns.stop_reason`)
 

@@ -64,6 +64,7 @@ pub use af_desk_bots::hill_climb_value;
 pub use af_desk_bots::hold_gate_scalars;
 pub use af_desk_bots::home_text;
 pub use af_desk_bots::host_adopt;
+pub use af_desk_bots::host_resources;
 pub use af_desk_bots::http_primitives;
 pub use af_desk_bots::http1;
 pub use af_desk_bots::incident_store;

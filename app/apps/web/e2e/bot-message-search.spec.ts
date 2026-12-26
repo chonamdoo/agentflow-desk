@@ -86,9 +86,20 @@ test("find loaded messages only in this bot, without posting or changing the dra
           path: info.outputPath(`entry-${theme}-${width}.png`),
           animations: "disabled",
         });
-        await expect(trigger).toBeVisible({ timeout: 2500 });
+        const compact = width < 768;
+        const menuBtn = page.getByTestId("ambient-actions");
+        const openSearch = async () => {
+          if (compact) {
+            await menuBtn.click();
+            await page.getByRole("menuitem", { name: "대화에서 찾기", exact: true }).click();
+          } else {
+            await trigger.click();
+          }
+        };
+        const returnBtn = compact ? menuBtn : trigger;
+        await expect(returnBtn).toBeVisible({ timeout: 2500 });
         const placement = () =>
-          trigger.evaluate((el) => {
+          returnBtn.evaluate((el) => {
             const group = el.parentElement;
             if (!group) throw new Error("Missing actions");
             const outer = group.getBoundingClientRect();
@@ -98,7 +109,7 @@ test("find loaded messages only in this bot, without posting or changing the dra
             });
           });
         const before = await placement();
-        await trigger.click();
+        await openSearch();
         await expect(input).toBeFocused();
         expect(await placement()).toEqual(before);
         await input.fill("점검");
@@ -122,10 +133,11 @@ test("find loaded messages only in this bot, without posting or changing the dra
         await page.keyboard.press("Shift+Enter");
         await expect(page.locator('li[data-message-role="user"]')).toBeFocused();
         await page.keyboard.press("Escape");
-        await expect(trigger).toBeFocused();
+        await expect(returnBtn).toBeFocused();
         await expect(input).toHaveCount(0);
         await expect(page.locator("li[data-message-role][tabindex]")).toHaveCount(0);
-        await trigger.click();
+        await openSearch();
+        await expect(input).toBeFocused();
         await input.fill("점검");
         await input.press("Enter");
         await page.getByRole("button", { name: "다음 결과", exact: true }).click();

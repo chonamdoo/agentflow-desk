@@ -53,6 +53,7 @@ pub use af_desk_routes::git_env;
 pub mod hill_climb_runs;
 pub(crate) use af_desk_routes::hill_climb_value;
 pub use af_desk_routes::host_adopt;
+pub use af_desk_routes::host_resources;
 pub mod host_cli;
 pub(crate) use af_desk_routes::http_primitives;
 pub use af_desk_routes::http1;

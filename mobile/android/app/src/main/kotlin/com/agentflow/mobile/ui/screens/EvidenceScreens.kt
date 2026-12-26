@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -132,13 +133,9 @@ fun EvidenceListScreen(
         }
         if (authExpired) {
             item {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing,
                 )
             }
             return@ScreenList

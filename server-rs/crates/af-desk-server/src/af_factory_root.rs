@@ -58,6 +58,7 @@ pub use af_desk_sessions::hill_climb_value;
 pub use af_desk_sessions::hold_gate_scalars;
 pub use af_desk_sessions::home_text;
 pub use af_desk_sessions::host_adopt;
+pub use af_desk_sessions::host_resources;
 pub use af_desk_sessions::http_primitives;
 pub use af_desk_sessions::http1;
 pub use af_desk_sessions::incident_store;

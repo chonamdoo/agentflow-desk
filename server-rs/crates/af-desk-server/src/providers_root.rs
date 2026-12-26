@@ -43,6 +43,7 @@ pub use af_desk_core::harness_issue_tool;
 pub use af_desk_core::hill_climb_value;
 pub use af_desk_core::home_text;
 pub use af_desk_core::host_adopt;
+pub use af_desk_core::host_resources;
 pub use af_desk_core::http_primitives;
 pub use af_desk_core::http1;
 pub use af_desk_core::incident_store;

@@ -263,13 +263,15 @@ function BootHoldNote({ canResume }: { canResume: boolean | undefined }) {
 export function HostModeBanner() {
   const client = useClient();
   const { t } = useI18n();
+  const auth = useConnectionStore((s) => s.auth);
   const snapshotHostMode = useSnapshotData((s) => s.hostMode, undefined);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const storeCanResume = useConnectionStore((s) => s.hostCanResume);
   const setHostStatus = useConnectionStore((s) => s.setHostStatus);
 
   const shouldQueryHostStatus =
-    client.kind === "http" && (snapshotHostMode !== undefined || storeHostMode !== "normal");
+    client.kind === "http" &&
+    (auth === "ok" || snapshotHostMode !== undefined || storeHostMode !== "normal");
 
   const hostStatusQuery = useQuery({
     queryKey: hostStatusQueryKey,

@@ -80,7 +80,7 @@ class AttachStopReasonWorkspaceTest {
                     host = host, snapshot = snapshot, splitProjects = false, selected = "one", onSelectProject = {},
                     online = true, scope = host.scope, workspace = workspace, onRefresh = {}, onSearch = {},
                     onRequest = {}, onSession = { _, _ -> }, onEvidence = {}, onModels = { Result.success(emptyList()) },
-                    onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                    onBack = {}, onOpenDrawer = {}, onAllWork = {}, lastReadEpochMs = 0L,
                 )
             }
         }

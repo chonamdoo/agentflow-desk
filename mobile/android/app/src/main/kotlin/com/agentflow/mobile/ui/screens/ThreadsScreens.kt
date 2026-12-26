@@ -72,6 +72,7 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -153,7 +154,7 @@ import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.domain.usecase.GenUiHold
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
-import com.agentflow.mobile.ui.components.BotAvatar
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -245,13 +246,9 @@ fun ThreadsScreen(
         }
         if (authExpired) {
             item(key = "auth-expired", contentType = "empty") {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing,
                 )
             }
             return@ScreenList
@@ -439,7 +436,7 @@ private fun ThreadBotRow(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 44.dp)
+            NaraBotFace(seed = bot.identitySeed, state = bot.characterState, size = AgentFlowComponentSize.avatarMd)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
@@ -1436,7 +1433,7 @@ private fun BotThreadHeader(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp, ground = tokens.bg)
+            NaraBotFace(seed = bot.identitySeed, state = bot.characterState, size = AgentFlowComponentSize.avatarMd, ground = tokens.bg)
             Column(modifier = Modifier.weight(1f)) {
                 ScreenTitle(bot.displayName)
                 Text(bot.characterState.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)

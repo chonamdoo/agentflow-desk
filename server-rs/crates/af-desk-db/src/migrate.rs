@@ -5,15 +5,16 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+pub use af_desk_db_core::DbError;
+use af_desk_db_core::{DbHandle, add_column_if_missing, has_table, table_columns};
 use chrono::Utc;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 const AF_DELEGATION_APPROVALS_MIGRATION: &str = "20261126121645_af_delegation_approvals_run_step";
 const RETIRED_MIGRATIONS: &[&str] = &[
@@ -27,82 +28,25 @@ const RETIRED_MIGRATIONS: &[&str] = &[
 ];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 
-#[derive(Debug, Error)]
-pub enum DbError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("drizzle migrations directory not found")]
-    MigrationsNotFound,
-    #[error(
-        "database was created by a newer or different server version: this server knows \
-         migrations up to {newest_known}, but the database also has {}; the database was not \
-         changed; install that server version again or restore a backup made by this version",
-        .unknown.join(", ")
-    )]
-    UnknownMigrations {
-        newest_known: String,
-        unknown: Vec<String>,
-    },
-    #[error("foreign key check failed after migrations: {0}")]
-    ForeignKeyCheck(String),
-    #[error("not found: {code}: {message}")]
-    NotFound { code: &'static str, message: String },
-    #[error("invalid argument: {code}: {message}")]
-    InvalidInput { code: &'static str, message: String },
-    #[error("conflict: {code}: {message}")]
-    Conflict { code: &'static str, message: String },
-    #[error("forbidden: {code}: {message}")]
-    Forbidden { code: &'static str, message: String },
-    #[error("forbidden: {code}: {message}")]
-    ForbiddenForBot {
-        code: &'static str,
-        message: String,
-        bot_id: String,
-    },
-    #[error("gone: {code}: {message}")]
-    Gone { code: &'static str, message: String },
-    #[error("insufficient storage: {code}: {message}")]
-    InsufficientStorage { code: &'static str, message: String },
-    #[error("capability unavailable: {}: {message}", .capability.id())]
-    CapabilityUnavailable {
-        capability: af_protocol::capabilities::CapabilityId,
-        reason: af_protocol::capabilities::CapabilityUnavailableReason,
-        message: String,
-    },
-    #[error("database mutex poisoned")]
-    Poisoned,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl DbError {
-    pub fn forbidden_code(&self) -> Option<&'static str> {
-        match self {
-            Self::Forbidden { code, .. } | Self::ForbiddenForBot { code, .. } => Some(code),
-            _ => None,
-        }
-    }
-}
-
 pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
 
 #[derive(Clone)]
 pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
     pub(crate) personal_boot_cleanup_done: bool,
-    pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) handle: DbHandle,
     pub(crate) search_conn: Arc<Mutex<Option<Connection>>>,
     pub(crate) search_closed: Arc<AtomicBool>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
-    pub(crate) last_access_ms: Arc<AtomicI64>,
     pub(crate) protected_login_dirs: Option<ProtectedLoginDirs>,
 }
 
 impl DeskDb {
+    pub fn handle(&self) -> &DbHandle {
+        &self.handle
+    }
+
     pub fn open(db_path: &Path, migrations_dir: Option<&Path>) -> Result<Self, DbError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
@@ -130,12 +74,11 @@ impl DeskDb {
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
-            conn: Arc::new(Mutex::new(conn)),
+            handle: DbHandle::new(conn, Some(db_path.to_path_buf())),
             search_conn: Arc::new(Mutex::new(None)),
             search_closed: Arc::new(AtomicBool::new(false)),
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
-            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
             protected_login_dirs: None,
         })
     }
@@ -161,12 +104,11 @@ impl DeskDb {
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
-            conn: Arc::new(Mutex::new(conn)),
+            handle: DbHandle::new(conn, None),
             search_conn: Arc::new(Mutex::new(None)),
             search_closed: Arc::new(AtomicBool::new(false)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
-            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
             protected_login_dirs: None,
         })
     }
@@ -176,30 +118,26 @@ impl DeskDb {
     }
 
     pub fn data_dir(&self) -> Option<&Path> {
-        self.path.as_deref().and_then(Path::parent)
+        self.handle.data_dir()
     }
 
     pub fn db_path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.handle.db_path()
     }
 
     pub fn idle_millis(&self) -> i64 {
-        let last = self.last_access_ms.load(Ordering::Acquire);
-        Utc::now().timestamp_millis().saturating_sub(last).max(0)
+        self.handle.idle_millis()
     }
 
     pub fn touch_access_time(&self) {
-        self.last_access_ms
-            .store(Utc::now().timestamp_millis(), Ordering::Release);
+        self.handle.touch_access_time();
     }
 
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
-        self.touch_access_time();
-        f(&guard)
+        self.handle.with_conn(f)
     }
 
     pub(crate) fn with_search_conn<T>(
@@ -236,11 +174,7 @@ impl DeskDb {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<Option<T>, DbError> {
-        match self.conn.try_lock() {
-            Ok(guard) => f(&guard).map(Some),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Poisoned(_)) => Err(DbError::Poisoned),
-        }
+        self.handle.try_with_conn_maintenance(f)
     }
 
     pub fn close(&self) -> Result<(), DbError> {
@@ -254,7 +188,7 @@ impl DeskDb {
         self.search_closed.store(true, Ordering::Release);
         slot.take();
         drop(slot);
-        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let guard = self.handle.lock_raw()?;
         let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
@@ -502,30 +436,6 @@ fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<bool,
     }
 }
 
-fn has_table(conn: &Connection, name: &str) -> Result<bool, DbError> {
-    let hit: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            [name],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(hit.is_some())
-}
-
-fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, DbError> {
-    let mut stmt = conn.prepare(&format!(
-        "PRAGMA table_info(\"{}\")",
-        table.replace('"', "")
-    ))?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    let mut cols = HashSet::new();
-    for r in rows {
-        cols.insert(r?);
-    }
-    Ok(cols)
-}
-
 fn reconcile_pre_applied_af_delegation_approval_columns(
     conn: &Connection,
     migrations_dir: &Path,
@@ -733,25 +643,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
-}
-
-fn add_column_if_missing(
-    conn: &Connection,
-    cols: &mut HashSet<String>,
-    table: &str,
-    column: &str,
-    ddl_type: &str,
-) -> Result<(), DbError> {
-    if cols.contains(column) {
-        return Ok(());
-    }
-    conn.execute_batch(&format!(
-        "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {ddl_type};",
-        table.replace('"', ""),
-        column.replace('"', "")
-    ))?;
-    cols.insert(column.to_string());
-    Ok(())
 }
 
 fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {

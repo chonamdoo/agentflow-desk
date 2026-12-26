@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
     "crates/desk-protocol",
+    "crates/desk-ui-kit",
+    "crates/desk-pane-chat",
+    "crates/desk-pane-bots",
+    "crates/desk-pane-ops",
     "crates/desk-gpui",
 ]
 

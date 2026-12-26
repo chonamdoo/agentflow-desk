@@ -54,7 +54,7 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(compact.destinations, phone)
         XCTAssertEqual(regular.destinations, tablet)
         XCTAssertEqual(wide.destinations, tablet)
-        XCTAssertEqual(regular.destinations.map(\.navigationTitle), ["홈", "확인", "프로젝트", "내 봇과 그룹"])
+        XCTAssertEqual(regular.destinations.map(\.navigationTitle), ["대화", "확인", "프로젝트", "내 봇과 그룹"])
         let resizing = [regular, compact, wide]
         XCTAssertEqual(resizing.map { $0.selectedTab(for: .bots) }, [.bots, .home, .bots])
         XCTAssertEqual(landscape.selectedTab(for: .bots), .home)
@@ -89,7 +89,7 @@ final class MobileDesignTests: XCTestCase {
         for tab in AppTab.allCases {
             XCTAssertFalse(tab.glyph.layers.isEmpty, "\(tab)")
         }
-        XCTAssertEqual(AppTab.allCases.map(\.title), ["홈", "확인", "프로젝트", "봇"])
+        XCTAssertEqual(AppTab.allCases.map(\.title), ["대화", "확인", "프로젝트", "봇"])
     }
 
     // MARK: - Board

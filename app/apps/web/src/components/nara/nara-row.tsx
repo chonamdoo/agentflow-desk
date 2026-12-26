@@ -20,6 +20,8 @@ export function NaraRow({
   state = "default",
   selectable = false,
   checked = false,
+  testId,
+  ariaExpanded,
   onSelect,
   onToggleCheck,
   className,
@@ -33,6 +35,8 @@ export function NaraRow({
   state?: NaraRowState;
   selectable?: boolean;
   checked?: boolean;
+  testId?: string;
+  ariaExpanded?: boolean;
   onSelect?: () => void;
   onToggleCheck?: (next: boolean) => void;
   className?: string;
@@ -42,11 +46,17 @@ export function NaraRow({
     <>
       {leading}
       <span className="min-w-0 flex-1">
-        <b className={cn("block truncate font-medium", state === "done" && "text-[var(--fg3)]")}>
+        <b
+          title={title}
+          className={cn("block truncate font-medium", state === "done" && "text-[var(--fg3)]")}
+        >
           {title}
         </b>
         {subtitle && (
-          <small className="block truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
+          <small
+            title={subtitle}
+            className="block truncate text-[length:var(--t-ui)] text-[var(--fg3)]"
+          >
             {subtitle}
           </small>
         )}
@@ -82,6 +92,7 @@ export function NaraRow({
     return (
       <div
         data-part="row"
+        data-testid={testId}
         data-state={state}
         data-waiting={isWaiting ? "true" : undefined}
         data-selected={selected ? "true" : undefined}
@@ -112,10 +123,12 @@ export function NaraRow({
       <button
         type="button"
         data-part="row"
+        data-testid={testId}
         data-state={state}
         data-waiting={isWaiting ? "true" : undefined}
         data-selected={selected ? "true" : undefined}
         aria-current={selected ? "true" : undefined}
+        aria-expanded={ariaExpanded}
         onClick={onSelect}
         className={classes}
       >
@@ -127,6 +140,7 @@ export function NaraRow({
   return (
     <div
       data-part="row"
+      data-testid={testId}
       data-state={state}
       data-waiting={isWaiting ? "true" : undefined}
       data-selected={selected ? "true" : undefined}

@@ -55,6 +55,7 @@ pub use af_desk_providers::hill_climb_value;
 pub mod hold_gate_scalars;
 pub use af_desk_providers::home_text;
 pub use af_desk_providers::host_adopt;
+pub use af_desk_providers::host_resources;
 pub use af_desk_providers::http_primitives;
 pub use af_desk_providers::http1;
 pub use af_desk_providers::incident_store;

@@ -698,6 +698,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (env.type === "host.mode_changed") {
         conn().setHostMode(env.payload.mode, env.payload.instanceId);
       }
+      if (env.type === "host.resources.changed") {
+        conn().setHostResources(env.payload);
+      }
       if (
         env.type === "session.updated" &&
         prevSession &&
@@ -934,6 +937,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           justReconnected = false;
           if (shouldRefetch) {
             void queryClient.invalidateQueries({ queryKey: ["session"] });
+            void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
           }
           break;
         }

@@ -1,16 +1,14 @@
 use serde_json::Value;
 
-use crate::migrate::DbError;
+use crate::error::DbError;
 
 pub const MAX_PAGE_LIMIT: usize = 200;
 pub const MAX_CONCURRENT_JOBS_CAP: usize = 16;
 
-/// Clamps any pagination limit into `1..=200`.
 pub fn clamp_page_limit(limit: usize) -> usize {
     limit.clamp(1, MAX_PAGE_LIMIT)
 }
 
-/// Clamps requested concurrent jobs into `1..=MAX_CONCURRENT_JOBS_CAP` (and optional sub-cap).
 #[cfg(test)]
 pub fn bound_max_concurrent_jobs(requested: usize, max_cap: Option<usize>) -> usize {
     let effective_cap = max_cap
@@ -19,7 +17,6 @@ pub fn bound_max_concurrent_jobs(requested: usize, max_cap: Option<usize>) -> us
     requested.clamp(1, effective_cap)
 }
 
-/// Truncates `s` to at most `max_chars` Unicode scalar values using `char_indices`.
 pub fn truncate_utf8_chars(s: &str, max_chars: usize) -> &str {
     if max_chars == 0 {
         return "";
@@ -30,7 +27,6 @@ pub fn truncate_utf8_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 `char_indices` boundary.
 pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if max_bytes == 0 || s.is_empty() {
         return "";
@@ -50,7 +46,6 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..cut]
 }
 
-/// Truncates preview text safely at `max_chars` without splitting multibyte UTF-8 sequences.
 pub fn truncate_preview_ellipsis(s: &str, max_chars: usize) -> String {
     let prefix = truncate_utf8_chars(s, max_chars);
     if prefix.len() == s.len() {
@@ -177,7 +172,6 @@ fn fold_lowercase_char_for_search(c: char) -> Option<&'static str> {
     }
 }
 
-/// Folds Unicode text to lowercase without diacritical marks while preserving literal punctuation and non-Latin scripts.
 pub fn fold_text_for_search(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -195,14 +189,12 @@ pub fn fold_text_for_search(input: &str) -> String {
     out
 }
 
-/// Case- and diacritic-insensitive order-independent literal multi-term matcher for transcript search.
 pub struct SearchQueryMatcher {
     terms: Vec<String>,
     literal_fallback: Option<String>,
 }
 
 impl SearchQueryMatcher {
-    /// Builds a matcher by splitting `query` on whitespace and folding each literal term independently.
     pub fn new(query: &str) -> Self {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -229,12 +221,10 @@ impl SearchQueryMatcher {
         }
     }
 
-    /// Returns `true` when the query contained no searchable characters.
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty() && self.literal_fallback.is_none()
     }
 
-    /// Returns `true` when `text` contains every folded literal query term in any order.
     pub fn matches(&self, text: &str) -> bool {
         if text.is_empty() || self.is_empty() {
             return false;
@@ -247,7 +237,6 @@ impl SearchQueryMatcher {
     }
 }
 
-/// Builds a case- and diacritic-insensitive search snippet around `query` without panicking on Unicode case-folding.
 pub fn build_utf8_safe_snippet(text: &str, query: &str, max_chars: usize) -> String {
     if text.is_empty() || max_chars == 0 {
         return String::new();
@@ -339,12 +328,10 @@ fn find_case_insensitive_char_index(haystack: &str, needle: &str) -> Option<usiz
     byte_to_char_idx.get(pos).copied()
 }
 
-/// Returns `true` if `year` is a Gregorian leap year.
 pub fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
-/// Returns the number of days in `month` (1..=12) for `year`, or `None` if `month` is out of range.
 pub fn days_in_month(year: i32, month: u32) -> Option<u32> {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
@@ -361,7 +348,6 @@ fn invalid_datetime(message: impl Into<String>) -> DbError {
     }
 }
 
-/// Strictly validates a Gregorian calendar date in `YYYY-MM-DD` form.
 pub fn validate_calendar_date(raw: &str) -> Result<(i32, u32, u32), DbError> {
     let s = raw.trim();
     let parts: Vec<&str> = s.split('-').collect();
@@ -390,7 +376,6 @@ pub fn validate_calendar_date(raw: &str) -> Result<(i32, u32, u32), DbError> {
     Ok((year, month, day))
 }
 
-/// Strictly validates a 24-hour clock time (`HH:MM` or `HH:MM:SS[.fff][Z|±HH:MM]`).
 pub fn validate_clock_time(raw: &str) -> Result<(u32, u32, u32), DbError> {
     let s = raw.trim();
     if s.is_empty() {
@@ -480,7 +465,6 @@ fn strip_tz_suffix(s: &str) -> Result<&str, DbError> {
     Ok(s)
 }
 
-/// Strictly validates a calendar date (`YYYY-MM-DD`), clock time (`HH:MM[:SS]`), or ISO datetime (`YYYY-MM-DD[T ]HH:MM[:SS][Z|±HH:MM]`).
 pub fn validate_strict_datetime(raw: &str) -> Result<(), DbError> {
     let s = raw.trim();
     if s.is_empty() {
@@ -499,7 +483,6 @@ pub fn validate_strict_datetime(raw: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Validates calendar/time/schedule fields inside an automation or routine trigger payload.
 pub fn validate_schedule_payload_dates(payload: &Value) -> Result<(), DbError> {
     let Some(obj) = payload.as_object() else {
         return Ok(());

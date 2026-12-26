@@ -128,7 +128,7 @@ fun SessionQuestionCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
-                disabledReason?.let {
+                disabledReason?.takeIf { it.isNotBlank() }?.let {
                     NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN, emphasized = false)
                 }
                 errorMessage?.let {

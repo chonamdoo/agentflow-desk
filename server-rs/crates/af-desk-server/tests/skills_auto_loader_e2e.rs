@@ -28,8 +28,8 @@ use af_desk_server::providers::{
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
     CliTurnInvocationInput, ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation,
-    prepare_session_turn_context, prepare_session_turn_context_for_permission,
-    resolve_session_turn_instructions_with_receipts,
+    infer_session_auto_skills_policy, prepare_session_turn_context,
+    prepare_session_turn_context_for_permission, resolve_session_turn_instructions_with_receipts,
 };
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID, resolve_auto_skills,
@@ -3425,5 +3425,172 @@ async fn behavior_qa_follows_the_current_turn_without_reusing_the_previous_reque
                 assert_eq!(entry.pinned_ref, format!("qa@sha256:{}", entry.sha256));
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn choice_card_guide_follows_plain_requests_for_this_turn_only() {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("card-turn-{provider}"));
+        env.init_kotlin_android_repo();
+        let db = env.open_empty_db();
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Demo",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "purpose": "Kotlin",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let mut sizes = Vec::new();
+        for (prompt, expected) in [
+            ("이 함수를 고쳐 줘", false),
+            ("골라서 답할 수 있게 보여 줘", true),
+            ("선택 카드를 만들어줘", false),
+            ("Show me the options so I can pick one", true),
+            ("Add a dropdown so I can pick options", false),
+        ] {
+            let prepared =
+                prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, prompt)
+                    .await;
+            let card = prepared
+                .loaded_receipt
+                .iter()
+                .find(|entry| entry.slug == "a2ui-express");
+            assert_eq!(card.is_some(), expected, "{provider} {prompt}");
+            let delivered = format!(
+                "{}{}",
+                prepared.instructions.as_deref().unwrap_or_default(),
+                prepared.effective_prompt
+            );
+            if let Some(entry) = card {
+                assert!(delivered.contains(&entry.pinned_ref), "{provider} {prompt}");
+            }
+            sizes.push((expected, delivered.len() - prompt.len()));
+        }
+        let without = sizes
+            .iter()
+            .filter(|(card, _)| !card)
+            .map(|(_, size)| *size)
+            .min()
+            .expect("turn without a card");
+        for (_, size) in sizes.iter().filter(|(card, _)| *card) {
+            assert!(
+                size.saturating_sub(without) <= 1024,
+                "{provider} {size} {without}"
+            );
+        }
+
+        let settings = json!({});
+        for name in [provider, "first-seen-provider"] {
+            let mut other = session.clone();
+            other.provider = name.to_string();
+            let hint = |prompt| {
+                infer_session_auto_skills_policy(&other, &settings, Some(prompt)).query_hint
+            };
+            assert_eq!(
+                hint("골라서 답할 수 있게 보여 줘").as_deref(),
+                Some("Kotlin a2ui-express"),
+                "{name}"
+            );
+            assert_eq!(
+                hint("이 함수를 고쳐 줘").as_deref(),
+                Some("Kotlin"),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_server_delivers_choice_card_guide_unless_class_b_is_off() {
+    for (label, b_off_env, expected) in [("on", None, true), ("off", Some("1"), false)] {
+        let env = TempEnv::new(&format!("card-server-{label}"));
+        env.init_kotlin_android_repo();
+        let capture_dir = env.root.join("captures");
+        fs::create_dir_all(&capture_dir).expect("capture dir");
+        let fake_codex = env.root.join("codex");
+        write_executable(
+            &fake_codex,
+            &format!(
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{dir}/$$.tmp\"\nmv \"{dir}/$$.tmp\" \"{dir}/$$.txt\"\n\
+                 echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-card-1\"}}'\n\
+                 echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
+                dir = capture_dir.display()
+            ),
+        );
+        let srv = spawn_subprocess_server(&env.root, &env.data_dir, &fake_codex, b_off_env).await;
+        let (status, project) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "Cards", "path": env.workspace.display().to_string() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{label}");
+
+        for (prompt, wants_card) in [
+            ("골라서 답할 수 있게 보여 줘", true),
+            ("이 함수를 고쳐 줘", false),
+        ] {
+            let (status, created) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project["project"]["id"],
+                    "provider": "codex",
+                    "role": "worker",
+                    "purpose": "Kotlin",
+                    "cwd": env.workspace.display().to_string(),
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{label}: {created}");
+            let sid = created["session"]["id"].as_str().expect("session id");
+            let (status, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": prompt })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{label}");
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let received = loop {
+                let found = fs::read_dir(&capture_dir)
+                    .expect("captures")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+                    .filter_map(|path| fs::read_to_string(path).ok())
+                    .filter(|text| text.contains(prompt))
+                    .collect::<String>();
+                let (_, session) =
+                    http_req(srv.port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+                if !found.is_empty() && session["session"]["status"].as_str() != Some("running") {
+                    break found;
+                }
+                assert!(Instant::now() < deadline, "no turn for {label} {prompt}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(
+                received.contains("a2ui-express@sha256:"),
+                expected && wants_card,
+                "{label} {prompt}"
+            );
+        }
+        drop(srv);
     }
 }
