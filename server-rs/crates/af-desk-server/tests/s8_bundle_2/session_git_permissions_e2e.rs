@@ -860,3 +860,81 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
         assert_eq!(reply.code(), "not_a_repo", "{action}");
     }
 }
+
+#[tokio::test]
+async fn workbench_git_push_sets_upstream_only_for_named_non_delete_pushes() {
+    let desk = Desk::start().await;
+    let owner = desk.bearer(OWNER_TOKEN);
+
+    git(&desk.work, &["checkout", "-q", "-b", "feat-track", "main"]);
+    git(
+        &desk.work,
+        &["config", "branch.feat-track.remote", "origin"],
+    );
+    git(
+        &desk.work,
+        &["config", "branch.feat-track.merge", "refs/heads/main"],
+    );
+    let track_head = commit_file(&desk.work, "feat-track.txt");
+
+    let push_named = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": "origin", "branch": "feat-track" }),
+        )
+        .await;
+    assert_eq!(push_named.status, StatusCode::OK, "{}", push_named.body);
+    assert_eq!(desk.origin_branch("feat-track"), track_head);
+    assert_eq!(
+        git(&desk.work, &["config", "--get", "branch.feat-track.remote"]),
+        "origin"
+    );
+    assert_eq!(
+        git(&desk.work, &["config", "--get", "branch.feat-track.merge"]),
+        "refs/heads/feat-track"
+    );
+
+    git(&desk.work, &["checkout", "-q", "-b", "feat-path", "main"]);
+    let path_head = commit_file(&desk.work, "feat-path.txt");
+    let second = desk.root.join("second.git");
+    let second_str = second.to_str().expect("second path");
+
+    let push_path = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": second_str, "branch": "feat-path" }),
+        )
+        .await;
+    assert_eq!(push_path.status, StatusCode::OK, "{}", push_path.body);
+    assert_eq!(
+        git(
+            &second,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads/feat-path"
+            ]
+        ),
+        path_head
+    );
+    let unset_remote = command_std_without_git_env("git")
+        .current_dir(&desk.work)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["config", "--get", "branch.feat-path.remote"])
+        .output()
+        .expect("check unset tracking");
+    assert!(!unset_remote.status.success());
+
+    let push_delete = desk
+        .session_git(
+            &owner,
+            "push",
+            json!({ "remote": "origin", "branch": ":feat-track" }),
+        )
+        .await;
+    assert_eq!(push_delete.status, StatusCode::OK, "{}", push_delete.body);
+    assert_eq!(desk.origin_branch("feat-track"), "");
+}
