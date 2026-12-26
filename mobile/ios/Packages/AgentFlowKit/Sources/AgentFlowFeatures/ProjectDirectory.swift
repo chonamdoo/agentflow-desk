@@ -209,6 +209,10 @@ struct ProjectChooser: View {
                 WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
                     if matches.count == 1 { select(matches.first) }
                 }
+                if connection.state.requiresRepair {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .accessibilityIdentifier("project-chooser-expired-note")
+                }
                 Text("\(searching ? "검색 결과" : "프로젝트") \(matches.count)개")
                     .font(.subheadline).foregroundStyle(palette.fg3)
                     .accessibilityAddTraits(.isHeader)
@@ -332,6 +336,12 @@ private struct AddProjectForm: View {
     var body: some View {
         NavigationStack {
             Form {
+                if connection.state.requiresRepair {
+                    Section {
+                        NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                            .accessibilityIdentifier("add-project-expired-note")
+                    }
+                }
                 Section("연결된 Nara의 저장소 경로") {
                     TextField("저장소 절대 경로", text: $path, axis: .vertical)
                         .autocorrectionDisabled()

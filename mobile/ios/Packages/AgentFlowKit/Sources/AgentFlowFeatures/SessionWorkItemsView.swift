@@ -307,12 +307,31 @@ public struct SessionWorkItemsSectionView: View {
     private let sessionId: String
     private let hostId: String?
     private let authContextKey: String?
+    private let sheetScopeKey: String?
+    private let isExpired: Bool
     private let canMutate: Bool
     private let refreshTrigger: UInt64
     private let repository: (any SessionWorkItemsRepository)?
 
     private var resolvedAuthContextKey: String {
         authContextKey ?? "\(hostId ?? "offline"):\(canMutate ? "rw" : "ro")"
+    }
+
+    private var resolvedSheetScopeKey: String {
+        sheetScopeKey ?? Self.defaultSheetScopeKey(sessionId: sessionId, hostId: hostId)
+    }
+
+    nonisolated public static func defaultSheetScopeKey(sessionId: String, hostId: String?) -> String {
+        "\(sessionId)|\(hostId ?? "offline")"
+    }
+
+    nonisolated public static func canSubmitSheetAction(
+        canMutate: Bool,
+        isExpired: Bool,
+        isMutating: Bool,
+        hasRequiredText: Bool
+    ) -> Bool {
+        canMutate && !isExpired && !isMutating && hasRequiredText
     }
 
     @State private var viewModel = SessionWorkItemsViewModel()
@@ -329,6 +348,8 @@ public struct SessionWorkItemsSectionView: View {
         sessionId: String,
         hostId: String?,
         authContextKey: String? = nil,
+        sheetScopeKey: String? = nil,
+        isExpired: Bool = false,
         canMutate: Bool,
         refreshTrigger: UInt64 = 0,
         repository: (any SessionWorkItemsRepository)?
@@ -336,6 +357,8 @@ public struct SessionWorkItemsSectionView: View {
         self.sessionId = sessionId
         self.hostId = hostId
         self.authContextKey = authContextKey
+        self.sheetScopeKey = sheetScopeKey
+        self.isExpired = isExpired
         self.canMutate = canMutate
         self.refreshTrigger = refreshTrigger
         self.repository = repository
@@ -468,7 +491,7 @@ public struct SessionWorkItemsSectionView: View {
                 repository: repository
             )
         }
-        .onChange(of: resolvedAuthContextKey) { _, _ in
+        .onChange(of: resolvedSheetScopeKey) { _, _ in
             showingCreateSheet = false
             pendingVerifyItem = nil
             showingHistorySheet = false
@@ -476,6 +499,12 @@ public struct SessionWorkItemsSectionView: View {
         .sheet(isPresented: $showingCreateSheet) {
             NavigationStack {
                 Form {
+                    if isExpired {
+                        Section {
+                            NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                                .accessibilityIdentifier("session-work-items-create-expired-note")
+                        }
+                    }
                     if let errorMessage = viewModel.errorMessage {
                         Section {
                             RefusalNoticeBanner(title: "작업 항목 오류", detail: errorMessage) {
@@ -499,6 +528,12 @@ public struct SessionWorkItemsSectionView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("저장") {
+                            guard Self.canSubmitSheetAction(
+                                canMutate: canMutate,
+                                isExpired: isExpired,
+                                isMutating: viewModel.isMutating,
+                                hasRequiredText: !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ) else { return }
                             let title = newTitle
                             let assignee = newAssignee.isEmpty ? nil : newAssignee
                             let constraint = newConstraint.isEmpty ? nil : newConstraint
@@ -516,7 +551,14 @@ public struct SessionWorkItemsSectionView: View {
                                 if ok { showingCreateSheet = false }
                             }
                         }
-                        .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating)
+                        .disabled(
+                            !Self.canSubmitSheetAction(
+                                canMutate: canMutate,
+                                isExpired: isExpired,
+                                isMutating: viewModel.isMutating,
+                                hasRequiredText: !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+                        )
                     }
                 }
             }
@@ -524,6 +566,12 @@ public struct SessionWorkItemsSectionView: View {
         .sheet(item: $pendingVerifyItem) { item in
             NavigationStack {
                 Form {
+                    if isExpired {
+                        Section {
+                            NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                                .accessibilityIdentifier("session-work-items-verify-expired-note")
+                        }
+                    }
                     if let errorMessage = viewModel.errorMessage {
                         Section {
                             RefusalNoticeBanner(title: "검증 완료 오류", detail: errorMessage) {
@@ -549,6 +597,12 @@ public struct SessionWorkItemsSectionView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("완료 기록") {
+                            guard Self.canSubmitSheetAction(
+                                canMutate: canMutate,
+                                isExpired: isExpired,
+                                isMutating: viewModel.isMutating,
+                                hasRequiredText: !evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ) else { return }
                             let evidence = evidenceInput
                             Task {
                                 let outcome = await viewModel.submitVerification(
@@ -572,7 +626,14 @@ public struct SessionWorkItemsSectionView: View {
                             }
                         }
                         .accessibilityIdentifier("session-work-items-verify-submit-button")
-                        .disabled(evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating)
+                        .disabled(
+                            !Self.canSubmitSheetAction(
+                                canMutate: canMutate,
+                                isExpired: isExpired,
+                                isMutating: viewModel.isMutating,
+                                hasRequiredText: !evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+                        )
                     }
                 }
             }
@@ -581,6 +642,10 @@ public struct SessionWorkItemsSectionView: View {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        if isExpired {
+                            NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                                .accessibilityIdentifier("session-work-items-history-expired-note")
+                        }
                         InlineNotice(
                             tone: .idle,
                             icon: "clock.arrow.circlepath",

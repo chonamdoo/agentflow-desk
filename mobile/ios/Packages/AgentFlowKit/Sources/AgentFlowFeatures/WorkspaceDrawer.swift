@@ -181,7 +181,7 @@ struct WorkspaceDrawer: ViewModifier {
                     }
                 }
             }
-            .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            .onChange(of: HostDraftScope(connection.state)) { _, _ in
                 releaseDrawerSheets()
             }
             .onDisappear {

@@ -20,6 +20,8 @@ public struct ProjectSessionView: View {
     private let hostId: String?
     private let projectId: String?
     private let workItemsAuthContextKey: String?
+    private let workItemsSheetScopeKey: String?
+    private let workItemsIsExpired: Bool
     private let workItemsRepository: (any SessionWorkItemsRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
@@ -41,6 +43,8 @@ public struct ProjectSessionView: View {
         hostId: String? = nil,
         projectId: String? = nil,
         workItemsAuthContextKey: String? = nil,
+        workItemsSheetScopeKey: String? = nil,
+        workItemsIsExpired: Bool = false,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
@@ -60,6 +64,8 @@ public struct ProjectSessionView: View {
         self.hostId = hostId
         self.projectId = projectId
         self.workItemsAuthContextKey = workItemsAuthContextKey
+        self.workItemsSheetScopeKey = workItemsSheetScopeKey
+        self.workItemsIsExpired = workItemsIsExpired
         self.workItemsRepository = workItemsRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
@@ -223,6 +229,8 @@ public struct ProjectSessionView: View {
                         sessionId: sessionId,
                         hostId: hostId,
                         authContextKey: workItemsAuthContextKey,
+                        sheetScopeKey: workItemsSheetScopeKey,
+                        isExpired: workItemsIsExpired,
                         canMutate: SessionWorkItemsPolicy.canMutate(
                             scope: sessionScope,
                             estopActive: estopActive,

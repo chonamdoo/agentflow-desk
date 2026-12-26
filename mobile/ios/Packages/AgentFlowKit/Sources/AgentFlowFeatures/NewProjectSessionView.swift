@@ -955,8 +955,10 @@ public struct NewProjectSessionView: View {
                 )
             }
         }
-        .task(id: "\(projectId)-\(connectionBoundaryKey)-\(connection.state.requiresRepair)") {
+        .onChange(of: "\(projectId)-\(connectionBoundaryKey)") { _, _ in
             showRecallSearch = false
+        }
+        .task(id: "\(projectId)-\(connectionBoundaryKey)-\(connection.state.requiresRepair)") {
             viewModel.activateProject(
                 projectId: projectId,
                 hostId: connection.state.activeProfile?.id,

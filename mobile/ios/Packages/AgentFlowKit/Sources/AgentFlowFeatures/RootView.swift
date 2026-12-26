@@ -88,8 +88,8 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
-        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
+        .onChange(of: HostDraftScope(stores.connection.state), initial: true) { previous, scope in
+            if previous != scope {
                 router.reconcileProjects([])
             }
             projectNotes.select(scope)
@@ -709,6 +709,8 @@ public struct RootView: View {
                 hostId: stores.connection.state.activeProfile?.id,
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsSheetScopeKey: "\(projectId)|\(sessionId)|\(stores.connection.state.activeProfile?.id ?? "offline")|\(stores.connection.state.pairedGeneration)",
+                workItemsIsExpired: stores.connection.state.requiresRepair,
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
