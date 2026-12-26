@@ -986,6 +986,25 @@ fn compact_ws_stripped_byte_len(raw: &str) -> usize {
     len
 }
 
+fn parse_strict_json_with_seed(raw: &str) -> Result<Value, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let value = StrictJsonSeed { depth: 0 }.deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+pub fn inline_report_compact_json_bytes(raw: &str) -> usize {
+    if raw.len() > MAX_RAW_PARSE_BYTES {
+        return raw.len();
+    }
+    if let Ok(value) = parse_strict_json_with_seed(raw)
+        && let Ok(bytes) = serde_json::to_vec(&value)
+    {
+        return bytes.len();
+    }
+    compact_ws_stripped_byte_len(raw)
+}
+
 fn parse_strict_json(raw: &str) -> Result<Value, InlineReportError> {
     if raw.len() > MAX_RAW_PARSE_BYTES {
         return Err(InlineReportError::new(
@@ -994,14 +1013,7 @@ fn parse_strict_json(raw: &str) -> Result<Value, InlineReportError> {
         ));
     }
     let stripped_len = compact_ws_stripped_byte_len(raw);
-    let mut de = serde_json::Deserializer::from_str(raw);
-    let parsed = StrictJsonSeed { depth: 0 }
-        .deserialize(&mut de)
-        .and_then(|value| {
-            de.end()?;
-            Ok(value)
-        });
-    let value = match parsed {
+    let value = match parse_strict_json_with_seed(raw) {
         Ok(v) => v,
         Err(err) => {
             if stripped_len > INLINE_REPORT_MAX_INPUT_BYTES {
@@ -3314,5 +3326,33 @@ mod tests {
                 "expected sensitive_content for: {payload}"
             );
         }
+    }
+
+    #[test]
+    fn compact_json_bytes_handles_unicode_escapes_and_expansions() {
+        let escaped_korean = format!(
+            r#"{{"version":1,"title":"{}","source":"s","table":{{"columns":["c"],"rows":[["{}"]]}}}}"#,
+            r"\uAC00".repeat(20),
+            r"\uAC00".repeat(60)
+        );
+        assert!(super::inline_report_compact_json_bytes(&escaped_korean) < escaped_korean.len());
+
+        let scientific_expansion = format!(
+            r#"{{"a":[{}]}}"#,
+            std::iter::repeat_n("1e12", 1_200)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(scientific_expansion.len() < super::INLINE_REPORT_MAX_INPUT_BYTES);
+        assert!(
+            super::inline_report_compact_json_bytes(&scientific_expansion)
+                > super::INLINE_REPORT_MAX_INPUT_BYTES
+        );
+        assert_eq!(
+            compile_inline_report_json(&scientific_expansion, "item-sci")
+                .unwrap_err()
+                .code,
+            InlineReportErrorCode::ReportTooLarge
+        );
     }
 }

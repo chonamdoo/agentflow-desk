@@ -14,7 +14,7 @@ use af_protocol::inline_report::{
     INLINE_REPORT_MAX_TABLE_COLUMNS, INLINE_REPORT_MAX_TABLE_ROWS, INLINE_REPORT_MAX_TITLE_CHARS,
     INLINE_REPORT_MAX_UNIT_CHARS, INLINE_REPORT_MIN_COMPARISON_ITEMS, INLINE_REPORT_SCHEMA,
     INLINE_REPORT_VERSION, InlineReportError, InlineReportErrorCode,
-    compile_inline_report_json_with_secret_check,
+    compile_inline_report_json_with_secret_check, inline_report_compact_json_bytes,
 };
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -38,6 +38,7 @@ use crate::mcp_http::{
     TempMcpConfigFile, accept_connections, handle_mcp_request, status_response,
 };
 
+pub const UNSHIP_TRIGGER: &str = "Remove proactive inline report Class B tool description and toggle when providers natively emit the report contract without nudges and all 4 apps pass the 9 shared inline report fixtures (ADR-0040).";
 pub const MAX_INLINE_REPORT_VALIDATION_RETRIES: usize = 1;
 const DEFAULT_STAGED_BLOCK_ID_PREFIX: &str = "staged-report";
 const MAX_JSONRPC_SCAN_DEPTH: usize = 64;
@@ -60,14 +61,16 @@ pub struct InlineReportMcpConfig {
     pub capability_enabled: bool,
     pub block_id_prefix: String,
     pub max_validation_retries: usize,
+    pub class_b_enabled: bool,
 }
 
 impl Default for InlineReportMcpConfig {
     fn default() -> Self {
         Self {
-            capability_enabled: true,
+            capability_enabled: false,
             block_id_prefix: DEFAULT_STAGED_BLOCK_ID_PREFIX.to_string(),
             max_validation_retries: MAX_INLINE_REPORT_VALIDATION_RETRIES,
+            class_b_enabled: !crate::mcp_schema_compat::is_class_b_off(),
         }
     }
 }
@@ -240,7 +243,17 @@ impl InlineReportMcpServer {
 }
 
 pub fn af_redact_detects_secret(text: &str) -> bool {
-    af_redact::inspect_text_clean(text).is_err()
+    match af_redact::inspect_text_clean(text) {
+        Ok(()) => false,
+        Err(af_redact::SecretVerdict::Indeterminate {
+            reason: "json_parse_error",
+        }) => af_redact::inspect_plain_text_clean(text).is_err(),
+        Err(_) => true,
+    }
+}
+
+pub fn render_report_tool_description_neutral() -> &'static str {
+    "Render a compact, read-only structured report card in the current conversation from measured or user-provided values. Never use this tool for approval, permission, installation, billing authority, gate results, or execution controls."
 }
 
 pub fn render_report_tool_description() -> &'static str {
@@ -425,9 +438,18 @@ pub fn render_report_output_schema() -> Value {
 }
 
 pub fn render_report_tool_definition() -> Value {
+    render_report_tool_definition_with_class_b(!crate::mcp_schema_compat::is_class_b_off())
+}
+
+pub fn render_report_tool_definition_with_class_b(class_b_enabled: bool) -> Value {
+    let description = if class_b_enabled {
+        render_report_tool_description()
+    } else {
+        render_report_tool_description_neutral()
+    };
     json!({
         "name": MCP_TOOL_RENDER_REPORT,
-        "description": render_report_tool_description(),
+        "description": description,
         "inputSchema": render_report_input_schema(),
         "outputSchema": render_report_output_schema(),
         "annotations": ToolAnnotations::local_write(true).to_json(),
@@ -555,7 +577,9 @@ impl InlineReportShared {
                     ) {
                     Vec::new()
                 } else {
-                    vec![render_report_tool_definition()]
+                    vec![render_report_tool_definition_with_class_b(
+                        self.config.class_b_enabled,
+                    )]
                 };
                 Ok(json!({ "tools": tools }))
             }
@@ -657,24 +681,16 @@ impl InlineReportShared {
             (inner.state, inner.failed_attempts)
         };
 
-        let Some(raw_args) = arguments_raw else {
-            return self.record_validation_failure(
-                initial_state.0,
-                InlineReportError::new(
-                    InlineReportErrorCode::InvalidReport,
-                    "render_report arguments object is required",
-                ),
-            );
-        };
-
-        let compact_len = compact_ws_stripped_byte_len(raw_args);
-        if compact_len > INLINE_REPORT_MAX_INPUT_BYTES {
+        if let Some(raw_args) = arguments_raw
+            && inline_report_compact_json_bytes(raw_args) > INLINE_REPORT_MAX_INPUT_BYTES
+        {
             return self.record_validation_failure(
                 initial_state.0,
                 InlineReportError::new(
                     InlineReportErrorCode::ReportTooLarge,
                     "inline report input exceeds 16 KiB limit",
                 ),
+                false,
             );
         }
 
@@ -687,6 +703,17 @@ impl InlineReportShared {
             );
         }
 
+        let Some(raw_args) = arguments_raw else {
+            return self.record_validation_failure(
+                initial_state.0,
+                InlineReportError::new(
+                    InlineReportErrorCode::InvalidReport,
+                    "render_report arguments object is required",
+                ),
+                true,
+            );
+        };
+
         let compiled = match compile_inline_report_json_with_secret_check(
             raw_args,
             &self.config.block_id_prefix,
@@ -694,14 +721,32 @@ impl InlineReportShared {
         ) {
             Ok(compiled) => compiled,
             Err(err) => {
-                return self.record_validation_failure(initial_state.0, err);
+                if initial_state.0 == InlineReportTurnState::Staged
+                    && matches!(
+                        err.code,
+                        InlineReportErrorCode::ReportCompileFailed
+                            | InlineReportErrorCode::ReportTooLarge
+                    )
+                {
+                    return report_err_result(
+                        InlineReportErrorCode::ReportAlreadyStaged,
+                        "a different inline report is already staged for this turn",
+                    );
+                }
+                return self.record_validation_failure(initial_state.0, err, true);
             }
         };
 
         let digest = match canonical_report_digest(&compiled) {
             Ok(digest) => digest,
             Err(err) => {
-                return self.record_validation_failure(initial_state.0, err);
+                if initial_state.0 == InlineReportTurnState::Staged {
+                    return report_err_result(
+                        InlineReportErrorCode::ReportAlreadyStaged,
+                        "a different inline report is already staged for this turn",
+                    );
+                }
+                return self.record_validation_failure(initial_state.0, err, true);
             }
         };
 
@@ -747,11 +792,24 @@ impl InlineReportShared {
         &self,
         observed_state: InlineReportTurnState,
         err: InlineReportError,
+        enforce_retry_cap: bool,
     ) -> Value {
         if observed_state == InlineReportTurnState::Open {
+            let max_failed_attempts = self.config.max_validation_retries.saturating_add(1);
             let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
             if inner.state == InlineReportTurnState::Open {
+                if enforce_retry_cap && inner.failed_attempts >= max_failed_attempts {
+                    return report_err_result(
+                        InlineReportErrorCode::ReportRetryLimitExceeded,
+                        "inline report retry limit exceeded for this turn",
+                    );
+                }
                 inner.failed_attempts = inner.failed_attempts.saturating_add(1);
+            } else if inner.state != InlineReportTurnState::Staged {
+                return report_err_result(
+                    InlineReportErrorCode::TurnClosed,
+                    "turn is not open for inline report calls",
+                );
             }
         }
         report_err_result(err.code, &err.message)
@@ -865,21 +923,16 @@ struct ParsedJsonRpcRequest<'a> {
 }
 
 fn parse_raw_jsonrpc_request(raw: &str) -> Result<ParsedJsonRpcRequest<'_>, JsonRpcParseFailure> {
+    if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
+        return Err(JsonRpcParseFailure::ParseError);
+    }
     let trimmed_start = skip_ws(raw.as_bytes(), 0);
     if trimmed_start >= raw.len() {
         return Err(JsonRpcParseFailure::ParseError);
     }
-    let Some((fields, end)) = extract_object_fields_with_end(raw, trimmed_start).map_err(|_| {
-        if serde_json::from_str::<Value>(raw).is_err() {
-            JsonRpcParseFailure::ParseError
-        } else {
-            JsonRpcParseFailure::InvalidRequest
-        }
-    })?
+    let Some((fields, end)) = extract_object_fields_with_end(raw, trimmed_start)
+        .map_err(|_| JsonRpcParseFailure::InvalidRequest)?
     else {
-        if serde_json::from_str::<Value>(raw).is_err() {
-            return Err(JsonRpcParseFailure::ParseError);
-        }
         return Err(JsonRpcParseFailure::InvalidRequest);
     };
     if skip_ws(raw.as_bytes(), end) != raw.len() {
@@ -982,34 +1035,6 @@ fn parse_raw_jsonrpc_request(raw: &str) -> Result<ParsedJsonRpcRequest<'_>, Json
 
 fn is_request_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
-}
-
-fn compact_ws_stripped_byte_len(raw: &str) -> usize {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut len = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            len += 1;
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-        } else if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            len += 1;
-            if b == b'"' {
-                in_string = true;
-            }
-        }
-        i += 1;
-    }
-    len
 }
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
@@ -1257,6 +1282,15 @@ mod tests {
         resp["result"].clone()
     }
 
+    async fn start_enabled_server() -> InlineReportMcpServer {
+        InlineReportMcpServer::start_with_config(InlineReportMcpConfig {
+            capability_enabled: true,
+            ..InlineReportMcpConfig::default()
+        })
+        .await
+        .expect("start enabled server")
+    }
+
     fn simple_valid_report(title: &str) -> Value {
         json!({
             "version": 1,
@@ -1283,7 +1317,7 @@ mod tests {
         assert_eq!(descriptor["annotations"]["idempotentHint"], json!(true));
         assert_eq!(descriptor["annotations"]["openWorldHint"], json!(false));
 
-        let server = InlineReportMcpServer::start().await.expect("start server");
+        let server = start_enabled_server().await;
         server.open();
 
         let (init_status, init_resp) = post_rpc_raw(
@@ -1337,6 +1371,7 @@ mod tests {
                 capability_enabled: true,
                 block_id_prefix: wire_id.to_string(),
                 max_validation_retries: MAX_INLINE_REPORT_VALIDATION_RETRIES,
+                ..InlineReportMcpConfig::default()
             })
             .await
             .expect("start server");
@@ -1377,7 +1412,7 @@ mod tests {
         for case in f5["cases"].as_array().expect("cases") {
             let case_id = case["caseId"].as_str().expect("caseId");
             let expected_ok = case["expectedOk"].as_bool().expect("expectedOk");
-            let server = InlineReportMcpServer::start().await.expect("start server");
+            let server = start_enabled_server().await;
             server.open();
 
             let result = call_render_report(&server, &case["input"]).await;
@@ -1464,7 +1499,7 @@ mod tests {
             ),
         ];
         for (secret_marker, expected_code, input) in extra_hostiles {
-            let server = InlineReportMcpServer::start().await.expect("start server");
+            let server = start_enabled_server().await;
             server.open();
             let result = call_render_report(&server, &input).await;
             assert_eq!(result["isError"], json!(true), "{secret_marker}: {result}");
@@ -1485,7 +1520,7 @@ mod tests {
         for case in f6["cases"].as_array().expect("cases") {
             let case_id = case["caseId"].as_str().expect("caseId");
             let expected_code = case["expectedErrorCode"].as_str().expect("code");
-            let server = InlineReportMcpServer::start().await.expect("start server");
+            let server = start_enabled_server().await;
             server.open();
             let result = call_render_report(&server, &case["input"]).await;
             assert_eq!(result["isError"], json!(true), "{case_id}: {result}");
@@ -1500,7 +1535,7 @@ mod tests {
 
     #[tokio::test]
     async fn af_redact_callback_catches_patterns_beyond_basic_prefix() {
-        let server = InlineReportMcpServer::start().await.expect("start server");
+        let server = start_enabled_server().await;
         server.open();
         let secret = "xoxb-123456789012-123456789012-abcdefghijklmnopqrstuvwx";
         assert!(af_redact_detects_secret(secret));
@@ -1523,7 +1558,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_keys_in_raw_json_are_rejected_without_collapsing() {
-        let server = InlineReportMcpServer::start().await.expect("start server");
+        let server = start_enabled_server().await;
         server.open();
 
         let dup_arg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"render_report","arguments":{"version":1,"version":1,"title":"중복","source":"시험","kpis":[{"label":"값","value":1,"unit":"건"}]}}}"#;
@@ -1544,7 +1579,7 @@ mod tests {
 
     #[tokio::test]
     async fn idempotent_replay_conflict_and_retry_limit_enforced() {
-        let server = InlineReportMcpServer::start().await.expect("start server");
+        let server = start_enabled_server().await;
         server.open();
 
         let first = simple_valid_report("첫 보고서");
@@ -1574,7 +1609,7 @@ mod tests {
             "첫 보고서"
         );
 
-        let retry_ok_server = InlineReportMcpServer::start().await.expect("start server");
+        let retry_ok_server = start_enabled_server().await;
         retry_ok_server.open();
         let bad_progress = json!({
             "version": 1,
@@ -1592,7 +1627,7 @@ mod tests {
         assert_eq!(ok_retry["isError"], json!(false));
         assert_eq!(retry_ok_server.state(), InlineReportTurnState::Staged);
 
-        let retry_exhausted = InlineReportMcpServer::start().await.expect("start server");
+        let retry_exhausted = start_enabled_server().await;
         retry_exhausted.open();
         let f1 = call_render_report(&retry_exhausted, &bad_progress).await;
         assert_eq!(
@@ -1651,16 +1686,14 @@ mod tests {
             json!("capability_unavailable")
         );
 
-        let pending = InlineReportMcpServer::start()
-            .await
-            .expect("start pending server");
+        let pending = start_enabled_server().await;
         let res = call_render_report(&pending, &simple_valid_report("대기")).await;
         assert_eq!(
             res["structuredContent"]["error"]["code"],
             json!("turn_closed")
         );
 
-        let server = InlineReportMcpServer::start().await.expect("start server");
+        let server = start_enabled_server().await;
         let gate = server.turn_gate();
         let port = server.port();
         server.open();
@@ -1681,7 +1714,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_security_boundaries_and_unknown_routes_enforced() {
-        let server = InlineReportMcpServer::start().await.expect("start server");
+        let server = start_enabled_server().await;
         server.open();
         let host = format!("127.0.0.1:{}", server.port());
         let valid_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.as_bytes().to_vec();
@@ -1815,6 +1848,185 @@ mod tests {
         assert_eq!(
             missing_args["result"]["structuredContent"]["error"]["code"],
             json!("invalid_report")
+        );
+    }
+
+    #[tokio::test]
+    async fn round1_compact_size_rfc8259_precedence_and_defaults() {
+        assert!(!InlineReportMcpConfig::default().capability_enabled);
+        let default_server = InlineReportMcpServer::start()
+            .await
+            .expect("start default server");
+        default_server.open();
+        let default_res =
+            call_render_report(&default_server, &simple_valid_report("기본 비활성")).await;
+        assert_eq!(
+            default_res["structuredContent"]["error"]["code"],
+            json!("capability_unavailable")
+        );
+
+        let neutral = render_report_tool_definition_with_class_b(false);
+        let active = render_report_tool_definition_with_class_b(true);
+        validate_codemode_tool_descriptor(&neutral, "neutral").expect("neutral schema valid");
+        validate_codemode_tool_descriptor(&active, "active").expect("active schema valid");
+        assert_ne!(neutral["description"], active["description"]);
+        assert!(
+            !neutral["description"]
+                .as_str()
+                .unwrap()
+                .contains("proactively")
+        );
+
+        let neutral_server = InlineReportMcpServer::start_with_config(InlineReportMcpConfig {
+            capability_enabled: true,
+            class_b_enabled: false,
+            ..InlineReportMcpConfig::default()
+        })
+        .await
+        .expect("start neutral server");
+        neutral_server.open();
+        let (_, neutral_list) = post_rpc_raw(
+            &neutral_server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(
+            neutral_list["result"]["tools"][0]["description"],
+            neutral["description"]
+        );
+
+        let escaped_cell = r"\uAC00".repeat(50);
+        let row_cells = std::iter::repeat_n(format!("\"{escaped_cell}\""), 6)
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows_raw = std::iter::repeat_n(format!("[{row_cells}]"), 12)
+            .collect::<Vec<_>>()
+            .join(",");
+        let cols_raw = r#""a","b","c","d","e","f""#;
+        let escaped_args = format!(
+            r#"{{"version":1,"title":"한글 이스케이프","source":"시험","table":{{"columns":[{cols_raw}],"rows":[{rows_raw}]}}}}"#
+        );
+        assert!(escaped_args.len() > INLINE_REPORT_MAX_INPUT_BYTES);
+        assert!(inline_report_compact_json_bytes(&escaped_args) <= INLINE_REPORT_MAX_INPUT_BYTES);
+        let escaped_server = start_enabled_server().await;
+        escaped_server.open();
+        let escaped_rpc = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"render_report","arguments":{escaped_args}}}}}"#
+        );
+        let (status, escaped_resp) = post_rpc_raw(&escaped_server, &escaped_rpc).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            escaped_resp["result"]["isError"],
+            json!(false),
+            "{escaped_resp}"
+        );
+        assert_eq!(escaped_server.state(), InlineReportTurnState::Staged);
+
+        let rfc_server = start_enabled_server().await;
+        rfc_server.open();
+        for bad_raw in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"render_report","arguments":not_json}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","extra":garbage}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render_report","arguments":{"title":"\q"}}}"#,
+            r#"{"x":@@}"#,
+        ] {
+            let (status, resp) = post_rpc_raw(&rfc_server, bad_raw).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_raw}");
+            assert_eq!(
+                resp["error"]["code"],
+                json!(JSONRPC_PARSE_ERROR),
+                "{bad_raw}"
+            );
+            assert_eq!(rfc_server.failed_attempts(), 0, "{bad_raw}");
+        }
+
+        let bad_progress = json!({
+            "version": 1,
+            "title": "진행률 오류",
+            "source": "시험",
+            "progress": [{ "label": "항목", "current": 5, "total": 3 }],
+        });
+        let _ = call_render_report(&rfc_server, &bad_progress).await;
+        let _ = call_render_report(&rfc_server, &bad_progress).await;
+        assert_eq!(rfc_server.failed_attempts(), 2);
+
+        let (status, missing_after_exhaust) = post_rpc_raw(
+            &rfc_server,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"render_report"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            missing_after_exhaust["result"]["structuredContent"]["error"]["code"],
+            json!("report_retry_limit_exceeded")
+        );
+
+        let sci_array = std::iter::repeat_n("1e12", 1_200)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sci_args = format!(r#"{{"version":1,"title":"t","source":"s","pad":[{sci_array}]}}"#);
+        assert!(sci_args.len() < INLINE_REPORT_MAX_INPUT_BYTES);
+        assert!(inline_report_compact_json_bytes(&sci_args) > INLINE_REPORT_MAX_INPUT_BYTES);
+        let sci_rpc = format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"render_report","arguments":{sci_args}}}}}"#
+        );
+        let (status, sci_resp) = post_rpc_raw(&rfc_server, &sci_rpc).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            sci_resp["result"]["structuredContent"]["error"]["code"],
+            json!("report_too_large")
+        );
+
+        assert!(!af_redact_detects_secret("{id}"));
+        assert!(!af_redact_detects_secret("{count} items"));
+        assert!(af_redact_detects_secret(
+            "{Authorization: Bearer supersecret123456}"
+        ));
+        assert!(af_redact_detects_secret("{api_key=sk-ant-1234567890}"));
+        assert!(af_redact_detects_secret(r#"{"password":"supersecret""#));
+        assert!(af_redact_detects_secret(
+            "xoxb-123456789012-123456789012-abcdefghijklmnopqrstuvwx"
+        ));
+
+        let race_server = Arc::new(start_enabled_server().await);
+        race_server.open();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let shared = Arc::clone(&race_server.shared);
+            handles.push(tokio::spawn(async move {
+                let raw = r#"{"version":1,"title":"동시","source":"시험","progress":[{"label":"a","current":5,"total":3}]}"#;
+                let res = shared.handle_render_report(Some(raw));
+                res["structuredContent"]["error"]["code"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            }));
+        }
+        let mut validation_errs = 0usize;
+        let mut retry_exceeded = 0usize;
+        for handle in handles {
+            match handle.await.expect("join").as_str() {
+                "invalid_progress" => validation_errs += 1,
+                "report_retry_limit_exceeded" => retry_exceeded += 1,
+                other => panic!("unexpected error code: {other}"),
+            }
+        }
+        assert_eq!(validation_errs, 2);
+        assert_eq!(retry_exceeded, 6);
+        assert_eq!(race_server.failed_attempts(), 2);
+
+        let staged_server = start_enabled_server().await;
+        staged_server.open();
+        let staged_ok = call_render_report(&staged_server, &simple_valid_report("스테이지")).await;
+        assert_eq!(staged_ok["isError"], json!(false));
+        let placeholder_ok = staged_server
+            .shared
+            .handle_render_report(Some(
+                r#"{"version":1,"title":"플레이스홀더","source":"시험","table":{"columns":["항목","값"],"rows":[["템플릿","{id}"]]}}"#,
+            ));
+        assert_eq!(
+            placeholder_ok["structuredContent"]["error"]["code"],
+            json!("report_already_staged")
         );
     }
 }
