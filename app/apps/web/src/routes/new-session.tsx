@@ -19,6 +19,7 @@ import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { useClient } from "@/lib/api";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import {
   applyHeadroomProvider,
@@ -26,13 +27,7 @@ import {
   resolveDraftChoice,
 } from "@/lib/new-session";
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
-import {
-  useEnabledProviders,
-  useProject,
-  useProjectChecks,
-  useSnapshot,
-  useSnapshotData,
-} from "@/lib/queries";
+import { useEnabledProviders, useProject, useProjectChecks, useSnapshotData } from "@/lib/queries";
 import {
   type RecallSendCheck,
   recallSendBlock,
@@ -59,7 +54,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function NewSessionPage({ projectId }: { projectId: string }) {
-  const loaded = useSnapshot().data !== undefined;
+  const loaded = useSnapshotData(() => true, false);
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const { lang, t } = useI18n();
@@ -70,6 +65,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const draftEpoch = useComposerDraftAuthEpoch();
   const hostMode = useConnectionStore((s) => s.hostMode);
+  const capNote = useCapNote(useOwnerCap());
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "auto",
@@ -287,6 +283,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </span>
             <span className="chip t-3xs font-mono" data-preflight="permission">
               {t(`composer.level.${resolved.autonomy}`)}
+              {capNote(resolved.autonomy) ? ` · ${capNote(resolved.autonomy)}` : ""}
             </span>
             <span
               className={

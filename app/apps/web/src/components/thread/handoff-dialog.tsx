@@ -25,6 +25,8 @@ import {
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { isReadOnlyChat, shownAutonomy } from "@/lib/fork-origin";
+import { t, useI18n } from "@/lib/i18n";
 import {
   useEnabledProviders,
   useRecheckSetup,
@@ -74,8 +76,10 @@ export function handoffTargetProblem(
   if (availability && !availability.ready) {
     return `${target.displayName} can't start sessions: ${lowerFirst(availability.reason ?? "Not ready")}.`;
   }
-  if (session.autonomy === "read_only" && !target.capabilities.readOnly) {
-    return `${target.displayName} can't run read-only sessions. Change this session's permissions first.`;
+  if (shownAutonomy(session) === "read_only" && !target.capabilities.readOnly) {
+    return isReadOnlyChat(session)
+      ? t("composer.readOnlyChatHandoff", { name: target.displayName })
+      : `${target.displayName} can't run read-only sessions. Change this session's permissions first.`;
   }
   if (session.planMode && !target.capabilities.planMode) {
     return `${target.displayName} has no plan mode, and this session is still planning. Approve or leave its plan first.`;
@@ -129,6 +133,7 @@ function HandoffForm({
   asked: string | null;
   onDone: () => void;
 }) {
+  const { t } = useI18n();
   const providers = useEnabledProviders();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   // Until the user picks, the default follows the setup checks as they arrive.
@@ -240,7 +245,7 @@ function HandoffForm({
       </div>
       <DialogFooter>
         <Button variant="ghost" onClick={onDone}>
-          Cancel
+          {t("ambient.cancel")}
         </Button>
         <Button onClick={submit} disabled={problem !== null || handoff.isPending}>
           {handoff.isPending && <Loader2 className="animate-spin" aria-hidden />}

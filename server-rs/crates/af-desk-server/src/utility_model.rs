@@ -14,9 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::automation_engine::AutomationRuntime;
-use crate::bot_chat_runner::resolve_account_runtime_env;
-use crate::event_hub::sync_db_events_and_notify;
+pub use crate::bot_chat_runner::resolve_account_runtime_env;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::contract::{
     ContractFeature, ProviderContractAction, ProviderContractRejection,
     evaluate_provider_contract_action,
@@ -26,15 +25,15 @@ use crate::providers::{
     SupportedProvider, TurnInstructions, TurnRequest,
     drivers::{ProviderCli, TurnHandles, run_turn},
 };
-use crate::routes_batch3::Batch3State;
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+use crate::session_state::SessionRuntimeState;
 
 const DEFAULT_UTILITY_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 512;
 const MAX_MODEL_ID_CHARS: usize = 160;
 const MAX_DEDUP_KEYS: usize = 4_096;
 
-pub(crate) fn digest_hex(input: &str) -> String {
+pub fn digest_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let digest = hasher.finalize();
@@ -50,7 +49,7 @@ pub(crate) fn global_handoff_dedup() -> &'static UtilityDedupCache {
     DEDUP.get_or_init(UtilityDedupCache::default)
 }
 
-pub(crate) fn global_notice_dedup() -> &'static UtilityDedupCache {
+pub fn global_notice_dedup() -> &'static UtilityDedupCache {
     static DEDUP: std::sync::OnceLock<UtilityDedupCache> = std::sync::OnceLock::new();
     DEDUP.get_or_init(UtilityDedupCache::default)
 }
@@ -58,7 +57,7 @@ pub(crate) fn global_notice_dedup() -> &'static UtilityDedupCache {
 struct TempUtilityCwd(PathBuf);
 
 impl TempUtilityCwd {
-    fn create() -> Self {
+    pub fn create() -> Self {
         let path = std::env::temp_dir().join(format!(
             "af-utility-cwd-{}-{}",
             std::process::id(),
@@ -325,9 +324,7 @@ fn is_utility_provider_off(provider: &str) -> bool {
     matches!(provider, "none" | "off" | "disabled")
 }
 
-pub(crate) fn ensure_utility_provider_capable(
-    provider: &str,
-) -> Result<(), ProviderContractRejection> {
+pub fn ensure_utility_provider_capable(provider: &str) -> Result<(), ProviderContractRejection> {
     if provider == "auto" || is_utility_provider_off(provider) {
         return Ok(());
     }
@@ -432,7 +429,7 @@ pub(crate) fn resolve_utility_route(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct UtilityModelRequest {
+pub struct UtilityModelRequest {
     pub job: UtilityJob,
     pub prompt: String,
     pub allow_tools: bool,
@@ -441,15 +438,15 @@ pub(crate) struct UtilityModelRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UtilityModelError {
+pub enum UtilityModelError {
     Timeout,
     Failed(String),
 }
 
-pub(crate) type UtilityModelFuture<'a> =
+pub type UtilityModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, UtilityModelError>> + Send + 'a>>;
 
-pub(crate) trait UtilityModelExecutor: Send + Sync {
+pub trait UtilityModelExecutor: Send + Sync {
     fn execute<'a>(
         &'a self,
         provider: &'a str,
@@ -460,12 +457,12 @@ pub(crate) trait UtilityModelExecutor: Send + Sync {
 
 pub(crate) struct HostUtilityModelExecutor {
     db: Arc<DeskDb>,
-    state: Weak<Batch3State>,
+    state: Weak<SessionRuntimeState>,
     data_dir: PathBuf,
 }
 
 impl HostUtilityModelExecutor {
-    pub(crate) fn new(db: Arc<DeskDb>, state: Arc<Batch3State>, data_dir: PathBuf) -> Self {
+    pub fn new(db: Arc<DeskDb>, state: Arc<SessionRuntimeState>, data_dir: PathBuf) -> Self {
         Self {
             db,
             state: Arc::downgrade(&state),
@@ -474,9 +471,9 @@ impl HostUtilityModelExecutor {
     }
 }
 
-pub(crate) fn make_utility_executor(
+pub fn make_utility_executor(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     data_dir: PathBuf,
 ) -> Arc<dyn UtilityModelExecutor> {
     #[cfg(any(test, feature = "test-support"))]
@@ -538,6 +535,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             let resolved_model =
                 crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
             let _turn_guard = state
+                .env
                 .provider_update
                 .try_acquire_turn_guard(provider)
                 .map_err(|_| {
@@ -546,7 +544,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                     )
                 })?;
             let cwd_guard = TempUtilityCwd::create();
-            let cli = ProviderCli::resolve(&state, provider, &self.data_dir, cwd_guard.path())
+            let cli = ProviderCli::resolve(&state.env, provider, &self.data_dir, cwd_guard.path())
                 .map_err(|_| UtilityModelError::Failed("provider_cli_unavailable".to_string()))?;
             let env_res = resolve_account_runtime_env(
                 &self.db,
@@ -643,7 +641,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
 }
 
 #[derive(Default)]
-pub(crate) struct UtilityDedupCache {
+pub struct UtilityDedupCache {
     inner: Mutex<(HashSet<String>, VecDeque<String>)>,
 }
 
@@ -812,19 +810,50 @@ pub(crate) fn local_session_title_from_reply(reply: &str) -> Option<String> {
     sanitize_utility_output(stripped, 64)
 }
 
-pub(crate) fn update_session_title_if_default(
+fn first_line_title_after_first_turn(
     db: &DeskDb,
     session_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, af_desk_db::DbError> {
+    let Some(title) = db.get_session(session_id)?.title else {
+        return Ok(None);
+    };
+    let has_earlier_reply = db
+        .list_turns(session_id)?
+        .iter()
+        .any(|turn| turn.id != turn_id && turn.status == "completed");
+    if has_earlier_reply {
+        return Ok(None);
+    }
+    let first_line = db
+        .list_items(session_id)?
+        .iter()
+        .find(|record| record.item["kind"] == "user_message")
+        .and_then(|record| record.item["input"]["text"].as_str())
+        .and_then(af_desk_db::write_sessions::derive_first_line_title);
+    Ok(first_line.filter(|line| *line == title))
+}
+
+fn update_automatic_session_title(
+    db: &DeskDb,
+    session_id: &str,
+    first_line_title: Option<&str>,
     candidate: &str,
 ) -> Result<bool, af_desk_db::DbError> {
     let updated = db.with_write_tx(|tx| {
-        let rows = tx.execute(
-            "UPDATE sessions
-             SET title = ?1
-             WHERE id = ?2
-               AND (title IS NULL OR TRIM(title) = '' OR LOWER(TRIM(title)) IN ('new session', 'untitled', 'untitled session') OR TRIM(title) IN ('새 세션', '제목 없음'))",
-            [candidate, session_id],
-        )?;
+        let rows = match first_line_title {
+            Some(current) => tx.execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title = ?3 AND deleted_at IS NULL",
+                [candidate, session_id, current],
+            )?,
+            None => tx.execute(
+                "UPDATE sessions
+                 SET title = ?1
+                 WHERE id = ?2 AND deleted_at IS NULL
+                   AND (title IS NULL OR TRIM(title) = '' OR LOWER(TRIM(title)) IN ('new session', 'untitled', 'untitled session') OR TRIM(title) IN ('새 세션', '제목 없음'))",
+                [candidate, session_id],
+            )?,
+        };
         Ok(rows > 0)
     })?;
     if updated {
@@ -842,14 +871,21 @@ pub(crate) fn update_session_title_if_default(
     Ok(updated)
 }
 
+pub(crate) struct PostTurnRuntime {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<SessionRuntimeState>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
 pub(crate) fn spawn_post_turn_utility_jobs(
-    runtime: AutomationRuntime,
+    runtime: PostTurnRuntime,
     session: &SessionRecord,
     turn_id: &str,
     assistant_text: &str,
     settings: Value,
 ) {
-    let AutomationRuntime {
+    let PostTurnRuntime {
         db,
         state,
         realtime,
@@ -868,7 +904,21 @@ pub(crate) fn spawn_post_turn_utility_jobs(
         let dedup = DEDUP.get_or_init(UtilityDedupCache::default);
 
         let mut emitted_any = false;
-        if is_default_session_title(initial_title.as_deref().unwrap_or("")) {
+        let first_line_title = {
+            let db_t = Arc::clone(&db);
+            let sid_t = session_id.clone();
+            let tid_t = turn_id_owned.clone();
+            tokio::task::spawn_blocking(move || {
+                first_line_title_after_first_turn(&db_t, &sid_t, &tid_t)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+        };
+        if first_line_title.is_some()
+            || is_default_session_title(initial_title.as_deref().unwrap_or(""))
+        {
             let title_key = format!(
                 "turn:{turn_id_owned}:{}",
                 UtilityJob::SessionTitles.as_key()
@@ -879,7 +929,11 @@ pub(crate) fn spawn_post_turn_utility_jobs(
                 origin: UtilityOrigin::TurnCompletion,
                 dedup_key: title_key,
             };
-            let local_title = local_session_title_from_reply(&reply_owned);
+            let local_title = if first_line_title.is_some() {
+                None
+            } else {
+                local_session_title_from_reply(&reply_owned)
+            };
             let title_res = execute_utility_job(
                 &settings,
                 UtilityJob::SessionTitles,
@@ -901,7 +955,12 @@ pub(crate) fn spawn_post_turn_utility_jobs(
                 let db_t = Arc::clone(&db);
                 let sid_t = session_id.clone();
                 if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
-                    update_session_title_if_default(&db_t, &sid_t, &candidate)
+                    update_automatic_session_title(
+                        &db_t,
+                        &sid_t,
+                        first_line_title.as_deref(),
+                        &candidate,
+                    )
                 })
                 .await
                 {
@@ -964,7 +1023,7 @@ pub(crate) fn spawn_post_turn_utility_jobs(
     });
 }
 
-pub(crate) fn normalize_legacy_utility_followups(items: &mut [Value]) {
+pub fn normalize_legacy_utility_followups(items: &mut [Value]) {
     for item in items {
         let Some(obj) = item.as_object_mut() else {
             continue;
@@ -1087,7 +1146,7 @@ pub(crate) fn persist_followups_item(
     })
 }
 
-pub(crate) async fn resolve_notice_summary_with_executor(
+pub async fn resolve_notice_summary_with_executor(
     settings: &Value,
     notice_id: &str,
     raw_text: &str,
@@ -1119,7 +1178,7 @@ pub(crate) async fn resolve_notice_summary_with_executor(
     res.text.and_then(|s| sanitize_utility_output(&s, 200))
 }
 
-pub(crate) async fn resolve_handoff_summary_with_executor(
+pub async fn resolve_handoff_summary_with_executor(
     settings: &Value,
     dedup_key: &str,
     source_text: &str,
@@ -1171,7 +1230,7 @@ mod tests {
             })
         }
 
-        fn timeout(delay_ms: u64) -> Arc<Self> {
+        pub fn timeout(delay_ms: u64) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 last_allow_tools: Mutex::new(None),
@@ -1448,7 +1507,7 @@ mod tests {
             .expect("create sess");
         db.update_session(&sess.id, &json!({ "title": "User Custom Title" }))
             .expect("user rename");
-        assert!(!update_session_title_if_default(&db, &sess.id, "Auto Title").unwrap());
+        assert!(!update_automatic_session_title(&db, &sess.id, None, "Auto Title").unwrap());
         assert_eq!(
             db.get_session(&sess.id).unwrap().title.as_deref(),
             Some("User Custom Title")
@@ -1536,6 +1595,32 @@ mod tests {
             p
         };
         assert!(!cwd_path.exists());
+    }
+
+    #[test]
+    fn late_automatic_title_is_not_written_to_a_deleted_session() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("mem db");
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "startedBy": { "kind": "user" } }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create sess");
+        assert_eq!(sess.title, None);
+        db.delete_session(&sess.id, |_| None).expect("delete sess");
+
+        assert!(!update_automatic_session_title(&db, &sess.id, None, "Late Title").unwrap());
+        let title: Option<String> = db
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT title FROM sessions WHERE id = ?1",
+                    [sess.id.as_str()],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read title");
+        assert_eq!(title, None);
     }
 
     #[tokio::test]

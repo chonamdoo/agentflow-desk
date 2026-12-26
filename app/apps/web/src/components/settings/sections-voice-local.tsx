@@ -1,4 +1,9 @@
-import { useLocalStt, WhisperModelSelect, WhisperModelStatus } from "./local-whisper";
+import {
+  localSttNeedsSetup,
+  useLocalStt,
+  WhisperModelSelect,
+  WhisperModelStatus,
+} from "./local-whisper";
 import { WhisperTest } from "./local-whisper-test";
 import { SettingRow, useSettings } from "./settings-ui";
 
@@ -15,7 +20,7 @@ export function LocalWhisperRows() {
         help={
           local.error
             ? `Couldn't read the local engine: ${local.error.message}`
-            : `Models are downloaded once into ${local.data?.location ?? "the AgentFlow folder"} and run on this machine.`
+            : `Models are downloaded once into ${local.data?.location ?? "Nara's data folder"} and run on this machine.`
         }
         stacked
       >
@@ -29,7 +34,10 @@ export function LocalWhisperRows() {
         </div>
       </SettingRow>
       <SettingRow label="Try it" help="Say a sentence after pressing Test." stacked>
-        <WhisperTest disabled={model?.state !== "installed"} language={dictation.language} />
+        <WhisperTest
+          disabled={model?.state !== "installed" || localSttNeedsSetup(local.data)}
+          language={dictation.language}
+        />
       </SettingRow>
     </>
   );

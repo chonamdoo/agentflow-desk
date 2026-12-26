@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
@@ -50,7 +51,11 @@ export function PlanToggle({
         <Button
           variant="ghost"
           size="sm"
-          className={cn(TRIGGER_CLASS, value && "bg-primary/10 text-primary hover:text-primary")}
+          className={cn(
+            TRIGGER_CLASS,
+            "nara-focus-inset",
+            value && "bg-[var(--sel)] text-[var(--fg)] hover:text-[var(--fg)]",
+          )}
           aria-label={t("composer.planMode")}
           aria-pressed={value}
           disabled={disabled}
@@ -123,6 +128,7 @@ export function AutonomyPicker({
   readOnlySupported = true,
   heading,
   disabled,
+  lockedReason,
 }: {
   value: AutonomyLevel;
   onChange: (v: AutonomyLevel) => void;
@@ -130,8 +136,11 @@ export function AutonomyPicker({
   readOnlySupported?: boolean;
   heading?: string;
   disabled?: boolean;
+  lockedReason?: string;
 }) {
   const { t } = useI18n();
+  const cap = useOwnerCap();
+  const capNote = useCapNote(cap);
   const a = AUTONOMY[value];
   return (
     <DropdownMenu>
@@ -153,27 +162,39 @@ export function AutonomyPicker({
         <DropdownMenuLabel className="text-2xs">
           {heading ?? t("composer.sessionPermissions")}
         </DropdownMenuLabel>
+        {lockedReason && (
+          <p className="px-(--s2u) pb-(--s1u) text-2xs text-muted-foreground">{lockedReason}</p>
+        )}
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
+          const lowered = capNote(level);
           return (
             <DropdownMenuItem
               key={level}
-              disabled={unavailable}
+              disabled={unavailable || (lockedReason !== undefined && level !== "read_only")}
               onSelect={() => onChange(level)}
               className="items-start py-1.5"
             >
               <o.icon className={cn("mt-0.5 size-4", o.tone)} />
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px]">{t(`composer.level.${level}`)}</span>
+                <span className="block text-[length:var(--t-ui)]">
+                  {t(`composer.level.${level}`)}
+                </span>
                 <span className="block text-2xs text-muted-foreground">
                   {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
+                {lowered && <span className="block text-2xs text-muted-foreground">{lowered}</span>}
               </span>
               {level === value && <Check className="mt-0.5 size-3.5" />}
             </DropdownMenuItem>
           );
         })}
+        {cap !== "full" && (
+          <p className="px-2 py-1.5 text-2xs text-muted-foreground" data-testid="permissions-cap">
+            {t("composer.capNote", { level: t(`composer.level.${cap}`) })}
+          </p>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

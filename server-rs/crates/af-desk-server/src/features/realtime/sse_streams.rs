@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use af_desk_db::{DeskDb, EventRecord};
+use af_desk_db::{DbError, DeskDb, EventRecord};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
 use http::{Response, StatusCode};
@@ -13,10 +13,15 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use super::ws_hub::TerminalProgressGate;
+use crate::approved_recall::{RecallProjectScope, recall_scope_unverified};
 use crate::capability::ProbeCtx;
 use crate::config::HostMode;
 use crate::event_hub::EVENT_DRAIN_PAGE_SIZE;
 use crate::http1::{BoxBody, BoxBodyError};
+use crate::mobile_project_guard::read_scope;
+use crate::mobile_project_scope::{
+    ForeignOwners, filter_ephemeral_event_in_scope, filter_persisted_ws_event,
+};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch4::{Batch4HttpContext, Batch4HttpOutcome};
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
@@ -202,18 +207,31 @@ async fn emit_resync_if_past_retention(
     Ok(())
 }
 
+struct AgUiTarget {
+    db: Arc<DeskDb>,
+    bot: String,
+    scope: RecallProjectScope,
+}
+
 async fn drain_ag_ui_run_events(
     tx: &mpsc::Sender<Bytes>,
-    db: &Arc<DeskDb>,
-    target_bot: &str,
+    target: &AgUiTarget,
     cursor: &mut AgUiCursor,
     up_to_rowid: i64,
 ) -> Result<(), ()> {
     while cursor.run_rowid < up_to_rowid {
         let since = cursor.run_rowid;
-        let bid = target_bot.to_string();
-        let Ok(rows) = run_db(db, move |d| {
-            d.list_bot_run_events_in_range(&bid, since, up_to_rowid, EVENT_DRAIN_PAGE_SIZE)
+        let (bid, scope) = (target.bot.clone(), target.scope.clone());
+        let Ok(rows) = run_db(&target.db, move |d| {
+            let aliases = scope.aliases_in(d)?;
+            let owners = ForeignOwners::new(d, &aliases, &scope);
+            d.list_bot_run_events_in_range(&bid, since, up_to_rowid, EVENT_DRAIN_PAGE_SIZE)?
+                .into_iter()
+                .map(|ev| {
+                    let is_visible = !scope.is_restricted() || !owners.named_in(&ev.payload)?;
+                    Ok((ev, is_visible))
+                })
+                .collect::<Result<Vec<_>, DbError>>()
         })
         .await
         else {
@@ -224,8 +242,12 @@ async fn drain_ag_ui_run_events(
             break;
         }
         let page_len = rows.len();
-        for ev in rows {
+        for (ev, is_visible) in rows {
             if ev.rowid <= cursor.run_rowid {
+                continue;
+            }
+            if !is_visible {
+                cursor.run_rowid = ev.rowid;
                 continue;
             }
             let next_cursor = AgUiCursor {
@@ -258,22 +280,34 @@ async fn drain_ag_ui_run_events(
 
 async fn drain_ag_ui_global_events(
     tx: &mpsc::Sender<Bytes>,
-    db: &Arc<DeskDb>,
-    target_bot: &str,
+    target: &AgUiTarget,
     cursor: &mut AgUiCursor,
     progress_gate: &mut TerminalProgressGate,
     up_to_seq: i64,
     check_retention: bool,
 ) -> Result<(), ()> {
     if check_retention {
-        let min_seq = run_db(db, |d| d.min_event_seq()).await.ok().flatten();
+        let min_seq = run_db(&target.db, |d| d.min_event_seq())
+            .await
+            .ok()
+            .flatten();
         emit_resync_if_past_retention(tx, cursor.global_seq, min_seq, up_to_seq, "global").await?;
     }
 
     while cursor.global_seq < up_to_seq {
         let since = cursor.global_seq;
-        let Ok(events) = run_db(db, move |d| {
-            d.list_events_in_range(since, up_to_seq, EVENT_DRAIN_PAGE_SIZE)
+        let (bid, scope) = (target.bot.clone(), target.scope.clone());
+        let Ok(events) = run_db(&target.db, move |d| {
+            let aliases = scope.aliases_in(d)?;
+            let events = d.list_events_in_range(since, up_to_seq, EVENT_DRAIN_PAGE_SIZE)?;
+            Ok(events
+                .into_iter()
+                .map(|mut ev| {
+                    let is_visible = event_matches_bot(&ev, &bid)
+                        && filter_persisted_ws_event(d, &aliases, &scope, &mut ev);
+                    (ev, is_visible)
+                })
+                .collect::<Vec<_>>())
         })
         .await
         else {
@@ -284,7 +318,7 @@ async fn drain_ag_ui_global_events(
             break;
         }
         let page_len = events.len();
-        for mut ev in events {
+        for (mut ev, is_visible) in events {
             if ev.seq <= cursor.global_seq {
                 continue;
             }
@@ -292,7 +326,7 @@ async fn drain_ag_ui_global_events(
                 run_rowid: cursor.run_rowid,
                 global_seq: ev.seq,
             };
-            if event_matches_bot(&ev, target_bot)
+            if is_visible
                 && af_desk_db::models::normalize_session_event_payload(
                     &ev.event_type,
                     &mut ev.payload,
@@ -323,25 +357,23 @@ async fn drain_ag_ui_global_events(
 
 async fn drain_ag_ui_to_current_heads(
     tx: &mpsc::Sender<Bytes>,
-    db: &Arc<DeskDb>,
-    target_bot: &str,
+    target: &AgUiTarget,
     cursor: &mut AgUiCursor,
     progress_gate: &mut TerminalProgressGate,
     check_retention: bool,
 ) -> Result<(), ()> {
-    let bid = target_bot.to_string();
-    let Ok((run_head, global_head)) = run_db(db, move |d| {
+    let bid = target.bot.clone();
+    let Ok((run_head, global_head)) = run_db(&target.db, move |d| {
         Ok((d.head_bot_run_event_rowid(&bid)?, d.head_seq()?))
     })
     .await
     else {
         return Ok(());
     };
-    drain_ag_ui_run_events(tx, db, target_bot, cursor, run_head).await?;
+    drain_ag_ui_run_events(tx, target, cursor, run_head).await?;
     drain_ag_ui_global_events(
         tx,
-        db,
-        target_bot,
+        target,
         cursor,
         progress_gate,
         global_head,
@@ -407,8 +439,19 @@ async fn drain_computer_global_events(
 /// bounded pagination, and explicit `Lagged` DB re-sync.
 pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> Batch4HttpOutcome {
     let bid = bot_id.to_string();
+    let direct_api = Arc::clone(&ctx.batch3.bot.direct_api);
+    let scope = read_scope(&recall_scope_unverified());
+    let bot_scope = scope.clone();
     let bot_res = run_db(ctx.db, move |db| {
-        crate::bot_write_scope::with_effective_write_scope(db, db.get_bot(&bid)?)
+        let bot =
+            crate::bot_write_scope::with_effective_write_scope(db, &direct_api, db.get_bot(&bid)?)?;
+        if !bot_scope.is_restricted() {
+            return Ok(bot);
+        }
+        let mut answer = json!({ "bot": bot });
+        let aliases = bot_scope.aliases_in(db)?;
+        ForeignOwners::new(db, &aliases, &bot_scope).strip_response(&mut answer)?;
+        Ok(answer["bot"].take())
     })
     .await;
     let bot = match bot_res {
@@ -433,6 +476,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 capability_probe: ProbeCtx::default(),
                 recall_scope: crate::approved_recall::recall_scope_unverified(),
                 subagent_control: None,
+                work_tasks: None,
             };
             return Batch4HttpOutcome::Buffered(db_error_response(err, &b1));
         }
@@ -456,7 +500,11 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
     .unwrap_or((0, 0));
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
-    let db = Arc::clone(ctx.db);
+    let target = AgUiTarget {
+        db: Arc::clone(ctx.db),
+        bot: target_bot,
+        scope,
+    };
 
     tokio::spawn(async move {
         let mut cursor = initial_cursor;
@@ -480,7 +528,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
             return;
         }
 
-        if drain_ag_ui_run_events(&tx, &db, &target_bot, &mut cursor, run_head)
+        if drain_ag_ui_run_events(&tx, &target, &mut cursor, run_head)
             .await
             .is_err()
         {
@@ -488,8 +536,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
         }
         if drain_ag_ui_global_events(
             &tx,
-            &db,
-            &target_bot,
+            &target,
             &mut cursor,
             &mut progress_gate,
             global_head,
@@ -503,16 +550,9 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
         if once {
             return;
         }
-        if drain_ag_ui_to_current_heads(
-            &tx,
-            &db,
-            &target_bot,
-            &mut cursor,
-            &mut progress_gate,
-            false,
-        )
-        .await
-        .is_err()
+        if drain_ag_ui_to_current_heads(&tx, &target, &mut cursor, &mut progress_gate, false)
+            .await
+            .is_err()
         {
             return;
         }
@@ -533,11 +573,10 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                             if ev.seq <= cursor.global_seq {
                                 continue;
                             }
-                            if ev.seq > cursor.global_seq + 1 {
+                            if ev.seq > cursor.global_seq + 1 || target.scope.is_restricted() {
                                 if drain_ag_ui_to_current_heads(
                                     &tx,
-                                    &db,
-                                    &target_bot,
+                                    &target,
                                     &mut cursor,
                                     &mut progress_gate,
                                     true,
@@ -553,7 +592,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                                 run_rowid: cursor.run_rowid,
                                 global_seq: ev.seq,
                             };
-                            if ev.bot_id.as_deref() == Some(target_bot.as_str())
+                            if ev.bot_id.as_deref() == Some(target.bot.as_str())
                                 && af_desk_db::models::normalize_session_event_payload(
                                     &ev.event_type,
                                     &mut ev.payload,
@@ -580,8 +619,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                         Err(RecvError::Lagged(_)) => {
                             if drain_ag_ui_to_current_heads(
                                 &tx,
-                                &db,
-                                &target_bot,
+                                &target,
                                 &mut cursor,
                                 &mut progress_gate,
                                 true,
@@ -598,7 +636,14 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 ephemeral = ephemeral_rx.recv() => {
                     match ephemeral {
                         Ok(mut ev) => {
-                            if ev.bot_id.as_deref() != Some(target_bot.as_str()) {
+                            if ev.bot_id.as_deref() != Some(target.bot.as_str())
+                                || !filter_ephemeral_event_in_scope(
+                                    &target.db,
+                                    &target.scope,
+                                    &mut ev,
+                                )
+                                .await
+                            {
                                 continue;
                             }
                             if !af_desk_db::models::normalize_session_event_payload(
@@ -627,8 +672,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                         Err(RecvError::Lagged(_)) => {
                             if drain_ag_ui_to_current_heads(
                                 &tx,
-                                &db,
-                                &target_bot,
+                                &target,
                                 &mut cursor,
                                 &mut progress_gate,
                                 true,
@@ -647,8 +691,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                         Ok(()) => {
                             if drain_ag_ui_to_current_heads(
                                 &tx,
-                                &db,
-                                &target_bot,
+                                &target,
                                 &mut cursor,
                                 &mut progress_gate,
                                 false,
@@ -662,8 +705,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                         Err(RecvError::Lagged(_)) => {
                             if drain_ag_ui_to_current_heads(
                                 &tx,
-                                &db,
-                                &target_bot,
+                                &target,
                                 &mut cursor,
                                 &mut progress_gate,
                                 true,
@@ -988,8 +1030,10 @@ mod tests {
         AgUiCursor, format_ag_ui_cursor, format_global_cursor, handle_ag_ui_stream,
         parse_namespaced_cursor,
     };
+    use crate::approved_recall::RecallProjectScope;
     use crate::computer_use::ComputerUseManager;
     use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+    use crate::mobile_project_guard::with_request_scope;
     use crate::routes_batch4::{Batch4HttpContext, Batch4HttpOutcome};
 
     #[test]
@@ -1058,7 +1102,11 @@ mod tests {
             headers: &headers,
             body: &[],
         };
-        let Batch4HttpOutcome::Streaming(resp) = handle_ag_ui_stream("bot-sse-a", &ctx).await
+        let Batch4HttpOutcome::Streaming(resp) = with_request_scope(
+            RecallProjectScope::Unrestricted,
+            handle_ag_ui_stream("bot-sse-a", &ctx),
+        )
+        .await
         else {
             panic!("expected streaming SSE response");
         };

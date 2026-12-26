@@ -1,7 +1,8 @@
 import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
-import { AlertTriangle, Copy, FileArchive, FileText, Film, Music } from "lucide-react";
+import { AlertTriangle, Copy, FileArchive, FileText, Film, Music, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { NaraMsg } from "@/components/nara";
 import { useClient } from "@/lib/api";
 import {
   attachmentFallbackLabel,
@@ -11,7 +12,11 @@ import {
 } from "@/lib/attachments";
 import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { foldDigest } from "@/lib/orchestration";
+import { useConnectionStore } from "@/stores/connection";
+import { AnswerMenu } from "./answer-menu";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
@@ -130,7 +135,17 @@ function AttachmentView({
   src: string | undefined;
   fileHref: string | undefined;
 }) {
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const { lang } = useI18n();
+  const socket = useConnectionStore((s) => s.socket);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const disconnected = useClientDisconnected();
+  const [failed, setFailed] = useState<{
+    src: string;
+    period: number;
+    wasDisconnected: boolean;
+    retry: number;
+  } | null>(null);
+  const [retry, setRetry] = useState(0);
 
   if (!attachment || (attachment.type !== "file" && attachment.type !== "image")) {
     return <FileChip label={degradedAttachmentPlaceholder()} unavailable />;
@@ -156,16 +171,62 @@ function AttachmentView({
       />
     );
   }
-  if (failedSrc === src) {
-    return <FileChip label={degradedAttachmentPlaceholder(fallbackLabel)} unavailable />;
+  const connected = !disconnected && socket === "open";
+  const recoveredOnline = Boolean(failed?.wasDisconnected && connected);
+  const recoveredSocket = Boolean(failed && failed.period !== connectionPeriod && connected);
+  const isFailed =
+    failed !== null &&
+    failed.src === src &&
+    failed.retry === retry &&
+    !recoveredOnline &&
+    !recoveredSocket;
+  if (isFailed) {
+    const retryLabel = lang === "ko" ? "다시 불러오기" : "Retry";
+    const blockedReason = disconnected ? offlineActionErrorMessage(lang) : undefined;
+    return (
+      <span
+        className="inline-flex flex-wrap items-center gap-1.5"
+        data-testid="attachment-load-failed"
+      >
+        <FileChip label={degradedAttachmentPlaceholder(fallbackLabel)} unavailable />
+        <button
+          type="button"
+          data-testid="attachment-retry-button"
+          disabled={disconnected}
+          title={blockedReason ?? retryLabel}
+          onClick={() => {
+            setRetry((n) => n + 1);
+            setFailed(null);
+          }}
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background/60 px-2 text-2xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:min-h-11"
+        >
+          <RotateCcw className="size-3 shrink-0" />
+          <span>{retryLabel}</span>
+        </button>
+        {blockedReason && (
+          <span role="status" className="text-3xs text-muted-foreground">
+            {blockedReason}
+          </span>
+        )}
+      </span>
+    );
   }
   return (
     <ImageThumbnail index={image} className="block overflow-hidden rounded-lg border border-border">
       <img
+        key={retry}
         src={src}
         alt={sanitizeAttachmentName(attachment.name, "Attached image")}
         className="h-28 w-auto max-w-64 object-cover"
-        onError={() => setFailedSrc(src)}
+        onLoad={() => setFailed(null)}
+        onError={() =>
+          setFailed({
+            src,
+            period: connectionPeriod,
+            wasDisconnected: !connected,
+            retry,
+          })
+        }
       />
     </ImageThumbnail>
   );
@@ -236,6 +297,7 @@ export function UserMessage({
   item: ItemOf<"user_message">;
   timestamp?: string;
 }) {
+  const { lang } = useI18n();
   const { attachments, from: recorded } = item.input;
   const folded = useMemo(() => foldDigest(item.input.text), [item.input.text]);
   const sender = useMemo(() => splitSender(folded.text, recorded), [folded.text, recorded]);
@@ -244,7 +306,7 @@ export function UserMessage({
   }
   const from = sender.from === "user" ? null : sender.from;
   const text = folded.text;
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   return (
     <div className="group flex flex-col items-end gap-1.5 animate-rise">
       <DigestDisclosure folded={folded} />
@@ -254,16 +316,23 @@ export function UserMessage({
       ) : (
         <>
           {text && (
-            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[length:var(--t-message)] leading-[var(--lh-message)] whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
-              {text}
-            </div>
+            <NaraMsg
+              sender="user"
+              author=""
+              state="done"
+              content={
+                <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                  {text}
+                </span>
+              }
+            />
           )}
           {formatted && timestamp && (
             <time
               dateTime={timestamp}
               title={new Date(timestamp).toLocaleString()}
               data-testid="message-timestamp"
-              className="px-1 text-3xs text-muted-foreground/70 tabular-nums"
+              className="px-1 text-3xs text-[var(--fg3)] tabular-nums"
             >
               {formatted}
             </time>
@@ -281,21 +350,30 @@ export function AssistantMessage({
   timestamp,
   sessionId,
   current = false,
+  menuTurnId,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
   sessionId?: string;
   current?: boolean;
+  menuTurnId?: string;
 }) {
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const { lang, t } = useI18n();
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   const rendered = useMemo(
     () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
     [sessionId, item.genuiBlocks],
   );
+  const shown = stripRenderedA2UiFences(item.text, rendered);
   return (
-    <div className="group relative">
-      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, rendered)}</Markdown>
+    <div
+      data-part="msg"
+      data-sender="assistant"
+      data-state={streaming ? "streaming" : "done"}
+      className="group relative"
+    >
+      <Markdown streaming={streaming}>{shown}</Markdown>
       {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces
           sessionId={sessionId}
@@ -319,10 +397,13 @@ export function AssistantMessage({
             <button
               type="button"
               className="flex items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100 pointer-coarse:px-[var(--s2u)]"
-              onClick={() => void copyWithFeedback(item.text, "Copied message")}
+              onClick={() => void copyWithFeedback(item.text, t("answer.copied"))}
             >
-              <Copy className="size-3" /> Copy
+              <Copy className="size-3" /> {t("setup.copy")}
             </button>
+          )}
+          {item.text && sessionId && menuTurnId && (
+            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} shown={shown} />
           )}
         </div>
       )}

@@ -40,6 +40,7 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -252,7 +253,7 @@ fun OutboundSendPreviewCard(
     val wellShape = RoundedCornerShape(AgentFlowRadius.md)
     AuthoritySummaryCard(
         modifier = modifier,
-        headerTitle = "AgentFlow 검증 요약 · 외부 전송 미리보기",
+        headerTitle = "Nara 검증 요약 · 외부 전송 미리보기",
         labelWidth = 78,
         entries = buildList {
             add(AuthorityEntry("채널", preview.kind.labelKo))
@@ -388,6 +389,7 @@ fun ApprovalScreen(
     hostMode: HostMode = HostMode.NORMAL,
     readStateOverride: ApprovalScreenReadState? = null,
     onRetry: (() -> Unit)? = null,
+    onReconnect: (() -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -406,10 +408,9 @@ fun ApprovalScreen(
             }
             ApprovalScreenReadState.AuthExpired -> {
                 item {
-                    NoticeBox(
-                        title = "승인 요청",
-                        body = "인증이 만료되었습니다. 호스트에 다시 연결하세요.",
-                        tone = NoticeTone.WARN,
+                    NaraReconnectionNote(
+                        draftCleared = false,
+                        onReconnect = onReconnect ?: onRetry ?: {},
                     )
                 }
                 return@ScreenList

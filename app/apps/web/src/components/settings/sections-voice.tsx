@@ -17,6 +17,7 @@ import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
 import { speak, speechQueue } from "@/lib/voice/speak";
+import { localSttCanRun, localSttNeedsSetup, useLocalStt } from "./local-whisper";
 import { SecretField, useSecrets } from "./secret-field";
 import { LocalWhisperRows } from "./sections-voice-local";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -72,6 +73,7 @@ export function VoiceSettings() {
   });
   const dictationKey = v.dictation.engine === "openai" ? "openai.apiKey" : "elevenlabs.apiKey";
   const browserAvailable = browserSttAvailability() === "available";
+  const local = useLocalStt(v.dictation.engine === "local" || !browserAvailable);
 
   return (
     <>
@@ -90,18 +92,28 @@ export function VoiceSettings() {
               ) : (
                 <span data-testid="browser-stt-unavailable">
                   {t("settings.voice.browserUnavailableBefore")}{" "}
-                  <button
-                    type="button"
-                    className="text-foreground underline underline-offset-2"
-                    onClick={() => update({ voice: { dictation: { engine: "local" } } })}
-                  >
-                    {t("settings.voice.browserUnavailableAction")}
-                  </button>
-                  {t("settings.voice.browserUnavailableAfter")}
+                  {!localSttCanRun(local.data) ? (
+                    t("settings.voice.browserUnavailableSetup")
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="text-foreground underline underline-offset-2"
+                        onClick={() => update({ voice: { dictation: { engine: "local" } } })}
+                      >
+                        {t("settings.voice.browserUnavailableAction")}
+                      </button>
+                      {t("settings.voice.browserUnavailableAfter")}
+                    </>
+                  )}
                 </span>
               )
             ) : v.dictation.engine === "local" ? (
-              t("settings.voice.localHelp")
+              t(
+                localSttNeedsSetup(local.data)
+                  ? "settings.voice.localSetup"
+                  : "settings.voice.localHelp",
+              )
             ) : has(dictationKey) ? (
               t("settings.voice.cloudHelp")
             ) : (
@@ -112,6 +124,7 @@ export function VoiceSettings() {
           }
         >
           <Segmented
+            wrap
             value={v.dictation.engine}
             onChange={(engine) => {
               // Picking the browser engine again gives a remembered failure another try.

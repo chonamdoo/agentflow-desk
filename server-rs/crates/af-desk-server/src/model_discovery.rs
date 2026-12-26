@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{ChildStdout, Command};
 
+pub use crate::account_selection::select_active_account_for_provider;
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::providers::drivers::{
     build_enriched_path, probe_installed_provider_binary, resolve_account_env_for_spec,
@@ -22,7 +23,6 @@ use crate::providers::drivers::{
 use crate::providers::{
     DiscoveryContext, ModelRefreshPolicy, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
 };
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 
 pub use crate::providers::agy::parse_agy_models_output;
 pub use crate::providers::claude::parse_claude_control_models;
@@ -66,7 +66,7 @@ pub struct CachedProviderModels {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SubscriptionModel {
+pub struct SubscriptionModel {
     #[serde(skip)]
     pub host_default: bool,
     #[serde(skip)]
@@ -260,7 +260,7 @@ impl ModelDiscoveryCache {
             || std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
     }
 
-    pub(crate) fn isolated_probe_env(
+    pub fn isolated_probe_env(
         &self,
         data_dir: &Path,
     ) -> Option<crate::setup_status::SetupProbeEnv> {
@@ -306,7 +306,7 @@ impl ModelDiscoveryCache {
         &self.provider_locks[provider.ordinal()]
     }
 
-    pub(crate) fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
+    pub fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
         self.entries
             .lock()
             .ok()
@@ -579,7 +579,7 @@ impl ModelDiscoveryCache {
         result
     }
 
-    pub(crate) async fn subscription_models(
+    pub async fn subscription_models(
         &self,
         data_dir: &Path,
         accounts: &[Value],
@@ -594,7 +594,7 @@ impl ModelDiscoveryCache {
         .await
     }
 
-    pub(crate) async fn subscription_models_cached(
+    pub async fn subscription_models_cached(
         &self,
         data_dir: &Path,
         accounts: &[Value],
@@ -657,7 +657,7 @@ impl ModelDiscoveryCache {
         join_all(requests).await.into_iter().flatten().collect()
     }
 
-    pub(crate) fn has_verified_host_provider(&self, provider: SupportedProvider) -> bool {
+    pub fn has_verified_host_provider(&self, provider: SupportedProvider) -> bool {
         let key = format!("host:{}", provider.id());
         let from_account_models = self.account_models.lock().is_ok_and(|entries| {
             entries
@@ -674,14 +674,14 @@ impl ModelDiscoveryCache {
         })
     }
 
-    pub(crate) fn has_verified_host_quota_provider(&self, provider: SupportedProvider) -> bool {
+    pub fn has_verified_host_quota_provider(&self, provider: SupportedProvider) -> bool {
         if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
             return false;
         }
         self.has_verified_host_provider(provider)
     }
 
-    pub(crate) fn trigger_host_quota_probe_if_needed(
+    pub fn trigger_host_quota_probe_if_needed(
         self: &Arc<Self>,
         db: &Arc<af_desk_db::DeskDb>,
         data_dir: &Path,
@@ -759,7 +759,7 @@ impl ModelDiscoveryCache {
                 let started = now_iso();
                 let key = account_id.clone();
                 let Ok(generation) =
-                    crate::routes_batch1::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
+                    crate::http_primitives::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
                         .await
                 else {
                     return;
@@ -792,7 +792,7 @@ impl ModelDiscoveryCache {
                 if let Ok(mut map) = cache.quota_probe_backoff.lock() {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
-                let _ = crate::routes_batch1::run_db(&db, move |d| {
+                let _ = crate::http_primitives::run_db(&db, move |d| {
                     d.apply_codex_quota_probe_scoped(&scope, generation, &started, windows)
                 })
                 .await;
@@ -800,12 +800,12 @@ impl ModelDiscoveryCache {
         }
     }
 
-    pub(crate) async fn probe_account_quota(
+    pub async fn probe_account_quota(
         &self,
         provider: SupportedProvider,
         data_dir: &Path,
         account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
             return None;
         }
@@ -928,7 +928,7 @@ impl ModelDiscoveryCache {
             .collect()
     }
 
-    pub(crate) fn cached_resolved_model_id(
+    pub fn cached_resolved_model_id(
         &self,
         data_dir: &Path,
         provider: SupportedProvider,
@@ -959,7 +959,7 @@ impl ModelDiscoveryCache {
             })
     }
 
-    pub(crate) fn cached_model_efforts(
+    pub fn cached_model_efforts(
         &self,
         provider: SupportedProvider,
         model_id: Option<&str>,
@@ -994,6 +994,9 @@ impl ModelDiscoveryCache {
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
+    ///
+    /// Each model carries the context window, family and visual decision support the server knows,
+    /// so clients never derive them from a model name.
     pub fn snapshot_providers(&self, data_dir: &Path, accounts: &[Value]) -> Vec<Value> {
         let disabled = read_disabled_providers(data_dir);
         let (home_dir, env_path) = self.effective_env(data_dir);
@@ -1016,7 +1019,8 @@ impl ModelDiscoveryCache {
             let (models, status, error, fetched_at) = match (cached, current_fp) {
                 (Some(entry), Some(fp)) if entry.fingerprint == fp => {
                     if entry.status == "live" {
-                        (entry.models, "live", None, entry.fetched_at)
+                        let models = with_model_traits(provider, entry.models);
+                        (models, "live", None, entry.fetched_at)
                     } else {
                         (Vec::new(), "failed", entry.error, entry.fetched_at)
                     }
@@ -1037,6 +1041,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
+                    "compact": true,
                     "readOnly": crate::providers::read_only_supported(Some(data_dir), provider),
                     "reasoningEffort": desc.models.reasoning_effort,
                     "oneShot": desc.capabilities.text_only_one_shot,
@@ -1053,6 +1058,43 @@ impl ModelDiscoveryCache {
         }
         out
     }
+}
+
+pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+    for model in &mut models {
+        let Some(entry) = model.as_object_mut() else {
+            continue;
+        };
+        let id_name = non_empty_str(entry.get("id")).map(ToString::to_string);
+        let resolved_name = non_empty_str(entry.get("resolvedId")).map(ToString::to_string);
+        let id_traits = id_name.as_deref().map(af_protocol::providers::model_traits);
+        let resolved_traits = resolved_name
+            .as_deref()
+            .map(af_protocol::providers::model_traits);
+        let context_window = id_traits
+            .and_then(|t| t.context_window)
+            .or_else(|| resolved_traits.and_then(|t| t.context_window));
+        let family = resolved_traits
+            .and_then(|t| t.family)
+            .or_else(|| id_traits.and_then(|t| t.family));
+        let visual_decision = resolved_name
+            .as_deref()
+            .is_some_and(|name| provider.supports_visual_decision(name))
+            || id_name
+                .as_deref()
+                .is_some_and(|name| provider.supports_visual_decision(name));
+        if entry.get("contextWindow").is_none_or(Value::is_null) {
+            entry.remove("contextWindow");
+            if let Some(tokens) = context_window {
+                entry.insert("contextWindow".to_string(), json!(tokens));
+            }
+        }
+        if let Some(family) = family {
+            entry.insert("family".to_string(), json!(family));
+        }
+        entry.insert("visualDecision".to_string(), json!(visual_decision));
+    }
+    models
 }
 
 fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels> {
@@ -1252,12 +1294,12 @@ pub(crate) async fn read_stderr_string(stderr: Option<tokio::process::ChildStder
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-pub(crate) async fn terminate_child(child: &mut tokio::process::Child) {
+pub async fn terminate_child(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
-pub(crate) async fn read_json_line_matching<F>(
+pub async fn read_json_line_matching<F>(
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     mut predicate: F,
 ) -> Result<Value, String>
@@ -1283,7 +1325,7 @@ where
     }
 }
 
-pub(crate) fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+pub fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1742,6 +1784,9 @@ mod tests {
         assert_eq!(codex_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(codex_live["models"].as_array().expect("models").len(), 2);
         assert_eq!(codex_live["models"][1]["id"], "gpt-live-2");
+        assert_eq!(codex_live["models"][1]["family"], "gpt");
+        assert_eq!(codex_live["models"][1]["visualDecision"], true);
+        assert!(codex_live["models"][1].get("contextWindow").is_none());
 
         let agy_pending = snap.iter().find(|p| p["id"] == "agy").expect("agy pending");
         assert_eq!(agy_pending["capabilities"]["discoveryStatus"], "pending");
@@ -2070,6 +2115,38 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_traits_are_sent_when_known_and_omitted_when_unknown_for_every_provider() {
+        use crate::providers::{SupportedProvider, VisualDecisionSupport};
+
+        for provider in SupportedProvider::ALL {
+            let models = super::with_model_traits(
+                provider,
+                vec![
+                    json!({ "id": "alias", "resolvedId": "claude-opus-4-6" }),
+                    json!({ "id": "gemini-4-neon", "contextWindow": 7 }),
+                    json!({ "id": "never-seen", "contextWindow": null }),
+                ],
+            );
+            assert_eq!(models[0]["contextWindow"], 200_000, "{}", provider.id());
+            assert_eq!(models[0]["family"], "claude");
+            assert_eq!(models[1]["contextWindow"], 7);
+            assert_eq!(models[1]["family"], "gemini");
+            assert!(models[2].get("contextWindow").is_none());
+            assert!(models[2].get("family").is_none());
+            let visual: Vec<bool> = models
+                .iter()
+                .map(|model| model["visualDecision"].as_bool().expect("visualDecision"))
+                .collect();
+            let expected = match provider.descriptor().models.visual_decision {
+                VisualDecisionSupport::EveryModel => vec![true, true, true],
+                VisualDecisionSupport::ListedModels => vec![false, true, false],
+                VisualDecisionSupport::Unsupported => vec![false, false, false],
+            };
+            assert_eq!(visual, expected, "{}", provider.id());
+        }
     }
 
     #[test]

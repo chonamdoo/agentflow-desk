@@ -2,28 +2,30 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use af_protocol::policy::AutonomyLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
+use af_protocol::providers::ProviderId;
+pub use af_protocol::providers::{
+    ACCOUNT_FAILOVER_PROVIDERS, CLI_AUTO_UPDATE_PROVIDERS, KNOWN_PROVIDER_IDS, TRANSIT_PROVIDER_IDS,
+};
 pub use af_protocol::settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
     AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
     AF_ATTACH_MAX_STALLED_TURNS_LIMIT, AF_ATTACH_SAFE_INTEGER_MAX,
-    AfAttachBackoffSettings as AfAttachSettingsData, RESPONSE_STYLE_DEFAULT_PRESET,
+    AfAttachBackoffSettings as AfAttachSettingsData, AfProgressSettings as AfProgressSettingsData,
+    RESPONSE_STYLE_DEFAULT_PRESET,
     RESPONSE_STYLE_MAX_CUSTOM_CHARS as RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS,
     RESPONSE_STYLE_PRESETS,
 };
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
-pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
-pub const CLI_AUTO_UPDATE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
-pub const TRANSIT_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor"];
 pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +505,7 @@ pub(crate) const SESSIONS_BOOL_KEYS: &[&str] = &[
     "prFeedback",
     "conversationQuote",
     "approvedRecall",
+    "pmWorkTasks",
 ];
 pub(crate) const BOTS_OPT_IN_BOOL_KEYS: &[&str] = &["memoryRestoreReview"];
 pub(crate) const PROVIDERS_OPT_IN_BOOL_KEYS: &[&str] =
@@ -524,6 +527,7 @@ pub(crate) struct OptInSettingsPatchTouch {
     pub(crate) sessions_section_invalid: bool,
     pub(crate) sessions_conversation_quote: bool,
     pub(crate) sessions_approved_recall: bool,
+    pub(crate) sessions_pm_work_tasks: bool,
     pub(crate) bots_section_invalid: bool,
     pub(crate) bots_memory_restore_review: bool,
     pub(crate) providers_section_invalid: bool,
@@ -546,6 +550,7 @@ impl OptInSettingsPatchTouch {
         self.sessions_section_invalid
             || self.sessions_conversation_quote
             || self.sessions_approved_recall
+            || self.sessions_pm_work_tasks
             || self.providers_section_invalid
             || self.providers_multi_account_login
             || self.providers_agy_read_only_sandbox
@@ -569,6 +574,7 @@ pub(crate) fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatch
         Some(Value::Object(obj)) => {
             out.sessions_conversation_quote = obj.contains_key("conversationQuote");
             out.sessions_approved_recall = obj.contains_key("approvedRecall");
+            out.sessions_pm_work_tasks = obj.contains_key("pmWorkTasks");
         }
         Some(_) => out.sessions_section_invalid = true,
     }
@@ -941,6 +947,27 @@ pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
         max_fast_exits,
         backoff_ms,
         max_stalled_turns,
+    }
+}
+
+pub fn read_af_progress_settings(settings: &Value) -> AfProgressSettingsData {
+    let section = settings.pointer("/af/progress");
+    let read = |key: &str| {
+        section
+            .and_then(|progress| progress.get(key))
+            .and_then(Value::as_u64)
+            .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+    };
+    let defaults = AfProgressSettingsData::default();
+    AfProgressSettingsData {
+        provider_backoff_deadline_ms: read("providerBackoffDeadlineMs")
+            .unwrap_or(defaults.provider_backoff_deadline_ms),
+        ci_deadline_ms: read("ciDeadlineMs").unwrap_or(defaults.ci_deadline_ms),
+        worker_turn_deadline_ms: read("workerTurnDeadlineMs")
+            .unwrap_or(defaults.worker_turn_deadline_ms),
+        max_retries: read("maxRetries")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(defaults.max_retries),
     }
 }
 
@@ -1435,6 +1462,32 @@ pub fn read_http_endpoint_hosts(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn read_mcp_remote_registry_hosts(data_dir: &Path) -> Result<Vec<String>, DbError> {
+    let settings = try_read_persisted_settings_json(data_dir)?;
+    let invalid = || invalid_settings_patch("Saved mcp.remoteRegistryHosts is not a list of hosts");
+    let Some(mcp) = settings.get("mcp") else {
+        return Ok(Vec::new());
+    };
+    let Some(hosts) = mcp
+        .as_object()
+        .ok_or_else(invalid)?
+        .get("remoteRegistryHosts")
+    else {
+        return Ok(Vec::new());
+    };
+    hosts
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|host| {
+            host.as_str()
+                .filter(|raw| is_valid_http_endpoint_host(raw))
+                .map(ToString::to_string)
+                .ok_or_else(invalid)
+        })
+        .collect()
+}
+
 /// Enforces `providers.httpEndpointHosts` on remote provider endpoint URLs when configured.
 pub fn check_endpoint_url_against_hosts(
     endpoint_url: &str,
@@ -1596,11 +1649,25 @@ fn normalize_projects_in_place(settings: &mut Value) {
     }
 }
 
-fn validate_project_override_entry(pid: &str, entry: &Value) -> Result<(), DbError> {
+fn validate_project_override_entry(
+    pid: &str,
+    entry: &Value,
+    is_patch: bool,
+) -> Result<(), DbError> {
     if entry.is_null() {
         return Ok(());
     }
     let obj = require_settings_object(entry, &format!("projects.{pid}"))?;
+    if let Some(cc) = obj.get("completionChecks") {
+        if is_patch {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.completionChecks cannot be modified via PATCH /api/settings"
+            )));
+        }
+        if !cc.is_null() {
+            crate::completion_checks::validate_completion_checks_setting(pid, cc)?;
+        }
+    }
     if let Some(autonomy) = obj.get("autonomy")
         && !autonomy.is_null()
         && autonomy
@@ -1831,21 +1898,14 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     if let Some(projects) = patch.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, true)?;
         }
     }
     Ok(())
 }
 
 pub fn normalize_provider_id(id: &str) -> &str {
-    let trimmed = id.trim();
-    if trimmed.eq_ignore_ascii_case("claude-code") {
-        "claude"
-    } else if trimmed.eq_ignore_ascii_case("antigravity") {
-        "agy"
-    } else {
-        trimmed
-    }
+    af_protocol::providers::canonical_provider_id(id)
 }
 
 pub fn is_direct_api_runtime_id(id: &str) -> bool {
@@ -1856,6 +1916,10 @@ pub fn is_direct_api_runtime_id(id: &str) -> bool {
 
 pub fn is_known_provider_id(id: &str) -> bool {
     KNOWN_PROVIDER_IDS.contains(&id)
+}
+
+pub fn is_registered_provider_id(id: &str) -> bool {
+    ProviderId::ALL.iter().any(|provider| provider.id() == id)
 }
 
 pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
@@ -2010,50 +2074,8 @@ pub fn parse_session_auto_compact_override(start_meta: Option<&str>) -> SessionA
     SessionAutoCompactOverride::Inherit
 }
 
-pub fn resolve_known_model_context_window(provider: &str, model: Option<&str>) -> Option<i64> {
-    let raw = model?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("[1m]") || lower.contains("-1m") || lower.contains("gemini") {
-        return Some(1_000_000);
-    }
-    if lower.starts_with("claude-")
-        || matches!(lower.as_str(), "fable" | "opus" | "sonnet" | "haiku")
-    {
-        return Some(200_000);
-    }
-    if lower.starts_with("gpt-6-astra-mini")
-        || lower.starts_with("gpt-6-nova")
-        || lower.starts_with("gpt-5.6-luna")
-        || lower.starts_with("gpt-5.4-mini")
-    {
-        return Some(272_000);
-    }
-    if lower.starts_with("gpt-5.5-terra") {
-        return Some(200_000);
-    }
-    if lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5.6")
-        || lower.starts_with("gpt-5.5")
-        || lower.starts_with("gpt-5.4")
-        || lower.starts_with("gpt-5.3")
-        || lower.starts_with("gpt-5.2")
-        || lower.starts_with("gpt-5.1")
-        || lower.starts_with("gpt-5")
-    {
-        return Some(400_000);
-    }
-    if lower.starts_with("gpt-4o")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        return Some(128_000);
-    }
-    let _ = provider;
-    None
+pub fn resolve_known_model_context_window(_provider: &str, model: Option<&str>) -> Option<i64> {
+    af_protocol::providers::model_traits(model?).context_window
 }
 
 pub fn resolve_effective_compaction_threshold(
@@ -2191,6 +2213,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_mobile_settings_patch(patch)?;
     validate_provider_policy_patch(patch)?;
     validate_compaction_settings_patch(patch)?;
+    crate::idle_compaction::validate_idle_compaction_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
     if let Some(providers) = patch.get("providers") {
         let Some(obj) = providers.as_object() else {
@@ -2267,7 +2290,7 @@ pub(crate) fn validate_merged_settings(settings: &Value) -> Result<(), DbError> 
     if let Some(projects) = settings.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, false)?;
         }
     }
     crate::settings_contract::validate_merged_settings_contract(settings)
@@ -2392,7 +2415,7 @@ pub fn resolve_enabled_provider(
             continue;
         }
         let norm = normalize_provider_id(trimmed);
-        if !is_known_provider_id(norm) {
+        if !is_registered_provider_id(norm) {
             continue;
         }
         if is_provider_disabled(norm, disabled) {
@@ -2417,6 +2440,26 @@ pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
         Some("auto") => Some("auto"),
         Some("full") => Some("full"),
         _ => None,
+    }
+}
+
+pub fn requested_autonomy(body: &Value) -> Option<&'static str> {
+    AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
+        .map(AutonomyLevel::as_str)
+}
+
+pub fn canonicalize_requested_autonomy(body: &mut Value) {
+    let requested = requested_autonomy(body);
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match requested {
+        Some(level) => {
+            obj.insert("autonomy".to_string(), Value::String(level.to_string()));
+        }
+        None => {
+            obj.remove("autonomy");
+        }
     }
 }
 
@@ -2523,6 +2566,13 @@ pub fn resolve_session_body_with_enabled_provider(
     )
 }
 
+pub fn requested_session_provider(body: &Value) -> Option<&str> {
+    body.get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
 pub fn resolve_session_body_from_settings(
     db: &crate::DeskDb,
     settings: &Value,
@@ -2532,13 +2582,10 @@ pub fn resolve_session_body_from_settings(
     preferred_provider: Option<&str>,
     body: &Value,
 ) -> Result<Value, DbError> {
-    let requested = body.get("provider").and_then(Value::as_str);
-    if let Some(req) = requested
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-    {
+    let requested = requested_session_provider(body);
+    if let Some(req) = requested {
         let norm = normalize_provider_id(req);
-        if !is_known_provider_id(norm) {
+        if !is_registered_provider_id(norm) {
             return Err(DbError::InvalidInput {
                 code: "unknown_provider",
                 message: format!("Unknown provider '{norm}'"),
@@ -2553,7 +2600,7 @@ pub fn resolve_session_body_from_settings(
             return;
         }
         let norm = normalize_provider_id(trimmed);
-        if is_known_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
+        if is_registered_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
             fallback.push(norm.to_string());
         }
     };
@@ -2614,10 +2661,12 @@ pub fn resolve_session_body_from_settings(
     {
         push_unique(role_prov);
     }
-    push_unique(&resolve_default_provider_for_kind(
-        DefaultProviderKind::Session,
-        settings,
-    ));
+    for source in [settings, &Value::Null] {
+        push_unique(&resolve_default_provider_for_kind(
+            DefaultProviderKind::Session,
+            source,
+        ));
+    }
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
     let chosen = resolve_enabled_provider(requested, disabled, &fallback_refs)?;
 
@@ -2884,6 +2933,10 @@ pub fn default_settings_json() -> Value {
         "mobile": {
             "allowConversationAccountSwitch": false
         },
+        "compaction": {
+            "idleCompactEnabled": false,
+            "idleCompactMinUsedPercent": crate::idle_compaction::IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT
+        },
         "projects": {}
     })
 }
@@ -3010,6 +3063,7 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     normalize_af_attach_in_place(&mut view);
     normalize_account_failover_in_place(&mut view);
     normalize_projects_in_place(&mut view);
+    crate::idle_compaction::normalize_idle_compaction_fields(&mut view);
     sync_appearance_fields(&mut view, None);
     sync_setup_completion_fields(&mut view, None, false);
     crate::settings_contract::sanitize_settings_contract_for_read(&mut view);
@@ -3125,40 +3179,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_map_keys_can_be_explicitly_removed_without_losing_siblings() {
-        let dir = temp_dir("settings-explicit-key-repair");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
-        let file = dir.join("settings.json");
-        let raw = json!({
-            "version":1, "appearance":7,
-            "models":{"custom":{"Bad Key":[], "agy":[{"id":"keep"}]},"hidden":{"Bad Key":[], "codex":["keep"]}},
-            "providers":{"fallbacks":{"bad_slot":[], "orchestrator":[]}, "projects":{"p":{"bad_slot":7}}}
-        });
-        let original = serde_json::to_vec(&raw).unwrap();
-        std::fs::write(&file, &original).unwrap();
-        assert!(
-            db.patch_settings_json(&dir, &json!({"theme":"light"}))
-                .is_err()
-        );
-        assert_eq!(std::fs::read(&file).unwrap(), original);
-        let repair = json!({
-            "appearance":null,
-            "models":{"custom":{"Bad Key":null},"hidden":{"Bad Key":null}},
-            "providers":{"fallbacks":{"bad_slot":null},"projects":{"p":{"bad_slot":null}}}
-        });
-        for _ in 0..2 {
-            db.patch_settings_json(&dir, &repair).unwrap();
-            let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-            assert_eq!(saved["models"]["custom"], json!({"agy":[{"id":"keep"}]}));
-            assert_eq!(saved["models"]["hidden"], json!({"codex":["keep"]}));
-            assert_eq!(saved["providers"]["fallbacks"], json!({"orchestrator":[]}));
-            assert_eq!(saved["providers"]["projects"]["p"], json!({}));
-            assert!(saved["appearance"].is_object());
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn damaged_limits_are_restrictive_and_direct_api_disables_round_trip() {
         let ids = json!([
             "anthropic-messages",
@@ -3207,484 +3227,407 @@ mod tests {
     }
 
     #[test]
-    fn validates_and_deduplicates_disabled_providers_in_patch_settings() {
-        let dir = temp_dir("validate");
+    fn project_autonomy_mode_never_leaks_into_session_permissions() {
+        let dir = temp_dir("factory-mode-isolation");
         let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let bad_type = db
-            .patch_settings_json(&dir, &json!({ "providers": { "disabled": "claude" } }))
-            .expect_err("non-array disabled must fail");
-        assert!(matches!(
-            bad_type,
-            DbError::InvalidInput {
-                code: "invalid_provider_id",
-                ..
-            }
-        ));
-
-        let bad_elem = db
-            .patch_settings_json(&dir, &json!({ "providers": { "disabled": [42] } }))
-            .expect_err("non-string entry must fail");
-        assert!(matches!(
-            bad_elem,
-            DbError::InvalidInput {
-                code: "invalid_provider_id",
-                ..
-            }
-        ));
-
-        let bad_id = db
-            .patch_settings_json(&dir, &json!({ "providers": { "disabled": ["unknown"] } }))
-            .expect_err("unknown provider id must fail");
-        assert!(matches!(
-            bad_id,
-            DbError::InvalidInput {
-                code: "invalid_provider_id",
-                ..
-            }
-        ));
-
-        let updated = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "providers": { "disabled": ["gemini", "gemini", "cursor"] } }),
-            )
-            .expect("valid patch");
-        assert_eq!(
-            updated["providers"]["disabled"],
-            json!(["gemini", "cursor"])
-        );
-        assert_eq!(
-            read_disabled_providers(&dir),
-            vec!["gemini".to_string(), "cursor".to_string()]
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_enabled_provider_handles_explicit_auto_all_disabled_and_alias() {
-        let disabled = vec!["claude".to_string()];
-        let order = ["claude", "codex", "cursor"];
-
-        let explicit_disabled = resolve_enabled_provider(Some("claude"), &disabled, &order)
-            .expect_err("explicit disabled must fail");
-        assert!(matches!(
-            explicit_disabled,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
-
-        let alias_disabled = resolve_enabled_provider(Some("claude-code"), &disabled, &order)
-            .expect_err("claude-code alias must match claude");
-        assert!(matches!(
-            alias_disabled,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
-
-        assert_eq!(
-            resolve_enabled_provider(Some("claude-code"), &[], &order).expect("alias enabled"),
-            "claude"
-        );
-        assert_eq!(normalize_provider_id("antigravity"), "agy");
-        assert!(is_known_provider_id("agy"));
-        assert_eq!(
-            resolve_enabled_provider(Some("antigravity"), &[], &order).expect("agy alias enabled"),
-            "agy"
-        );
-        let agy_alias_disabled =
-            resolve_enabled_provider(Some("antigravity"), &["agy".to_string()], &order)
-                .expect_err("agy alias disabled");
-        assert!(matches!(
-            agy_alias_disabled,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
-        let first_disabled = resolve_enabled_provider(None, &disabled, &order)
-            .expect_err("disabled primary fallback must be denied without skipping");
-        assert!(matches!(
-            first_disabled,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
-        let auto_disabled = resolve_enabled_provider(Some("auto"), &disabled, &order)
-            .expect_err("auto must not skip disabled default provider");
-        assert!(matches!(
-            auto_disabled,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
-        assert_eq!(
-            resolve_enabled_provider(Some("codex"), &disabled, &order).expect("explicit enabled"),
-            "codex"
-        );
-
-        let all_disabled: Vec<String> = KNOWN_PROVIDER_IDS
-            .iter()
-            .map(|id| (*id).to_string())
-            .collect();
-        let none_left = resolve_enabled_provider(None, &all_disabled, KNOWN_PROVIDER_IDS)
-            .expect_err("all disabled must fail");
-        assert!(matches!(
-            none_left,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn resolve_session_body_binds_and_falls_back_account_id_for_agy() {
-        let dir = temp_dir("agy-account-bind");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let acc_low = db
-            .create_provider_account(&json!({
-                "id": "agy-acc-low",
-                "providerKind": "agy",
-                "label": "AGY Low",
-                "enabled": true
-            }))
-            .expect("create low priority");
-        let acc_high = db
-            .create_provider_account(&json!({
-                "id": "agy-acc-high",
-                "providerKind": "agy",
-                "label": "AGY High",
-                "enabled": true
-            }))
-            .expect("create high priority");
-        db.reorder_provider_accounts(&[
-            acc_high["id"].as_str().unwrap().to_string(),
-            acc_low["id"].as_str().unwrap().to_string(),
-        ])
-        .expect("reorder");
-
-        let exact = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "agy", "accountId": "agy-acc-low" }),
-        )
-        .expect("exact account");
-        assert_eq!(exact["provider"], "agy");
-        assert_eq!(exact["accountId"], "agy-acc-low");
-
-        let legacy_fallback = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "agy", "accountId": "default:agy" }),
-        )
-        .expect("legacy alias fallback");
-        assert_eq!(legacy_fallback["accountId"], "agy-acc-high");
-
-        let missing_fallback = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "agy", "accountId": "deleted-missing-id" }),
-        )
-        .expect("missing id fallback");
-        assert_eq!(missing_fallback["accountId"], "agy-acc-high");
-
-        let omitted_auto = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "agy" }),
-        )
-        .expect("omitted auto bind");
-        assert_eq!(omitted_auto["accountId"], "agy-acc-high");
-
-        let no_accounts = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "codex", "accountId": "missing-codex" }),
-        )
-        .expect("no accounts omits gracefully");
-        assert!(no_accounts.get("accountId").is_none());
-
-        let cross_provider = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "codex", "accountId": "agy-acc-low" }),
-        )
-        .expect("cross provider account is kept for the execution policy");
-        assert_eq!(cross_provider["provider"], "codex");
-        assert_eq!(cross_provider["accountId"], "agy-acc-low");
-
-        db.create_provider_account(&json!({
-            "id": "agy-acc-archived",
-            "providerKind": "agy",
-            "label": "AGY Archived",
-            "enabled": true
-        }))
-        .expect("create archived");
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
-                ["agy-acc-archived"],
-            )?;
-            Ok(())
-        })
-        .expect("archive account");
-        let archived_cross = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "codex", "accountId": "agy-acc-archived" }),
-        )
-        .expect("archived cross provider account is kept for the execution policy");
-        assert_eq!(archived_cross["accountId"], "agy-acc-archived");
-
-        db.create_provider_account(&json!({
-            "id": "claude-acc-upper",
-            "providerKind": "Claude",
-            "label": "Claude Upper",
-            "enabled": true
-        }))
-        .expect("create upper-case kind");
-        let upper_same = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            None,
-            None,
-            &json!({ "provider": "claude", "accountId": "claude-acc-upper" }),
-        )
-        .expect("case-variant same provider account is kept");
-        assert_eq!(upper_same["accountId"], "claude-acc-upper");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_opencode_default_falls_back_cleanly_and_explicit_opencode_is_rejected() {
-        let dir = temp_dir("legacy-opencode");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        assert_eq!(
-            resolve_enabled_provider(None, &[], &["opencode", "codex"]).expect("skip opencode"),
-            "codex"
-        );
-
-        let project_dir = dir.join("proj");
-        fs::create_dir_all(&project_dir).expect("mkdir proj");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "Legacy",
-                "path": project_dir.display().to_string(),
-            }))
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let (proj, _) = db
+            .create_project(&json!({ "path": proj_dir.display().to_string(), "name": "Iso" }))
             .expect("create project");
+        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "read_only" } }))
+            .expect("set global read_only");
+
         db.with_conn(|conn| {
             conn.execute(
-                "UPDATE projects SET default_provider = 'opencode' WHERE id = ?1",
-                rusqlite::params![project.id],
+                "UPDATE projects SET autonomy = NULL, autonomy_mode = 'full' WHERE id = ?1",
+                rusqlite::params![proj.id],
             )
             .map_err(DbError::from)
         })
-        .expect("set legacy project default_provider");
+        .expect("seed legacy autonomy_mode=full row");
 
-        db.patch_settings_json(
-            &dir,
-            &json!({
-                "providers": {
-                    "default": "opencode",
-                    "roles": {
-                        "agent": { "provider": "opencode" }
-                    }
-                }
-            }),
-        )
-        .expect("patch legacy settings");
-
-        let resolved = resolve_session_body_with_enabled_provider(
+        let from_legacy_full = resolve_session_body_with_enabled_provider(
             &db,
             &dir,
-            "agent",
-            Some(&project.id),
-            Some("opencode"),
-            &json!({ "provider": "auto" }),
-        )
-        .expect("fallback from legacy opencode");
-        assert_eq!(resolved["provider"], "claude");
-
-        db.patch_settings_json(
-            &dir,
-            &json!({
-                "providers": {
-                    "disabled": ["claude"],
-                    "default": "opencode",
-                    "roles": {
-                        "agent": { "provider": "opencode" }
-                    }
-                }
-            }),
-        )
-        .expect("disable claude");
-
-        let disabled_default_err = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            Some(&project.id),
+            "worker",
+            Some(&proj.id),
             None,
-            &json!({}),
+            &json!({ "provider": "codex" }),
         )
-        .expect_err("disabled default provider must fail without skipping to next provider");
-        assert!(matches!(
-            disabled_default_err,
-            DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }
-        ));
+        .expect("resolve session with legacy autonomy_mode=full");
+        assert_eq!(from_legacy_full["autonomy"], json!("read_only"));
 
-        let explicit_err = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "agent",
-            Some(&project.id),
-            None,
-            &json!({ "provider": "opencode" }),
-        )
-        .expect_err("explicit opencode must fail");
-        assert!(matches!(
-            explicit_err,
-            DbError::InvalidInput {
-                code: "unknown_provider",
-                ..
-            }
-        ));
+        for mode in crate::factory::FACTORY_AUTONOMY_MODES {
+            db.set_project_factory_mode(&proj.id, mode, None)
+                .expect("set factory mode");
+            let resolved = resolve_session_body_with_enabled_provider(
+                &db,
+                &dir,
+                "worker",
+                Some(&proj.id),
+                None,
+                &json!({ "provider": "codex" }),
+            )
+            .expect("resolve session");
+            assert_eq!(resolved["autonomy"], json!("read_only"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn syncs_setup_completed_flat_and_nested_keys_on_read_and_patch() {
-        let dir = temp_dir("setup-sync");
+    fn read_projection_sanitizes_only_corrupted_fields_and_preserves_disk_original() {
+        let dir = temp_dir("read-projection-corrupt");
+        let file = dir.join("settings.json");
+        let favorite = json!({"provider":"agy","model":"kept","accountId":"default:agy"});
+        let legacy = json!({
+            "version": 1,
+            "theme": "dark",
+            "providers": {
+                "orchestrator": { "provider": "claude", "model": 7, "effort": "high" }
+            },
+            "utilityModel": {
+                "provider": "claude",
+                "model": 7,
+                "jobs": { "followups": false, "sessionTitles": "yes" }
+            },
+            "models": {
+                "hidden": { "codex": [7, "x", "", null, "y"], "agy": ["z"], "Bad Key": [], "claude": false },
+                "favorites": [false, favorite, { "provider": "codex", "model": "bad", "accountId": null }],
+                "custom": {
+                    "agy": ["legacy", { "id": " legacy " }, null, { "id": "kept", "label": false }],
+                    "Bad Key": [],
+                    "codex": false,
+                    "claude": [{ "id": "x", "label": "X" }]
+                }
+            }
+        });
+        let raw_text = legacy.to_string();
+        fs::write(&file, &raw_text).expect("write legacy");
+
+        let view = try_read_settings_json(&dir).expect("read sanitized view");
+        assert_eq!(view["theme"], json!("dark"));
+        assert_eq!(
+            view["providers"]["orchestrator"]["provider"],
+            json!("claude")
+        );
+        assert_eq!(view["providers"]["orchestrator"]["model"], Value::Null);
+        assert_eq!(view["providers"]["orchestrator"]["effort"], json!("high"));
+        assert_eq!(view["utilityModel"]["provider"], json!("claude"));
+        assert_eq!(view["utilityModel"]["model"], Value::Null);
+        assert_eq!(view["utilityModel"]["jobs"]["followups"], json!(false));
+        assert!(view["utilityModel"]["jobs"].get("sessionTitles").is_none());
+        assert_eq!(
+            view["models"],
+            json!({
+                "hidden": { "codex": ["x", "y"], "agy": ["z"] },
+                "favorites": [favorite],
+                "custom": {
+                    "agy": [{ "id": "legacy" }, { "id": "kept" }],
+                    "claude": [{ "id": "x", "label": "X" }]
+                }
+            })
+        );
+        assert_eq!(fs::read_to_string(&file).expect("disk unchanged"), raw_text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_boundary_rejects_unrepaired_merged_corruption_without_losing_or_resaving() {
+        let dir = temp_dir("write-boundary-corrupt");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let stored = json!({
+            "version": 1,
+            "theme": "dark",
+            "utilityModel": {
+                "provider": "claude",
+                "model": 7,
+                "jobs": { "followups": false }
+            },
+            "models": {
+                "custom": {
+                    "agy": ["legacy"],
+                    "claude": [{ "id": "keep", "label": "Keep" }]
+                }
+            }
+        })
+        .to_string();
+        fs::write(&file, &stored).expect("seed corrupted settings");
+        let seq_before = db.head_seq().expect("seq");
+
+        for partial in [
+            json!({ "theme": "light" }),
+            json!({ "utilityModel": { "jobs": { "sessionTitles": false } } }),
+            json!({ "models": { "custom": { "agy": [{ "id": "fixed" }] } } }),
+            json!({ "utilityModel": { "model": null } }),
+        ] {
+            let err = db
+                .patch_settings_json(&dir, &partial)
+                .expect_err("partial patch leaving corruption unrepaired must fail");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert_eq!(fs::read_to_string(&file).expect("disk preserved"), stored);
+            assert_eq!(db.head_seq().expect("seq unchanged"), seq_before);
+        }
+
+        let repaired = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "utilityModel": { "model": null },
+                    "models": { "custom": { "agy": [{ "id": "fixed" }] } }
+                }),
+            )
+            .expect("explicit repair of all corrupted fields must succeed");
+        assert_eq!(repaired["utilityModel"]["provider"], json!("claude"));
+        assert_eq!(repaired["utilityModel"]["model"], Value::Null);
+        assert_eq!(repaired["utilityModel"]["jobs"]["followups"], json!(false));
+        assert_eq!(
+            repaired["models"]["custom"]["agy"],
+            json!([{ "id": "fixed" }])
+        );
+        assert_eq!(
+            repaired["models"]["custom"]["claude"],
+            json!([{ "id": "keep", "label": "Keep" }])
+        );
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read repaired")).expect("json");
+        validate_merged_settings(&persisted).expect("persisted file is valid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_optional_bool(settings: &Value, section: &str, key: &str) -> Option<bool> {
+        settings
+            .get(section)
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get(key))
+            .and_then(Value::as_bool)
+    }
+
+    fn read_lsp_enabled(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "lsp", "enabled")
+    }
+
+    fn read_lsp_bridge_enabled(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "lsp", "bridgeEnabled")
+    }
+
+    fn read_lsp_direct_download(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "lsp", "directDownload")
+    }
+
+    fn read_conversation_quote(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "sessions", "conversationQuote")
+    }
+
+    fn read_approved_recall(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "sessions", "approvedRecall")
+    }
+
+    fn read_memory_restore_review(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "bots", "memoryRestoreReview")
+    }
+
+    fn read_multi_account_login(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "providers", "multiAccountLogin")
+    }
+
+    fn read_agy_read_only_sandbox(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "providers", "agyReadOnlySandbox")
+    }
+
+    fn read_claude_force_live_preflight(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "providers", "claudeForceLivePreflight")
+    }
+
+    #[test]
+    fn opt_in_settings_reject_parent_bypasses_and_non_owner_mutations() {
+        let dir = temp_dir("opt-in-owner-guard");
+        let file = dir.join("settings.json");
         let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
-        let defaults = read_settings_json(&dir);
-        assert_eq!(defaults["setupCompleted"], json!(false));
-        assert_eq!(defaults["setup"]["completed"], json!(false));
-        assert_eq!(defaults["setup"]["completedAt"], Value::Null);
-        assert!(!is_setup_completed(&defaults));
+        let seeded = json!({
+            "lsp": {
+                "enabled": true,
+                "bridgeEnabled": true,
+                "directDownload": true
+            },
+            "sessions": {
+                "autoRetry": true,
+                "conversationQuote": true,
+                "approvedRecall": true
+            },
+            "bots": {
+                "memoryRestoreReview": true
+            },
+            "providers": {
+                "multiAccountLogin": true,
+                "agyReadOnlySandbox": true,
+                "claudeForceLivePreflight": true
+            }
+        });
+        db.patch_settings_json_for_actor(&dir, &seeded, SettingsWriter::LocalOwner)
+            .expect("seed opt-in keys");
+        let snapshot = fs::read(&file).expect("snapshot");
 
-        fs::write(dir.join("settings.json"), r#"{"setupCompleted": true}"#)
-            .expect("write legacy flat");
-        let from_flat = read_settings_json(&dir);
-        assert_eq!(from_flat["setupCompleted"], json!(true));
-        assert_eq!(from_flat["setup"]["completed"], json!(true));
-        assert!(is_setup_completed(&from_flat));
+        let non_objects = [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(1),
+            json!("off"),
+            json!([]),
+        ];
+        for section in ["lsp", "sessions", "bots", "providers"] {
+            for bad in &non_objects {
+                let patch = json!({ section: bad });
+                let non_owner = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::Other)
+                    .expect_err("non-owner parent bypass must fail");
+                assert!(
+                    matches!(
+                        non_owner,
+                        DbError::Forbidden {
+                            code: "owner_required",
+                            ..
+                        }
+                    ),
+                    "non-owner {section}={bad}: {non_owner:?}"
+                );
+                let owner = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
+                    .expect_err("owner non-object parent must fail");
+                assert!(
+                    matches!(
+                        owner,
+                        DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            ..
+                        }
+                    ),
+                    "owner {section}={bad}: {owner:?}"
+                );
+            }
+        }
 
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"setup": {"completed": true, "completedAt": "2026-11-30T10:00:00.000Z"}}"#,
-        )
-        .expect("write legacy nested");
-        let from_nested = read_settings_json(&dir);
-        assert_eq!(from_nested["setupCompleted"], json!(true));
-        assert_eq!(from_nested["setup"]["completed"], json!(true));
+        let all_keys = [
+            ("lsp", "enabled"),
+            ("lsp", "bridgeEnabled"),
+            ("lsp", "directDownload"),
+            ("sessions", "conversationQuote"),
+            ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
+            ("bots", "memoryRestoreReview"),
+            ("providers", "multiAccountLogin"),
+            ("providers", "agyReadOnlySandbox"),
+            ("providers", "claudeForceLivePreflight"),
+        ];
+        for (section, key) in all_keys {
+            for val in [
+                json!(true),
+                json!(false),
+                Value::Null,
+                json!("true"),
+                json!(1),
+            ] {
+                let patch = json!({ section: { key: val } });
+                let err = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::Other)
+                    .expect_err("non-owner opt-in leaf mutation must fail");
+                assert!(
+                    matches!(
+                        err,
+                        DbError::Forbidden {
+                            code: "owner_required",
+                            ..
+                        }
+                    ),
+                    "non-owner {section}.{key}={val}: {err:?}"
+                );
+            }
+        }
+        assert_eq!(fs::read(&file).expect("unchanged after denials"), snapshot);
+
+        for local_only in [
+            json!({ "lsp": { "enabled": false } }),
+            json!({ "lsp": { "bridgeEnabled": false } }),
+            json!({ "lsp": { "directDownload": false } }),
+            json!({ "bots": { "memoryRestoreReview": false } }),
+            json!({ "lsp": null }),
+            json!({ "bots": null }),
+            json!({ "lsp": { "enabled": false }, "sessions": { "approvedRecall": false } }),
+        ] {
+            let err = db
+                .patch_settings_json_for_actor(&dir, &local_only, SettingsWriter::OwnerApproval)
+                .expect_err("ssh_attach/OwnerApproval must not modify local-owner-only settings");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Forbidden {
+                        code: "owner_required",
+                        ..
+                    }
+                ),
+                "owner_approval {local_only}: {err:?}"
+            );
+        }
         assert_eq!(
-            from_nested["setup"]["completedAt"],
-            json!("2026-11-30T10:00:00.000Z")
+            fs::read(&file).expect("unchanged after owner_approval denials"),
+            snapshot
         );
 
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"setup": {"completed": false}, "setupCompleted": true}"#,
-        )
-        .expect("write mixed false nested true flat");
-        let mixed_flat_true = read_settings_json(&dir);
-        assert_eq!(mixed_flat_true["setupCompleted"], json!(true));
-        assert_eq!(mixed_flat_true["setup"]["completed"], json!(true));
-        assert!(is_setup_completed(&mixed_flat_true));
+        let approval_ok = db
+            .patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "sessions": {
+                        "conversationQuote": false,
+                        "approvedRecall": false
+                    },
+                    "providers": {
+                        "multiAccountLogin": false,
+                        "agyReadOnlySandbox": false,
+                        "claudeForceLivePreflight": false
+                    }
+                }),
+                SettingsWriter::OwnerApproval,
+            )
+            .expect("OwnerApproval may update sessions/providers opt-in keys");
+        assert_eq!(read_conversation_quote(&approval_ok), Some(false));
+        assert_eq!(read_approved_recall(&approval_ok), Some(false));
+        assert_eq!(read_multi_account_login(&approval_ok), Some(false));
+        assert_eq!(read_agy_read_only_sandbox(&approval_ok), Some(false));
+        assert_eq!(read_claude_force_live_preflight(&approval_ok), Some(false));
+        assert_eq!(read_lsp_enabled(&approval_ok), Some(true));
+        assert_eq!(read_lsp_bridge_enabled(&approval_ok), Some(true));
+        assert_eq!(read_lsp_direct_download(&approval_ok), Some(true));
+        assert_eq!(read_memory_restore_review(&approval_ok), Some(true));
 
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"setup": {"completed": true}, "setupCompleted": false}"#,
-        )
-        .expect("write mixed true nested false flat");
-        let mixed_nested_true = read_settings_json(&dir);
-        assert_eq!(mixed_nested_true["setupCompleted"], json!(true));
-        assert_eq!(mixed_nested_true["setup"]["completed"], json!(true));
-        assert!(is_setup_completed(&mixed_nested_true));
-
-        let cleared = db
-            .patch_settings_json(&dir, &json!({ "setup": { "completed": false } }))
-            .expect("clear via nested");
-        assert_eq!(cleared["setupCompleted"], json!(false));
-        assert_eq!(cleared["setup"]["completed"], json!(false));
-        assert_eq!(cleared["setup"]["completedAt"], Value::Null);
-        assert!(!is_setup_completed(&read_settings_json(&dir)));
-
-        let completed = db
-            .patch_settings_json(&dir, &json!({ "setupCompleted": true }))
-            .expect("complete via flat");
-        assert_eq!(completed["setupCompleted"], json!(true));
-        assert_eq!(completed["setup"]["completed"], json!(true));
-        assert!(completed["setup"]["completedAt"].as_str().is_some());
-
-        let events = db.list_events_after(0, 20).expect("events");
-        let last_ev = events.last().expect("settings.updated event");
-        assert_eq!(last_ev.event_type, "settings.updated");
-        assert_eq!(last_ev.payload["settings"]["setupCompleted"], json!(true));
-        assert_eq!(
-            last_ev.payload["settings"]["setup"]["completed"],
-            json!(true)
-        );
-
-        let bad_flat = db
-            .patch_settings_json(&dir, &json!({ "setupCompleted": "yes" }))
-            .expect_err("non-bool setupCompleted");
-        assert!(matches!(
-            bad_flat,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-        let bad_nested = db
-            .patch_settings_json(&dir, &json!({ "setup": { "completed": 1 } }))
-            .expect_err("non-bool setup.completed");
-        assert!(matches!(
-            bad_nested,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-
+        let unrelated = db
+            .patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "theme": "light",
+                    "sessions": { "autoRetry": false },
+                    "providers": { "disabled": ["cursor"] }
+                }),
+                SettingsWriter::Other,
+            )
+            .expect("non-owner unrelated patch stays allowed");
+        assert_eq!(unrelated["theme"], json!("light"));
+        assert!(!read_sessions_settings(&unrelated).auto_retry);
+        assert_eq!(read_lsp_enabled(&unrelated), Some(true));
+        assert_eq!(read_conversation_quote(&unrelated), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3829,2000 +3772,6 @@ mod tests {
             json!(false)
         );
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn project_autonomy_mode_never_leaks_into_session_permissions() {
-        let dir = temp_dir("factory-mode-isolation");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-        let proj_dir = dir.join("proj");
-        fs::create_dir_all(&proj_dir).expect("mkdir proj");
-        let (proj, _) = db
-            .create_project(&json!({ "path": proj_dir.display().to_string(), "name": "Iso" }))
-            .expect("create project");
-        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "read_only" } }))
-            .expect("set global read_only");
-
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE projects SET autonomy = NULL, autonomy_mode = 'full' WHERE id = ?1",
-                rusqlite::params![proj.id],
-            )
-            .map_err(DbError::from)
-        })
-        .expect("seed legacy autonomy_mode=full row");
-
-        let from_legacy_full = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "worker",
-            Some(&proj.id),
-            None,
-            &json!({ "provider": "codex" }),
-        )
-        .expect("resolve session with legacy autonomy_mode=full");
-        assert_eq!(from_legacy_full["autonomy"], json!("read_only"));
-
-        for mode in crate::factory::FACTORY_AUTONOMY_MODES {
-            db.set_project_factory_mode(&proj.id, mode, None)
-                .expect("set factory mode");
-            let resolved = resolve_session_body_with_enabled_provider(
-                &db,
-                &dir,
-                "worker",
-                Some(&proj.id),
-                None,
-                &json!({ "provider": "codex" }),
-            )
-            .expect("resolve session");
-            assert_eq!(resolved["autonomy"], json!("read_only"));
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn self_improvement_settings_enforces_draft_only_and_is_decoupled_from_factory() {
-        let dir = temp_dir("self-improvement-settings");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let defaults = read_settings_json(&dir);
-        assert_eq!(
-            read_self_improvement_settings(&defaults),
-            SelfImprovementSettingsData {
-                enabled: false,
-                capture_review_lessons: false,
-                proposal_mode: "draft_only".to_string(),
-            }
-        );
-
-        let factory_only = json!({ "factory": { "enabled": true, "lessonsAutoInject": true } });
-        assert_eq!(
-            read_self_improvement_settings(&factory_only),
-            SelfImprovementSettingsData {
-                enabled: false,
-                capture_review_lessons: false,
-                proposal_mode: "draft_only".to_string(),
-            }
-        );
-
-        for blocked in ["staged", "local", "team", "auto_promote", "promote"] {
-            let err = db
-                .patch_settings_json(
-                    &dir,
-                    &json!({ "selfImprovement": { "proposalMode": blocked } }),
-                )
-                .expect_err("non-draft proposalMode must be rejected");
-            assert!(matches!(
-                err,
-                DbError::Forbidden {
-                    code: "promotion_gated_by_m7_g7",
-                    ..
-                }
-            ));
-        }
-
-        let bad_shape = db
-            .patch_settings_json(&dir, &json!({ "selfImprovement": "invalid" }))
-            .expect_err("non-object selfImprovement must fail");
-        assert!(matches!(
-            bad_shape,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-
-        let updated = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "selfImprovement": {
-                        "enabled": true,
-                        "captureReviewLessons": true,
-                        "proposalMode": "draft_only"
-                    }
-                }),
-            )
-            .expect("valid selfImprovement patch");
-        assert_eq!(
-            read_self_improvement_settings(&updated),
-            SelfImprovementSettingsData {
-                enabled: true,
-                capture_review_lessons: true,
-                proposal_mode: "draft_only".to_string(),
-            }
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn response_style_settings_defaults_validates_and_deep_merges() {
-        let dir = temp_dir("response-style-settings");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let defaults = try_read_settings_json(&dir).expect("default settings");
-        assert_eq!(
-            defaults["responseStyle"],
-            json!({ "preset": "default", "customText": "" })
-        );
-        assert_eq!(
-            read_response_style_settings(&defaults),
-            ResponseStyleSettingsData::default()
-        );
-
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"theme":"dark","locale":"en"}"#,
-        )
-        .expect("write legacy settings");
-        let legacy = try_read_settings_json(&dir).expect("legacy settings without responseStyle");
-        assert_eq!(
-            legacy["responseStyle"],
-            json!({ "preset": "default", "customText": "" })
-        );
-
-        let non_obj = db
-            .patch_settings_json(&dir, &json!({ "responseStyle": "concise" }))
-            .expect_err("non-object responseStyle must fail");
-        assert!(matches!(
-            non_obj,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-
-        let invalid_preset = db
-            .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": "pirate" } }))
-            .expect_err("unknown preset must fail");
-        assert!(matches!(
-            invalid_preset,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-
-        let invalid_custom_type = db
-            .patch_settings_json(&dir, &json!({ "responseStyle": { "customText": 123 } }))
-            .expect_err("non-string customText must fail");
-        assert!(matches!(
-            invalid_custom_type,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-
-        let too_long = "가".repeat(RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS + 1);
-        let over_limit = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "responseStyle": { "customText": too_long } }),
-            )
-            .expect_err("customText exceeding 4000 Unicode chars must fail");
-        assert!(matches!(
-            over_limit,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-
-        let exact_limit = "한".repeat(RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS);
-        let updated_custom = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "responseStyle": { "preset": "custom", "customText": exact_limit } }),
-            )
-            .expect("4000 Unicode chars customText must succeed");
-        assert_eq!(updated_custom["responseStyle"]["preset"], json!("custom"));
-        assert_eq!(
-            updated_custom["responseStyle"]["customText"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count(),
-            RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS
-        );
-
-        let merged_preset = db
-            .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": "friendly" } }))
-            .expect("partial preset update must deep merge");
-        assert_eq!(merged_preset["responseStyle"]["preset"], json!("friendly"));
-        assert_eq!(
-            merged_preset["responseStyle"]["customText"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count(),
-            RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS
-        );
-
-        for preset in RESPONSE_STYLE_PRESETS {
-            let res = db
-                .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": preset } }))
-                .expect("every allowed preset must succeed");
-            assert_eq!(res["responseStyle"]["preset"], json!(preset));
-        }
-
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"theme":"dark","responseStyle":"corrupted"}"#,
-        )
-        .expect("write corrupted responseStyle string");
-        let recovered_str =
-            try_read_settings_json(&dir).expect("corrupted string responseStyle must recover");
-        assert_eq!(
-            recovered_str["responseStyle"],
-            json!({ "preset": "default", "customText": "" })
-        );
-
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"theme":"dark","responseStyle":{"preset":"bogus","customText":42}}"#,
-        )
-        .expect("write corrupted responseStyle object");
-        let recovered_obj =
-            try_read_settings_json(&dir).expect("corrupted object responseStyle must recover");
-        assert_eq!(
-            recovered_obj["responseStyle"],
-            json!({ "preset": "default", "customText": "" })
-        );
-        let repaired = db
-            .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": "concise" } }))
-            .expect("PATCH must succeed and repair corrupted persisted responseStyle");
-        assert_eq!(
-            repaired["responseStyle"],
-            json!({ "preset": "concise", "customText": "" })
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn settings_patch_validates_af_attach() {
-        let dir = temp_dir("af-attach-validate");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        for bad_af in [json!(null), json!("bad"), json!(42), json!([])] {
-            let err = db
-                .patch_settings_json(&dir, &json!({ "af": bad_af }))
-                .expect_err("non-object af must fail");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ));
-        }
-
-        for bad_attach in [json!(null), json!("bad"), json!(42), json!([])] {
-            let err = db
-                .patch_settings_json(&dir, &json!({ "af": { "attach": bad_attach } }))
-                .expect_err("non-object af.attach must fail");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ));
-        }
-
-        for bad_stalled in [
-            json!(-1),
-            json!(101),
-            json!(1.5),
-            json!("5"),
-            json!(null),
-            json!(true),
-        ] {
-            let err = db
-                .patch_settings_json(
-                    &dir,
-                    &json!({ "af": { "attach": { "maxStalledTurns": bad_stalled } } }),
-                )
-                .expect_err("invalid maxStalledTurns must fail");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ));
-        }
-
-        for legacy_key in ["fastExitThresholdMs", "maxFastExits", "backoffMs"] {
-            for bad_val in [json!(-1), json!(1.5), json!("10"), json!(null), json!(true)] {
-                let mut attach = Map::new();
-                attach.insert(legacy_key.to_string(), bad_val);
-                let err = db
-                    .patch_settings_json(
-                        &dir,
-                        &json!({ "af": { "attach": Value::Object(attach) } }),
-                    )
-                    .expect_err("invalid legacy af.attach field must fail");
-                assert!(matches!(
-                    err,
-                    DbError::InvalidInput {
-                        code: "invalid_settings_patch",
-                        ..
-                    }
-                ));
-            }
-        }
-
-        let missing_patch = db
-            .patch_settings_json(&dir, &json!({ "af": { "attach": {} } }))
-            .expect("empty af.attach patch keeps defaults");
-        assert_eq!(
-            read_af_attach_settings(&missing_patch),
-            AfAttachSettingsData::default()
-        );
-
-        let zero_stalled = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "af": { "attach": { "maxStalledTurns": 0 } } }),
-            )
-            .expect("maxStalledTurns 0 means off and must succeed");
-        assert_eq!(zero_stalled["af"]["attach"]["maxStalledTurns"], json!(0));
-        assert_eq!(read_af_attach_settings(&zero_stalled).max_stalled_turns, 0);
-
-        let max_stalled = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "af": { "attach": { "maxStalledTurns": 100 } } }),
-            )
-            .expect("maxStalledTurns 100 boundary must succeed");
-        assert_eq!(max_stalled["af"]["attach"]["maxStalledTurns"], json!(100));
-        assert_eq!(read_af_attach_settings(&max_stalled).max_stalled_turns, 100);
-
-        let legacy_zero = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "af": {
-                        "attach": {
-                            "fastExitThresholdMs": 0,
-                            "maxFastExits": 0,
-                            "backoffMs": 0
-                        }
-                    }
-                }),
-            )
-            .expect("legacy keys accept 0");
-        assert_eq!(
-            read_af_attach_settings(&legacy_zero),
-            AfAttachSettingsData {
-                fast_exit_threshold_ms: 0,
-                max_fast_exits: 0,
-                backoff_ms: 0,
-                max_stalled_turns: 100,
-            }
-        );
-
-        let legacy_large = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "af": {
-                        "progress": { "maxRetries": 7 },
-                        "attach": {
-                            "fastExitThresholdMs": 25_000,
-                            "maxFastExits": 101,
-                            "backoffMs": 1_000_000,
-                            "unknownExtra": "keep"
-                        }
-                    }
-                }),
-            )
-            .expect("legacy keys have no 100 cap and unknown keys pass through");
-        assert_eq!(
-            read_af_attach_settings(&legacy_large),
-            AfAttachSettingsData {
-                fast_exit_threshold_ms: 25_000,
-                max_fast_exits: 101,
-                backoff_ms: 1_000_000,
-                max_stalled_turns: 100,
-            }
-        );
-        assert_eq!(legacy_large["af"]["progress"]["maxRetries"], json!(7));
-        assert_eq!(legacy_large["af"]["attach"]["unknownExtra"], json!("keep"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn af_attach_legacy_keys_stay_within_safe_integer() {
-        let dir = temp_dir("af-attach-safe-int");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        for legacy_key in ["fastExitThresholdMs", "maxFastExits", "backoffMs"] {
-            let mut ok = Map::new();
-            ok.insert(legacy_key.to_string(), json!(AF_ATTACH_SAFE_INTEGER_MAX));
-            db.patch_settings_json(&dir, &json!({ "af": { "attach": ok } }))
-                .expect("safe integer max is accepted");
-
-            let mut too_big = Map::new();
-            too_big.insert(
-                legacy_key.to_string(),
-                json!(AF_ATTACH_SAFE_INTEGER_MAX + 1),
-            );
-            let err = db
-                .patch_settings_json(&dir, &json!({ "af": { "attach": too_big } }))
-                .expect_err("above safe integer must fail");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ));
-        }
-
-        let stored = json!({ "af": { "attach": {
-            "fastExitThresholdMs": AF_ATTACH_SAFE_INTEGER_MAX + 1,
-            "maxFastExits": AF_ATTACH_SAFE_INTEGER_MAX + 1,
-            "backoffMs": AF_ATTACH_SAFE_INTEGER_MAX + 1
-        } } });
-        assert_eq!(
-            read_af_attach_settings(&stored),
-            AfAttachSettingsData::default()
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn af_attach_settings_default_and_recover() {
-        let dir = temp_dir("af-attach-defaults");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let defaults = read_settings_json(&dir);
-        assert_eq!(
-            defaults["af"]["attach"],
-            json!({
-                "fastExitThresholdMs": 10_000,
-                "maxFastExits": 3,
-                "backoffMs": 300_000,
-                "maxStalledTurns": 5
-            })
-        );
-        assert_eq!(
-            read_af_attach_settings(&defaults),
-            AfAttachSettingsData {
-                fast_exit_threshold_ms: 10_000,
-                max_fast_exits: 3,
-                backoff_ms: 300_000,
-                max_stalled_turns: 5,
-            }
-        );
-        assert_eq!(
-            read_af_attach_settings(&json!({})),
-            AfAttachSettingsData::default()
-        );
-
-        fs::write(dir.join("settings.json"), r#"{"theme":"dark"}"#).expect("write legacy");
-        let legacy = try_read_settings_json(&dir).expect("legacy settings without af");
-        assert_eq!(
-            legacy["af"]["attach"],
-            json!({
-                "fastExitThresholdMs": 10_000,
-                "maxFastExits": 3,
-                "backoffMs": 300_000,
-                "maxStalledTurns": 5
-            })
-        );
-        assert_eq!(
-            read_af_attach_settings(&legacy),
-            AfAttachSettingsData::default()
-        );
-
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"af":{"progress":{"maxRetries":9},"attach":"corrupted"}}"#,
-        )
-        .expect("write corrupted af.attach");
-        let recovered_attach =
-            try_read_settings_json(&dir).expect("corrupted af.attach must recover");
-        assert_eq!(recovered_attach["af"]["progress"]["maxRetries"], json!(9));
-        assert_eq!(
-            read_af_attach_settings(&recovered_attach),
-            AfAttachSettingsData::default()
-        );
-
-        fs::write(dir.join("settings.json"), r#"{"af":"corrupted"}"#).expect("write corrupted af");
-        let recovered_af = try_read_settings_json(&dir).expect("corrupted af must recover");
-        assert_eq!(
-            read_af_attach_settings(&recovered_af),
-            AfAttachSettingsData::default()
-        );
-
-        fs::write(dir.join("settings.json"), r#"{"af":null}"#).expect("write null af");
-        let recovered_null_af = try_read_settings_json(&dir).expect("null af must recover");
-        assert_eq!(
-            read_af_attach_settings(&recovered_null_af),
-            AfAttachSettingsData::default()
-        );
-        assert_eq!(
-            recovered_null_af["af"]["attach"],
-            json!({
-                "fastExitThresholdMs": 10_000,
-                "maxFastExits": 3,
-                "backoffMs": 300_000,
-                "maxStalledTurns": 5
-            })
-        );
-
-        assert_eq!(
-            read_af_attach_settings(&json!({ "af": { "attach": { "maxStalledTurns": 100 } } }))
-                .max_stalled_turns,
-            100
-        );
-
-        let all_invalid = json!({
-            "af": {
-                "attach": {
-                    "fastExitThresholdMs": -1,
-                    "maxFastExits": "3",
-                    "backoffMs": 1.5,
-                    "maxStalledTurns": 101
-                }
-            }
-        });
-        assert_eq!(
-            read_af_attach_settings(&all_invalid),
-            AfAttachSettingsData::default()
-        );
-
-        for bad_stalled in [json!(-1), json!(101), json!(1.5), json!("5"), json!(null)] {
-            let raw = json!({ "af": { "attach": { "maxStalledTurns": bad_stalled } } });
-            assert_eq!(read_af_attach_settings(&raw).max_stalled_turns, 5);
-        }
-
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"af":{"attach":{"fastExitThresholdMs":0,"maxFastExits":-2,"backoffMs":60000,"maxStalledTurns":101}}}"#,
-        )
-        .expect("write mixed valid and invalid af.attach");
-        let mixed = try_read_settings_json(&dir).expect("mixed af.attach must recover per key");
-        assert_eq!(
-            read_af_attach_settings(&mixed),
-            AfAttachSettingsData {
-                fast_exit_threshold_ms: 0,
-                max_fast_exits: 3,
-                backoff_ms: 60_000,
-                max_stalled_turns: 5,
-            }
-        );
-        assert_eq!(
-            mixed["af"]["attach"],
-            json!({
-                "fastExitThresholdMs": 0,
-                "maxFastExits": 3,
-                "backoffMs": 60_000,
-                "maxStalledTurns": 5
-            })
-        );
-
-        let repaired = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "af": { "attach": { "maxStalledTurns": 0 } } }),
-            )
-            .expect("patch repairs corrupted persisted af.attach");
-        assert_eq!(
-            read_af_attach_settings(&repaired),
-            AfAttachSettingsData {
-                fast_exit_threshold_ms: 0,
-                max_fast_exits: 3,
-                backoff_ms: 60_000,
-                max_stalled_turns: 0,
-            }
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn account_failover_settings_default_off_isolated_from_legacy_and_validated() {
-        let dir = temp_dir("account-failover-settings");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-        assert_eq!(
-            read_account_failover_settings(&read_settings_json(&dir)),
-            AccountFailoverSettingsData::default()
-        );
-        db.patch_settings_json(&dir, &json!({"providers":{"autoSwitchOnLimit":true}}))
-            .expect("legacy patch");
-        let after = read_account_failover_settings_from_dir(&dir);
-        assert!(
-            ACCOUNT_FAILOVER_PROVIDERS
-                .iter()
-                .all(|p| !after.is_auto_switch_enabled(p))
-        );
-        for (id, kind) in [
-            ("acc-c1", "claude"),
-            ("acc-c2", "claude"),
-            ("acc-x1", "codex"),
-            ("acc-arch", "claude"),
-        ] {
-            db.create_provider_account(
-                &json!({"id":id,"providerKind":kind,"label":id,"authMode":"subscription_cli"}),
-            )
-            .expect("create");
-        }
-        db.delete_provider_account("acc-arch").expect("archive");
-        let updated = db
-            .patch_settings_json(
-                &dir,
-                &json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c2"," acc-c1 ","acc-c2"]}}}}),
-            )
-            .expect("valid patch");
-        let cfg = read_account_failover_settings(&updated);
-        assert!(
-            ACCOUNT_FAILOVER_PROVIDERS
-                .iter()
-                .all(|p| !cfg.is_auto_switch_enabled(p))
-        );
-        assert!(cfg.claude.backup_account_ids.is_empty());
-        for raw in [
-            r#"{"providers":{"accountFailover":{"gemini":{"autoSwitchOnLimit":true}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-x1"]}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-arch"]}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"unknownField":true}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"autoDowngradeModelOnLimit":"yes"}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":"claude-sonnet-4-5"}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":[""]}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":["bad model"]}}}}"#,
-            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":["bad\nmodel"]}}}}"#,
-        ] {
-            let v: Value = serde_json::from_str(raw).unwrap();
-            assert!(matches!(
-                db.patch_settings_json(&dir, &v),
-                Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                })
-            ));
-        }
-        let too_many_models = json!({
-            "providers": {
-                "accountFailover": {
-                    "claude": {
-                        "fallbackModels": (0..=ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS)
-                            .map(|i| format!("claude-model-{i}"))
-                            .collect::<Vec<_>>()
-                    }
-                }
-            }
-        });
-        assert!(matches!(
-            db.patch_settings_json(&dir, &too_many_models),
-            Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            })
-        ));
-        assert!(!after.is_auto_downgrade_model_enabled());
-        let model_patched = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "providers": {
-                        "accountFailover": {
-                            "claude": {
-                                "autoDowngradeModelOnLimit": true,
-                                "fallbackModels": [" claude-sonnet-4-5 ", "claude-haiku-4-5", "claude-sonnet-4-5"]
-                            }
-                        }
-                    }
-                }),
-            )
-            .expect("valid model downgrade patch");
-        assert_eq!(
-            model_patched["providers"]["accountFailover"]["claude"]["autoDowngradeModelOnLimit"],
-            false
-        );
-        let model_cfg = read_account_failover_settings(&model_patched);
-        assert!(!model_cfg.claude.auto_downgrade_model_on_limit);
-        assert!(!model_cfg.is_auto_downgrade_model_enabled());
-        assert_eq!(
-            model_cfg.claude.fallback_models,
-            vec![
-                "claude-sonnet-4-5".to_string(),
-                "claude-haiku-4-5".to_string()
-            ]
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn default_provider_table_matches_kind_contract() {
-        let empty = json!({});
-        assert_eq!(
-            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &empty),
-            "codex"
-        );
-        assert_eq!(
-            resolve_default_provider_for_kind(DefaultProviderKind::Automation, &empty),
-            "claude"
-        );
-        assert_eq!(
-            resolve_default_provider_for_kind(DefaultProviderKind::Session, &empty),
-            "claude"
-        );
-
-        let custom_default = json!({ "providers": { "default": "agy" } });
-        assert_eq!(
-            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &custom_default),
-            "codex"
-        );
-        assert_eq!(
-            resolve_default_provider_for_kind(DefaultProviderKind::Automation, &custom_default),
-            "claude"
-        );
-        assert_eq!(
-            resolve_default_provider_for_kind(DefaultProviderKind::Session, &custom_default),
-            "agy"
-        );
-    }
-
-    #[test]
-    fn read_projection_sanitizes_only_corrupted_fields_and_preserves_disk_original() {
-        let dir = temp_dir("read-projection-corrupt");
-        let file = dir.join("settings.json");
-        let favorite = json!({"provider":"agy","model":"kept","accountId":"default:agy"});
-        let legacy = json!({
-            "version": 1,
-            "theme": "dark",
-            "providers": {
-                "orchestrator": { "provider": "claude", "model": 7, "effort": "high" }
-            },
-            "utilityModel": {
-                "provider": "claude",
-                "model": 7,
-                "jobs": { "followups": false, "sessionTitles": "yes" }
-            },
-            "models": {
-                "hidden": { "codex": [7, "x", "", null, "y"], "agy": ["z"], "Bad Key": [], "claude": false },
-                "favorites": [false, favorite, { "provider": "codex", "model": "bad", "accountId": null }],
-                "custom": {
-                    "agy": ["legacy", { "id": " legacy " }, null, { "id": "kept", "label": false }],
-                    "Bad Key": [],
-                    "codex": false,
-                    "claude": [{ "id": "x", "label": "X" }]
-                }
-            }
-        });
-        let raw_text = legacy.to_string();
-        fs::write(&file, &raw_text).expect("write legacy");
-
-        let view = try_read_settings_json(&dir).expect("read sanitized view");
-        assert_eq!(view["theme"], json!("dark"));
-        assert_eq!(
-            view["providers"]["orchestrator"]["provider"],
-            json!("claude")
-        );
-        assert_eq!(view["providers"]["orchestrator"]["model"], Value::Null);
-        assert_eq!(view["providers"]["orchestrator"]["effort"], json!("high"));
-        assert_eq!(view["utilityModel"]["provider"], json!("claude"));
-        assert_eq!(view["utilityModel"]["model"], Value::Null);
-        assert_eq!(view["utilityModel"]["jobs"]["followups"], json!(false));
-        assert!(view["utilityModel"]["jobs"].get("sessionTitles").is_none());
-        assert_eq!(
-            view["models"],
-            json!({
-                "hidden": { "codex": ["x", "y"], "agy": ["z"] },
-                "favorites": [favorite],
-                "custom": {
-                    "agy": [{ "id": "legacy" }, { "id": "kept" }],
-                    "claude": [{ "id": "x", "label": "X" }]
-                }
-            })
-        );
-        assert_eq!(fs::read_to_string(&file).expect("disk unchanged"), raw_text);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_boundary_rejects_unrepaired_merged_corruption_without_losing_or_resaving() {
-        let dir = temp_dir("write-boundary-corrupt");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-        let stored = json!({
-            "version": 1,
-            "theme": "dark",
-            "utilityModel": {
-                "provider": "claude",
-                "model": 7,
-                "jobs": { "followups": false }
-            },
-            "models": {
-                "custom": {
-                    "agy": ["legacy"],
-                    "claude": [{ "id": "keep", "label": "Keep" }]
-                }
-            }
-        })
-        .to_string();
-        fs::write(&file, &stored).expect("seed corrupted settings");
-        let seq_before = db.head_seq().expect("seq");
-
-        for partial in [
-            json!({ "theme": "light" }),
-            json!({ "utilityModel": { "jobs": { "sessionTitles": false } } }),
-            json!({ "models": { "custom": { "agy": [{ "id": "fixed" }] } } }),
-            json!({ "utilityModel": { "model": null } }),
-        ] {
-            let err = db
-                .patch_settings_json(&dir, &partial)
-                .expect_err("partial patch leaving corruption unrepaired must fail");
-            assert!(
-                matches!(
-                    err,
-                    DbError::InvalidInput {
-                        code: "invalid_settings_patch",
-                        ..
-                    }
-                ),
-                "{err:?}"
-            );
-            assert_eq!(fs::read_to_string(&file).expect("disk preserved"), stored);
-            assert_eq!(db.head_seq().expect("seq unchanged"), seq_before);
-        }
-
-        let repaired = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "utilityModel": { "model": null },
-                    "models": { "custom": { "agy": [{ "id": "fixed" }] } }
-                }),
-            )
-            .expect("explicit repair of all corrupted fields must succeed");
-        assert_eq!(repaired["utilityModel"]["provider"], json!("claude"));
-        assert_eq!(repaired["utilityModel"]["model"], Value::Null);
-        assert_eq!(repaired["utilityModel"]["jobs"]["followups"], json!(false));
-        assert_eq!(
-            repaired["models"]["custom"]["agy"],
-            json!([{ "id": "fixed" }])
-        );
-        assert_eq!(
-            repaired["models"]["custom"]["claude"],
-            json!([{ "id": "keep", "label": "Keep" }])
-        );
-        let persisted: Value =
-            serde_json::from_slice(&fs::read(&file).expect("read repaired")).expect("json");
-        validate_merged_settings(&persisted).expect("persisted file is valid");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn internal_writers_preserve_raw_corrupted_fields_and_emit_sanitized_events() {
-        let dir = temp_dir("internal-writers-raw");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-        let stored = json!({
-            "version": 1,
-            "theme": "dark",
-            "utilityModel": { "provider": "claude", "model": 7, "jobs": { "followups": false } },
-            "models": { "custom": { "agy": ["legacy"] } }
-        });
-        fs::write(&file, stored.to_string()).expect("seed");
-
-        let seeded = db
-            .seed_initial_provider_policy_before_clients(&dir)
-            .expect("boot seed succeeds with corrupted utilityModel");
-        assert_eq!(seeded.settings["utilityModel"]["model"], Value::Null);
-        assert_eq!(
-            seeded.settings["models"]["custom"]["agy"],
-            json!([{ "id": "legacy" }])
-        );
-        let disk_after_seed: Value =
-            serde_json::from_slice(&fs::read(&file).expect("read after seed")).expect("json");
-        assert_eq!(disk_after_seed["utilityModel"]["model"], json!(7));
-        assert_eq!(
-            disk_after_seed["models"]["custom"]["agy"],
-            json!(["legacy"])
-        );
-
-        db.apply_global_factory_command(&dir, crate::write::GlobalFactoryCommand::Stop)
-            .expect("kill switch succeeds despite corrupted utilityModel");
-        let disk_after_stop: Value =
-            serde_json::from_slice(&fs::read(&file).expect("read after stop")).expect("json");
-        assert_eq!(disk_after_stop["utilityModel"]["model"], json!(7));
-        assert_eq!(disk_after_stop["factory"]["killSwitch"], json!(true));
-
-        let events = db.list_events_after(0, 50).expect("events");
-        let last = events
-            .iter()
-            .rev()
-            .find(|ev| ev.event_type == "settings.updated")
-            .expect("settings.updated event");
-        assert_eq!(
-            last.payload["settings"]["utilityModel"]["model"],
-            Value::Null
-        );
-        assert_eq!(
-            last.payload["settings"]["factory"]["killSwitch"],
-            json!(true)
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn patch_validates_all_model_schema_version_and_contract_sections() {
-        let dir = temp_dir("contract-validate");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-        db.patch_settings_json(
-            &dir,
-            &json!({
-                "version": 1,
-                "schemaVersion": 1,
-                "theme": "dark",
-                "models": {
-                    "custom": {
-                        "local-1": [{ "id": "x", "label": "Local" }],
-                        "codex": [{ "id": "x" }]
-                    },
-                    "hidden": { "local-1": ["x"], "codex": [] },
-                    "favorites": [
-                        { "provider": "local-1", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
-                    ]
-                },
-                "utilityModel": { "provider": "local-1", "model": "m1", "jobs": { "followups": false } }
-            }),
-        )
-        .expect("valid baseline");
-        let saved = fs::read(&file).expect("read baseline");
-        let seq = db.head_seq().expect("seq");
-
-        for invalid in [
-            json!({ "schemaVersion": 2, "theme": "light" }),
-            json!({ "schemaVersion": "1" }),
-            json!({ "models": false }),
-            json!({ "models": { "custom": [] } }),
-            json!({ "models": { "custom": { "Bad Key": [] } } }),
-            json!({ "models": { "custom": { "codex": null } } }),
-            json!({ "models": { "custom": { "codex": ["x"] } } }),
-            json!({ "models": { "custom": { "codex": [{ "id": "\u{feff} " }] } } }),
-            json!({ "models": { "custom": { "codex": [{ "id": "x" }, { "id": " x " }] } } }),
-            json!({ "models": { "custom": { "codex": [{ "id": "x", "label": "" }] } } }),
-            json!({ "models": { "custom": { "codex": [{ "id": "x", "label": null }] } } }),
-            json!({ "models": { "custom": { "codex": [{ "id": "x", "label": "가".repeat(101) }] } } }),
-            json!({ "models": { "custom": { "codex": [{ "id": "\u{20000}".repeat(101) }] } } }),
-            json!({ "models": { "hidden": { "codex": [7] } } }),
-            json!({ "models": { "hidden": { "codex": [""] } } }),
-            json!({ "models": { "favorites": [{ "provider": "codex", "model": "x", "accountId": null }] } }),
-            json!({ "models": { "favorites": [{ "provider": "codex", "model": "x", "effort": "ultra" }] } }),
-            json!({ "utilityModel": { "model": 7 } }),
-            json!({ "utilityModel": { "provider": "Bad" } }),
-            json!({ "utilityModel": { "jobs": { "sessionTitles": "yes" } } }),
-            json!({ "providers": { "orchestrator": { "model": 7 } } }),
-            json!({ "providers": { "failoverCooldownMs": 100 } }),
-            json!({ "voice": { "readAloud": { "quietHours": { "start": "99:00", "end": "07:00" } } } }),
-            json!({ "imageGeneration": { "dailyCap": -1 } }),
-            json!({ "updates": { "mode": "sometimes" } }),
-            json!({ "setup": { "completedAt": "not-a-date" } }),
-            json!({ "mcp": { "remoteRegistryHosts": ["*.bad.example"] } }),
-        ] {
-            let err = db
-                .patch_settings_json(&dir, &invalid)
-                .expect_err(&format!("invalid patch must fail: {invalid}"));
-            assert!(
-                matches!(
-                    err,
-                    DbError::InvalidInput {
-                        code: "invalid_settings_patch",
-                        ..
-                    }
-                ),
-                "{invalid}: {err:?}"
-            );
-            assert_eq!(fs::read(&file).expect("disk unchanged"), saved);
-        }
-        assert_eq!(db.head_seq().expect("seq unchanged"), seq);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn concurrent_patch_contention_preserves_valid_settings_invariants() {
-        let dir = temp_dir("concurrent-patch");
-        let db = std::sync::Arc::new(
-            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
-        );
-        db.patch_settings_json(
-            &dir,
-            &json!({
-                "version": 1,
-                "schemaVersion": 1,
-                "utilityModel": { "provider": "claude", "model": "claude-sonnet-4", "jobs": { "followups": true } },
-                "models": { "custom": { "agy": [{ "id": "m0" }] } }
-            }),
-        )
-        .expect("seed clean settings");
-
-        let mut handles = Vec::new();
-        for idx in 0..8 {
-            let db_c = std::sync::Arc::clone(&db);
-            let dir_c = dir.clone();
-            handles.push(std::thread::spawn(move || {
-                for step in 0..6 {
-                    let bad = match (idx + step) % 3 {
-                        0 => json!({ "utilityModel": { "model": 7 } }),
-                        1 => json!({ "models": { "custom": { "agy": ["bad-str"] } } }),
-                        _ => json!({ "schemaVersion": 2 }),
-                    };
-                    let err = db_c
-                        .patch_settings_json(&dir_c, &bad)
-                        .expect_err("invalid concurrent patch must be rejected");
-                    assert!(matches!(
-                        err,
-                        DbError::InvalidInput {
-                            code: "invalid_settings_patch",
-                            ..
-                        }
-                    ));
-                    let good = json!({
-                        "utilityModel": { "jobs": { "sessionTitles": (idx + step) % 2 == 0 } }
-                    });
-                    let ok = db_c
-                        .patch_settings_json(&dir_c, &good)
-                        .expect("valid concurrent patch must succeed");
-                    validate_merged_settings(&ok).expect("valid merged result");
-                    let view = try_read_settings_json(&dir_c).expect("concurrent read");
-                    validate_merged_settings(&view).expect("concurrent read valid");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("thread join");
-        }
-        let persisted: Value =
-            serde_json::from_slice(&fs::read(dir.join("settings.json")).expect("read final"))
-                .expect("json");
-        validate_merged_settings(&persisted).expect("final persisted settings valid");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn r2_normalizes_token_saver_and_autonomy_across_write_read_and_events() {
-        let dir = temp_dir("r2-normalize-enum");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        fs::write(
-            &file,
-            json!({
-                "version": 1,
-                "autonomy": { "default": " read-only ", "ownerCap": " FULL ", "unattendedCap": " SUPERVISED " },
-                "tokenSaver": {
-                    "default": " FULL ",
-                    "roles": { "orchestrator": " LITE ", "pm": " Ultra ", "agent": null },
-                    "projects": { "p1": { "level": " FULL " }, "p2": { "level": "bad" } }
-                }
-            })
-            .to_string(),
-        )
-        .expect("seed non-canonical settings");
-        let read_view = try_read_settings_json(&dir).expect("read sanitized view");
-        assert_eq!(read_view["autonomy"]["default"], json!("read_only"));
-        assert_eq!(read_view["autonomy"]["ownerCap"], json!("full"));
-        assert_eq!(read_view["autonomy"]["unattendedCap"], json!("supervised"));
-        assert_eq!(read_view["tokenSaver"]["default"], json!("full"));
-        assert_eq!(
-            read_view["tokenSaver"]["roles"]["orchestrator"],
-            json!("lite")
-        );
-        assert_eq!(read_view["tokenSaver"]["roles"]["pm"], json!("ultra"));
-        assert_eq!(
-            read_view["tokenSaver"]["projects"]["p1"]["level"],
-            json!("full")
-        );
-        assert!(read_view["tokenSaver"]["projects"].get("p2").is_none());
-
-        fs::write(&file, json!({ "version": 1 }).to_string()).expect("reset clean");
-        let patched = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "autonomy": { "default": " read-only ", "ownerCap": " FULL ", "unattendedCap": " SUPERVISED " },
-                    "tokenSaver": {
-                        "default": " FULL ",
-                        "roles": { "orchestrator": " LITE ", "pm": " Ultra " },
-                        "projects": { "p1": { "level": " Lite " } }
-                    }
-                }),
-            )
-            .expect("canonicalizing patch must succeed");
-        assert_eq!(patched["autonomy"]["default"], json!("read_only"));
-        assert_eq!(patched["autonomy"]["ownerCap"], json!("full"));
-        assert_eq!(patched["autonomy"]["unattendedCap"], json!("supervised"));
-        assert_eq!(patched["tokenSaver"]["default"], json!("full"));
-        assert_eq!(
-            patched["tokenSaver"]["roles"]["orchestrator"],
-            json!("lite")
-        );
-        assert_eq!(patched["tokenSaver"]["roles"]["pm"], json!("ultra"));
-        assert_eq!(
-            patched["tokenSaver"]["projects"]["p1"]["level"],
-            json!("lite")
-        );
-
-        let on_disk: Value =
-            serde_json::from_slice(&fs::read(&file).expect("read disk")).expect("json");
-        assert_eq!(on_disk["autonomy"]["default"], json!("read_only"));
-        assert_eq!(on_disk["tokenSaver"]["default"], json!("full"));
-        assert_eq!(
-            on_disk["tokenSaver"]["projects"]["p1"]["level"],
-            json!("lite")
-        );
-
-        let events = db.list_events_after(0, 50).expect("events");
-        let last = events
-            .iter()
-            .rev()
-            .find(|ev| ev.event_type == "settings.updated")
-            .expect("settings.updated");
-        assert_eq!(
-            last.payload["settings"]["autonomy"]["default"],
-            json!("read_only")
-        );
-        assert_eq!(
-            last.payload["settings"]["tokenSaver"]["default"],
-            json!("full")
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn r2_map_null_deletes_arrays_and_corrupted_scalars_and_rejects_token_saver_level_null() {
-        let dir = temp_dir("r2-map-null-delete");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        db.patch_settings_json(
-            &dir,
-            &json!({
-                "providers": {
-                    "fallbacks": {
-                        "orchestrator": [{ "provider": "claude", "model": "claude-sonnet-4" }]
-                    },
-                    "projects": {
-                        "p1": {
-                            "orchestrator": { "provider": "claude", "model": "claude-sonnet-4" }
-                        }
-                    }
-                }
-            }),
-        )
-        .expect("seed fallbacks and project slot");
-        let cleared_fallback = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "providers": { "fallbacks": { "orchestrator": null } } }),
-            )
-            .expect("null deletes array entry in providers.fallbacks");
-        assert!(
-            cleared_fallback["providers"]["fallbacks"]
-                .get("orchestrator")
-                .is_none()
-        );
-
-        fs::write(
-            &file,
-            json!({
-                "version": 1,
-                "providers": {
-                    "fallbacks": { "orchestrator": 7 },
-                    "projects": { "p-bad": 7, "p-slot": { "orchestrator": 7 } }
-                },
-                "imageGeneration": { "projects": { "p-img": 7 } },
-                "tokenSaver": { "projects": { "p-ts": 7 } },
-                "af": { "workflowDefaults": { "wf-bad": 7 } }
-            })
-            .to_string(),
-        )
-        .expect("seed corrupted scalar map entries");
-        let repaired = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "providers": {
-                        "fallbacks": { "orchestrator": null },
-                        "projects": { "p-bad": null, "p-slot": { "orchestrator": null } }
-                    },
-                    "imageGeneration": { "projects": { "p-img": null } },
-                    "tokenSaver": { "projects": { "p-ts": null } },
-                    "af": { "workflowDefaults": { "wf-bad": null } }
-                }),
-            )
-            .expect("null deletes corrupted scalar entries across all map-delete containers");
-        assert!(
-            repaired["providers"]["fallbacks"]
-                .get("orchestrator")
-                .is_none()
-        );
-        assert!(repaired["providers"]["projects"].get("p-bad").is_none());
-        assert!(
-            repaired["providers"]["projects"]["p-slot"]
-                .get("orchestrator")
-                .is_none()
-        );
-        assert!(
-            repaired["imageGeneration"]["projects"]
-                .get("p-img")
-                .is_none()
-        );
-        assert!(repaired["tokenSaver"]["projects"].get("p-ts").is_none());
-        assert!(repaired["af"]["workflowDefaults"].get("wf-bad").is_none());
-
-        let err_pre = validate_settings_patch(&json!({
-            "tokenSaver": { "projects": { "p1": { "level": null } } }
-        }))
-        .expect_err("tokenSaver.projects.<pid>.level: null must fail pre-validation");
-        assert!(matches!(
-            err_pre,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-        let err_patch = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "tokenSaver": { "projects": { "p1": { "level": null } } } }),
-            )
-            .expect_err("tokenSaver.projects.<pid>.level: null must fail patch");
-        assert!(matches!(
-            err_patch,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn r2_workflow_default_model_bom_trim_and_factory_revision_safe_int_guard() {
-        let dir = temp_dir("r2-bom-and-safe-int");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        for bad_model in ["\u{feff}", "\u{feff}   ", " \u{feff}\t "] {
-            let err = db
-                .patch_settings_json(
-                    &dir,
-                    &json!({
-                        "af": {
-                            "workflowDefaults": {
-                                "wf1": { "provider": "claude", "model": bad_model }
-                            }
-                        }
-                    }),
-                )
-                .expect_err("BOM-only workflowDefaults model must fail write");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ));
-        }
-
-        fs::write(
-            &file,
-            json!({
-                "version": 1,
-                "af": {
-                    "workflowDefaults": {
-                        "wf1": { "provider": "claude", "model": "\u{feff} ", "effort": "high" }
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .expect("seed BOM model");
-        let view = try_read_settings_json(&dir).expect("read sanitized BOM model");
-        assert_eq!(view["af"]["workflowDefaults"]["wf1"]["model"], Value::Null);
-        assert_eq!(
-            view["af"]["workflowDefaults"]["wf1"]["provider"],
-            json!("claude")
-        );
-
-        fs::write(
-            &file,
-            json!({
-                "version": 1,
-                "factory": {
-                    "enabled": false,
-                    "killSwitch": false,
-                    "killSwitchRevision": AF_ATTACH_SAFE_INTEGER_MAX + 1
-                }
-            })
-            .to_string(),
-        )
-        .expect("seed unsafe killSwitchRevision");
-        let read_err = try_read_settings_json(&dir)
-            .expect_err("killSwitchRevision above MAX_SAFE_INTEGER must fail closed on read");
-        assert!(matches!(read_err, DbError::Io(_)));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn r3_map_null_delete_is_idempotent_on_missing_and_corrupted_parent_containers() {
-        let dir = temp_dir("r3-map-null-idempotent");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let default_delete_patch = json!({
-            "projects": { "p-missing": null },
-            "providers": {
-                "fallbacks": { "orchestrator": null },
-                "projects": {
-                    "p-missing": null,
-                    "p-slot": { "orchestrator": null }
-                }
-            },
-            "imageGeneration": { "projects": { "p-missing": null } },
-            "tokenSaver": { "projects": { "p-missing": null } },
-            "af": { "workflowDefaults": { "wf-missing": null } }
-        });
-        let fresh = db
-            .patch_settings_json(&dir, &default_delete_patch)
-            .expect("null delete on missing parent containers must succeed without tombstones");
-        assert!(fresh["projects"].get("p-missing").is_none());
-        assert!(
-            fresh["providers"]["fallbacks"]
-                .get("orchestrator")
-                .is_none()
-        );
-        assert!(fresh["providers"]["projects"].get("p-missing").is_none());
-        assert!(
-            fresh["providers"]["projects"]["p-slot"]
-                .get("orchestrator")
-                .is_none()
-        );
-        assert!(
-            fresh["imageGeneration"]["projects"]
-                .get("p-missing")
-                .is_none()
-        );
-        assert!(fresh["tokenSaver"]["projects"].get("p-missing").is_none());
-        assert!(fresh["af"]["workflowDefaults"].get("wf-missing").is_none());
-
-        fs::write(
-            &file,
-            json!({
-                "version": 1,
-                "projects": 7,
-                "providers": {
-                    "fallbacks": 7,
-                    "projects": 7
-                },
-                "imageGeneration": { "projects": 7 },
-                "tokenSaver": { "projects": 7 },
-                "af": { "workflowDefaults": 7 }
-            })
-            .to_string(),
-        )
-        .expect("seed corrupted scalar parent containers");
-        let repaired = db
-            .patch_settings_json(&dir, &default_delete_patch)
-            .expect("null delete on corrupted scalar parent containers must succeed");
-        assert_eq!(repaired["projects"], json!({}));
-        assert_eq!(repaired["providers"]["fallbacks"], json!({}));
-        assert_eq!(repaired["providers"]["projects"], json!({ "p-slot": {} }));
-        assert_eq!(repaired["imageGeneration"]["projects"], json!({}));
-        assert_eq!(repaired["tokenSaver"]["projects"], json!({}));
-        assert_eq!(repaired["af"]["workflowDefaults"], json!({}));
-
-        fs::write(
-            &file,
-            json!({
-                "version": 1,
-                "providers": { "projects": { "p-slot": 7 } }
-            })
-            .to_string(),
-        )
-        .expect("seed corrupted scalar nested project slot container");
-        let repaired_nested = db
-            .patch_settings_json(
-                &dir,
-                &json!({ "providers": { "projects": { "p-slot": { "orchestrator": null } } } }),
-            )
-            .expect("null delete on corrupted nested providers.projects.<pid> must succeed");
-        assert_eq!(
-            repaired_nested["providers"]["projects"],
-            json!({ "p-slot": {} })
-        );
-        let persisted: Value =
-            serde_json::from_slice(&fs::read(&file).expect("read final")).expect("json");
-        validate_merged_settings(&persisted).expect("persisted file valid without null tombstones");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn read_optional_bool(settings: &Value, section: &str, key: &str) -> Option<bool> {
-        settings
-            .get(section)
-            .and_then(Value::as_object)
-            .and_then(|obj| obj.get(key))
-            .and_then(Value::as_bool)
-    }
-
-    fn read_lsp_enabled(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "lsp", "enabled")
-    }
-
-    fn read_lsp_bridge_enabled(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "lsp", "bridgeEnabled")
-    }
-
-    fn read_lsp_direct_download(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "lsp", "directDownload")
-    }
-
-    fn read_conversation_quote(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "sessions", "conversationQuote")
-    }
-
-    fn read_approved_recall(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "sessions", "approvedRecall")
-    }
-
-    fn read_memory_restore_review(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "bots", "memoryRestoreReview")
-    }
-
-    fn read_multi_account_login(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "providers", "multiAccountLogin")
-    }
-
-    fn read_agy_read_only_sandbox(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "providers", "agyReadOnlySandbox")
-    }
-
-    fn read_claude_force_live_preflight(settings: &Value) -> Option<bool> {
-        read_optional_bool(settings, "providers", "claudeForceLivePreflight")
-    }
-
-    fn all_opt_in_readers(settings: &Value) -> [Option<bool>; 9] {
-        [
-            read_lsp_enabled(settings),
-            read_lsp_bridge_enabled(settings),
-            read_lsp_direct_download(settings),
-            read_conversation_quote(settings),
-            read_approved_recall(settings),
-            read_memory_restore_review(settings),
-            read_multi_account_login(settings),
-            read_agy_read_only_sandbox(settings),
-            read_claude_force_live_preflight(settings),
-        ]
-    }
-
-    #[test]
-    fn opt_in_settings_preserve_absence_false_true_and_tri_state_across_restart() {
-        let dir = temp_dir("opt-in-tri-state");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let defaults = default_settings_json();
-        assert_eq!(all_opt_in_readers(&defaults), [None; 9]);
-
-        let raw_empty = try_read_persisted_settings_json(&dir).expect("read empty raw");
-        assert_eq!(all_opt_in_readers(&raw_empty), [None; 9]);
-        let view_empty = try_read_settings_json(&dir).expect("read empty view");
-        assert_eq!(all_opt_in_readers(&view_empty), [None; 9]);
-
-        let all_false = json!({
-            "lsp": {
-                "enabled": false,
-                "bridgeEnabled": false,
-                "directDownload": false
-            },
-            "sessions": {
-                "conversationQuote": false,
-                "approvedRecall": false
-            },
-            "bots": {
-                "memoryRestoreReview": false
-            },
-            "providers": {
-                "multiAccountLogin": false,
-                "agyReadOnlySandbox": false,
-                "claudeForceLivePreflight": false
-            }
-        });
-        db.patch_settings_json_for_actor(&dir, &all_false, SettingsWriter::LocalOwner)
-            .expect("persist false");
-        let raw_false = try_read_persisted_settings_json(&dir).expect("read raw false");
-        assert_eq!(all_opt_in_readers(&raw_false), [Some(false); 9]);
-        let view_false = read_settings_json(&dir);
-        assert_eq!(all_opt_in_readers(&view_false), [Some(false); 9]);
-
-        drop(db);
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("reopen");
-        assert_eq!(
-            all_opt_in_readers(&read_settings_json(&dir)),
-            [Some(false); 9]
-        );
-
-        let all_true = json!({
-            "lsp": {
-                "enabled": true,
-                "bridgeEnabled": true,
-                "directDownload": true
-            },
-            "sessions": {
-                "conversationQuote": true,
-                "approvedRecall": true
-            },
-            "bots": {
-                "memoryRestoreReview": true
-            },
-            "providers": {
-                "multiAccountLogin": true,
-                "agyReadOnlySandbox": true,
-                "claudeForceLivePreflight": true
-            }
-        });
-        db.patch_settings_json_for_actor(&dir, &all_true, SettingsWriter::LocalOwner)
-            .expect("persist true");
-        assert_eq!(
-            all_opt_in_readers(&read_settings_json(&dir)),
-            [Some(true); 9]
-        );
-
-        db.patch_settings_json_for_actor(
-            &dir,
-            &json!({ "providers": { "agyReadOnlySandbox": null } }),
-            SettingsWriter::LocalOwner,
-        )
-        .expect("agyReadOnlySandbox accepts null");
-        let after_reset = read_settings_json(&dir);
-        assert_eq!(read_agy_read_only_sandbox(&after_reset), None);
-        assert_eq!(read_multi_account_login(&after_reset), Some(true));
-        assert_eq!(read_claude_force_live_preflight(&after_reset), Some(true));
-        let raw_after_reset = try_read_persisted_settings_json(&dir).expect("raw after reset");
-        assert_eq!(read_agy_read_only_sandbox(&raw_after_reset), None);
-        assert_eq!(
-            raw_after_reset["providers"].get("agyReadOnlySandbox"),
-            Some(&Value::Null)
-        );
-
-        let snapshot = fs::read(&file).expect("snapshot settings");
-        let non_nullable_keys = [
-            ("lsp", "enabled"),
-            ("lsp", "bridgeEnabled"),
-            ("lsp", "directDownload"),
-            ("sessions", "conversationQuote"),
-            ("sessions", "approvedRecall"),
-            ("bots", "memoryRestoreReview"),
-            ("providers", "multiAccountLogin"),
-            ("providers", "claudeForceLivePreflight"),
-        ];
-        let bad_values = [json!("true"), json!(1), json!(0), json!([]), json!({})];
-        for (section, key) in non_nullable_keys {
-            for bad in bad_values.iter().chain(std::iter::once(&Value::Null)) {
-                let patch = json!({ section: { key: bad } });
-                let err = db
-                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
-                    .expect_err("invalid non-boolean value must fail");
-                assert!(
-                    matches!(
-                        err,
-                        DbError::InvalidInput {
-                            code: "invalid_settings_patch",
-                            ..
-                        }
-                    ),
-                    "{section}.{key}={bad}: {err:?}"
-                );
-            }
-        }
-        for bad in &bad_values {
-            let patch = json!({ "providers": { "agyReadOnlySandbox": bad } });
-            let err = db
-                .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
-                .expect_err("invalid agyReadOnlySandbox value must fail");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ));
-        }
-        let mixed_err = db
-            .patch_settings_json_for_actor(
-                &dir,
-                &json!({
-                    "lsp": { "enabled": false },
-                    "sessions": { "approvedRecall": "invalid" }
-                }),
-                SettingsWriter::LocalOwner,
-            )
-            .expect_err("mixed valid and invalid patch must fail atomically");
-        assert!(matches!(
-            mixed_err,
-            DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                ..
-            }
-        ));
-        assert_eq!(fs::read(&file).expect("settings unchanged"), snapshot);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn opt_in_settings_reject_parent_bypasses_and_non_owner_mutations() {
-        let dir = temp_dir("opt-in-owner-guard");
-        let file = dir.join("settings.json");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-        let seeded = json!({
-            "lsp": {
-                "enabled": true,
-                "bridgeEnabled": true,
-                "directDownload": true
-            },
-            "sessions": {
-                "autoRetry": true,
-                "conversationQuote": true,
-                "approvedRecall": true
-            },
-            "bots": {
-                "memoryRestoreReview": true
-            },
-            "providers": {
-                "multiAccountLogin": true,
-                "agyReadOnlySandbox": true,
-                "claudeForceLivePreflight": true
-            }
-        });
-        db.patch_settings_json_for_actor(&dir, &seeded, SettingsWriter::LocalOwner)
-            .expect("seed opt-in keys");
-        let snapshot = fs::read(&file).expect("snapshot");
-
-        let non_objects = [
-            Value::Null,
-            json!(true),
-            json!(false),
-            json!(1),
-            json!("off"),
-            json!([]),
-        ];
-        for section in ["lsp", "sessions", "bots", "providers"] {
-            for bad in &non_objects {
-                let patch = json!({ section: bad });
-                let non_owner = db
-                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::Other)
-                    .expect_err("non-owner parent bypass must fail");
-                assert!(
-                    matches!(
-                        non_owner,
-                        DbError::Forbidden {
-                            code: "owner_required",
-                            ..
-                        }
-                    ),
-                    "non-owner {section}={bad}: {non_owner:?}"
-                );
-                let owner = db
-                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
-                    .expect_err("owner non-object parent must fail");
-                assert!(
-                    matches!(
-                        owner,
-                        DbError::InvalidInput {
-                            code: "invalid_settings_patch",
-                            ..
-                        }
-                    ),
-                    "owner {section}={bad}: {owner:?}"
-                );
-            }
-        }
-
-        let all_keys = [
-            ("lsp", "enabled"),
-            ("lsp", "bridgeEnabled"),
-            ("lsp", "directDownload"),
-            ("sessions", "conversationQuote"),
-            ("sessions", "approvedRecall"),
-            ("bots", "memoryRestoreReview"),
-            ("providers", "multiAccountLogin"),
-            ("providers", "agyReadOnlySandbox"),
-            ("providers", "claudeForceLivePreflight"),
-        ];
-        for (section, key) in all_keys {
-            for val in [
-                json!(true),
-                json!(false),
-                Value::Null,
-                json!("true"),
-                json!(1),
-            ] {
-                let patch = json!({ section: { key: val } });
-                let err = db
-                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::Other)
-                    .expect_err("non-owner opt-in leaf mutation must fail");
-                assert!(
-                    matches!(
-                        err,
-                        DbError::Forbidden {
-                            code: "owner_required",
-                            ..
-                        }
-                    ),
-                    "non-owner {section}.{key}={val}: {err:?}"
-                );
-            }
-        }
-        assert_eq!(fs::read(&file).expect("unchanged after denials"), snapshot);
-
-        for local_only in [
-            json!({ "lsp": { "enabled": false } }),
-            json!({ "lsp": { "bridgeEnabled": false } }),
-            json!({ "lsp": { "directDownload": false } }),
-            json!({ "bots": { "memoryRestoreReview": false } }),
-            json!({ "lsp": null }),
-            json!({ "bots": null }),
-            json!({ "lsp": { "enabled": false }, "sessions": { "approvedRecall": false } }),
-        ] {
-            let err = db
-                .patch_settings_json_for_actor(&dir, &local_only, SettingsWriter::OwnerApproval)
-                .expect_err("ssh_attach/OwnerApproval must not modify local-owner-only settings");
-            assert!(
-                matches!(
-                    err,
-                    DbError::Forbidden {
-                        code: "owner_required",
-                        ..
-                    }
-                ),
-                "owner_approval {local_only}: {err:?}"
-            );
-        }
-        assert_eq!(
-            fs::read(&file).expect("unchanged after owner_approval denials"),
-            snapshot
-        );
-
-        let approval_ok = db
-            .patch_settings_json_for_actor(
-                &dir,
-                &json!({
-                    "sessions": {
-                        "conversationQuote": false,
-                        "approvedRecall": false
-                    },
-                    "providers": {
-                        "multiAccountLogin": false,
-                        "agyReadOnlySandbox": false,
-                        "claudeForceLivePreflight": false
-                    }
-                }),
-                SettingsWriter::OwnerApproval,
-            )
-            .expect("OwnerApproval may update sessions/providers opt-in keys");
-        assert_eq!(read_conversation_quote(&approval_ok), Some(false));
-        assert_eq!(read_approved_recall(&approval_ok), Some(false));
-        assert_eq!(read_multi_account_login(&approval_ok), Some(false));
-        assert_eq!(read_agy_read_only_sandbox(&approval_ok), Some(false));
-        assert_eq!(read_claude_force_live_preflight(&approval_ok), Some(false));
-        assert_eq!(read_lsp_enabled(&approval_ok), Some(true));
-        assert_eq!(read_lsp_bridge_enabled(&approval_ok), Some(true));
-        assert_eq!(read_lsp_direct_download(&approval_ok), Some(true));
-        assert_eq!(read_memory_restore_review(&approval_ok), Some(true));
-
-        let unrelated = db
-            .patch_settings_json_for_actor(
-                &dir,
-                &json!({
-                    "theme": "light",
-                    "sessions": { "autoRetry": false },
-                    "providers": { "disabled": ["cursor"] }
-                }),
-                SettingsWriter::Other,
-            )
-            .expect("non-owner unrelated patch stays allowed");
-        assert_eq!(unrelated["theme"], json!("light"));
-        assert!(!read_sessions_settings(&unrelated).auto_retry);
-        assert_eq!(read_lsp_enabled(&unrelated), Some(true));
-        assert_eq!(read_conversation_quote(&unrelated), Some(false));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn opt_in_settings_read_projection_sanitizes_corrupt_values_without_coercion() {
-        let corrupt = json!({
-            "lsp": {
-                "enabled": "true",
-                "bridgeEnabled": 1,
-                "directDownload": null
-            },
-            "sessions": {
-                "autoRetry": true,
-                "conversationQuote": [],
-                "approvedRecall": {}
-            },
-            "bots": {
-                "memoryRestoreReview": "yes"
-            },
-            "providers": {
-                "multiAccountLogin": 1,
-                "agyReadOnlySandbox": "true",
-                "claudeForceLivePreflight": null
-            }
-        });
-        assert_eq!(all_opt_in_readers(&corrupt), [None; 9]);
-        assert!(validate_merged_settings(&corrupt).is_err());
-
-        let sanitized = project_settings_for_read(&corrupt);
-        assert_eq!(all_opt_in_readers(&sanitized), [None; 9]);
-        assert!(sanitized["lsp"].get("enabled").is_none());
-        assert!(sanitized["lsp"].get("bridgeEnabled").is_none());
-        assert!(sanitized["lsp"].get("directDownload").is_none());
-        assert_eq!(sanitized["sessions"]["autoRetry"], json!(true));
-        assert!(sanitized["sessions"].get("conversationQuote").is_none());
-        assert!(sanitized["sessions"].get("approvedRecall").is_none());
-        assert!(sanitized["bots"].get("memoryRestoreReview").is_none());
-        assert!(sanitized["providers"].get("multiAccountLogin").is_none());
-        assert!(sanitized["providers"].get("agyReadOnlySandbox").is_none());
-        assert!(
-            sanitized["providers"]
-                .get("claudeForceLivePreflight")
-                .is_none()
-        );
-
-        let corrupt_parents = json!({
-            "lsp": null,
-            "sessions": 7,
-            "bots": [],
-            "providers": "bad"
-        });
-        assert_eq!(all_opt_in_readers(&corrupt_parents), [None; 9]);
-        assert!(validate_merged_settings(&corrupt_parents).is_err());
-        let sanitized_parents = project_settings_for_read(&corrupt_parents);
-        assert_eq!(all_opt_in_readers(&sanitized_parents), [None; 9]);
-        assert!(sanitized_parents.get("lsp").is_none());
-        assert!(sanitized_parents.get("sessions").is_none());
-        assert!(sanitized_parents.get("bots").is_none());
-        let sanitized_providers = sanitized_parents["providers"]
-            .as_object()
-            .expect("providers normalized to clean object");
-        assert!(!sanitized_providers.contains_key("multiAccountLogin"));
-        assert!(!sanitized_providers.contains_key("agyReadOnlySandbox"));
-        assert!(!sanitized_providers.contains_key("claudeForceLivePreflight"));
-    }
-
-    #[test]
-    fn inspect_opt_in_settings_patch_classifies_tiers_and_parent_bypasses() {
-        for unrelated in [
-            json!({}),
-            json!({ "theme": "dark" }),
-            json!({ "lsp": {}, "sessions": {}, "bots": {}, "providers": {} }),
-            json!({ "sessions": { "autoRetry": false, "prFeedback": true } }),
-            json!({ "providers": { "disabled": ["codex"] } }),
-        ] {
-            let touch = inspect_opt_in_settings_patch(&unrelated);
-            assert!(
-                !touch.touches_local_owner_only() && !touch.touches_owner_approval(),
-                "{unrelated}: {touch:?}"
-            );
-        }
-
-        for (section, key) in [
-            ("lsp", "enabled"),
-            ("lsp", "bridgeEnabled"),
-            ("lsp", "directDownload"),
-            ("bots", "memoryRestoreReview"),
-        ] {
-            for val in [json!(true), json!(false), Value::Null] {
-                let patch = json!({ section: { key: val } });
-                let touch = inspect_opt_in_settings_patch(&patch);
-                assert!(touch.touches_local_owner_only(), "{patch}: {touch:?}");
-                assert!(!touch.touches_owner_approval(), "{patch}: {touch:?}");
-            }
-        }
-
-        for (section, key) in [
-            ("sessions", "conversationQuote"),
-            ("sessions", "approvedRecall"),
-            ("providers", "multiAccountLogin"),
-            ("providers", "agyReadOnlySandbox"),
-            ("providers", "claudeForceLivePreflight"),
-        ] {
-            for val in [json!(true), json!(false), Value::Null] {
-                let patch = json!({ section: { key: val } });
-                let touch = inspect_opt_in_settings_patch(&patch);
-                assert!(!touch.touches_local_owner_only(), "{patch}: {touch:?}");
-                assert!(touch.touches_owner_approval(), "{patch}: {touch:?}");
-            }
-        }
-
-        for section in ["lsp", "bots"] {
-            for bad in [Value::Null, json!([]), json!("x"), json!(1)] {
-                let touch = inspect_opt_in_settings_patch(&json!({ section: bad }));
-                assert!(touch.touches_local_owner_only());
-                assert!(!touch.touches_owner_approval());
-            }
-        }
-        for section in ["sessions", "providers"] {
-            for bad in [Value::Null, json!([]), json!("x"), json!(1)] {
-                let touch = inspect_opt_in_settings_patch(&json!({ section: bad }));
-                assert!(!touch.touches_local_owner_only());
-                assert!(touch.touches_owner_approval());
-            }
-        }
-    }
-
-    #[test]
-    fn opt_in_settings_preserve_concurrent_unrelated_updates() {
-        let dir = temp_dir("opt-in-concurrent");
-        let db_path = dir.join("agentflow.db");
-        let _seed = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open seed db");
-        let dir_a = dir.clone();
-        let path_a = db_path.clone();
-        let dir_b = dir.clone();
-        let path_b = db_path.clone();
-
-        let h_a = std::thread::spawn(move || {
-            let db = DeskDb::open(&path_a, None).expect("open db a");
-            db.patch_settings_json_for_actor(
-                &dir_a,
-                &json!({ "lsp": { "enabled": true, "directDownload": false } }),
-                SettingsWriter::LocalOwner,
-            )
-            .expect("patch a");
-        });
-        let h_b = std::thread::spawn(move || {
-            let db = DeskDb::open(&path_b, None).expect("open db b");
-            db.patch_settings_json_for_actor(
-                &dir_b,
-                &json!({ "theme": "light", "sessions": { "autoRetry": false } }),
-                SettingsWriter::Other,
-            )
-            .expect("patch b");
-        });
-        h_a.join().expect("thread a");
-        h_b.join().expect("thread b");
-
-        let saved = read_settings_json(&dir);
-        assert_eq!(read_lsp_enabled(&saved), Some(true));
-        assert_eq!(read_lsp_direct_download(&saved), Some(false));
-        assert_eq!(read_lsp_bridge_enabled(&saved), None);
-        assert_eq!(saved["theme"], json!("light"));
-        assert!(!read_sessions_settings(&saved).auto_retry);
         let _ = fs::remove_dir_all(&dir);
     }
 

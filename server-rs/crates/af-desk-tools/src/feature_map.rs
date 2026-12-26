@@ -12,7 +12,7 @@ use crate::feature_map_ledger::{
 };
 use crate::feature_map_web_controls::{
     CANONICAL_FEATURE_MAP, WebControlsReport, audit_web_controls, is_canonical_feature_map,
-    run_web_control_self_test_probes,
+    run_web_control_self_test_probes, scan_jsx_opening_tags, skip_braced,
 };
 
 pub const ALL_KINDS: [&str; 5] = ["testid", "gpui-id", "ios-id", "android-tag", "api"];
@@ -281,6 +281,50 @@ pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for path in walk_files_with_extension(&web_root, "tsx") {
         found.extend(web_testids_in_text(&read_text_lossy(&path)));
+    }
+    found
+}
+
+fn web_template_testid(text: &str, after_open_brace: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut cur = skip_ascii_ws(bytes, after_open_brace);
+    if bytes.get(cur) != Some(&b'`') {
+        return None;
+    }
+    cur += 1;
+    let mut pattern = String::new();
+    loop {
+        match *bytes.get(cur)? {
+            b'`' => break,
+            b'$' if bytes.get(cur + 1) == Some(&b'{') && !pattern.is_empty() => {
+                cur = skip_braced(bytes, cur + 1)?;
+                pattern.push('*');
+            }
+            b if is_selector_byte(b) => {
+                pattern.push(char::from(b));
+                cur += 1;
+            }
+            _ => return None,
+        }
+    }
+    let closed = bytes.get(skip_ascii_ws(bytes, cur + 1)) == Some(&b'}');
+    (closed && pattern.contains('*')).then_some(pattern)
+}
+
+pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
+    let web_root = repo_root.join("app").join("apps").join("web").join("src");
+    let mut found = collect_web_testids(repo_root);
+    for path in walk_files_with_extension(&web_root, "tsx") {
+        let text = read_text_lossy(&path);
+        found.extend(
+            scan_jsx_opening_tags(&text)
+                .iter()
+                .filter_map(|tag| tag.component_test_id_prop().map(str::to_string)),
+        );
+        found.extend(
+            text.match_indices("data-testid={")
+                .filter_map(|(at, open)| web_template_testid(&text, at + open.len())),
+        );
     }
     found
 }
@@ -769,7 +813,7 @@ pub fn verify_feature_map_with_base(
     let cited = parse_cited_tokens_str(&raw_map);
 
     let mut live_sets: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    live_sets.insert("testid", collect_web_testids(repo_root));
+    live_sets.insert("testid", collect_citable_web_testids(repo_root));
     live_sets.insert("gpui-id", collect_gpui_ids(repo_root));
     live_sets.insert("ios-id", collect_ios_ids(repo_root));
     live_sets.insert("android-tag", collect_android_tags(repo_root));
@@ -1142,7 +1186,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                 let count_of = |k: &str| counts.and_then(|c| c.get(k)).copied().unwrap_or(0);
                 let _ = writeln!(
                     stdout,
-                    "PASS: Desk Feature Map selectors verified (testid={}, gpui-id={}, ios-id={}, android-tag={}, api={})",
+                    "PASS: Nara Feature Map selectors verified (testid={}, gpui-id={}, ios-id={}, android-tag={}, api={})",
                     count_of("testid"),
                     count_of("gpui-id"),
                     count_of("ios-id"),
@@ -1152,7 +1196,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
             } else {
                 let _ = writeln!(
                     stderr,
-                    "FAIL: Desk Feature Map selector integrity check failed"
+                    "FAIL: Nara Feature Map selector integrity check failed"
                 );
                 if let Some(err) = &report.error {
                     let _ = writeln!(stderr, "  error: {err}");
@@ -1298,6 +1342,80 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         let stdout = String::from_utf8_lossy(&out);
         assert!(stdout.contains("7/7 disable-to-fail drift probes"));
+    }
+
+    #[test]
+    fn reads_component_test_id_and_template_testids_only_by_exact_name() {
+        let tmp = ScopedTempDir::new("af-fm-shapes-").expect("temp dir");
+        let root = &tmp.path;
+
+        let web_file = root.join("app/apps/web/src/Shapes.tsx");
+        fs::create_dir_all(web_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &web_file,
+            r#"export const Shapes = ({ id, kind }) => (
+  <>
+    <Pick
+      label={t("a")}
+      options={list.map((d) => ({ value: d.id }))}
+      testId="prop-phone"
+    />
+    <div data-testid={`tmpl-target-${id}`} />
+    <div
+      data-testid={
+        `tmpl-row-${kind}-answer-${ids[`${id}`]}`
+      }
+    />
+    <div testId="intrinsic-prop" />
+    <Pick mytestId="other-attr" />
+    <div data-testid={`${id}`} />
+    <div data-testid={`${id}-suffix`} />
+    <div data-testid={`tmpl spaced-${id}`} />
+    <div data-testid={`tmpl-call-${id}`.trim()} />
+    <Segmented<Mode> testId="typed-phone" />
+    <Form.Pick<Record<string, () => void>, { tone: ">" }, "a>b"> testId="typed-nested" />
+    <Pick<"> testId='inside-type-text' "> />
+  </>
+);
+export const options = [{ testId: "object-field" }];
+"#,
+        )
+        .expect("write");
+
+        let present = [
+            "prop-phone",
+            "tmpl-target-*",
+            "tmpl-row-*-answer-*",
+            "typed-phone",
+            "typed-nested",
+        ];
+        let absent = [
+            "prop-ghost",
+            "prop-*",
+            "tmpl-*",
+            "tmpl-target",
+            "tmpl-target-abc",
+            "tmpl-ghost-*",
+            "tmpl-row-*",
+            "intrinsic-prop",
+            "other-attr",
+            "object-field",
+            "*",
+            "*-suffix",
+            "tmpl-call-*",
+            "inside-type-text",
+        ];
+        let fm = root.join("map.md");
+        let body: String = present
+            .iter()
+            .chain(&absent)
+            .map(|id| format!("`testid:{id}`\n"))
+            .collect();
+        fs::write(&fm, body).expect("write");
+
+        let report = verify_feature_map(root, &fm);
+        let missing: Vec<&str> = report.missing.iter().map(|m| m.value.as_str()).collect();
+        assert_eq!(missing, absent);
     }
 
     #[test]

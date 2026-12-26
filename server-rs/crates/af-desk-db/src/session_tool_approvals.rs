@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::migrate::{DbError, DeskDb};
+use crate::read::{allowed_projects_param, session_in_allowed_projects};
 
 pub const TOOL_APPROVAL_STATUS_PENDING: &str = "pending";
 pub const TOOL_APPROVAL_STATUS_APPROVED: &str = "approved";
@@ -296,7 +297,7 @@ impl DeskDb {
             });
         }
         let tool_input_json = serde_json::to_string(&canonicalize_json(input.tool_input))?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let estop_raw: Option<String> = tx
@@ -367,60 +368,38 @@ impl DeskDb {
         status: Option<&str>,
         now_rfc3339: &str,
     ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
+        self.list_session_tool_approvals_in_projects(session_id, status, None, now_rfc3339)
+    }
+
+    pub fn list_session_tool_approvals_in_projects(
+        &self,
+        session_id: Option<&str>,
+        status: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+        now_rfc3339: &str,
+    ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
         self.with_conn(|conn| {
             expire_stale_pending_rows(conn, now_rfc3339)?;
             let status_filter = status
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
             let session_filter = session_id.map(str::trim).filter(|s| !s.is_empty());
-            let mut rows = Vec::new();
-            match (session_filter, status_filter) {
-                (Some(sid), Some(st)) => {
-                    let sql = format!(
-                        "SELECT {SELECT_COLUMNS} FROM session_tool_approvals \
-                         WHERE session_id = ?1 AND status = ?2 \
-                         ORDER BY created_at DESC LIMIT 200"
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let iter = stmt.query_map(params![sid, st], map_row)?;
-                    for item in iter {
-                        rows.push(item?);
-                    }
-                }
-                (Some(sid), None) => {
-                    let sql = format!(
-                        "SELECT {SELECT_COLUMNS} FROM session_tool_approvals \
-                         WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200"
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let iter = stmt.query_map(params![sid], map_row)?;
-                    for item in iter {
-                        rows.push(item?);
-                    }
-                }
-                (None, Some(st)) => {
-                    let sql = format!(
-                        "SELECT {SELECT_COLUMNS} FROM session_tool_approvals \
-                         WHERE status = ?1 ORDER BY created_at DESC LIMIT 200"
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let iter = stmt.query_map(params![st], map_row)?;
-                    for item in iter {
-                        rows.push(item?);
-                    }
-                }
-                (None, None) => {
-                    let sql = format!(
-                        "SELECT {SELECT_COLUMNS} FROM session_tool_approvals \
-                         ORDER BY created_at DESC LIMIT 200"
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let iter = stmt.query_map([], map_row)?;
-                    for item in iter {
-                        rows.push(item?);
-                    }
-                }
-            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SELECT_COLUMNS} FROM session_tool_approvals \
+                 WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR status = ?2) AND {} \
+                 ORDER BY created_at DESC LIMIT 200",
+                session_in_allowed_projects("session_tool_approvals.session_id", 3)
+            ))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        session_filter,
+                        status_filter,
+                        allowed_projects_param(allowed_project_ids)
+                    ],
+                    map_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
     }
@@ -448,7 +427,7 @@ impl DeskDb {
             });
         }
         let approval_id = input.approval_id.trim();
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(existing) = select_by_id(&tx, approval_id)? else {
@@ -540,7 +519,7 @@ impl DeskDb {
         now_rfc3339: &str,
     ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
         let approval_id = approval_id.trim();
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
@@ -573,7 +552,7 @@ impl DeskDb {
         now_rfc3339: &str,
     ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
         let approval_id = approval_id.trim();
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
@@ -607,7 +586,7 @@ impl DeskDb {
         reason: &str,
         now_rfc3339: &str,
     ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut ids = Vec::new();
@@ -753,7 +732,7 @@ impl DeskDb {
         reason: &str,
         now_rfc3339: &str,
     ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expired =
@@ -770,7 +749,7 @@ impl DeskDb {
         if !is_valid_hex_64(&normalized_hash) {
             return Ok(false);
         }
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(existing) = select_by_id(&tx, input.approval_id.trim())? else {

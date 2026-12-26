@@ -1,4 +1,4 @@
-import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+import { type AfOperationResult, AfStartRefusalDiagnostic } from "@codeden/contracts";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -15,6 +15,7 @@ export interface ApiRequestErrorDetails {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 }
 
 export function capabilityDetails(payload: unknown): ApiRequestErrorDetails | undefined {
@@ -42,6 +43,7 @@ export class ApiRequestError extends Error {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 
   constructor(
     readonly status: number,
@@ -72,6 +74,9 @@ export class ApiRequestError extends Error {
       if ("conflictBody" in details) {
         this.conflictBody = details.conflictBody;
       }
+      if (details.response !== undefined) {
+        this.response = details.response;
+      }
       if (details.capability !== undefined) {
         this.capability = details.capability;
         this.capabilityReason = details.capabilityReason;
@@ -80,16 +85,47 @@ export class ApiRequestError extends Error {
   }
 }
 
+export function throwIfAfResultFailed(
+  op: string,
+  res: AfOperationResult,
+  reportsPartial = false,
+): void {
+  if (res.timedOut) {
+    throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
+      exitCode: res.code,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      timedOut: true,
+    });
+  }
+  if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new ApiRequestError(
+      200,
+      "af_failed",
+      detail
+        ? `af ${op} failed (exit ${res.code}): ${detail}`
+        : `af ${op} failed with exit code ${res.code}`,
+      {
+        exitCode: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timedOut: false,
+      },
+    );
+  }
+}
+
 function formatAfErrorMessage(
   base: string,
-  code: number,
+  code: number | null,
   stderr: string,
   stdout: string,
   timedOut: boolean,
 ): string {
   const detail = (code !== 0 || timedOut ? stderr || stdout : stderr).trim();
   const hasExit = new RegExp(`\\bexit(?:\\s+code)?\\s+${code}\\b`, "i").test(base);
-  const withExit = hasExit ? base : `${base} (exit ${code})`;
+  const withExit = code === null || hasExit ? base : `${base} (exit ${code})`;
   if (!detail || withExit.includes(detail)) return withExit;
   return `${withExit}: ${detail}`;
 }
@@ -202,7 +238,7 @@ export function createFetcher(
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+      throw new ApiRequestError(0, "network", "Can't reach the Nara server");
     }
     if (
       !res.ok &&
@@ -226,7 +262,7 @@ export function createFetcher(
               botId?: string;
             };
         feature?: string;
-        code?: number;
+        code?: number | null;
         stdout?: string;
         stderr?: string;
         timedOut?: boolean;
@@ -280,7 +316,8 @@ export function createFetcher(
             : payload.error
           : payload?.error?.message;
       const hasAfResult =
-        typeof payload?.code === "number" && typeof payload?.timedOut === "boolean";
+        (typeof payload?.code === "number" || payload?.code === null) &&
+        typeof payload.timedOut === "boolean";
       const fallbackCode = hasAfResult
         ? payload.timedOut
           ? "af_timeout"
@@ -290,7 +327,7 @@ export function createFetcher(
           : "http_error";
       const afDetails: ApiRequestErrorDetails | undefined = hasAfResult
         ? {
-            exitCode: payload.code,
+            exitCode: payload.code ?? undefined,
             stdout: typeof payload.stdout === "string" ? payload.stdout : "",
             stderr: typeof payload.stderr === "string" ? payload.stderr : "",
             timedOut: payload.timedOut,
@@ -321,7 +358,7 @@ export function createFetcher(
           ? formatAfErrorMessage(
               errMessage ??
                 (afDetails.timedOut ? `${method} ${path} timed out` : `${method} ${path} failed`),
-              afDetails.exitCode ?? 0,
+              afDetails.exitCode ?? null,
               afDetails.stderr ?? "",
               afDetails.stdout ?? "",
               afDetails.timedOut ?? false,
@@ -335,11 +372,12 @@ export function createFetcher(
         onUnauthorized(errCode ?? "unauthorized");
       }
       const capabilityInfo = capabilityDetails(payload);
+      const details = capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails;
       throw new ApiRequestError(
         res.status,
         errCode ?? fallbackCode,
         finalMessage,
-        capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails,
+        res.status === 403 ? { ...details, response: res } : details,
       );
     }
     return res;

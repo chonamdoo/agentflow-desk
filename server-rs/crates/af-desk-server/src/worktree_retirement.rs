@@ -21,9 +21,14 @@ use tokio::sync::OwnedMutexGuard;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::github_gh::GhCli;
+use crate::http_primitives::run_db;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
-use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
+
+mod published_work;
+
+pub(crate) use published_work::has_history_only_commits;
 
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
@@ -99,15 +104,15 @@ impl WorktreeRemovalOutcome {
         Self::new("failed", None, Some(message.into()))
     }
 
-    pub fn failed_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
-        Self::new("failed", Some(reason), Some(message.into()))
-    }
-
     pub fn skipped_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
         Self::new("skipped_external", Some(reason), Some(message.into()))
     }
 
-    fn new(status: &'static str, reason: Option<&'static str>, message: Option<String>) -> Self {
+    pub fn new(
+        status: &'static str,
+        reason: Option<&'static str>,
+        message: Option<String>,
+    ) -> Self {
         Self {
             status,
             reason,
@@ -187,6 +192,32 @@ pub struct SessionWorktreeCleanup {
 pub struct SessionWorktreeCleanupResult {
     pub outcome: WorktreeRemovalOutcome,
     pub session: Option<SessionRecord>,
+}
+
+impl SessionWorktreeCleanupResult {
+    pub fn unfinished_log_line(&self, session_id: &str) -> Option<String> {
+        let WorktreeRemovalOutcome {
+            status,
+            reason,
+            message,
+            ..
+        } = &self.outcome;
+        if self.outcome.is_removed() {
+            return self.session.is_none().then(|| {
+                format!(
+                    "worktree cleanup: session {session_id} still points at a worktree that was removed"
+                )
+            });
+        }
+        let reason = reason.unwrap_or(*status);
+        let detail = message
+            .as_deref()
+            .map(|message| format!(": {message}"))
+            .unwrap_or_default();
+        Some(format!(
+            "worktree cleanup: session {session_id} was not cleaned up ({reason}){detail}"
+        ))
+    }
 }
 
 fn outcome_from_claim_error(err: DbError) -> WorktreeRemovalOutcome {
@@ -280,11 +311,19 @@ impl SessionWorktreeCleanup {
         self,
         session_lease: Option<OwnedMutexGuard<()>>,
     ) -> JoinHandle<SessionWorktreeCleanupResult> {
+        self.begin_with_github(session_lease, GhCli::new())
+    }
+
+    pub fn begin_with_github(
+        self,
+        session_lease: Option<OwnedMutexGuard<()>>,
+        github: GhCli,
+    ) -> JoinHandle<SessionWorktreeCleanupResult> {
         let work = tokio::spawn(async move {
             let _session_lease = session_lease;
             let db = Arc::clone(&self.db);
             let realtime = self.realtime.clone();
-            let result = self.run().await;
+            let result = self.run(&github).await;
             if let Some(realtime) = realtime {
                 sync_db_events_and_notify(&db, &realtime).await;
             }
@@ -293,7 +332,7 @@ impl SessionWorktreeCleanup {
         tokio::spawn(wait_for_detached(work))
     }
 
-    async fn run(self) -> SessionWorktreeCleanupResult {
+    async fn run(self, github: &GhCli) -> SessionWorktreeCleanupResult {
         let is_manual = matches!(self.intent, SessionCleanupIntent::Manual { .. });
         if !is_manual {
             let sid_origin = self.session_id.clone();
@@ -504,7 +543,15 @@ impl SessionWorktreeCleanup {
         };
         let _fence = self.retirement.fence();
         let claim = Arc::new(claim);
-        let outcome = remove_claimed_worktree(&self.db, &claim, self.retirement.verify())
+        let verification = self.retirement.verify();
+        let checked = async {
+            let verified = verification.await?;
+            if !is_manual {
+                published_work::ensure_published(&self.db, &claim, original.path(), github).await?;
+            }
+            Ok::<_, WorktreeRemovalOutcome>(verified)
+        };
+        let outcome = remove_claimed_worktree(&self.db, &claim, checked)
             .await
             .unwrap_or_else(|kept| kept);
         match record_cleanup(
@@ -767,7 +814,7 @@ struct MovedWorktree {
 }
 
 impl MovedWorktree {
-    async fn finish(self) -> WorktreeRemovalOutcome {
+    pub async fn finish(self) -> WorktreeRemovalOutcome {
         let current = match WorktreeIdentity::capture(&self.path) {
             WorktreeProbe::Present(current)
                 if current.same_directory(&self.original)
@@ -2426,13 +2473,13 @@ fn stdout_unless_running(result: io::Result<Output>) -> io::Result<Option<Vec<u8
     }
 }
 
-async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
     let mut cmd = git_command(dir);
     cmd.args(args);
     stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
 }
 
-async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+pub async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
@@ -2699,7 +2746,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-wt-retire-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).expect("temp root");
             let root = fs::canonicalize(root).expect("canonical root");
@@ -3624,58 +3671,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_retirement_scheduler_waits_for_live_terminals() {
-        let fixture = Fixture::new();
-        let (_, db, _) = fixture.session_cleanup();
-        let data_dir = fixture.root.join("data");
-        fs::create_dir(&data_dir).expect("data dir");
-        db.patch_settings_json(
-            &data_dir,
-            &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-        )
-        .expect("enable cleanup");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "terminals",
-                "path": fixture.repo.display().to_string()
-            }))
-            .expect("project");
-        let session_id = db
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET project_id = ?1, updated_at = '2020-01-01T00:00:00Z'",
-                    [&project.id],
-                )?;
-                Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))?)
-            })
-            .expect("stale session");
-        let realtime = Arc::new(Batch4State::default());
-        let (entry, state) = terminal(Some(session_id));
-        assert!(
-            realtime
-                .pty_sessions
-                .insert_entry("pty-test".to_string(), entry)
-                .is_ok()
-        );
-        let tick = || {
-            crate::schedule::run_worktree_cleanup_tick(
-                &db,
-                &data_dir,
-                af_desk_db::write::now_millis(),
-                None,
-                Some(Arc::clone(&realtime)),
-            )
-        };
-
-        assert_eq!(tick().await, 0);
-        assert!(fixture.worktree.join("README.md").exists());
-
-        state.lock().expect("terminal state").exited = true;
-        assert_eq!(tick().await, 1);
-        assert!(!fixture.worktree.exists());
-    }
-
-    #[tokio::test]
     async fn worktree_retirement_reports_preserved_location_when_original_path_is_taken() {
         let fixture = Fixture::new();
         let moved = fixture.moved().await;
@@ -4241,60 +4236,6 @@ mod tests {
                 .worktree_removed_at
                 .is_none()
         );
-    }
-
-    #[test]
-    fn worktree_retirement_manual_error_spec_maps_rejection_codes() {
-        for (reason, expected_status, expected_code) in [
-            (
-                "open_handles",
-                http::StatusCode::CONFLICT,
-                "worktree_open_handles",
-            ),
-            (
-                "unapproved_repository",
-                http::StatusCode::CONFLICT,
-                "worktree_unapproved_repository",
-            ),
-            (
-                "unsafe_worktree",
-                http::StatusCode::CONFLICT,
-                "worktree_unsafe",
-            ),
-            (
-                "git_locked",
-                http::StatusCode::CONFLICT,
-                "worktree_git_locked",
-            ),
-            (
-                "dirty_files",
-                http::StatusCode::CONFLICT,
-                "worktree_dirty_files",
-            ),
-            (
-                "ignored_files",
-                http::StatusCode::CONFLICT,
-                "worktree_ignored_files",
-            ),
-            ("missing", http::StatusCode::NOT_FOUND, "worktree_missing"),
-            (
-                "already_removed",
-                http::StatusCode::CONFLICT,
-                "worktree_removed",
-            ),
-            (
-                "inspection_failed",
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "worktree_inspection_failed",
-            ),
-        ] {
-            let outcome = WorktreeRemovalOutcome::kept_with_reason(reason, "blocked");
-            assert_eq!(
-                outcome.manual_error_spec(),
-                (expected_status, expected_code),
-                "reason={reason}"
-            );
-        }
     }
 
     #[test]

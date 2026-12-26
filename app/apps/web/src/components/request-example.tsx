@@ -17,7 +17,11 @@ export function RequestHeading({
 }) {
   return (
     <div className="request-heading">
-      {icon ?? <Logo tile size={shellMetrics.homeLogo} className="mb-[var(--s4u)]" />}
+      {icon === undefined ? (
+        <Logo tile size={shellMetrics.homeLogo} className="mb-[var(--s4u)]" />
+      ) : (
+        icon
+      )}
       <div className="flex max-w-full items-center justify-center gap-2">
         <h2 className="min-w-0">{title}</h2>
         {badge}

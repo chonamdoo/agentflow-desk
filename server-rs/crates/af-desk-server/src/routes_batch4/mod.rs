@@ -149,8 +149,17 @@ pub async fn try_handle_batch4_http(
     decoded_path: &str,
     ctx: &Batch4HttpContext<'_>,
 ) -> Option<Batch4HttpOutcome> {
+    let computer_ctx = crate::computer_use::routes::ComputerHttpContext {
+        db: ctx.db,
+        realtime: ctx.realtime,
+        computer_use: ctx.computer_use,
+        csp_host: ctx.csp_host,
+        skip_csp: ctx.skip_csp,
+        body: ctx.body,
+    };
     if let Some(resp) =
-        crate::computer_use::routes::try_handle_computer_http(method, decoded_path, ctx).await
+        crate::computer_use::routes::try_handle_computer_http(method, decoded_path, &computer_ctx)
+            .await
     {
         return Some(Batch4HttpOutcome::Buffered(resp));
     }
@@ -184,6 +193,7 @@ pub async fn try_handle_batch4_http(
 pub struct Batch4WsParams<'a> {
     pub personal: Option<crate::personal_access::PersonalSocket>,
     pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
+    pub project_scope: crate::approved_recall::RecallProjectScope,
     pub owner: bool,
     pub parts: &'a http::request::Parts,
     pub decoded_path: &'a str,
@@ -270,6 +280,7 @@ pub fn try_handle_batch4_ws(
     let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
     let owner = params.owner;
+    let project_scope = params.project_scope;
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
@@ -280,6 +291,7 @@ pub fn try_handle_batch4_ws(
             crate::features::browser_live::workbench_ws::serve_workbench_browser_ws(
                 upgraded,
                 owner,
+                project_scope,
                 db,
                 live_browser,
                 raw_query,
@@ -297,6 +309,7 @@ pub fn try_handle_batch4_ws(
                     data_dir,
                     personal: params.personal,
                     subagent_control: params.subagent_control,
+                    project_scope,
                 },
             )
             .await;

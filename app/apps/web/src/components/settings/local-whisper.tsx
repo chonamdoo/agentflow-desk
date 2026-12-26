@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { useClient } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export const LOCAL_STT_KEY = ["voice", "local"] as const;
@@ -59,12 +60,32 @@ export function useLocalSttActions() {
   };
 }
 
+export function localSttNeedsSetup(status: LocalSttStatus | undefined): boolean {
+  if (!status) return false;
+  const { state, totalBytes } = status.runtime;
+  return !status.supported || state === "failed" || (state === "missing" && totalBytes === 0);
+}
+
+export function localSttCanRun(status: LocalSttStatus | undefined): boolean {
+  return status !== undefined && !localSttNeedsSetup(status);
+}
+
+export function localSttProblem(status: LocalSttStatus | undefined): string | null {
+  if (!status || !localSttNeedsSetup(status)) return null;
+  return (
+    status.unsupportedReason ??
+    status.runtime.error ??
+    "No whisper-cli program at the configured path"
+  );
+}
+
 const percent = (received: number, total: number) =>
   total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : 0;
 
 /** One line describing where a model stands, e.g. `Downloading 42% of 57.0 MB`. */
 export function modelStatusText(status: LocalSttStatus, model: LocalSttModel): string {
-  if (!status.supported) return status.unsupportedReason ?? "Not available on this machine";
+  const problem = localSttProblem(status);
+  if (problem) return problem;
   if (model.state === "downloading") {
     if (status.runtime.state === "downloading") {
       return `Downloading the Whisper runtime… ${percent(status.runtime.receivedBytes, status.runtime.totalBytes)}%`;
@@ -128,11 +149,13 @@ export function WhisperModelStatus({
   status: LocalSttStatus | undefined;
   modelId: WhisperModelId;
 }) {
+  const { t } = useI18n();
   const actions = useLocalSttActions();
   const model = status?.models.find((m) => m.id === modelId);
   if (!status || !model) {
     return <div className="text-2xs text-muted-foreground">Checking local Whisper…</div>;
   }
+  const canRun = localSttCanRun(status);
   const downloading = model.state === "downloading";
   const progress =
     status.runtime.state === "downloading"
@@ -144,7 +167,7 @@ export function WhisperModelStatus({
         <div
           className={cn(
             "truncate text-2xs",
-            model.state === "failed" || !status.supported
+            model.state === "failed" || !canRun
               ? "text-status-failed/90"
               : model.state === "installed"
                 ? "text-status-done"
@@ -163,19 +186,19 @@ export function WhisperModelStatus({
           </div>
         )}
       </div>
-      {status.supported && model.state === "missing" && (
+      {canRun && model.state === "missing" && (
         <Button size="sm" variant="outline" onClick={() => void actions.download(model.id)}>
           <Download /> {model.receivedBytes > 0 ? "Resume" : "Download"}
         </Button>
       )}
-      {status.supported && model.state === "failed" && (
+      {canRun && model.state === "failed" && (
         <Button size="sm" variant="outline" onClick={() => void actions.download(model.id)}>
-          <RotateCw /> Retry
+          <RotateCw /> {t("update.retry")}
         </Button>
       )}
       {downloading && (
         <Button size="sm" variant="ghost" onClick={() => void actions.remove(model.id)}>
-          <Loader2 className="animate-spin" /> Cancel
+          <Loader2 className="animate-spin" /> {t("ambient.cancel")}
         </Button>
       )}
       {model.state === "installed" && (
@@ -183,10 +206,10 @@ export function WhisperModelStatus({
           size="sm"
           variant="ghost"
           className="text-muted-foreground"
-          aria-label={`Delete the ${model.label} model`}
+          aria-label={t("localWhisper.deleteModel", { label: model.label })}
           onClick={() => void actions.remove(model.id)}
         >
-          <Trash2 /> Delete
+          <Trash2 /> {t("common.delete")}
         </Button>
       )}
     </div>

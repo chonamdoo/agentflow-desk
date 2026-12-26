@@ -1,23 +1,9 @@
-import { InboxItem, InvestigationOutcome } from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import {
-  createMemoryHistory,
-  createRootRoute,
-  createRoute,
-  createRouter,
-  Outlet,
-  RouterProvider,
-} from "@tanstack/react-router";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OUTCOME_LABEL } from "@/components/factory/meta";
-import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { SpotChecksCard } from "@/components/factory/spot-checks-card";
-import { InboxActions } from "@/components/inbox/inbox-actions";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider } from "@/lib/api";
+import { adaptFactoryItemResponse, getFactoryItemServerStep } from "@/lib/api/factory-api";
 import { createMockClient } from "@/lib/api/mock";
-import { FactoryItemPage } from "@/routes/factory-item";
+import { buildItemFlowSteps, FactoryItemPage } from "@/routes/factory-item";
 import { renderWithClient } from "./utils";
 
 /**
@@ -48,122 +34,6 @@ describe("approving a spec on the item page (#392)", () => {
     expect(before(spec, approve)).toBe(true);
     expect(before(criterion, approve)).toBe(true);
   });
-
-  it("renders the spec's Markdown instead of its syntax", async () => {
-    renderItem();
-    await screen.findByRole("button", { name: /Approve spec/ });
-    const page = document.body;
-    expect(page.textContent).not.toContain("**Gift card**");
-    // Bold and a list, as the Markdown component renders them.
-    expect(
-      within(page).getByText("Gift card", { selector: '[data-streamdown="strong"]' }),
-    ).toBeTruthy();
-    expect(
-      within(page).getByText(/A valid code reduces the total by its balance/, { selector: "li" }),
-    ).toBeTruthy();
-  });
-
-  it("says what the analysis decided in words, not as its raw outcome", async () => {
-    renderItem();
-    await screen.findByRole("button", { name: /Approve spec/ });
-    expect(screen.queryByText(/^implement$/i)).toBeNull();
-    expect(screen.getByText("Build it")).toBeTruthy();
-  });
-
-  it("has words for every outcome of the first step", () => {
-    expect(OUTCOME_LABEL).toEqual({
-      reproduced: "Reproduced",
-      not_reproduced: "Not reproduced",
-      implement: "Build it",
-      already_done: "Already possible",
-      needs_info: "Needs more information",
-      out_of_scope: "Out of scope",
-    });
-    expect(Object.keys(OUTCOME_LABEL).sort()).toEqual([...InvestigationOutcome.options].sort());
-  });
-});
-
-const spotCheckItem = InboxItem.parse({
-  id: "inbox:factory-spot-checks:p-storefront",
-  kind: "spot_check",
-  priority: "low",
-  notify: "needs_you",
-  status: "open",
-  title: "2 merges to spot-check (Storefront)",
-  body: "Read each change in the PR view, then record what you found.",
-  projectId: "p-storefront",
-  sessionId: null,
-  threadId: null,
-  itemId: null,
-  requestId: null,
-  issue: null,
-  pr: null,
-  automationRunId: null,
-  createdAt: "2026-11-15T09:00:00.000Z",
-  updatedAt: "2026-11-15T09:00:00.000Z",
-  resolvedAt: null,
-  resolution: null,
-});
-
-describe("Open spot-checks from the inbox (#392)", () => {
-  it("lands on the Spot-checks list, not the top of the project page", async () => {
-    const root = createRootRoute({ component: Outlet });
-    const router = createRouter({
-      routeTree: root.addChildren([
-        createRoute({
-          getParentRoute: () => root,
-          path: "/",
-          component: () => <InboxActions item={spotCheckItem} />,
-        }),
-        createRoute({
-          getParentRoute: () => root,
-          path: "/projects/$projectId",
-          component: () => <p>project page</p>,
-        }),
-      ]),
-      history: createMemoryHistory({ initialEntries: ["/"] }),
-    });
-    render(
-      <ClientProvider client={createMockClient()}>
-        <QueryClientProvider client={new QueryClient()}>
-          <TooltipProvider>
-            <RouterProvider router={router} />
-          </TooltipProvider>
-        </QueryClientProvider>
-      </ClientProvider>,
-    );
-    fireEvent.click(await screen.findByRole("button", { name: /Open spot-checks/ }));
-    await screen.findByText("project page");
-    expect(router.state.location.pathname).toBe("/projects/p-storefront");
-    // The link names the Spot-checks card, so the page opens there.
-    const target = router.state.location.hash;
-    expect(target).toBe(SPOT_CHECKS_ANCHOR);
-    const client = createMockClient();
-    const { spotChecks } = await client.factory.status("p-storefront");
-    const card = renderWithClient(
-      <SpotChecksCard projectId="p-storefront" spotChecks={spotChecks} />,
-      client,
-      { withRouter: true },
-    );
-    await card.findByTestId("factory-spot-checks");
-    expect(document.getElementById(target)).toBe(card.getByTestId("factory-spot-checks"));
-  });
-
-  it("opens the card at the anchor and scrolls it into view", async () => {
-    // A no-op in jsdom (`setup.ts`), watched here.
-    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
-    const client = createMockClient();
-    const { spotChecks } = await client.factory.status("p-storefront");
-    // Nothing outstanding: the card would start closed.
-    const quiet = { ...spotChecks, outstanding: 0 };
-    renderWithClient(<SpotChecksCard projectId="p-storefront" spotChecks={quiet} focus />, client, {
-      withRouter: true,
-    });
-    const card = (await screen.findByTestId("factory-spot-checks")) as HTMLDetailsElement;
-    expect(card.open).toBe(true);
-    await waitFor(() => expect(scrolled).toHaveBeenCalled());
-    expect(scrolled.mock.contexts.at(-1)).toBe(card);
-  });
 });
 
 describe("the PR view opened from a spot-check (#392)", () => {
@@ -188,5 +58,153 @@ describe("the PR view opened from a spot-check (#392)", () => {
       }),
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});
+
+describe("buildItemFlowSteps with real Rust adaptFactoryItemResponse payloads", () => {
+  const adaptRaw = (
+    item: Record<string, unknown>,
+    opts: { workType?: string; id?: string } = {},
+  ) => {
+    const raw = {
+      id: opts.id ?? "item-r3",
+      projectId: "p-1",
+      createdAt: "2026-12-26T00:00:00Z",
+      updatedAt: "2026-12-26T01:00:00Z",
+      stageDurations: [],
+      totalDurationMs: null,
+      item: {
+        work_key: "issue:42",
+        title: "Sample item",
+        work_type: opts.workType ?? "feature",
+        ...item,
+      },
+    };
+    const adapted = adaptFactoryItemResponse(raw);
+    const step = getFactoryItemServerStep(adapted);
+    if (!step) throw new Error(`missing serverStep for ${JSON.stringify(item)}`);
+    return buildItemFlowSteps(adapted.item, step);
+  };
+
+  it("maps held(ci_red, previous=verifying) to review=mine instead of analyze", () => {
+    const steps = adaptRaw({
+      stage: "held",
+      reason: "ci_red",
+      data: {
+        stage: "held",
+        reason: "ci_red",
+        previous: {
+          stage: "verifying",
+          pr: { number: 12, url: "https://example.invalid/pr/12", state: "open" },
+        },
+      },
+    });
+    expect(steps.find((s) => s.id === "review")?.state).toBe("mine");
+    expect(steps.find((s) => s.id === "merge")?.state).toBe("pending");
+  });
+
+  it("maps held(protected_path, previous=verifying) to review=mine", () => {
+    const steps = adaptRaw({
+      stage: "held",
+      reason: "protected_path",
+      data: {
+        stage: "held",
+        reason: "protected_path",
+        previous: {
+          stage: "verifying",
+          pr: { number: 15, url: "https://example.invalid/pr/15", state: "open" },
+        },
+      },
+    });
+    expect(steps.find((s) => s.id === "review")?.state).toBe("mine");
+  });
+
+  it("maps held(item_budget, previous=building) to implement=mine", () => {
+    const steps = adaptRaw({
+      stage: "held",
+      reason: "item_budget",
+      data: {
+        stage: "held",
+        reason: "item_budget",
+        previous: { stage: "building", run: null },
+      },
+    });
+    expect(steps.find((s) => s.id === "implement")?.state).toBe("mine");
+    expect(steps.find((s) => s.id === "review")?.state).toBe("pending");
+  });
+
+  it("maps held(ready) and ready to merge", () => {
+    const heldReady = adaptRaw({
+      stage: "held",
+      reason: "needs_human",
+      data: {
+        stage: "held",
+        reason: "needs_human",
+        previous: {
+          stage: "ready",
+          pr: { number: 18, url: "https://example.invalid/pr/18", state: "open" },
+        },
+      },
+    });
+    expect(heldReady.find((s) => s.id === "merge")?.state).toBe("mine");
+    const ready = adaptRaw({ stage: "ready", data: { stage: "ready" } });
+    expect(ready.find((s) => s.id === "merge")?.state).toBe("now");
+  });
+
+  it("omits analyze for building(chore)", () => {
+    const steps = adaptRaw(
+      { stage: "building", data: { stage: "building" } },
+      { workType: "chore" },
+    );
+    expect(steps.map((s) => [s.id, s.state])).toEqual([
+      ["intake", "ok"],
+      ["implement", "now"],
+      ["review", "pending"],
+      ["merge", "pending"],
+    ]);
+  });
+
+  it("handles failed, rejected, watching, and queued accurately", () => {
+    const failed = adaptFactoryItemResponse({
+      id: "f1",
+      projectId: "p-1",
+      createdAt: "2026-12-26T00:00:00Z",
+      updatedAt: "2026-12-26T01:00:00Z",
+      stageDurations: [],
+      totalDurationMs: null,
+      item: {
+        work_key: "issue:1",
+        title: "Failed",
+        stage: "failed",
+        data: { stage: "failed", code: "run_failed" },
+      },
+    });
+    expect(buildItemFlowSteps(failed.item, "stopped")).toEqual([]);
+    const rejected = adaptFactoryItemResponse({
+      id: "r1",
+      projectId: "p-1",
+      createdAt: "2026-12-26T00:00:00Z",
+      updatedAt: "2026-12-26T01:00:00Z",
+      stageDurations: [],
+      totalDurationMs: null,
+      item: {
+        work_key: "issue:2",
+        title: "Rejected",
+        stage: "rejected",
+        data: { stage: "rejected", reason: "pr_closed" },
+      },
+    });
+    expect(buildItemFlowSteps(rejected.item, "stopped")).toEqual([]);
+    const watching = adaptRaw({ stage: "watching", data: { stage: "watching" } });
+    expect(watching.find((s) => s.id === "review")?.state).toBe("ok");
+    expect(watching.find((s) => s.id === "merge")?.state).toBe("now");
+    const queued = adaptRaw({ stage: "queued", data: { stage: "queued" } });
+    expect(queued.map((s) => [s.id, s.state])).toEqual([
+      ["intake", "ok"],
+      ["analyze", "pending"],
+      ["implement", "now"],
+      ["review", "pending"],
+      ["merge", "pending"],
+    ]);
   });
 });

@@ -1,7 +1,10 @@
+use crate::approved_recall::RecallProjectScope;
 use crate::automation_engine::{
     automation_to_list_item, normalize_trigger_for_contract, parse_markdown_automation_item,
     slugify, validate_trigger_spec,
 };
+use crate::features::read_api::registry::Registry;
+pub use crate::mobile_project_scope::retain_automations;
 use crate::schedule::ParsedCron;
 use af_desk_db::models::AutomationRecord;
 use af_desk_db::{DbError, DeskDb, read_automations_enabled, read_settings_json};
@@ -390,18 +393,24 @@ pub fn list_upcoming_runs(
     db: &DeskDb,
     data_dir: &Path,
     project_id_filter: Option<&str>,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
     limit: usize,
 ) -> Result<Value, DbError> {
     if !read_automations_enabled(&read_settings_json(data_dir)) {
         return Ok(json!([]));
     }
-    upcoming_for_automations(db, &db.list_automations()?, project_id_filter, limit)
+    let mut automations = db.list_automations()?;
+    retain_automations(db, aliases, scope, &mut automations)?;
+    upcoming_for_automations(db, &automations, project_id_filter, aliases, scope, limit)
 }
 
-pub(crate) fn upcoming_for_automations(
+pub fn upcoming_for_automations(
     db: &DeskDb,
     automations: &[AutomationRecord],
     project_id_filter: Option<&str>,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
     limit: usize,
 ) -> Result<Value, DbError> {
     if !automations
@@ -465,6 +474,9 @@ pub(crate) fn upcoming_for_automations(
         let wk = scheduled_work_key(auto);
 
         for scope_pid in scopes {
+            if !scope.allows_or_projectless(scope_pid.as_deref(), aliases) {
+                continue;
+            }
             let eff = crate::automation_engine::resolve_project_schedule_state(
                 auto,
                 scope_pid.as_deref(),

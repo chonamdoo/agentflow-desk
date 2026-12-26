@@ -11,6 +11,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { money, tokens } from "./format";
 
 const SOURCE_LABELS: Record<UsageSessionRow["source"], string> = {
@@ -31,6 +32,7 @@ export function TopSessionsTable({
   empty?: string;
   limit?: number;
 }) {
+  const { lang } = useI18n();
   if (sessions.length === 0) {
     return <p className="py-8 text-center text-xs text-muted-foreground">{empty}</p>;
   }
@@ -53,14 +55,14 @@ export function TopSessionsTable({
               <Link
                 to="/sessions/$sessionId"
                 params={{ sessionId: s.sessionId }}
-                className="t-ui block truncate text-fg hover:underline"
+                className="nara-focus-inset t-ui block truncate rounded-[var(--r-sm)] text-[var(--fg)] hover:underline"
               >
                 {s.title}
               </Link>
               <span className="flex items-center gap-1.5 text-3xs text-fg4">
                 {s.projectName ?? (s.role === "orchestrator" ? "Orchestrator" : "No project")}
                 <span className="opacity-50">·</span>
-                {ago(s.lastAt)}
+                {ago(s.lastAt, lang)}
                 {s.pr && (
                   <span className="inline-flex items-center gap-0.5">
                     <span className="opacity-50">·</span>

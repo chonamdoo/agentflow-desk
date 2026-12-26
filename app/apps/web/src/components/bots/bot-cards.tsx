@@ -1,5 +1,10 @@
-import type { OutboundSendPreview } from "@codeden/contracts";
+import {
+  type OutboundSendPreview,
+  type SkillScriptDetails,
+  SkillScriptDetailsSchema,
+} from "@codeden/contracts";
 import { useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotCharacter, type BotCharacterState } from "./bot-character";
@@ -74,6 +79,7 @@ export interface BotCardItem {
   afWorkflowHref?: string;
   questionOptions?: string[];
   sendPreview?: OutboundSendPreview;
+  skillScript?: SkillScriptDetails;
 }
 
 export interface CardTicketDispatch {
@@ -103,6 +109,17 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
     parts.push(`검사: ${descriptor.wallKind}`);
   }
   return parts.join(" · ");
+}
+
+export function isStoppedRunCard(card: BotCardItem): boolean {
+  return card.source === "needs_you_run" && card.descriptor.actionClass === "resume_run";
+}
+
+function formatScriptFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const CARD_KIND_META: Record<
@@ -170,12 +187,29 @@ export interface BotCardViewProps {
   card: BotCardItem;
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
   gateBlocked?: boolean;
+  submitting?: boolean;
+  error?: string;
 }
 
-export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: BotCardViewProps) {
+export function BotCardView({
+  card,
+  onDispatchTicket,
+  gateBlocked = false,
+  submitting = false,
+  error,
+}: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const { t } = useI18n();
+  const skillScriptParsed = card.skillScript
+    ? SkillScriptDetailsSchema.safeParse(card.skillScript)
+    : null;
+  const skillScript = skillScriptParsed?.success ? skillScriptParsed.data : undefined;
+  const stoppedRun = isStoppedRunCard(card);
+  const actions: BotCardActionSpec[] = stoppedRun
+    ? [{ id: "deny", action: "deny", label: t("bots.cancelStoppedRun"), variant: "danger" }]
+    : (card.actions ?? []);
   const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
@@ -189,7 +223,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
     !isAfReadOnlyLink && (resolvedKind === "approval" || resolvedKind === "takeover");
 
   const triggerAction = (action: BotCardActionType) => {
-    if (isAfReadOnlyLink) return;
+    if (isAfReadOnlyLink || submitting) return;
     if (card.kind === "signoff" && action === "signoff" && !confirmedHuman) return;
     if (card.kind === "question" && action === "answer" && !selectedOption) return;
     onDispatchTicket({
@@ -202,6 +236,131 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
       ...(card.kind === "signoff" ? { confirmedHuman } : {}),
     });
   };
+
+  if (skillScript) {
+    return (
+      <article
+        data-testid={`bot-card-${card.cardId}`}
+        data-card-kind={card.kind}
+        data-skill-script="true"
+        className="ds-card-enter ds-amber-rim flex flex-col gap-[var(--s3u)] rounded-[var(--r-xl)] bg-[var(--s1,var(--card))] p-[var(--s4u)]"
+      >
+        <header className="flex flex-wrap items-start gap-[var(--s2_5u)]">
+          <BotCharacter
+            seed={`${card.botId}:${card.botName}`}
+            state={meta.characterState}
+            size={30}
+            ground="var(--s1, var(--card))"
+            testId={`bot-card-avatar-${card.cardId}`}
+          />
+          <div className="min-w-0 flex-1">
+            <h3 className="break-keep text-[length:var(--t-title)] leading-[var(--lh-title)] font-semibold text-foreground">
+              {t("bots.skillScript.title")}
+            </h3>
+            <p className="mt-[var(--s0_5u)] break-words text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] text-muted-foreground">
+              {card.botName} · {skillScript.skillName}
+            </p>
+          </div>
+          <ToneBadge tone={meta.tone} glyph={meta.glyph}>
+            {meta.label}
+          </ToneBadge>
+        </header>
+
+        <div
+          data-testid={`desk-action-summary-${card.cardId}`}
+          className="flex flex-col gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s3u)]"
+        >
+          <p className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
+            {t("bots.skillScript.filesHeading")}
+          </p>
+          <ul
+            data-testid={`skill-script-files-${card.cardId}`}
+            className="flex flex-col gap-[var(--s1_5u)]"
+          >
+            {skillScript.files.map((file) => (
+              <li
+                key={`${file.relPath}:${file.sha256}`}
+                className="flex items-start justify-between gap-[var(--s2u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)]"
+              >
+                <span className="min-w-0 flex-1 break-all font-mono text-foreground">
+                  {file.relPath}
+                </span>
+                <span className="shrink-0 font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums">
+                  {formatScriptFileSize(file.bytes)}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="break-keep text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] text-muted-foreground">
+            {t("bots.skillScript.keptUntil")}
+          </p>
+          <details
+            data-diagnostics-drawer="true"
+            className="border-t border-[var(--line,var(--border))] pt-[var(--s1_5u)] text-[length:var(--t-3xs)] text-muted-foreground"
+          >
+            <summary className="cursor-pointer select-none font-medium hover:text-foreground">
+              {t("bots.card.verificationDetails")}
+            </summary>
+            <dl className="kv mt-[var(--s1_5u)] text-[length:var(--t-3xs)]">
+              <dt className="font-semibold text-muted-foreground">skillId</dt>
+              <dd className="break-all font-mono text-foreground">{skillScript.skillId}</dd>
+              <dt className="font-semibold text-muted-foreground">tree sha256</dt>
+              <dd className="break-all font-mono text-foreground">
+                {skillScript.treeSha256.slice(0, 12)}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">payload sha256</dt>
+              <dd className="break-all font-mono text-foreground">
+                {(card.payloadSha256 ?? "").slice(0, 12)}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
+              <dd className="break-all font-mono text-foreground">
+                {card.policyEpoch} · {t("bots.card.expiresAt", { time: card.expiresAt })}
+              </dd>
+            </dl>
+          </details>
+        </div>
+
+        {viewOnly ? null : (
+          <div className="flex flex-wrap items-center gap-[var(--s2u)] pt-[var(--s0_5u)]">
+            {actions.map((act) => {
+              const label =
+                act.action === "approve"
+                  ? t("bots.skillScript.approve")
+                  : act.action === "deny"
+                    ? t("bots.skillScript.deny")
+                    : act.label;
+              const variant =
+                act.action === "approve"
+                  ? "primary"
+                  : act.action === "deny"
+                    ? "danger"
+                    : (act.variant ?? "secondary");
+              return (
+                <button
+                  key={act.id}
+                  type="button"
+                  disabled={submitting || (gateBlocked && act.action === "approve")}
+                  onClick={() => triggerAction(act.action)}
+                  className={`${ACTION_VARIANT_STYLES[variant]} max-md:min-h-[var(--sz-control-lg)]`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {error ? (
+          <p
+            role="alert"
+            className="text-[length:var(--t-2xs)] font-semibold break-words"
+            style={{ color: TONE_VARS.failed }}
+          >
+            {error}
+          </p>
+        ) : null}
+      </article>
+    );
+  }
 
   return (
     <article
@@ -256,7 +415,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
       >
         <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
           <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
-          <span>AgentFlow 검증 요약</span>
+          <span>Nara 검증 요약</span>
         </p>
         <div className="mb-2 break-keep text-[13px] leading-[19px] font-medium text-foreground">
           {verifiedSummary}
@@ -300,7 +459,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
           className="mt-2 border-t border-[var(--line,var(--border))] pt-1.5 text-[10.5px] text-muted-foreground"
         >
           <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-            검증 세부 정보
+            {t("bots.card.verificationDetails")}
           </summary>
           <dl className="kv mt-1.5 text-[10.5px]">
             <dt className="font-semibold text-muted-foreground">payload sha256</dt>
@@ -309,7 +468,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
             </dd>
             <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
             <dd className="font-mono break-all text-foreground">
-              {card.policyEpoch} · 만료 {card.expiresAt}
+              {card.policyEpoch} · {t("bots.card.expiresAt", { time: card.expiresAt })}
             </dd>
           </dl>
         </details>
@@ -342,6 +501,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
       ) : null}
 
       {!isAfReadOnlyLink &&
+      !stoppedRun &&
       card.kind === "question" &&
       card.questionOptions &&
       card.questionOptions.length > 0 ? (
@@ -387,6 +547,12 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
         </label>
       ) : null}
 
+      {stoppedRun ? (
+        <p className="text-[length:var(--t-ui)] break-keep text-foreground">
+          {t("bots.stoppedRun")}
+        </p>
+      ) : null}
+
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         {isAfReadOnlyLink ? (
           <div className="flex flex-col gap-1">
@@ -403,7 +569,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
             </span>
           </div>
         ) : (
-          (card.actions ?? []).map((act) => (
+          actions.map((act) => (
             <button
               key={act.id}
               type="button"
@@ -421,6 +587,15 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
           ))
         )}
       </div>
+      {error ? (
+        <p
+          role="alert"
+          className="text-[length:var(--t-2xs)] font-semibold break-words"
+          style={{ color: TONE_VARS.failed }}
+        >
+          {error}
+        </p>
+      ) : null}
     </article>
   );
 }

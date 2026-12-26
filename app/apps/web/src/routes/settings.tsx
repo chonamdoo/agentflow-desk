@@ -1,7 +1,6 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
-  AppWindow,
   ArrowLeft,
   Bell,
   BookmarkCheck,
@@ -9,6 +8,7 @@ import {
   ChartColumnBig,
   ChevronRight,
   Cpu,
+  DatabaseBackup,
   GitBranch,
   GitPullRequest,
   Home,
@@ -36,21 +36,22 @@ import {
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
+import { AutonomySettings } from "@/components/settings/autonomy-settings";
+import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import {
-  AutonomySettings,
   GeneralSettings,
   ProviderSettings,
   UtilitySettings,
 } from "@/components/settings/sections-core";
-import { DesktopSettings } from "@/components/settings/sections-desktop";
 import { GithubSettings } from "@/components/settings/sections-github";
 import { ImageSettings } from "@/components/settings/sections-images";
 import { NotificationSettings } from "@/components/settings/sections-media";
 import { NetworkSettings } from "@/components/settings/sections-network";
 import { VoiceSettings } from "@/components/settings/sections-voice";
+import { ServerDeploymentSection } from "@/components/settings/server-deployment-card";
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
@@ -62,8 +63,7 @@ import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { platform } from "@/lib/platform";
-import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
@@ -71,6 +71,8 @@ import { useWindowWidth } from "@/lib/viewport";
 import { resolveSidebarWidth } from "@/stores/layout";
 
 function CodingWorkflowSettingsCard() {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const projects = useSnapshotData((s) => s.projects, []);
   const afProjects = useSnapshotData((s) => s.af?.projects, []);
   const activeProjects = projects.filter((p) => !p.archivedAt);
@@ -87,22 +89,30 @@ function CodingWorkflowSettingsCard() {
 
   return (
     <SettingsSection
-      title="코딩 작업 흐름"
-      description="저장소별 코딩 작업 단계와 분기 조건을 확인하고 사용자 정의 작업 흐름을 편집합니다."
+      title={isKo ? "코딩 작업 흐름" : "Coding workflows"}
+      description={
+        isKo
+          ? "저장소별 코딩 작업 단계와 분기 조건을 확인하고 사용자 정의 작업 흐름을 편집합니다."
+          : "Inspect coding steps and branch conditions per repository and edit custom workflows."
+      }
       testId="settings-coding-workflow-card"
     >
       <SettingRow
-        label="작업 흐름 편집"
-        help="변경한 작업 흐름은 다음 작업부터 적용되며 실행 중인 작업에는 영향을 주지 않습니다."
+        label={isKo ? "작업 흐름 편집" : "Edit workflows"}
+        help={
+          isKo
+            ? "변경한 작업 흐름은 다음 작업부터 적용되며 실행 중인 작업에는 영향을 주지 않습니다."
+            : "Changes apply to the next run and do not affect tasks already in progress."
+        }
       >
         <div className="flex flex-wrap items-center gap-2">
           {projectOptions.length > 1 && (
             <select
-              aria-label="작업 흐름 대상 프로젝트"
+              aria-label={isKo ? "작업 흐름 대상 프로젝트" : "Workflow target project"}
               data-testid="settings-workflow-project-select"
               value={targetProjectId}
               onChange={(e) => setSelectedProjectId(e.target.value)}
-              className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              className="in nara-focus-inset h-8 px-2.5 text-xs outline-none"
             >
               {projectOptions.map((project) => (
                 <option key={project.id} value={project.id}>
@@ -120,7 +130,7 @@ function CodingWorkflowSettingsCard() {
             onClick={() => setWorkflowOpen(true)}
           >
             <GitBranch className="mr-1.5 size-3.5" />
-            작업 흐름 편집
+            {isKo ? "작업 흐름 편집" : "Edit workflows"}
           </Button>
         </div>
       </SettingRow>
@@ -137,7 +147,7 @@ function CodingWorkflowSettingsCard() {
 
 function About() {
   // The server's version (the web bundle's constant may be older after a relabelled build).
-  const version = useSnapshot().data?.serverVersion ?? CODEDEN_VERSION;
+  const version = useSnapshotData((s) => s.serverVersion ?? CODEDEN_VERSION, CODEDEN_VERSION);
   const { t } = useI18n();
   return (
     <SettingsSection title={t("settings.about.title")}>
@@ -147,7 +157,7 @@ function About() {
           <Logo className="size-10 @[30rem]:size-12" />
           <div className="min-w-0">
             <div className="text-[length:var(--t-title)] font-semibold">
-              AgentFlow{" "}
+              Nara{" "}
               <span className="font-mono text-[length:var(--t-ui)] font-normal text-muted-foreground">
                 v{version}
               </span>
@@ -208,7 +218,7 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.general",
     descKey: "settings.desc.general",
     keywords:
-      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 general theme language",
+      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 스킬 general theme language skill",
     icon: Settings2,
     render: () => (
       <>
@@ -350,25 +360,22 @@ const SECTIONS: SettingsSectionDef[] = [
           </SettingRow>
         </SettingsSection>
         <WebUpdateSection />
+        <ServerDeploymentSection />
         <NetworkSettings />
         <RunnerDiagnosticsSection />
         <RealtimeDiagnosticsSection />
       </>
     ),
   },
-  ...(platform.capabilities.osIntegration
-    ? [
-        {
-          id: "desktop",
-          group: "system" as const,
-          labelKey: "settings.nav.desktop" as const,
-          descKey: "settings.desc.desktop" as const,
-          keywords: "앱 데스크톱 시스템 desktop app os",
-          icon: AppWindow,
-          render: () => <DesktopSettings />,
-        },
-      ]
-    : []),
+  {
+    id: "backup",
+    group: "system",
+    labelKey: "settings.nav.backup",
+    descKey: "settings.desc.backup",
+    keywords: "백업 복원 봇 데이터베이스 backup restore bots database",
+    icon: DatabaseBackup,
+    render: () => <BotBackupsSettings />,
+  },
   {
     id: "about",
     group: "system",
@@ -481,7 +488,9 @@ export function SettingsPage({
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const backupAvailable = isCapabilityAvailable(capabilities, "bots.backup_restore");
   const visibleSections = SECTIONS.filter((s) => {
+    if (s.id === "backup" && !backupAvailable) return false;
     if (s.id === "utility" && !utilityModelAvailable) return false;
     if (s.id === "code-review" && !parallelReviewAvailable) return false;
     return true;
@@ -614,7 +623,7 @@ export function SettingsPage({
                       },
                       "data-section": s.id,
                       className:
-                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
+                        "set-row nara-focus-inset ds-press hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
                     } as const;
                     const content = (
                       <>

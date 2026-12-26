@@ -6,12 +6,13 @@ use af_factory_core::{
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, ProjectRecord};
+use crate::post_merge_watch::{LimitsWriter, expose_post_merge, limits_to_store};
 use crate::read::{get_inbox_item_on_conn, get_project_on_conn};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
@@ -231,7 +232,7 @@ fn spot_check_summary_on_conn(
         let Ok(mut item) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        filter_closed_unmerged_merge_checks(&mut item);
+        prepare_item_for_api(&mut item);
         let spot = &item["spotCheck"];
         let sampled =
             decidable_spot_check_sample(spot).and_then(|at| DateTime::parse_from_rfc3339(at).ok());
@@ -386,6 +387,11 @@ fn filter_closed_unmerged_merge_checks(value: &mut Value) {
     {
         checks.retain(|entry| !is_closed_unmerged_pr_entry(entry));
     }
+}
+
+fn prepare_item_for_api(item: &mut Value) {
+    filter_closed_unmerged_merge_checks(item);
+    expose_post_merge(item);
 }
 
 fn is_held_factory_item(stage: &str, item: &Value) -> bool {
@@ -566,7 +572,8 @@ pub struct FactoryItemStateRow {
 
 impl FactoryItemStateRow {
     pub fn to_api_json(&self) -> Result<Value, DbError> {
-        let item_val = factory_item_projection(&self.state)?;
+        let mut item_val = factory_item_projection(&self.state)?;
+        expose_post_merge(&mut item_val);
         Ok(json!({
             "id": self.id,
             "projectId": self.project_id,
@@ -703,10 +710,292 @@ fn append_factory_item_event_on_conn(
     Ok(next_seq)
 }
 
-fn parse_existing_loop_object(raw: Option<String>) -> Value {
+pub(crate) fn apply_item_event_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    expected_rev: i64,
+    event: &ItemEvent,
+    at: &str,
+) -> Result<FactoryItemStateRow, DbError> {
+    let existing: Option<(String, String, i64, String)> = tx
+        .query_row(
+            "SELECT work_key, item, rev, created_at FROM factory_items \
+             WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+            params![item_id, project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((work_key, raw_item, current_rev, created_at)) = existing else {
+        return Err(DbError::NotFound {
+            code: "item_not_found",
+            message: format!("Factory item {item_id} not found"),
+        });
+    };
+    if current_rev != expected_rev {
+        return Err(DbError::Conflict {
+            code: "factory_item_rev_mismatch",
+            message: format!(
+                "Factory item {item_id} revision mismatch: expected {expected_rev}, actual {current_rev}"
+            ),
+        });
+    }
+    let mut raw: Value = serde_json::from_str(&raw_item)?;
+    let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
+    let current_state: ItemState = serde_json::from_value(raw)?;
+    let next_state =
+        next_factory_item_state(&current_state, event.clone()).map_err(|rejected| {
+            DbError::Conflict {
+                code: "invalid_factory_transition",
+                message: rejected.to_string(),
+            }
+        })?;
+    let next_stage = next_state.stage().as_str().to_string();
+    let next_rev = current_rev.saturating_add(1);
+    let mut projection = factory_item_projection(&next_state)?;
+    let sample = match event {
+        ItemEvent::MergedObserved { .. } => {
+            sample_observed_merge(tx, project_id, &current_state, at)?
+        }
+        ItemEvent::RevertedObserved { .. } => {
+            previous_sample.filter(|sample| sample["state"] != "pending")
+        }
+        _ => previous_sample,
+    };
+    if let Some(sample) = sample {
+        projection["spotCheck"] = sample;
+    }
+    let encoded = serde_json::to_string(&projection)?;
+    let updated = tx.execute(
+        "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
+         WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
+        params![
+            item_id,
+            project_id,
+            next_stage,
+            encoded,
+            next_rev,
+            at,
+            expected_rev
+        ],
+    )?;
+    if updated != 1 {
+        return Err(DbError::Conflict {
+            code: "factory_item_rev_mismatch",
+            message: format!("Factory item {item_id} changed concurrently"),
+        });
+    }
+    append_factory_item_event_on_conn(tx, project_id, item_id, event, at)?;
+    append_event_on_conn(
+        tx,
+        None,
+        "factory.item.updated",
+        &json!({ "projectId": project_id, "itemId": item_id, "stage": next_stage }),
+    )?;
+    Ok(FactoryItemStateRow {
+        id: item_id.to_string(),
+        project_id: project_id.to_string(),
+        rev: next_rev,
+        work_key,
+        state: next_state,
+        created_at,
+        updated_at: at.to_string(),
+    })
+}
+
+pub(crate) fn raise_factory_inbox_notice_on_conn(
+    tx: &Connection,
+    input: &FactoryInboxNoticeInput<'_>,
+    now: &str,
+) -> Result<InboxItemRecord, DbError> {
+    type ExistingInboxTuple = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let id = factory_inbox_row_id(input.project_id, input.item_id);
+    let resolution_json = serde_json::to_string(&json!({ "factoryInboxKind": input.core_kind }))?;
+    let pr_json = input.pr.map(serde_json::to_string).transpose()?;
+    let existing: Option<ExistingInboxTuple> = tx
+        .query_row(
+            "SELECT status, kind, priority, title, body, issue, pr, resolution \
+             FROM inbox_items WHERE id = ?1 LIMIT 1",
+            [&id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((st, k, prio, cur_title, cur_body, cur_issue, cur_pr, cur_resolution)) = existing {
+        if st == "open"
+            && k == input.wire_kind
+            && prio == input.priority
+            && cur_title == input.title
+            && cur_body.as_deref() == input.body
+            && cur_issue.is_none()
+            && cur_pr == pr_json
+            && cur_resolution.as_deref() == Some(resolution_json.as_str())
+        {
+            return get_inbox_item_on_conn(tx, &id);
+        }
+        tx.execute(
+            "UPDATE inbox_items \
+             SET kind = ?2, status = 'open', priority = ?3, notify = 'needs_you', \
+                 title = ?4, body = ?5, project_id = ?6, item_id = ?7, \
+                 issue = NULL, pr = ?8, resolution = ?9, \
+                 attempts = CASE WHEN status = 'open' THEN attempts ELSE attempts + 1 END, \
+                 resolved_at = NULL, updated_at = ?10 \
+             WHERE id = ?1",
+            params![
+                id,
+                input.wire_kind,
+                input.priority,
+                input.title,
+                input.body,
+                input.project_id,
+                input.item_id,
+                pr_json,
+                resolution_json,
+                now
+            ],
+        )?;
+        let item = get_inbox_item_on_conn(tx, &id)?;
+        append_event_on_conn(
+            tx,
+            None,
+            "inbox.updated",
+            &json!({ "id": id, "status": "open", "item": item }),
+        )?;
+        return Ok(item);
+    }
+    tx.execute(
+        "INSERT INTO inbox_items ( \
+            id, kind, status, priority, notify, title, body, project_id, item_id, \
+            issue, pr, resolution, attempts, created_at, updated_at, resolved_at \
+         ) VALUES (?1, ?2, 'open', ?3, 'needs_you', ?4, ?5, ?6, ?7, NULL, ?8, ?9, 1, ?10, ?10, NULL)",
+        params![
+            id,
+            input.wire_kind,
+            input.priority,
+            input.title,
+            input.body,
+            input.project_id,
+            input.item_id,
+            pr_json,
+            resolution_json,
+            now
+        ],
+    )?;
+    let item = get_inbox_item_on_conn(tx, &id)?;
+    append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+    Ok(item)
+}
+
+pub(crate) fn parse_existing_loop_object(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))
+}
+
+const DIGEST_TITLES_PER_GROUP: usize = 10;
+
+fn factory_digest_notice_body(digest: &Value) -> String {
+    let groups = [
+        ("완료", "shipped"),
+        ("거절", "rejected"),
+        ("대기", "waiting"),
+    ]
+    .map(|(label, key)| {
+        (
+            label,
+            digest[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+    });
+    let mut lines = vec![
+        groups
+            .map(|(label, entries)| format!("{label} {}건", entries.len()))
+            .join(" · "),
+    ];
+    for (label, entries) in groups {
+        lines.extend(
+            entries
+                .iter()
+                .rev()
+                .take(DIGEST_TITLES_PER_GROUP)
+                .filter_map(|entry| entry["title"].as_str())
+                .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
+        );
+        let hidden = entries.len().saturating_sub(DIGEST_TITLES_PER_GROUP);
+        if hidden > 0 {
+            lines.push(format!("- {label}: 외 {hidden}건"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn raise_factory_digest_notice_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    day: &str,
+    digest: &Value,
+    at: &str,
+) -> Result<(), DbError> {
+    let id = format!("inbox:factory-digest:{project_id}:{day}");
+    let existed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let changed = tx.execute(
+        "INSERT INTO inbox_items ( \
+            id, kind, status, priority, notify, title, body, project_id, attempts, created_at, updated_at \
+         ) VALUES (?1, 'message', 'open', 'low', 'factory', ?2, ?3, ?4, 1, ?5, ?5) \
+         ON CONFLICT(id) DO UPDATE SET \
+            status = 'open', body = excluded.body, resolution = NULL, resolved_at = NULL, \
+            attempts = CASE WHEN inbox_items.status = 'open' \
+                THEN inbox_items.attempts ELSE inbox_items.attempts + 1 END, \
+            updated_at = excluded.updated_at \
+         WHERE inbox_items.body IS NOT excluded.body",
+        params![
+            id,
+            format!("공장 하루 요약 ({day})"),
+            factory_digest_notice_body(digest),
+            project_id,
+            at
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let item = get_inbox_item_on_conn(tx, &id)?;
+    if existed {
+        append_event_on_conn(
+            tx,
+            None,
+            "inbox.updated",
+            &json!({ "id": id, "status": "open", "item": item }),
+        )?;
+    } else {
+        append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+    }
+    Ok(())
 }
 
 impl DeskDb {
@@ -729,7 +1018,14 @@ impl DeskDb {
         limits: Option<&Value>,
         enabled_at_ts: i64,
     ) -> Result<Value, DbError> {
-        self.set_project_factory_mode_and_sampling_at(project_id, mode, limits, None, enabled_at_ts)
+        self.set_project_factory_mode_and_sampling_at(
+            project_id,
+            mode,
+            limits,
+            None,
+            enabled_at_ts,
+            LimitsWriter::OWNER,
+        )
     }
 
     pub fn set_project_factory_mode_and_sampling_at(
@@ -739,6 +1035,7 @@ impl DeskDb {
         limits: Option<&Value>,
         spot_check_percent: Option<Option<u8>>,
         enabled_at_ts: i64,
+        writer: LimitsWriter,
     ) -> Result<Value, DbError> {
         let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
             return Err(DbError::InvalidInput {
@@ -750,7 +1047,6 @@ impl DeskDb {
             });
         };
         let pid = project_id.to_string();
-        let limits_clone = limits.cloned();
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -760,16 +1056,17 @@ impl DeskDb {
                     "software_factory" | "dark_factory"
                 );
                 let is_autonomous = matches!(canonical_mode, "software_factory" | "dark_factory");
+                let new_limits = limits
+                    .map(|requested| {
+                        limits_to_store(current_project.factory_limits.as_ref(), requested, writer)
+                    })
+                    .transpose()?;
                 tx.execute(
                     "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
                     params![canonical_mode, now, pid],
                 )?;
-                if let Some(lim) = limits_clone.as_ref() {
-                    let encoded = if lim.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(lim)?)
-                    };
+                if let Some(new_limits) = new_limits.as_ref() {
+                    let encoded = new_limits.as_ref().map(serde_json::to_string).transpose()?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![encoded, now, pid],
@@ -793,11 +1090,13 @@ impl DeskDb {
                             *tuning = json!({ "spotCheckPercent": percent });
                         }
                     }
-                    if let Some(lim) = limits_clone.as_ref() {
-                        if lim.is_null() {
+                    match new_limits {
+                        None => {}
+                        Some(None) => {
                             map.remove("limits");
-                        } else {
-                            map.insert("limits".to_string(), lim.clone());
+                        }
+                        Some(Some(new_limits)) => {
+                            map.insert("limits".to_string(), new_limits);
                         }
                     }
                     if is_autonomous {
@@ -868,6 +1167,15 @@ impl DeskDb {
                     "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(active), now, pid],
                 )?;
+                if active {
+                    crate::completion_checks::record_stop_for_project_on_conn(
+                        tx,
+                        &pid,
+                        crate::completion_checks::STOP_PROJECT_PAUSED,
+                        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                        &now,
+                    )?;
+                }
                 let existing_loop: Option<String> = tx
                     .query_row(
                         "SELECT loop FROM factory_loops WHERE project_id = ?1",
@@ -1355,84 +1663,8 @@ impl DeskDb {
         event: &ItemEvent,
         at: &str,
     ) -> Result<FactoryItemStateRow, DbError> {
-        let pid = project_id.to_string();
-        let iid = item_id.to_string();
-        let ev = event.clone();
-        let ts = at.to_string();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, i64, String)> = tx
-                    .query_row(
-                        "SELECT work_key, item, rev, created_at FROM factory_items \
-                         WHERE id = ?1 AND project_id = ?2 LIMIT 1",
-                        params![iid, pid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                let Some((work_key, raw_item, current_rev, created_at)) = existing else {
-                    return Err(DbError::NotFound {
-                        code: "item_not_found",
-                        message: format!("Factory item {iid} not found"),
-                    });
-                };
-                if current_rev != expected_rev {
-                    return Err(DbError::Conflict {
-                        code: "factory_item_rev_mismatch",
-                        message: format!(
-                            "Factory item {iid} revision mismatch: expected {expected_rev}, actual {current_rev}"
-                        ),
-                    });
-                }
-                let mut raw: Value = serde_json::from_str(&raw_item)?;
-                let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
-                let current_state: ItemState = serde_json::from_value(raw)?;
-                let next_state =
-                    next_factory_item_state(&current_state, ev.clone()).map_err(|rejected| {
-                        DbError::Conflict {
-                            code: "invalid_factory_transition",
-                            message: rejected.to_string(),
-                        }
-                    })?;
-                let next_stage = next_state.stage().as_str().to_string();
-                let next_rev = current_rev.saturating_add(1);
-                let mut projection = factory_item_projection(&next_state)?;
-                let sample = match ev {
-                    ItemEvent::MergedObserved { .. } => sample_observed_merge(tx, &pid, &current_state, &ts)?,
-                    ItemEvent::RevertedObserved { .. } => previous_sample.filter(|sample| sample["state"] != "pending"),
-                    _ => previous_sample,
-                };
-                if let Some(sample) = sample {
-                    projection["spotCheck"] = sample;
-                }
-                let encoded = serde_json::to_string(&projection)?;
-                let updated = tx.execute(
-                    "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
-                     WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
-                    params![iid, pid, next_stage, encoded, next_rev, ts, expected_rev],
-                )?;
-                if updated != 1 {
-                    return Err(DbError::Conflict {
-                        code: "factory_item_rev_mismatch",
-                        message: format!("Factory item {iid} changed concurrently"),
-                    });
-                }
-                append_factory_item_event_on_conn(tx, &pid, &iid, &ev, &ts)?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "factory.item.updated",
-                    &json!({ "projectId": pid, "itemId": iid, "stage": next_stage }),
-                )?;
-                Ok(FactoryItemStateRow {
-                    id: iid,
-                    project_id: pid,
-                    rev: next_rev,
-                    work_key,
-                    state: next_state,
-                    created_at,
-                    updated_at: ts,
-                })
-            })
+        self.with_write_tx(|tx| {
+            apply_item_event_on_conn(tx, project_id, item_id, expected_rev, event, at)
         })
     }
 
@@ -1558,115 +1790,7 @@ impl DeskDb {
         &self,
         input: &FactoryInboxNoticeInput<'_>,
     ) -> Result<InboxItemRecord, DbError> {
-        let id = factory_inbox_row_id(input.project_id, input.item_id);
-        let pid = input.project_id.to_string();
-        let iid = input.item_id.to_string();
-        let wire_kind = input.wire_kind.to_string();
-        let priority = input.priority.to_string();
-        let title = input.title.to_string();
-        let body = input.body.map(ToString::to_string);
-        let resolution_json =
-            serde_json::to_string(&json!({ "factoryInboxKind": input.core_kind }))?;
-        let pr_json = input.pr.map(serde_json::to_string).transpose()?;
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                type ExistingInboxTuple = (
-                    String,
-                    String,
-                    String,
-                    String,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                );
-                let existing: Option<ExistingInboxTuple> = tx
-                    .query_row(
-                        "SELECT status, kind, priority, title, body, issue, pr, resolution \
-                         FROM inbox_items WHERE id = ?1 LIMIT 1",
-                        [&id],
-                        |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                                r.get(7)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                if let Some((st, k, prio, cur_title, cur_body, cur_issue, cur_pr, cur_resolution)) =
-                    existing
-                {
-                    if st == "open"
-                        && k == wire_kind
-                        && prio == priority
-                        && cur_title == title
-                        && cur_body == body
-                        && cur_issue.is_none()
-                        && cur_pr == pr_json
-                        && cur_resolution.as_deref() == Some(resolution_json.as_str())
-                    {
-                        return get_inbox_item_on_conn(tx, &id);
-                    }
-                    tx.execute(
-                        "UPDATE inbox_items \
-                         SET kind = ?2, status = 'open', priority = ?3, notify = 'needs_you', \
-                             title = ?4, body = ?5, project_id = ?6, item_id = ?7, \
-                             issue = NULL, pr = ?8, resolution = ?9, \
-                             attempts = CASE WHEN status = 'open' THEN attempts ELSE attempts + 1 END, \
-                             resolved_at = NULL, updated_at = ?10 \
-                         WHERE id = ?1",
-                        params![
-                            id,
-                            wire_kind,
-                            priority,
-                            title,
-                            body,
-                            pid,
-                            iid,
-                            pr_json,
-                            resolution_json,
-                            now
-                        ],
-                    )?;
-                    let item = get_inbox_item_on_conn(tx, &id)?;
-                    append_event_on_conn(
-                        tx,
-                        None,
-                        "inbox.updated",
-                        &json!({ "id": id, "status": "open", "item": item }),
-                    )?;
-                    return Ok(item);
-                }
-                tx.execute(
-                    "INSERT INTO inbox_items ( \
-                        id, kind, status, priority, notify, title, body, project_id, item_id, \
-                        issue, pr, resolution, attempts, created_at, updated_at, resolved_at \
-                     ) VALUES (?1, ?2, 'open', ?3, 'needs_you', ?4, ?5, ?6, ?7, NULL, ?8, ?9, 1, ?10, ?10, NULL)",
-                    params![
-                        id,
-                        wire_kind,
-                        priority,
-                        title,
-                        body,
-                        pid,
-                        iid,
-                        pr_json,
-                        resolution_json,
-                        now
-                    ],
-                )?;
-                let item = get_inbox_item_on_conn(tx, &id)?;
-                append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
-                Ok(item)
-            })
-        })
+        self.with_write_tx(|tx| raise_factory_inbox_notice_on_conn(tx, input, &now_iso()))
     }
 
     pub fn resolve_factory_inbox_notice(
@@ -1780,7 +1904,7 @@ impl DeskDb {
             let mut items = Vec::with_capacity(raw_items.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_items {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                filter_closed_unmerged_merge_checks(&mut item_val);
+                prepare_item_for_api(&mut item_val);
                 items.push(json!({
                     "id": id,
                     "stage": stage,
@@ -1810,7 +1934,7 @@ impl DeskDb {
             let mut held = Vec::with_capacity(raw_held.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_held {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                filter_closed_unmerged_merge_checks(&mut item_val);
+                prepare_item_for_api(&mut item_val);
                 if is_held_factory_item(&stage, &item_val) {
                     held.push(json!({
                         "id": id,
@@ -2085,7 +2209,6 @@ impl DeskDb {
             };
             let mut item: Value =
                 serde_json::from_str(&raw_item).unwrap_or(Value::String(raw_item));
-            filter_closed_unmerged_merge_checks(&mut item);
             let mut ev_stmt = conn.prepare(
                 "SELECT seq, event, at FROM factory_item_events \
                  WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq ASC",
@@ -2108,6 +2231,7 @@ impl DeskDb {
                 &updated_at,
                 Utc::now().timestamp_millis(),
             );
+            prepare_item_for_api(&mut item);
             Ok(json!({
                 "id": id,
                 "projectId": project_id,
@@ -2152,7 +2276,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(item)
             })
         })
@@ -2204,7 +2328,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2353,7 +2477,7 @@ impl DeskDb {
                         None,
                     ),
                 };
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(SpotCheckFilingStep::Reserved(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2407,7 +2531,7 @@ impl DeskDb {
                         && row.attempt_token == attempt_token && row.issue_number == issue_number
                         && row.issue_url.as_deref() == issue_url)
                         && item["spotCheck"]["issue"] == *issue_ref {
-                        filter_closed_unmerged_merge_checks(&mut item);
+                        prepare_item_for_api(&mut item);
                         return Ok(CompleteSpotCheckOutcome::Applied(item));
                     }
                     return Err(spot_check_publication_conflict("filed", existing.as_ref()));
@@ -2451,7 +2575,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(CompleteSpotCheckOutcome::Applied(item))
             })
         })?;
@@ -2550,7 +2674,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": pid, "itemId": iid, "stage": st }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item_obj);
+                prepare_item_for_api(&mut item_obj);
                 Ok(json!({
                     "id": iid,
                     "projectId": pid,
@@ -2570,15 +2694,17 @@ impl DeskDb {
         let day = body
             .get("day")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| now.get(..10).unwrap_or(&now).to_string());
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Local::now().date_naive())
+            .format("%Y-%m-%d")
+            .to_string();
         let body_clone = body.clone();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1",
+                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
+                     ORDER BY created_at, id",
                 )?;
                 let rows = stmt
                     .query_map([&pid], |r| {
@@ -2632,7 +2758,7 @@ impl DeskDb {
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
                     for (k, v) in src {
-                        if k != "id" && k != "projectId" {
+                        if k != "id" && k != "projectId" && k != "day" {
                             dst.insert(k.clone(), v.clone());
                         }
                     }
@@ -2649,6 +2775,7 @@ impl DeskDb {
                     "factory.digest.created",
                     &json!({ "projectId": pid, "digestId": id, "day": day }),
                 )?;
+                raise_factory_digest_notice_on_conn(tx, &pid, &day, &digest_val, &now)?;
                 Ok(json!({
                     "id": id,
                     "projectId": pid,
@@ -3525,52 +3652,6 @@ mod tests {
     }
 
     #[test]
-    fn set_project_factory_mode_validates_persists_and_syncs_loop() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Factory Mode", "path": "/tmp/fm" }))
-            .expect("create project");
-        assert_eq!(proj.vision_path, ".agent-flow/VISION.md");
-
-        let bad = db
-            .set_project_factory_mode(&proj.id, "supervised", None)
-            .expect_err("supervised is not a factory mode");
-        assert!(matches!(
-            bad,
-            DbError::InvalidInput {
-                code: "invalid_autonomy_mode",
-                ..
-            }
-        ));
-
-        assert_eq!(
-            normalize_factory_autonomy_mode("autopilot"),
-            Some("software_factory")
-        );
-
-        let updated = db
-            .set_project_factory_mode(
-                &proj.id,
-                "dark_factory",
-                Some(&json!({ "maxConcurrent": 2 })),
-            )
-            .expect("set dark_factory");
-        assert_eq!(updated["mode"], "dark_factory");
-        assert_eq!(updated["state"], "idle");
-        assert_eq!(updated["factoryLimits"], json!({ "maxConcurrent": 2 }));
-
-        let reloaded = db.get_project(&proj.id).expect("reload project");
-        assert_eq!(reloaded.autonomy_mode, "dark_factory");
-        assert_eq!(reloaded.factory_limits, Some(json!({ "maxConcurrent": 2 })));
-
-        let state = db
-            .get_factory_project_state(&proj.id)
-            .expect("factory state");
-        assert_eq!(state["loop"]["state"], "idle");
-        assert_eq!(state["loop"]["loop"]["mode"], "dark_factory");
-    }
-
-    #[test]
     fn set_project_kill_switch_atomically_updates_project_and_loop() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
         let (proj, _) = db
@@ -3594,132 +3675,6 @@ mod tests {
         assert!(!db.get_project(&proj.id).expect("reload").kill_switch);
         let state = db.get_factory_project_state(&proj.id).expect("state");
         assert_eq!(state["loop"]["state"], "idle");
-    }
-
-    #[test]
-    fn get_factory_project_state_filters_closed_unmerged_prs_and_exposes_held_items() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Hygiene", "path": "/tmp/hygiene" }))
-            .expect("create project");
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-open"),
-            "reviewing",
-            "issue-1",
-            &json!({
-                "title": "PR checks",
-                "mergeChecks": [
-                    { "prNumber": 10, "state": "closed", "merged": false },
-                    { "prNumber": 11, "prState": "CLOSED" },
-                    { "prNumber": 12, "state": "closed", "merged": true },
-                    { "prNumber": 13, "state": "open", "conclusion": "success" },
-                    { "name": "ci/build", "status": "passed" },
-                    { "name": "ci/gate", "status": "closed" }
-                ]
-            }),
-        )
-        .expect("insert item-open");
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-held-stage"),
-            "held",
-            "issue-2",
-            &json!({ "title": "Held by stage" }),
-        )
-        .expect("insert held stage");
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-held-flag"),
-            "queued",
-            "issue-3",
-            &json!({ "title": "Held by flag", "held": true }),
-        )
-        .expect("insert held flag");
-
-        let state = db.get_factory_project_state(&proj.id).expect("state");
-        let items = state["items"].as_array().expect("items array");
-        let open_item = items
-            .iter()
-            .find(|i| i["id"] == "item-open")
-            .expect("item-open present");
-        let checks = open_item["item"]["mergeChecks"]
-            .as_array()
-            .expect("mergeChecks array");
-        assert_eq!(checks.len(), 4);
-        assert!(
-            checks
-                .iter()
-                .all(|c| c["prNumber"] != 10 && c["prNumber"] != 11)
-        );
-        assert!(checks.iter().any(|c| c["prNumber"] == 12));
-        assert!(checks.iter().any(|c| c["prNumber"] == 13));
-        assert!(checks.iter().any(|c| c["name"] == "ci/build"));
-        assert!(checks.iter().any(|c| c["name"] == "ci/gate"));
-
-        let staged = db
-            .update_factory_item_stage(&proj.id, "item-open", "reviewing", &json!({ "note": "ok" }))
-            .expect("stage update filters mergeChecks");
-        assert_eq!(
-            staged["item"]["mergeChecks"].as_array().map(Vec::len),
-            Some(4)
-        );
-
-        let held = state["held"].as_array().expect("held array");
-        assert_eq!(held.len(), 2);
-        assert!(held.iter().any(|i| i["id"] == "item-held-stage"));
-        assert!(held.iter().any(|i| i["id"] == "item-held-flag"));
-    }
-
-    #[test]
-    fn record_factory_idle_probe_preserves_limits_excludes_held_and_respects_kill_switch() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Atomic Probe", "path": "/tmp/probe" }))
-            .expect("create project");
-
-        db.set_project_factory_mode(&proj.id, "autopilot", Some(&json!({ "maxConcurrent": 3 })))
-            .expect("set autopilot -> software_factory");
-        assert_eq!(
-            db.get_project(&proj.id).expect("reload").autonomy_mode,
-            "software_factory"
-        );
-
-        db.upsert_factory_item(&proj.id, Some("q1"), "queued", "k1", &json!({}))
-            .expect("queued normal");
-        db.upsert_factory_item(
-            &proj.id,
-            Some("q2"),
-            "queued",
-            "k2",
-            &json!({ "held": true }),
-        )
-        .expect("queued held");
-
-        let probe = db
-            .record_factory_idle_probe(&proj.id, "tick")
-            .expect("atomic tick probe");
-        assert_eq!(probe["state"], "idle");
-        assert_eq!(probe["queuedCount"], 1);
-        assert_eq!(probe["loop"]["limits"], json!({ "maxConcurrent": 3 }));
-
-        db.set_project_kill_switch(&proj.id, true)
-            .expect("stop project");
-        let err = db
-            .record_factory_idle_probe(&proj.id, "tick")
-            .expect_err("stopped project cannot tick");
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "project_kill_switch_active",
-                ..
-            }
-        ));
-        let state = db.get_factory_project_state(&proj.id).expect("state");
-        assert_eq!(state["loop"]["state"], "stopped");
     }
 
     #[test]
@@ -3780,49 +3735,6 @@ mod tests {
         assert_eq!(again.autonomy_mode, "assisted");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_project_factory_mode_null_limits_clears_without_fallback_to_prior_limits() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Clear Limits", "path": "/tmp/clear-limits" }))
-            .expect("create project");
-
-        db.set_project_factory_mode_at(
-            &proj.id,
-            "software_factory",
-            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrent": 2 })),
-            1_764_892_800,
-        )
-        .expect("set initial limits");
-        db.merge_factory_loop_state(
-            &proj.id,
-            "paused",
-            &json!({ "pausedReason": "daily_budget_required" }),
-        )
-        .expect("seed pausedReason");
-
-        let cleared = db
-            .set_project_factory_mode_at(
-                &proj.id,
-                "software_factory",
-                Some(&Value::Null),
-                1_764_892_900,
-            )
-            .expect("clear limits with null");
-        assert_eq!(cleared["factoryLimits"], Value::Null);
-        assert!(cleared["loop"].get("limits").is_none());
-        assert_eq!(cleared["loop"]["pausedReason"], "daily_budget_required");
-
-        let reloaded = db.get_project(&proj.id).expect("reload project");
-        assert_eq!(reloaded.factory_limits, None);
-        let state = db.get_factory_project_state(&proj.id).expect("state");
-        assert!(state["loop"]["loop"].get("limits").is_none());
-        assert_eq!(
-            state["loop"]["loop"]["pausedReason"],
-            "daily_budget_required"
-        );
     }
 
     #[test]
@@ -4000,1400 +3912,6 @@ mod tests {
     }
 
     #[test]
-    fn factory_review_gate_report_and_inbox_notice_round_trip() {
-        use af_factory_core::{HeldReason, InboxKind, IssueRef, WorkType, admit_issue};
-
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Gate Inbox", "path": "/tmp/gate-inbox" }))
-            .expect("create project");
-        let item = admit_issue(
-            "item-s7-db",
-            IssueRef {
-                repo: "acme/demo".to_string(),
-                number: 7,
-                title: "Verify gates".to_string(),
-                author: "maintainer".to_string(),
-                labels: vec![],
-                created_at: 1_764_892_800,
-            },
-            true,
-            WorkType::Bug,
-            Some("req-s7".to_string()),
-        )
-        .expect("admit");
-        db.insert_factory_item_from_issue(
-            &proj.id,
-            &item,
-            &ItemEvent::IssueSeen {
-                trusted: true,
-                work_type: WorkType::Bug,
-                request_id: Some("req-s7".to_string()),
-            },
-            "2025-12-05T00:00:00Z",
-        )
-        .expect("insert item");
-
-        let manifest_v1 =
-            json!({ "schema": "af-review-manifest/1", "head_sha": "aaa", "ok": false });
-        let id1 = db
-            .upsert_factory_review_gate_report(&FactoryReviewGateReportInput {
-                project_id: &proj.id,
-                item_id: &item.id,
-                run_id: "run-1",
-                head_sha: "aaa",
-                manifest_sha256: "deadbeef1",
-                report_json: &manifest_v1,
-                mode: "enforce",
-                created_at: "2025-12-05T00:01:00Z",
-            })
-            .expect("upsert 1");
-        let manifest_v1b =
-            json!({ "schema": "af-review-manifest/1", "head_sha": "aaa", "ok": true });
-        let id1b = db
-            .upsert_factory_review_gate_report(&FactoryReviewGateReportInput {
-                project_id: &proj.id,
-                item_id: &item.id,
-                run_id: "run-1",
-                head_sha: "aaa",
-                manifest_sha256: "deadbeef2",
-                report_json: &manifest_v1b,
-                mode: "enforce",
-                created_at: "2025-12-05T00:02:00Z",
-            })
-            .expect("upsert 1b");
-        assert_eq!(id1, id1b);
-
-        let reports = db
-            .list_factory_review_gate_reports(&proj.id, &item.id)
-            .expect("list reports");
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["manifestSha256"], "deadbeef2");
-        assert_eq!(reports[0]["report"]["ok"], true);
-
-        let raised = db
-            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                project_id: &proj.id,
-                item_id: &item.id,
-                core_kind: &InboxKind::ReadyToMerge,
-                wire_kind: "pr_review",
-                priority: "normal",
-                title: "병합 대기: #7 Verify gates",
-                body: Some("PR #12"),
-                pr: None,
-            })
-            .expect("raise ready");
-        assert_eq!(raised.status, "open");
-        assert_eq!(raised.kind, "pr_review");
-        assert_eq!(raised.notify, "needs_you");
-        assert_eq!(raised.issue, None);
-        assert_eq!(
-            raised
-                .resolution
-                .as_ref()
-                .and_then(|r| r.get("factoryInboxKind")),
-            Some(&json!({ "kind": "ready_to_merge" }))
-        );
-        assert_eq!(raised.attempts, 1);
-        assert_eq!(
-            db.get_open_factory_inbox_kind(&proj.id, &item.id)
-                .expect("open kind"),
-            Some(InboxKind::ReadyToMerge)
-        );
-
-        let idem = db
-            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                project_id: &proj.id,
-                item_id: &item.id,
-                core_kind: &InboxKind::ReadyToMerge,
-                wire_kind: "pr_review",
-                priority: "normal",
-                title: "병합 대기: #7 Verify gates",
-                body: Some("PR #12"),
-                pr: None,
-            })
-            .expect("idempotent raise");
-        assert_eq!(idem.attempts, 1);
-
-        assert!(
-            db.resolve_factory_inbox_notice(&proj.id, &item.id)
-                .expect("resolve")
-        );
-        assert!(
-            !db.resolve_factory_inbox_notice(&proj.id, &item.id)
-                .expect("resolve second")
-        );
-        assert_eq!(
-            db.get_open_factory_inbox_kind(&proj.id, &item.id)
-                .expect("closed kind"),
-            None
-        );
-
-        let reopened = db
-            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                project_id: &proj.id,
-                item_id: &item.id,
-                core_kind: &InboxKind::Held {
-                    reason: HeldReason::ProtectedPath,
-                },
-                wire_kind: "conflict",
-                priority: "normal",
-                title: "확인 필요 (보호 경로 수정): #7 Verify gates",
-                body: Some("auth/login.rs"),
-                pr: None,
-            })
-            .expect("reopen held");
-        assert_eq!(reopened.status, "open");
-        assert_eq!(reopened.kind, "conflict");
-        assert_eq!(reopened.issue, None);
-        assert_eq!(reopened.attempts, 2);
-        assert_eq!(
-            db.get_open_factory_inbox_kind(&proj.id, &item.id)
-                .expect("held kind"),
-            Some(InboxKind::Held {
-                reason: HeldReason::ProtectedPath
-            })
-        );
-    }
-
-    #[test]
-    fn factory_scorecard_with_reverts_computes_metrics_interventions_and_missing_repo_honesty() {
-        use af_factory_core::{
-            BoardRunCheck, CiStatus, DiffIntegrity, GatePolicy, GateReport, IssueRef, PrRef,
-            WorkType, admit_issue,
-        };
-
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Scorecard", "path": "/tmp/sc" }))
-            .expect("create project");
-        let now_ts = Utc::now().timestamp();
-        let at_iso = |offset_secs: i64| -> String {
-            chrono::DateTime::<Utc>::from_timestamp(now_ts + offset_secs, 0)
-                .expect("ts")
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
-        };
-
-        let i1_init = admit_issue(
-            "sc-i1",
-            IssueRef {
-                repo: "acme/demo".to_string(),
-                number: 1,
-                title: "First try".to_string(),
-                author: "maintainer".to_string(),
-                labels: vec![],
-                created_at: now_ts - 600,
-            },
-            true,
-            WorkType::Bug,
-            Some("req-sc-1".to_string()),
-        )
-        .expect("i1");
-        let r1 = db
-            .insert_factory_item_from_issue(
-                &proj.id,
-                &i1_init,
-                &ItemEvent::IssueSeen {
-                    trusted: true,
-                    work_type: WorkType::Bug,
-                    request_id: Some("req-sc-1".to_string()),
-                },
-                &at_iso(-500),
-            )
-            .expect("insert i1");
-        let r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::StartInitiated,
-                &at_iso(-480),
-            )
-            .expect("i1 start init");
-        let r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::StartAccepted {
-                    run: "run-sc-1".to_string(),
-                },
-                &at_iso(-470),
-            )
-            .expect("i1 start accepted");
-        let r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::RunDone {
-                    sha: "1111111111111111111111111111111111111111".to_string(),
-                },
-                &at_iso(-400),
-            )
-            .expect("i1 done");
-        let r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::Published {
-                    pr: PrRef {
-                        number: 101,
-                        url: "https://example.invalid/pr/101".to_string(),
-                        head_sha: "1111111111111111111111111111111111111111".to_string(),
-                    },
-                },
-                &at_iso(-380),
-            )
-            .expect("i1 pub");
-        let r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::GatesEvaluated {
-                    report: GateReport {
-                        passed: true,
-                        head_sha: "1111111111111111111111111111111111111111".to_string(),
-                        reviewable_lines: 42,
-                        reviewable_files: 2,
-                        protected_paths: vec![],
-                        diff_integrity: DiffIntegrity::Complete,
-                        failure_reason: None,
-                        comment_policy_violations: 0,
-                        comment_policy_summary: vec![],
-                    },
-                    at: now_ts - 350,
-                },
-                &at_iso(-350),
-            )
-            .expect("i1 gates");
-        let r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::CiObserved {
-                    status: CiStatus::Green,
-                },
-                &at_iso(-300),
-            )
-            .expect("i1 ci");
-        let merge_sha_1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let _r1 = db
-            .apply_item_event(
-                &proj.id,
-                &r1.id,
-                r1.rev,
-                &ItemEvent::MergedObserved {
-                    sha: merge_sha_1.to_string(),
-                    watch_main_ci: false,
-                    at: now_ts - 200,
-                },
-                &at_iso(-200),
-            )
-            .expect("i1 merged");
-
-        let i2_init = admit_issue(
-            "sc-i2",
-            IssueRef {
-                repo: "acme/demo".to_string(),
-                number: 2,
-                title: "Admitted and retried".to_string(),
-                author: "stranger".to_string(),
-                labels: vec![],
-                created_at: now_ts - 900,
-            },
-            false,
-            WorkType::Feature,
-            None,
-        )
-        .expect("i2");
-        let r2 = db
-            .insert_factory_item_from_issue(
-                &proj.id,
-                &i2_init,
-                &ItemEvent::IssueSeen {
-                    trusted: false,
-                    work_type: WorkType::Feature,
-                    request_id: None,
-                },
-                &at_iso(-850),
-            )
-            .expect("insert i2");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::Admitted {
-                    by: "owner".to_string(),
-                    work_type: WorkType::Feature,
-                    request_id: "req-sc-2".to_string(),
-                },
-                &at_iso(-800),
-            )
-            .expect("i2 admitted");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::StartInitiated,
-                &at_iso(-750),
-            )
-            .expect("i2 start");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::RunEnded {
-                    outcome: af_factory_core::RunEndOutcome::Failed,
-                    code: Some("review_limit".to_string()),
-                },
-                &at_iso(-700),
-            )
-            .expect("i2 failed");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::Retry {
-                    new_request_id: "req-sc-2b".to_string(),
-                    board_check: BoardRunCheck::Unchecked,
-                },
-                &at_iso(-650),
-            )
-            .expect("i2 retry");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::StartInitiated,
-                &at_iso(-620),
-            )
-            .expect("i2 restart before ks");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::KillSwitchAborted {
-                    next_request_id: "req-sc-2c".to_string(),
-                },
-                &at_iso(-600),
-            )
-            .expect("i2 ks");
-        let r2 = db
-            .apply_item_event(&proj.id, &r2.id, r2.rev, &ItemEvent::Resume, &at_iso(-550))
-            .expect("i2 resume");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::StartInitiated,
-                &at_iso(-500),
-            )
-            .expect("i2 restart");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::StartAccepted {
-                    run: "run-sc-2".to_string(),
-                },
-                &at_iso(-480),
-            )
-            .expect("i2 accepted");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::RunDone {
-                    sha: "2222222222222222222222222222222222222222".to_string(),
-                },
-                &at_iso(-420),
-            )
-            .expect("i2 done");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::Published {
-                    pr: PrRef {
-                        number: 102,
-                        url: "https://example.invalid/pr/102".to_string(),
-                        head_sha: "2222222222222222222222222222222222222222".to_string(),
-                    },
-                },
-                &at_iso(-410),
-            )
-            .expect("i2 pub");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::GatesEvaluated {
-                    report: GateReport {
-                        passed: true,
-                        head_sha: "2222222222222222222222222222222222222222".to_string(),
-                        reviewable_lines: 18,
-                        reviewable_files: 1,
-                        protected_paths: vec![],
-                        diff_integrity: DiffIntegrity::Complete,
-                        failure_reason: None,
-                        comment_policy_violations: 0,
-                        comment_policy_summary: vec![],
-                    },
-                    at: now_ts - 405,
-                },
-                &at_iso(-405),
-            )
-            .expect("i2 gates");
-        let r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::CiObserved {
-                    status: CiStatus::NoneAfterGrace,
-                },
-                &at_iso(-400),
-            )
-            .expect("i2 ci");
-        let _r2 = db
-            .apply_item_event(
-                &proj.id,
-                &r2.id,
-                r2.rev,
-                &ItemEvent::MergedObserved {
-                    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-                    watch_main_ci: false,
-                    at: now_ts - 100,
-                },
-                &at_iso(-100),
-            )
-            .expect("i2 merged");
-
-        let inbox = db
-            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                project_id: &proj.id,
-                item_id: "sc-i2",
-                core_kind: &InboxKind::ReadyToMerge,
-                wire_kind: "pr_review",
-                priority: "normal",
-                title: "Ready PR #102",
-                body: None,
-                pr: None,
-            })
-            .expect("raise inbox");
-        let resolved = db
-            .mutate_inbox_items(
-                &[inbox.id],
-                "resolved",
-                Some(&json!({ "note": "human merged" })),
-            )
-            .expect("resolve inbox by human");
-        assert_eq!(resolved, 1);
-
-        let auto_inbox = db
-            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                project_id: &proj.id,
-                item_id: "sc-i1",
-                core_kind: &InboxKind::ReadyToMerge,
-                wire_kind: "pr_review",
-                priority: "normal",
-                title: "Ready PR #101",
-                body: None,
-                pr: None,
-            })
-            .expect("raise auto inbox");
-        assert!(
-            db.resolve_factory_inbox_notice(&proj.id, "sc-i1")
-                .expect("factory auto resolve")
-        );
-        let _ = auto_inbox;
-
-        let _unused = GatePolicy::default();
-
-        let merge_ts_map = BTreeMap::from([
-            (merge_sha_1.to_string(), now_ts - 200),
-            (
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-                now_ts - 100,
-            ),
-        ]);
-        let scan_ok = FactoryRevertScan::ok(
-            vec![RevertCommit {
-                reverted_sha: merge_sha_1.to_string(),
-                reverted_at: now_ts - 50,
-            }],
-            4,
-        )
-        .with_merge_timestamps(merge_ts_map);
-        let sc = db
-            .factory_scorecard_with_reverts(&proj.id, 30, &scan_ok)
-            .expect("scorecard ok");
-        assert_eq!(sc["merged"], 2);
-        assert_eq!(sc["finished"], 2);
-        assert_eq!(sc["firstPass"], 0);
-        assert_eq!(sc["scorecard"]["firstPass"], 0);
-        assert_eq!(sc["reviseRounds"], 0);
-        assert_eq!(sc["reverted"], 1);
-        assert_eq!(sc["revertScan"]["available"], true);
-        assert_eq!(sc["revertScan"]["scannedCommits"], 4);
-        assert_eq!(sc["revertScan"]["within14dCount"], 1);
-        assert_eq!(sc["metrics"]["merged_count"], 2);
-        assert_eq!(sc["metrics"]["reverted_within_14d_count"], 1);
-        assert_eq!(sc["metrics"]["revert_rate_14d"], 0.5);
-        assert_eq!(sc["metrics"]["first_try_ready_count"], 1);
-        assert_eq!(sc["metrics"]["first_try_pass_rate"], 0.5);
-        assert_eq!(sc["metrics"]["resolved_inbox_items"], 1);
-        assert_eq!(sc["metrics"]["human_interventions"], 4);
-        assert_eq!(sc["metrics"]["total_reviewable_lines"], 60);
-        assert_eq!(sc["metrics"]["total_reviewable_files"], 3);
-        assert_eq!(sc["metrics"]["revise_rounds"], Value::Null);
-        assert_eq!(sc["metrics"]["median_intake_to_ready_seconds"], 325);
-
-        let scan_no_ts = FactoryRevertScan::ok(
-            vec![RevertCommit {
-                reverted_sha: merge_sha_1.to_string(),
-                reverted_at: now_ts - 50,
-            }],
-            4,
-        );
-        let sc_unknown_ts = db
-            .factory_scorecard_with_reverts(&proj.id, 30, &scan_no_ts)
-            .expect("scorecard missing merge timestamp");
-        assert_eq!(sc_unknown_ts["reverted"], 0);
-        assert_eq!(sc_unknown_ts["revertScan"]["available"], false);
-        assert_eq!(
-            sc_unknown_ts["revertScan"]["reason"],
-            "merge_timestamp_unknown"
-        );
-        assert_eq!(sc_unknown_ts["metrics"]["revert_rate_14d"], Value::Null);
-
-        let scan_missing = FactoryRevertScan::unavailable("repo_missing");
-        let sc_missing = db
-            .factory_scorecard_with_reverts(&proj.id, 30, &scan_missing)
-            .expect("scorecard missing");
-        assert_eq!(sc_missing["reverted"], 0);
-        assert_eq!(sc_missing["revertScan"]["available"], false);
-        assert_eq!(sc_missing["revertScan"]["reason"], "repo_missing");
-        assert_eq!(sc_missing["metrics"]["revert_rate_14d"], Value::Null);
-    }
-
-    #[test]
-    fn factory_scorecard_sums_multi_run_ledger_costs_excludes_out_of_window_and_guards_corrupt_inbox_json()
-     {
-        use af_factory_core::{BoardRunCheck, IssueRef, WorkType, admit_issue};
-
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Cost MultiRun", "path": "/tmp/cmr" }))
-            .expect("create project");
-        let now_ts = Utc::now().timestamp();
-        let at_iso = |offset_secs: i64| -> String {
-            chrono::DateTime::<Utc>::from_timestamp(now_ts + offset_secs, 0)
-                .expect("ts")
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
-        };
-
-        let active_init = admit_issue(
-            "cmr-active",
-            IssueRef {
-                repo: "acme/demo".to_string(),
-                number: 10,
-                title: "Retried multi-run".to_string(),
-                author: "maintainer".to_string(),
-                labels: vec![],
-                created_at: now_ts - 500,
-            },
-            true,
-            WorkType::Bug,
-            Some("req-cmr-1".to_string()),
-        )
-        .expect("active");
-        let r = db
-            .insert_factory_item_from_issue(
-                &proj.id,
-                &active_init,
-                &ItemEvent::IssueSeen {
-                    trusted: true,
-                    work_type: WorkType::Bug,
-                    request_id: Some("req-cmr-1".to_string()),
-                },
-                &at_iso(-400),
-            )
-            .expect("insert active");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::StartInitiated,
-                &at_iso(-380),
-            )
-            .expect("start 1");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::StartAccepted {
-                    run: "run-cmr-1".to_string(),
-                },
-                &at_iso(-370),
-            )
-            .expect("accept 1");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::RunEnded {
-                    outcome: af_factory_core::RunEndOutcome::Failed,
-                    code: Some("review_limit".to_string()),
-                },
-                &at_iso(-350),
-            )
-            .expect("end 1");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::Retry {
-                    new_request_id: "req-cmr-2".to_string(),
-                    board_check: BoardRunCheck::Unchecked,
-                },
-                &at_iso(-320),
-            )
-            .expect("retry");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::StartInitiated,
-                &at_iso(-300),
-            )
-            .expect("start 2");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::StartAccepted {
-                    run: "run-cmr-2".to_string(),
-                },
-                &at_iso(-290),
-            )
-            .expect("accept 2");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::RunDone {
-                    sha: "1111111111111111111111111111111111111111".to_string(),
-                },
-                &at_iso(-250),
-            )
-            .expect("done");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::Published {
-                    pr: af_factory_core::PrRef {
-                        number: 201,
-                        url: "https://example.invalid/pr/201".to_string(),
-                        head_sha: "1111111111111111111111111111111111111111".to_string(),
-                    },
-                },
-                &at_iso(-240),
-            )
-            .expect("published");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::GatesEvaluated {
-                    report: af_factory_core::GateReport {
-                        passed: true,
-                        head_sha: "1111111111111111111111111111111111111111".to_string(),
-                        reviewable_lines: 10,
-                        reviewable_files: 1,
-                        protected_paths: vec![],
-                        diff_integrity: af_factory_core::DiffIntegrity::Complete,
-                        failure_reason: None,
-                        comment_policy_violations: 0,
-                        comment_policy_summary: vec![],
-                    },
-                    at: now_ts - 230,
-                },
-                &at_iso(-230),
-            )
-            .expect("gates");
-        let r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::CiObserved {
-                    status: af_factory_core::CiStatus::Green,
-                },
-                &at_iso(-220),
-            )
-            .expect("ci");
-        let _r = db
-            .apply_item_event(
-                &proj.id,
-                &r.id,
-                r.rev,
-                &ItemEvent::MergedObserved {
-                    sha: "cccccccccccccccccccccccccccccccccccccccc".to_string(),
-                    watch_main_ci: false,
-                    at: now_ts - 200,
-                },
-                &at_iso(-200),
-            )
-            .expect("merged");
-
-        let old_ts = at_iso(-40 * 86_400);
-        let old_init = admit_issue(
-            "cmr-old",
-            IssueRef {
-                repo: "acme/demo".to_string(),
-                number: 99,
-                title: "Old out of window".to_string(),
-                author: "maintainer".to_string(),
-                labels: vec![],
-                created_at: now_ts - 45 * 86_400,
-            },
-            true,
-            WorkType::Chore,
-            Some("req-cmr-old".to_string()),
-        )
-        .expect("old");
-        let ro = db
-            .insert_factory_item_from_issue(
-                &proj.id,
-                &old_init,
-                &ItemEvent::IssueSeen {
-                    trusted: true,
-                    work_type: WorkType::Chore,
-                    request_id: Some("req-cmr-old".to_string()),
-                },
-                &old_ts,
-            )
-            .expect("insert old");
-        let ro = db
-            .apply_item_event(
-                &proj.id,
-                &ro.id,
-                ro.rev,
-                &ItemEvent::StartInitiated,
-                &old_ts,
-            )
-            .expect("old start");
-        let _ro = db
-            .apply_item_event(
-                &proj.id,
-                &ro.id,
-                ro.rev,
-                &ItemEvent::StartAccepted {
-                    run: "run-cmr-old".to_string(),
-                },
-                &old_ts,
-            )
-            .expect("old accept");
-
-        db.with_conn(|conn| {
-            let now_s = at_iso(-100);
-            for (sid, work_key, af_run) in [
-                ("sess-1", "", Some("run-cmr-1")),
-                ("sess-2", &active_init.work_key(), Some("run-cmr-2")),
-                ("sess-old", &old_init.work_key(), Some("run-cmr-old")),
-            ] {
-                conn.execute(
-                    "INSERT INTO sessions (
-                        id, project_id, role, started_by, purpose, work_key, scope, provider,
-                        autonomy, status, cwd, created_at, updated_at, af_run
-                    ) VALUES (?1, ?2, 'builder', 'factory', 'build', ?3, 'write', 'claude', 'full', 'done', '/tmp/cmr', ?4, ?4, ?5)",
-                    params![sid, proj.id, work_key, now_s, af_run],
-                )?;
-            }
-            for (sid, tid, usd) in [
-                ("sess-1", "turn-1", 1.25f64),
-                ("sess-2", "turn-1", 2.50f64),
-                ("sess-old", "turn-1", 9.00f64),
-            ] {
-                conn.execute(
-                    "INSERT INTO usage_ledger (
-                        session_id, turn_id, thread_id, project_id, provider, model, role, source,
-                        reported_cost_usd, ts, updated_at
-                    ) VALUES (?1, ?2, 'th-1', ?3, 'claude', 'claude-sonnet-4-5', 'builder', 'factory', ?4, ?5, ?5)",
-                    params![sid, tid, proj.id, usd, now_s],
-                )?;
-            }
-            conn.execute(
-                "INSERT INTO inbox_items (
-                    id, kind, status, priority, title, project_id, item_id, created_at, updated_at, resolved_at, resolution
-                ) VALUES (?1, 'pr_review', 'resolved', 'normal', 'Legacy bad json', ?2, ?3, ?4, ?4, ?4, 'not-valid-json')",
-                params![
-                    format!("factory:{}:{}", proj.id, active_init.id),
-                    proj.id,
-                    active_init.id,
-                    now_s
-                ],
-            )?;
-            Ok(())
-        })
-        .expect("seed ledger and corrupt inbox");
-
-        let cmr_ts = BTreeMap::from([(
-            "cccccccccccccccccccccccccccccccccccccccc".to_string(),
-            now_ts - 200,
-        )]);
-        let scan_ok = FactoryRevertScan::ok_since(vec![], 2, now_ts - 10_000)
-            .with_merge_timestamps(cmr_ts.clone());
-        let sc = db
-            .factory_scorecard_with_reverts(&proj.id, 7, &scan_ok)
-            .expect("scorecard multi-run");
-        assert_eq!(sc["metrics"]["total_items"], 1);
-        assert_eq!(sc["metrics"]["resolved_inbox_items"], 1);
-        assert_eq!(sc["metrics"]["human_interventions"], 2);
-        let item_total_cost = sc["metrics"]["total_cost_usd"]
-            .as_f64()
-            .expect("total_cost_usd");
-        assert!(
-            (item_total_cost - 3.75).abs() < 1e-9,
-            "expected 3.75 (1.25 + 2.50 without double-counting or old item), got {item_total_cost}"
-        );
-        let project_cost = sc["costUsd"].as_f64().expect("costUsd");
-        assert!(
-            (project_cost - 12.75).abs() < 1e-9,
-            "expected 12.75 project effective cost, got {project_cost}"
-        );
-
-        let incomplete_scan =
-            FactoryRevertScan::ok_since(vec![], 2, now_ts - 100).with_merge_timestamps(cmr_ts);
-        let sc_inc = db
-            .factory_scorecard_with_reverts(&proj.id, 7, &incomplete_scan)
-            .expect("scorecard incomplete scan");
-        assert_eq!(sc_inc["revertScan"]["available"], false);
-        assert_eq!(sc_inc["revertScan"]["reason"], "git_scan_window_incomplete");
-        assert_eq!(sc_inc["metrics"]["revert_rate_14d"], Value::Null);
-    }
-
-    #[test]
-    fn factory_scorecard_populates_contract_rows_and_merge_targets() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "Rows Parity", "path": "/tmp/rp" }))
-            .expect("create project");
-        let now_ts = Utc::now().timestamp();
-        let sha1 = "1111111111111111111111111111111111111111";
-        let sha2 = "2222222222222222222222222222222222222222";
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("rp-1"),
-            "merged",
-            "issue-1",
-            &json!({
-                "id": "rp-1",
-                "workKey": "issue-1",
-                "stage": "merged",
-                "mergeSha": sha1,
-                "builderProvider": "claude",
-                "builderModel": "claude-sonnet-4-5",
-                "reviewerProvider": "codex",
-                "reviewerModel": "gpt-5",
-                "attempts": 0,
-                "costUsd": 1.5,
-                "spotCheck": { "state": "looks_good", "note": "ok" }
-            }),
-        )
-        .expect("seed rp-1");
-        db.upsert_factory_item(
-            &proj.id,
-            Some("rp-2"),
-            "merged",
-            "issue-2",
-            &json!({
-                "id": "rp-2",
-                "workKey": "issue-2",
-                "stage": "merged",
-                "mergeSha": sha2,
-                "builderProvider": "claude",
-                "builderModel": "claude-sonnet-4-5",
-                "reviewerProvider": "codex",
-                "reviewerModel": "gpt-5",
-                "attempts": 0,
-                "costUsd": 2.5,
-                "spotCheck": { "state": "problem", "note": "reverted" }
-            }),
-        )
-        .expect("seed rp-2");
-        db.upsert_factory_item(
-            &proj.id,
-            Some("rp-3"),
-            "merged",
-            "issue-3",
-            &json!({
-                "id": "rp-3",
-                "workKey": "issue-3",
-                "stage": "merged",
-                "builderProvider": "codex",
-                "reviewerProvider": "claude",
-                "attempts": 2,
-                "costUsd": 1.0
-            }),
-        )
-        .expect("seed rp-3");
-
-        let targets = db
-            .factory_scorecard_merge_targets(&proj.id, 30)
-            .expect("merge targets");
-        assert_eq!(targets, vec![sha1.to_string(), sha2.to_string()]);
-
-        let scan = FactoryRevertScan::ok_since(
-            vec![RevertCommit {
-                reverted_sha: sha2.to_string(),
-                reverted_at: now_ts - 86_400,
-            }],
-            4,
-            now_ts - 700_000,
-        )
-        .with_merge_timestamps(BTreeMap::from([
-            (sha1.to_string(), now_ts + 200),
-            (sha2.to_string(), now_ts - 172_800),
-        ]));
-        let sc = db
-            .factory_scorecard_with_reverts(&proj.id, 30, &scan)
-            .expect("scorecard rows");
-        assert_eq!(sc["firstPass"], 1);
-        assert_eq!(sc["scorecard"]["firstPass"], 1);
-        let builders = sc["builders"].as_array().expect("builders");
-        let reviewers = sc["reviewers"].as_array().expect("reviewers");
-        let pairs = sc["pairs"].as_array().expect("pairs");
-        assert_eq!(builders.len(), 2);
-        assert_eq!(reviewers.len(), 2);
-        assert_eq!(pairs.len(), 2);
-
-        let row = &pairs[0];
-        assert_eq!(row["builder"]["provider"], "claude");
-        assert_eq!(row["builder"]["model"], "claude-sonnet-4-5");
-        assert_eq!(row["reviewer"]["provider"], "codex");
-        assert_eq!(row["reviewer"]["model"], "gpt-5");
-        assert_eq!(builders[0]["reviewer"], Value::Null);
-        assert_eq!(reviewers[0]["builder"], Value::Null);
-        assert_eq!(row["finished"], 2);
-        assert_eq!(row["merged"], 2);
-        assert_eq!(row["failed"], 0);
-        assert_eq!(row["firstPass"], 1);
-        assert_eq!(row["reviseRounds"], 0);
-        assert_eq!(row["reverted"], 1);
-        assert!(row["medianMergeMs"].as_f64().is_some_and(|v| v >= 0.0));
-        assert_eq!(row["costUsd"], 4.0);
-        assert_eq!(row["costPerMergeUsd"], 2.0);
-        assert_eq!(row["estimatedUsd"], 0.0);
-        assert_eq!(row["unpricedTurns"], 0);
-        assert_eq!(row["apiEquivalent"], false);
-        assert_eq!(row["spotChecked"], 2);
-        assert_eq!(row["spotProblems"], 1);
-        assert_eq!(pairs[1]["reviseRounds"], 2);
-        assert_eq!(pairs[1]["firstPass"], 0);
-    }
-
-    #[test]
-    fn watched_spot_check_keeps_decisions_and_drops_reverted_pending_samples() {
-        use af_factory_core::{IssueRef, PrRef, TrustKind, WorkType};
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (p, _) = db
-            .create_project(&json!({"name":"Watch","path":"/tmp/spot-watch"}))
-            .unwrap();
-        db.set_project_factory_mode_and_sampling_at(
-            &p.id,
-            "software_factory",
-            None,
-            Some(Some(10)),
-            0,
-        )
-        .unwrap();
-        let ts = "2026-12-08T00:00:00Z";
-        for (n, (complete, decided)) in [(true, false), (true, true), (false, false), (false, true)]
-            .into_iter()
-            .enumerate()
-        {
-            let mut state = ItemState::candidate(
-                format!("watch-{n}"),
-                IssueRef {
-                    repo: "acme/demo".into(),
-                    number: n as u64 + 1,
-                    title: "Watch".into(),
-                    author: "outside".into(),
-                    labels: vec![],
-                    created_at: 0,
-                },
-            );
-            state.trust = Some(TrustKind::Admitted);
-            state.data = StageData::Ready {
-                run: "run".into(),
-                done_sha: "abc".into(),
-                head_sha: "abc".into(),
-                pr: PrRef {
-                    number: 8,
-                    url: "https://github.com/acme/demo/pull/8".into(),
-                    head_sha: "abc".into(),
-                },
-            };
-            let initial = db
-                .insert_factory_item_from_issue(
-                    &p.id,
-                    &state,
-                    &ItemEvent::IssueSeen {
-                        trusted: false,
-                        work_type: WorkType::Bug,
-                        request_id: None,
-                    },
-                    ts,
-                )
-                .unwrap();
-            let watched = db
-                .apply_item_event(
-                    &p.id,
-                    &initial.id,
-                    initial.rev,
-                    &ItemEvent::MergedObserved {
-                        sha: "abc".into(),
-                        watch_main_ci: true,
-                        at: 0,
-                    },
-                    ts,
-                )
-                .unwrap();
-            let read =
-                || db.get_factory_item(&p.id, &initial.id).unwrap()["item"]["spotCheck"].clone();
-            assert_eq!(read()["state"], "pending");
-            if decided {
-                db.record_factory_spot_check(
-                    &p.id,
-                    &initial.id,
-                    SpotCheckVerdict::Problem,
-                    Some("watch finding"),
-                )
-                .unwrap();
-            }
-            let before = read();
-            let event = if complete {
-                ItemEvent::WatchingCompleted
-            } else {
-                ItemEvent::RevertedObserved { revert_pr: 11 }
-            };
-            db.apply_item_event(&p.id, &initial.id, watched.rev, &event, ts)
-                .unwrap();
-            if complete || decided {
-                assert_eq!(read(), before);
-            } else {
-                assert!(read().is_null());
-            }
-        }
-    }
-
-    #[test]
-    fn spot_check_summary_counts_every_item_beyond_the_listed_window() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "SpotSummary", "path": "/tmp/spot-summary" }))
-            .expect("create project");
-        let recent_at = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        let old_at = (Utc::now() - chrono::Duration::days(40)).to_rfc3339();
-        for (id, stage, spot) in [
-            (
-                "problem-early",
-                "merged",
-                json!({ "state": "problem", "reason": "sampled", "sampledAt": "2026-12-01T00:00:00Z", "checkedAt": recent_at, "note": "bug", "issue": null }),
-            ),
-            (
-                "pending-live",
-                "merged",
-                json!({ "state": "pending", "reason": "large_change", "sampledAt": "2026-12-02T00:00:00Z" }),
-            ),
-            (
-                "pending-reverted",
-                "reverted",
-                json!({ "state": "pending", "reason": "sampled", "sampledAt": "2026-12-03T00:00:00Z" }),
-            ),
-            (
-                "pending-bad-time",
-                "merged",
-                json!({ "state": "pending", "reason": "sampled", "sampledAt": "invalid" }),
-            ),
-            (
-                "checked-old",
-                "merged",
-                json!({ "state": "looks_good", "reason": "sampled", "sampledAt": "2026-10-01T00:00:00Z", "checkedAt": old_at }),
-            ),
-        ] {
-            db.upsert_factory_item(
-                &proj.id,
-                Some(id),
-                stage,
-                &format!("issue:{id}"),
-                &json!({ "id": id, "title": id, "spotCheck": spot }),
-            )
-            .unwrap();
-        }
-        for n in 0..205 {
-            let id = format!("filler-{n}");
-            db.upsert_factory_item(
-                &proj.id,
-                Some(&id),
-                "merged",
-                &format!("issue:{id}"),
-                &json!({ "id": id }),
-            )
-            .unwrap();
-        }
-        let state = db.get_factory_project_state(&proj.id).unwrap();
-        assert_eq!(state["items"].as_array().unwrap().len(), 200);
-        let summary = &state["spotCheckSummary"];
-        assert_eq!(summary["outstanding"], 1);
-        assert_eq!(summary["checked30d"], 1);
-        assert_eq!(summary["problems30d"], 1);
-        assert_eq!(summary["pending"][0]["id"], "pending-live");
-        assert_eq!(summary["recent"][0]["id"], "problem-early");
-        assert_eq!(summary["recent"][0]["item"]["spotCheck"]["note"], "bug");
-    }
-
-    #[test]
-    fn spot_check_db_rejects_bom_notes_and_persists_publication_state() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "SpotDb", "path": "/tmp/spot-db" }))
-            .expect("create project");
-        let pending = json!({
-            "state": "pending",
-            "reason": "sampled",
-            "sampledAt": "2026-12-08T00:00:00Z"
-        });
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-bom"),
-            "merged",
-            "issue:1",
-            &json!({ "id": "item-bom", "spotCheck": pending }),
-        )
-        .unwrap();
-        for blank in ["", " \t ", "\u{FEFF}", "\u{FEFF}\u{200B} "] {
-            let err = db
-                .record_factory_spot_check(
-                    &proj.id,
-                    "item-bom",
-                    SpotCheckVerdict::Problem,
-                    Some(blank),
-                )
-                .unwrap_err();
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_request",
-                    ..
-                }
-            ));
-            let err2 = db
-                .record_factory_spot_check_and_reserve_issue(&proj.id, "item-bom", Some(blank))
-                .unwrap_err();
-            assert!(matches!(
-                err2,
-                DbError::InvalidInput {
-                    code: "invalid_request",
-                    ..
-                }
-            ));
-        }
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("legacy-bom"),
-            "merged",
-            "issue:2",
-            &json!({
-                "id": "legacy-bom",
-                "spotCheck": {
-                    "state": "problem",
-                    "reason": "sampled",
-                    "sampledAt": "2026-12-08T00:00:00Z",
-                    "note": "\u{FEFF}",
-                    "issue": null
-                }
-            }),
-        )
-        .unwrap();
-        let legacy_err = db
-            .reserve_factory_spot_check_issue_filing(&proj.id, "legacy-bom", true)
-            .unwrap_err();
-        assert!(matches!(
-            legacy_err,
-            DbError::InvalidInput {
-                code: "invalid_request",
-                ..
-            }
-        ));
-
-        for (id, spot) in [
-            (
-                "legacy-no-sample",
-                json!({ "state": "problem", "note": "real problem" }),
-            ),
-            (
-                "legacy-no-reason",
-                json!({ "state": "problem", "sampledAt": "2026-12-08T00:00:00Z", "note": "real problem" }),
-            ),
-            (
-                "legacy-bad-sample",
-                json!({ "state": "problem", "reason": "sampled", "sampledAt": "invalid", "note": "real problem" }),
-            ),
-            (
-                "legacy-empty-sample",
-                json!({ "state": "problem", "reason": "sampled", "sampledAt": "", "note": "real problem" }),
-            ),
-        ] {
-            db.upsert_factory_item(
-                &proj.id,
-                Some(id),
-                "merged",
-                &format!("issue:{id}"),
-                &json!({ "id": id, "spotCheck": spot }),
-            )
-            .unwrap();
-            let err = db
-                .reserve_factory_spot_check_issue_filing(&proj.id, id, true)
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    DbError::Conflict {
-                        code: "spot_check_not_problem",
-                        ..
-                    }
-                ),
-                "{id}: {err:?}"
-            );
-        }
-
-        let res = db
-            .record_factory_spot_check_and_reserve_issue(
-                &proj.id,
-                "item-bom",
-                Some("\u{FEFF} retry fails \u{FEFF}"),
-            )
-            .expect("atomic record and reserve");
-        assert_eq!(res.note, "retry fails");
-        assert_eq!(res.item["spotCheck"]["state"], "problem");
-        assert_eq!(res.item["spotCheck"]["note"], "retry fails");
-
-        let dup_while_filing = db
-            .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
-            .unwrap();
-        assert!(dup_while_filing.reconcile_since.is_some());
-        assert_eq!(dup_while_filing.attempt_token, res.attempt_token);
-
-        db.release_factory_spot_check_issue_filing(
-            &proj.id,
-            "item-bom",
-            &res.sample_key,
-            &res.attempt_token,
-            true,
-            "rate limit",
-        )
-        .expect("release definite failure");
-        let retry = db
-            .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
-            .expect("retry after definite failure");
-        let completed = db
-            .complete_factory_spot_check_issue_filing(
-                &proj.id,
-                "item-bom",
-                &retry.sample_key,
-                &retry.attempt_token,
-                &json!({ "number": 402, "url": "https://github.com/acme/demo/issues/402" }),
-            )
-            .expect("complete filing");
-        assert_eq!(completed["spotCheck"]["issue"]["number"], 402);
-        let replay = |token: &str| {
-            db.complete_factory_spot_check_issue_filing(
-                &proj.id,
-                "item-bom",
-                &retry.sample_key,
-                token,
-                &completed["spotCheck"]["issue"],
-            )
-        };
-        assert_eq!(replay(&retry.attempt_token).unwrap(), completed);
-        assert!(matches!(
-            replay(&res.attempt_token),
-            Err(DbError::Conflict { .. })
-        ));
-
-        let after_filed = db
-            .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
-            .unwrap_err();
-        assert!(matches!(
-            after_filed,
-            DbError::Conflict {
-                code: "spot_check_issue_filed",
-                ..
-            }
-        ));
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-uncertain"),
-            "merged",
-            "issue:3",
-            &json!({ "id": "item-uncertain", "spotCheck": pending }),
-        )
-        .unwrap();
-        let u_res = db
-            .record_factory_spot_check_and_reserve_issue(
-                &proj.id,
-                "item-uncertain",
-                Some("timeout"),
-            )
-            .expect("reserve uncertain");
-        db.release_factory_spot_check_issue_filing(
-            &proj.id,
-            "item-uncertain",
-            &u_res.sample_key,
-            &u_res.attempt_token,
-            false,
-            "timed out",
-        )
-        .expect("mark uncertain");
-        let recovery = db
-            .reserve_factory_spot_check_issue_filing(&proj.id, "item-uncertain", true)
-            .unwrap();
-        assert!(recovery.reconcile_since.is_some());
-        assert_eq!(recovery.attempt_token, u_res.attempt_token);
-    }
-
-    #[test]
     fn spot_check_complete_filing_does_not_contaminate_resampled_item() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
         let (proj, _) = db
@@ -5468,80 +3986,5 @@ mod tests {
             .unwrap();
         assert_eq!(pub_status, "filed");
         assert_eq!(pub_num, Some(402));
-    }
-
-    #[test]
-    fn spot_check_complete_filing_does_not_contaminate_non_problem_state() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
-        let (proj, _) = db
-            .create_project(&json!({ "name": "NonProblem", "path": "/tmp/spot-np" }))
-            .expect("create project");
-        let sampled_at = "2026-12-08T00:00:00Z";
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-np"),
-            "merged",
-            "issue:np-1",
-            &json!({
-                "id": "item-np",
-                "spotCheck": { "state": "pending", "reason": "sampled", "sampledAt": sampled_at }
-            }),
-        )
-        .unwrap();
-        let res = db
-            .record_factory_spot_check_and_reserve_issue(&proj.id, "item-np", Some("transient"))
-            .expect("reserve problem");
-
-        db.upsert_factory_item(
-            &proj.id,
-            Some("item-np"),
-            "merged",
-            "issue:np-1",
-            &json!({
-                "id": "item-np",
-                "spotCheck": {
-                    "state": "looks_good",
-                    "reason": "sampled",
-                    "sampledAt": sampled_at,
-                    "issue": null
-                }
-            }),
-        )
-        .unwrap();
-
-        let err = db
-            .complete_factory_spot_check_issue_filing(
-                &proj.id,
-                "item-np",
-                &res.sample_key,
-                &res.attempt_token,
-                &json!({ "number": 403, "url": "https://github.com/acme/demo/issues/403" }),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "spot_check_not_problem",
-                ..
-            }
-        ));
-
-        let current = db.get_factory_item(&proj.id, "item-np").unwrap();
-        assert_eq!(current["item"]["spotCheck"]["state"], "looks_good");
-        assert!(current["item"]["spotCheck"]["issue"].is_null());
-
-        let (pub_status, pub_num): (String, Option<i64>) = db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT status, issue_number FROM factory_spot_check_publications \
-                     WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3",
-                    params![proj.id, "item-np", sampled_at],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(DbError::from)
-            })
-            .unwrap();
-        assert_eq!(pub_status, "filed");
-        assert_eq!(pub_num, Some(403));
     }
 }

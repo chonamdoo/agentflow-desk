@@ -23,12 +23,13 @@ import {
   normalizeAccountFailoverProvider,
   validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
+import { useI18n } from "@/lib/i18n";
 import { formatProviderAccountMutationError } from "./provider-accounts";
 
 const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude" },
-  { value: "agy", label: "AGY" },
+  { value: "agy", label: "Antigravity" },
   { value: "opencode", label: "OpenCode" },
   { value: "gemini", label: "Gemini CLI" },
   { value: "ollama", label: "Ollama (로컬)" },
@@ -56,6 +57,7 @@ export function AddAccountDialog({
   readonly onCreated: (created?: ProviderAccountWithStatus) => void;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const [providerKind, setProviderKind] = useState<ProviderKind>(initialProvider ?? "codex");
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
@@ -129,7 +131,7 @@ export function AddAccountDialog({
           : "프로바이더 계정이 추가되었습니다.",
       );
     } catch (error) {
-      toast.error(formatProviderAccountMutationError(error, "계정을 추가하지 못했습니다."));
+      toast.error(formatProviderAccountMutationError(error, t("providers.addFailed")));
     } finally {
       setBusy(false);
     }

@@ -11,14 +11,14 @@ use af_protocol::{
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
-use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map_strict};
+pub use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map_strict};
 use crate::providers::{QuotaRefreshPolicy, SupportedProvider};
 use crate::quota_summary::{
     WindowScopeMeta, parse_rfc3339_utc, summarize_windows_with_optional_meta, window_meta_lookup,
 };
 
 pub(crate) const DEFAULT_HEADROOM_FRESHNESS_SECS: i64 = 60;
-pub(crate) const HEADROOM_SELECTION_CONFIRMED_KEY: &str = "headroomSelectionConfirmed";
+pub const HEADROOM_SELECTION_CONFIRMED_KEY: &str = "headroomSelectionConfirmed";
 pub(crate) const HEADROOM_SELECTION_CONFIRMED_SNAKE_KEY: &str = "headroom_selection_confirmed";
 
 #[derive(Debug, Clone)]
@@ -62,7 +62,7 @@ pub(crate) fn freshness_window_secs(provider: &str) -> i64 {
         .unwrap_or(DEFAULT_HEADROOM_FRESHNESS_SECS)
 }
 
-pub(crate) fn session_has_headroom_selection_confirmed(start_meta: Option<&Value>) -> bool {
+pub fn session_has_headroom_selection_confirmed(start_meta: Option<&Value>) -> bool {
     start_meta.and_then(Value::as_object).is_some_and(|meta| {
         meta.get(HEADROOM_SELECTION_CONFIRMED_KEY)
             .and_then(Value::as_bool)
@@ -74,13 +74,13 @@ pub(crate) fn session_has_headroom_selection_confirmed(start_meta: Option<&Value
     })
 }
 
-pub(crate) fn extract_headroom_selection_value(body: &Value) -> Option<&Value> {
+pub fn extract_headroom_selection_value(body: &Value) -> Option<&Value> {
     body.get("headroomSelection")
         .or_else(|| body.get("headroom_selection"))
         .filter(|v| !v.is_null())
 }
 
-pub(crate) fn parse_headroom_selection(raw: &Value) -> Result<NewTaskHeadroomSelection, DbError> {
+pub fn parse_headroom_selection(raw: &Value) -> Result<NewTaskHeadroomSelection, DbError> {
     let selection: NewTaskHeadroomSelection =
         serde_json::from_value(raw.clone()).map_err(|err| DbError::InvalidInput {
             code: "invalid_headroom_selection",
@@ -93,7 +93,7 @@ pub(crate) fn parse_headroom_selection(raw: &Value) -> Result<NewTaskHeadroomSel
     Ok(selection)
 }
 
-pub(crate) fn is_headroom_session_kind_supported(
+pub fn is_headroom_session_kind_supported(
     body: &Value,
     is_conflict_resolution: bool,
     is_everyday: bool,
@@ -170,7 +170,7 @@ pub(crate) fn collect_provider_policies(
         .collect()
 }
 
-pub(crate) fn evaluate_new_task_headroom_from_db(
+pub fn evaluate_new_task_headroom_from_db(
     db: &DeskDb,
     data_dir: &Path,
     project_id: Option<&str>,
@@ -191,7 +191,7 @@ pub(crate) fn evaluate_new_task_headroom_from_db(
     };
     let probes = match read_probes_map_strict(data_dir) {
         Ok(map) => map,
-        Err(()) => return Ok(unavailable_headroom(now)),
+        Err(_) => return Ok(unavailable_headroom(now)),
     };
     let (limits, _) = db.usage_limits_with_accounts()?;
     let accounts = db.list_provider_accounts()?;
@@ -341,7 +341,7 @@ pub(crate) fn verify_headroom_selection_on_db(
     Ok(())
 }
 
-pub(crate) struct AppliedHeadroomSelection {
+pub struct AppliedHeadroomSelection {
     pub project_id: Option<String>,
     pub provider: String,
     pub explicit_account_id: Option<String>,
@@ -349,7 +349,7 @@ pub(crate) struct AppliedHeadroomSelection {
 }
 
 impl AppliedHeadroomSelection {
-    pub(crate) fn verify_on_db(
+    pub fn verify_on_db(
         &self,
         db: &DeskDb,
         data_dir: &Path,
@@ -552,13 +552,8 @@ fn verify_account_identity(
     }
 }
 
-fn is_model_scoped_window_id(window_id: &str) -> bool {
-    let lower = window_id.trim().to_ascii_lowercase();
-    lower.starts_with("model:")
-        || matches!(
-            lower.as_str(),
-            "weekly-opus" | "weekly-sonnet" | "seven_day_opus" | "seven_day_sonnet"
-        )
+fn is_model_scoped_window_id(provider: &str, window_id: &str) -> bool {
+    af_protocol::providers::provider_window_model_scope(provider, window_id).is_some()
 }
 
 fn is_official_observation_source(source: RateLimitObservationSource) -> bool {
@@ -700,7 +695,7 @@ fn evaluate_provider_candidate(
             {
                 has_active_block = true;
             }
-            if is_model_scoped_window_id(&w.window_id) {
+            if is_model_scoped_window_id(norm_provider, &w.window_id) {
                 has_model_scoped_active = true;
             }
         }
@@ -794,7 +789,7 @@ fn evaluate_provider_candidate(
             Some(db_auth_generation),
         );
     };
-    if is_model_scoped_window_id(&window_id) || has_model_scoped_active {
+    if is_model_scoped_window_id(norm_provider, &window_id) || has_model_scoped_active {
         return excluded_candidate(
             norm_provider,
             HeadroomEligibility::Unknown,
@@ -1008,14 +1003,16 @@ mod tests {
         );
     }
 
-    fn base_two_provider_fixture() -> (
+    type TwoProviderFixture = (
         Vec<HeadroomProviderPolicy>,
         Vec<Value>,
         BTreeMap<String, AccountProbeSnapshot>,
         Vec<RateLimitWindowRecord>,
         HashMap<(String, String, String), WindowScopeMeta>,
         HashMap<String, (String, i64)>,
-    ) {
+    );
+
+    fn base_two_provider_fixture() -> TwoProviderFixture {
         let policies = vec![mk_policy("alpha"), mk_policy("beta")];
         let accounts = vec![
             mk_account("acc-a", "alpha", "subscription_cli", 2),
@@ -1410,7 +1407,7 @@ mod tests {
             Some(HeadroomReason::AuthGenerationMismatch)
         );
 
-        windows[0].window_id = "weekly-opus".to_string();
+        windows[0].window_id = "model:opus".to_string();
         meta.remove(&(
             "alpha".to_string(),
             "acc-a".to_string(),
@@ -1420,7 +1417,7 @@ mod tests {
             &mut meta,
             "alpha",
             "acc-a",
-            "weekly-opus",
+            "model:opus",
             2,
             RateLimitObservationSource::OfficialCli,
         );
@@ -1511,9 +1508,12 @@ mod tests {
             "orchestrator",
             false
         ));
-        assert!(is_model_scoped_window_id("seven_day_opus"));
-        assert!(is_model_scoped_window_id("SEVEN_DAY_SONNET"));
-        assert!(is_model_scoped_window_id("model:foo"));
-        assert!(!is_model_scoped_window_id("weekly"));
+        assert!(is_model_scoped_window_id("claude", "seven_day_opus"));
+        assert!(is_model_scoped_window_id("claude", "SEVEN_DAY_SONNET"));
+        assert!(is_model_scoped_window_id("claude", "seven_day_haiku"));
+        assert!(is_model_scoped_window_id("claude", "weekly-opus"));
+        assert!(is_model_scoped_window_id("newcli", "model:foo"));
+        assert!(!is_model_scoped_window_id("claude", "weekly"));
+        assert!(!is_model_scoped_window_id("codex", "seven_day_haiku"));
     }
 }

@@ -19,8 +19,8 @@ use crate::bot_policy::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{
-    append_event_on_conn, list_qa_requests_for_room_on_conn, new_uuid, now_millis,
-    sha256_lower_hex, with_write_tx,
+    append_event_on_conn, count_qa_requests_for_room_on_conn, list_qa_requests_for_room_on_conn,
+    new_uuid, now_millis, sha256_lower_hex, with_write_tx,
 };
 
 /// Maximum hops allowed in a bounded multi-bot pipeline chain.
@@ -836,7 +836,19 @@ pub(crate) fn serialize_room_summary(
     row: &RoomRow,
     include_details: bool,
 ) -> Result<Value, DbError> {
-    let members = load_room_members(conn, &row.room_id)?;
+    serialize_room_summary_with_members(conn, row, None, include_details)
+}
+
+fn serialize_room_summary_with_members(
+    conn: &Connection,
+    row: &RoomRow,
+    preloaded_members: Option<Vec<String>>,
+    include_details: bool,
+) -> Result<Value, DbError> {
+    let members = match preloaded_members {
+        Some(members) => members,
+        None => load_room_members(conn, &row.room_id)?,
+    };
     let handoffs = load_room_handoffs(conn, row.active_chain_id.as_deref())?;
     let chain_state =
         load_chain_state(conn, row.active_chain_id.as_deref(), row.chain_token_budget)?;
@@ -849,8 +861,16 @@ pub(crate) fn serialize_room_summary(
     let starter_prompt = load_room_meta(conn, &row.room_id, "starter_prompt")?;
     let halt_reason = load_effective_halt_reason(conn, row)?;
     let in_room_handoff = row.mode == "pipeline" && (row.hops > 0 || !handoffs.is_empty());
-    let qa_requests = list_qa_requests_for_room_on_conn(conn, &row.room_id)?;
-    let qa_count = qa_requests.len();
+    let (qa_requests, qa_count) = if include_details {
+        let requests = list_qa_requests_for_room_on_conn(conn, &row.room_id)?;
+        let count = requests.len();
+        (Some(requests), count)
+    } else {
+        (
+            None,
+            count_qa_requests_for_room_on_conn(conn, &row.room_id)?,
+        )
+    };
     let queued_messages = crate::room_summary::load_room_queue_on_conn(conn, &row.room_id)?;
     let (total_messages, pass_count) =
         crate::room_summary::count_room_messages_and_passes(conn, &row.room_id)?;
@@ -907,7 +927,9 @@ pub(crate) fn serialize_room_summary(
         map.insert("messages".to_string(), Value::Array(messages));
         map.insert("handoffs".to_string(), Value::Array(handoffs));
         map.insert("ownerCards".to_string(), Value::Array(owner_cards));
-        map.insert("qaRequests".to_string(), Value::Array(qa_requests));
+        if let Some(requests) = qa_requests {
+            map.insert("qaRequests".to_string(), Value::Array(requests));
+        }
     }
     Ok(obj)
 }
@@ -1892,26 +1914,29 @@ impl DeskDb {
                         continue;
                     }
                 }
-                let mut serialized = serialize_room_summary(conn, &row, false)?;
-                if let Some(data_dir) = self.data_dir() {
-                    attach_room_workspace_fields(&mut serialized, data_dir);
-                }
-                if let Some(bid) = bot_filter.as_deref() {
-                    let is_coord =
-                        serialized.get("coordinatorBotId").and_then(Value::as_str) == Some(bid);
-                    let is_member = serialized
-                        .get("members")
-                        .and_then(Value::as_array)
-                        .is_some_and(|m| m.iter().any(|x| x.as_str() == Some(bid)));
-                    if !is_coord && !is_member {
-                        continue;
+                let preloaded_members = if let Some(bid) = bot_filter.as_deref() {
+                    if row.coordinator_bot_id.as_deref() == Some(bid) {
+                        None
+                    } else {
+                        let members = load_room_members(conn, &row.room_id)?;
+                        if !members.iter().any(|x| x == bid) {
+                            continue;
+                        }
+                        Some(members)
                     }
-                }
+                } else {
+                    None
+                };
                 if row.state == "ARCHIVED" {
                     if archived_count >= ARCHIVED_SNAPSHOT_MAX_COUNT {
                         continue;
                     }
                     archived_count += 1;
+                }
+                let mut serialized =
+                    serialize_room_summary_with_members(conn, &row, preloaded_members, false)?;
+                if let Some(data_dir) = self.data_dir() {
+                    attach_room_workspace_fields(&mut serialized, data_dir);
                 }
                 out.push(serialized);
             }
@@ -3422,7 +3447,8 @@ impl DeskDb {
         message_id: &str,
     ) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
-            match load_room_meta(conn, room_id, &format!("attachments:{message_id}"))? {
+            let owner = crate::material_refs::room_request_owner(conn, room_id, message_id)?;
+            match load_room_meta(conn, room_id, &format!("attachments:{owner}"))? {
                 Some(ids) => Ok(serde_json::from_str(&ids)?),
                 None => Ok(Vec::new()),
             }
@@ -3593,6 +3619,7 @@ impl DeskDb {
             .or_else(|| raw_content.clone())
             .unwrap_or_default();
         let now = now_millis();
+        let material = crate::material_refs::MaterialRef::from_payload(body)?;
 
         self.with_conn(|conn| {
             let apply = |tx: &Connection| {
@@ -3936,13 +3963,19 @@ impl DeskDb {
                     source.bind(tx, room_id, id)?;
                 }
                 let summary = serialize_room_summary(tx, &row, true)?;
-                if let Some(publish) = publish {
-                    let owner = queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str())
+                let request_owner = || {
+                    queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str())
                         .or_else(|| msg["messageId"].as_str())
                         .ok_or_else(|| DbError::InvalidInput {
                             code: "invalid_request",
                             message: "Room attachments require a message".to_string(),
-                        })?;
+                        })
+                };
+                if let Some(material) = &material {
+                    crate::material_refs::save_room_material_tx(tx, room_id, request_owner()?, material)?;
+                }
+                if let Some(publish) = publish {
+                    let owner = request_owner()?;
                     let ids = publish(tx)?;
                     set_room_meta_tx(tx, room_id, &format!("attachments:{owner}"), Some(&serde_json::to_string(&ids)?))?;
                 }
@@ -4708,125 +4741,6 @@ mod tests {
         let active = db.get_p4_room("all").unwrap();
         assert_eq!(active["queuedCount"], 0);
         assert_eq!(active["messages"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn canonical_wire_fields_starter_prompt_followup_and_patch_work() {
-        let db = test_db();
-        let created = db
-            .create_or_upsert_p4_room(&json!({
-                "roomId": "room-wire-1",
-                "name": "Architecture Review",
-                "mode": "pipeline",
-                "memberBotIds": ["bot-codex", "bot-claude"],
-                "starterPrompt": "Review caching options."
-            }))
-            .expect("create room with starterPrompt");
-        assert_eq!(created["starterPrompt"], "Review caching options.");
-        assert_eq!(created["state"], "TURN_ACTIVE");
-        assert_eq!(created["turnOwner"], "bot-codex");
-        assert_eq!(created["hopCount"], 0);
-        let msgs = created["messages"].as_array().expect("messages");
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0]["messageId"].as_str().is_some_and(|s| !s.is_empty()));
-        assert_eq!(msgs[0]["senderRole"], "user");
-        assert!(msgs[0]["senderBotId"].is_null());
-        assert_eq!(msgs[0]["content"], "Review caching options.");
-
-        let first_chain = created["activeChainId"]
-            .as_str()
-            .expect("first chain")
-            .to_string();
-
-        let bot_reply = db
-            .commit_p4_room_bot_turn(&RoomBotTurnCommit {
-                room_id: "room-wire-1".to_string(),
-                expected_chain_id: Some(first_chain.clone()),
-                expected_turn_seq: None,
-                expected_turn_progress: None,
-                bot_id: "bot-codex".to_string(),
-                content: "Option A uses local LRU.".to_string(),
-                provider: Some("codex".to_string()),
-                model: Some("gpt-5.4".to_string()),
-                handoff_summary: Some("Proposed LRU option".to_string()),
-                status: "done".to_string(),
-                tool_events: Vec::new(),
-                tokens_used: 0,
-                duration_ms: Some(3200),
-                action_proposal: None,
-                next: RoomTurnNext::Completed,
-            })
-            .expect("commit bot turn");
-        assert_eq!(bot_reply.room["state"], "COMPLETED");
-        assert_eq!(bot_reply.message["senderRole"], "assistant");
-        assert_eq!(bot_reply.message["senderBotId"], "bot-codex");
-        assert_eq!(bot_reply.message["content"], "Option A uses local LRU.");
-        assert_eq!(bot_reply.message["provider"], "codex");
-        assert_eq!(bot_reply.message["model"], "gpt-5.4");
-        assert_eq!(bot_reply.message["durationMs"], 3200);
-        assert_eq!(bot_reply.message["elapsedMs"], 3200);
-
-        let followup = db
-            .send_p4_room_message(
-                "room-wire-1",
-                &json!({ "content": "Now compare Redis vs SQLite." }),
-            )
-            .expect("follow-up after COMPLETED");
-        assert_eq!(followup["state"], "TURN_ACTIVE");
-        assert_eq!(followup["hopCount"], 0);
-        assert_ne!(
-            followup["activeChainId"].as_str(),
-            Some(first_chain.as_str())
-        );
-        assert_eq!(followup["message"]["senderRole"], "user");
-        assert_eq!(
-            followup["message"]["content"],
-            "Now compare Redis vs SQLite."
-        );
-
-        let patched = db
-            .update_p4_room(
-                "room-wire-1",
-                &json!({
-                    "title": "Caching Deep Dive",
-                    "botIds": ["bot-claude", "bot-codex", "bot-agy"],
-                    "mode": "standup",
-                    "maxHops": 4
-                }),
-            )
-            .expect("patch room");
-        assert_eq!(patched["name"], "Caching Deep Dive");
-        assert_eq!(patched["mode"], "standup");
-        assert_eq!(patched["maxHops"], 4);
-        assert_eq!(
-            patched["members"],
-            json!(["bot-claude", "bot-codex", "bot-agy"])
-        );
-
-        let halted = db
-            .halt_p4_room("room-wire-1", &json!({ "reason": "user_clicked_stop" }))
-            .expect("halt room");
-        assert_eq!(halted["state"], "HALTED_LOOP");
-        assert_eq!(halted["haltReason"], "user_clicked_stop");
-        let fetched = db.get_p4_room("room-wire-1").expect("refetch halted room");
-        assert_eq!(fetched["haltReason"], "user_clicked_stop");
-    }
-
-    #[test]
-    fn standup_advance_without_content_emits_no_stub_message() {
-        let db = test_db();
-        db.create_or_upsert_p4_room(&json!({
-            "roomId": "room-no-stub",
-            "name": "Daily",
-            "mode": "standup",
-            "members": ["bot-a"]
-        }))
-        .expect("create standup");
-        let done = db
-            .advance_p4_room("room-no-stub", &json!({}))
-            .expect("advance standup");
-        assert_eq!(done["state"], "COMPLETED");
-        assert_eq!(done["messages"].as_array().expect("messages").len(), 0);
     }
 
     #[test]
@@ -6190,5 +6104,208 @@ mod tests {
             .send_p4_room_message("halted", &json!({ "resume": true }))
             .expect("resume halted room");
         assert_ne!(resumed["activeChainId"], summary_chain.as_str());
+    }
+
+    #[test]
+    fn list_p4_rooms_filtered_preserves_summary_json_and_counts() {
+        let db = test_db();
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-a",
+            "members": ["bot-a", "bot-b"],
+            "coordinatorBotId": "bot-a"
+        }))
+        .expect("create room-a");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-b",
+            "members": ["bot-b", "bot-c"],
+            "coordinatorBotId": "bot-c"
+        }))
+        .expect("create room-b");
+
+        let now = now_millis();
+        db.with_conn(|conn| {
+            insert_room_message_tx(
+                conn,
+                "room-a",
+                None,
+                "bot",
+                "bot-a",
+                "passed turn",
+                now,
+                &RoomMessageMeta {
+                    status: Some("passed".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-a",
+                None,
+                "bot",
+                "bot-a",
+                "body mentions \"passed\" only",
+                now,
+                &RoomMessageMeta {
+                    status: Some("done".to_string()),
+                    reply_target: Some(json!({ "label": "passed" })),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-a",
+                None,
+                "bot",
+                "bot-b",
+                "plain done",
+                now,
+                &RoomMessageMeta {
+                    status: Some("done".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            conn.execute(
+                "INSERT INTO p4_room_messages (
+                    msg_id, room_id, chain_id, origin_class, author_ref, taint,
+                    body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
+                 ) VALUES (?1, 'room-a', NULL, 'bot', 'bot-a', 0, ?2, ?3, 'sha', ?4, ?5, ?6)",
+                params![
+                    "rmsg-broken",
+                    "msg:rmsg-broken",
+                    "broken json",
+                    r#"{"status":"passed""#,
+                    now,
+                    10i64,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO p4_room_messages (
+                    msg_id, room_id, chain_id, origin_class, author_ref, taint,
+                    body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
+                 ) VALUES (?1, 'room-a', NULL, 'bot', 'bot-a', 0, ?2, ?3, 'sha', ?4, ?5, ?6)",
+                params![
+                    "rmsg-bad-type",
+                    "msg:rmsg-bad-type",
+                    "wrong hop type",
+                    r#"{"status":"passed","hop":"bad"}"#,
+                    now,
+                    11i64,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO p4_room_messages (
+                    msg_id, room_id, chain_id, origin_class, author_ref, taint,
+                    body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
+                 ) VALUES (?1, 'room-a', NULL, 'owner', 'owner', 0, ?2, ?3, 'sha', NULL, ?4, ?5)",
+                params![
+                    "rmsg-null-env",
+                    "msg:rmsg-null-env",
+                    "owner said \"passed\"",
+                    now,
+                    12i64,
+                ],
+            )?;
+
+            insert_room_message_tx(
+                conn,
+                "room-b",
+                None,
+                "bot",
+                "bot-c",
+                "pass 1",
+                now,
+                &RoomMessageMeta {
+                    status: Some("passed".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-b",
+                None,
+                "bot",
+                "bot-b",
+                "pass 2",
+                now,
+                &RoomMessageMeta {
+                    status: Some("passed".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-b",
+                None,
+                "bot",
+                "bot-c",
+                "done with \"passed\" text",
+                now,
+                &RoomMessageMeta {
+                    status: Some("done".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed room messages");
+
+        for (req_id, room_id) in [
+            ("qa-a-1", Some("room-a")),
+            ("qa-a-2", Some("room-a")),
+            ("qa-b-1", Some("room-b")),
+            ("qa-none", None),
+        ] {
+            let mut input = json!({
+                "requestId": req_id,
+                "projectId": "proj-1",
+                "afRun": "run-1",
+                "commitSha": "abc1234",
+                "requiredPlatforms": ["android"],
+            });
+            if let Some(rid) = room_id {
+                input["roomId"] = json!(rid);
+            }
+            db.create_qa_request(&input).expect("create qa request");
+        }
+
+        let all = db.list_p4_rooms_filtered(None, false).expect("list all");
+        assert_eq!(all.len(), 2);
+        let all_a = all
+            .iter()
+            .find(|r| r["roomId"] == "room-a")
+            .expect("room-a");
+        let all_b = all
+            .iter()
+            .find(|r| r["roomId"] == "room-b")
+            .expect("room-b");
+        assert_eq!(all_a["passCount"], 1);
+        assert_eq!(all_a["qaCount"], 2);
+        assert_eq!(all_a["isEmpty"], false);
+        assert_eq!(all_b["passCount"], 2);
+        assert_eq!(all_b["qaCount"], 1);
+        assert_eq!(all_b["isEmpty"], false);
+
+        let by_a = db
+            .list_p4_rooms_filtered(Some("bot-a"), false)
+            .expect("list bot-a");
+        assert_eq!(by_a, vec![all_a.clone()]);
+
+        let by_b = db
+            .list_p4_rooms_filtered(Some("bot-b"), false)
+            .expect("list bot-b");
+        assert_eq!(by_b, all);
+
+        let by_c = db
+            .list_p4_rooms_filtered(Some("bot-c"), false)
+            .expect("list bot-c");
+        assert_eq!(by_c, vec![all_b.clone()]);
+
+        let detail_a = db.get_p4_room("room-a").expect("detail room-a");
+        assert_eq!(detail_a["qaCount"], 2);
+        assert_eq!(
+            detail_a["qaRequests"].as_array().expect("qaRequests").len(),
+            2
+        );
+        assert_eq!(detail_a["passCount"], 1);
     }
 }

@@ -1,4 +1,5 @@
 import type {
+  AgentConfigCliDiff,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
   AgentConfigFileContent,
@@ -18,7 +19,6 @@ import type {
   BrowserScreencastSettings,
   BrowserServerMessage,
   BrowserTabResponse,
-  BrowserTabsResponse,
   BrowserViewportSize,
   DevServersResponse,
   GithubConnection,
@@ -55,10 +55,8 @@ import type {
   McpServerWriteResponse,
   MergePrRequest,
   MergePrResponse,
-  Notice,
-  Overview,
-  ProjectStatus,
-  ProposedSwarmBatches,
+  PlannedWorkflow,
+  ProjectStatusResponse,
   RoleMessageResponse,
   SecretsStatus,
   Session,
@@ -95,10 +93,17 @@ export interface BrowserChannelOptions extends BrowserScreencastSettings {
   native?: boolean;
 }
 
+export interface BrowserFatalError {
+  code: string;
+  message: string;
+  status?: number;
+}
+
 /** One live viewer of a session's browser (`/ws/browser`). */
 export interface BrowserChannel {
   decision(command: BrowserDecisionCommand): boolean;
   onMessage(listener: (msg: BrowserServerMessage) => void): () => void;
+  onFatalError?(listener: (error: BrowserFatalError) => void): () => void;
   onConnection(listener: (state: BrowserConnection) => void): () => void;
   /** Human input for the active tab (coordinates in displayed-frame space). */
   input(input: BrowserInput): void;
@@ -124,7 +129,6 @@ export interface BrowserApi {
   /** `native`: the desktop window asks (prefer native views for a browser not open yet). */
   open(sessionId: string, url?: string, native?: boolean): Promise<BrowserOpenResponse>;
   close(sessionId: string): Promise<void>;
-  tabs(sessionId: string): Promise<BrowserTabsResponse>;
   newTab(sessionId: string, url?: string): Promise<BrowserTabResponse>;
   closeTab(sessionId: string, tabId: string): Promise<void>;
   activateTab(sessionId: string, tabId: string): Promise<void>;
@@ -134,7 +138,6 @@ export interface BrowserApi {
     action: BrowserHistoryRequest["action"],
     tabId?: string,
   ): Promise<{ url: string }>;
-  viewport(sessionId: string, width: number, height: number): Promise<void>;
   openDevServer(sessionId: string, port: number, path?: string): Promise<BrowserTabResponse>;
   devServers(probe?: number[]): Promise<DevServersResponse>;
 }
@@ -165,6 +168,7 @@ export interface AgentConfigApi {
   listSkills(projectId: string | null): Promise<AgentSkillListResponse>;
   /** What a session's provider loads from its working directory. */
   loaded(sessionId: string): Promise<LoadedAgentConfig>;
+  cliDiff(): Promise<AgentConfigCliDiff>;
   syncCli(req?: AgentConfigSyncCliRequest): Promise<AgentConfigSyncCliResponse>;
 }
 
@@ -294,6 +298,7 @@ export type SwarmBatchSliceStatus =
 
 export interface SwarmBatchSliceDetail {
   ref: string;
+  composition?: PlannedWorkflow | null;
   sliceId: string;
   attemptCount: number;
   state: string;
@@ -373,7 +378,6 @@ export interface SwarmBatchRetryResponse {
 
 /** `/api/orchestration/*`: the orchestrator and PM chats, digests and notices. */
 export interface OrchestrationApi {
-  proposedBatches(projectId: string): Promise<ProposedSwarmBatches>;
   listBatches(
     projectId: string,
     opts?: { state?: SwarmBatchListFilter; limit?: number },
@@ -384,6 +388,7 @@ export interface OrchestrationApi {
     batchId: string,
     planSha: string,
     decision: "approve" | "reject",
+    shown?: { readonly compositionsShown: true },
   ): Promise<SwarmBatchDecision>;
   retryBatch(
     projectId: string,
@@ -399,6 +404,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     input: UserInputInit,
     whenBusy?: "queue" | "steer" | "reject",
+    opts?: { clientMessageId?: string },
   ): Promise<RoleMessageResponse>;
   sendHomeProjectRequest(req: HomeProjectRequestInput): Promise<HomeProjectRequestResult>;
   confirmHomeProjectRequest(
@@ -414,13 +420,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     sessionId: string,
   ): Promise<StartFreshRoleResponse>;
-  projectStatus(projectId: string): Promise<ProjectStatus>;
-  overview(): Promise<Overview>;
-  notices(query?: {
-    projectId?: string;
-    target?: OrchestrationRole;
-    limit?: number;
-  }): Promise<Notice[]>;
+  projectStatus(projectId: string): Promise<ProjectStatusResponse>;
 }
 
 export type GithubState = GithubListQuery["state"];
@@ -456,6 +456,6 @@ export interface GithubApi {
   pr(prId: string): Promise<GithubPrDetails>;
   /** Every changed file of a PR with its patch, at the PR's current head. */
   prDiff(prId: string): Promise<GithubPrDiff>;
-  merge(prId: string, req?: Partial<MergePrRequest>): Promise<MergePrResponse>;
+  merge(prId: string, req: { sha: string } & Partial<MergePrRequest>): Promise<MergePrResponse>;
   session(sessionId: string): Promise<SessionGithubResponse>;
 }

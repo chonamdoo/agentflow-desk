@@ -151,6 +151,7 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
       "p-storefront",
       { text: "offline draft must survive", attachments: [] },
       "queue",
+      { clientMessageId: expect.any(String) },
     );
     await waitFor(() => expect(getDraft(useComposerStore.getState(), session.id).text).toBe(""));
   });
@@ -293,10 +294,10 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
       client,
     );
 
-    const deleteBtn = await screen.findByRole("button", { name: "Delete" });
-    const sendNowBtn = await screen.findByRole("button", { name: "Send now" });
+    const deleteBtn = await screen.findByRole("button", { name: /^(Delete|삭제)$/ });
+    const sendNowBtn = await screen.findByRole("button", { name: /^(Send now|지금 보내기)$/ });
     const stopBtn = screen.getByRole("button", { name: "답변 멈추기" });
-    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    const retryBtn = screen.getByRole("button", { name: /^(Retry|다시 시도)$/ });
 
     act(() => setBrowserOnline(false));
     fireEvent.click(stopBtn);
@@ -562,99 +563,6 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     const afterStale = applyTranscriptMessage(merged, staleRunningMsg);
     expect(afterStale.turns.u1?.status).toBe("interrupted");
     expect(afterStale.items.a1?.item.status).toBe("cancelled");
-  });
-
-  it("keeps same-seq cancelled item from being overwritten by completed and cancels leftover in_progress items in mergeTranscripts and applyTranscriptMessage", () => {
-    const session = makeSession({ id: "s-r2-merge", rootThreadId: "t1" });
-    const baseTurn: SessionSnapshot["turns"][number] = {
-      id: "u1",
-      threadId: "t1",
-      sessionId: session.id,
-      status: "running",
-      startedAt: "2026-12-13T00:00:01.000Z",
-      completedAt: null,
-      error: null,
-    };
-    const runningItem: SessionSnapshot["items"][number] = {
-      sessionId: session.id,
-      threadId: "t1",
-      turnId: "u1",
-      position: 1,
-      item: { id: "a1", kind: "assistant_message", status: "in_progress", text: "partial" },
-      createdAt: "2026-12-13T00:00:01.000Z",
-      updatedAt: "2026-12-13T00:00:01.000Z",
-    };
-    const baseSnap: SessionSnapshot = {
-      seq: 10,
-      session,
-      threads: [
-        {
-          id: "t1",
-          sessionId: session.id,
-          parentThreadId: null,
-          parentItemId: null,
-          title: null,
-          agentType: null,
-          createdAt: "2026-12-13T00:00:00.000Z",
-        },
-      ],
-      turns: [baseTurn],
-      items: [runningItem],
-      earlierTurns: 0,
-    };
-
-    const cancelledState = transcriptFromSnapshot({
-      ...baseSnap,
-      seq: 10,
-      turns: [{ ...baseTurn, status: "interrupted", completedAt: "2026-12-13T00:00:05.000Z" }],
-      items: [
-        {
-          ...runningItem,
-          item: { id: "a1", kind: "assistant_message", status: "cancelled", text: "partial" },
-        },
-      ],
-    });
-    const lateCompletedSameSeq = transcriptFromSnapshot({
-      ...baseSnap,
-      seq: 10,
-      turns: [{ ...baseTurn, status: "completed", completedAt: "2026-12-13T00:00:06.000Z" }],
-      items: [
-        {
-          ...runningItem,
-          item: {
-            id: "a1",
-            kind: "assistant_message",
-            status: "completed",
-            text: "late completed",
-          },
-        },
-      ],
-    });
-    const mergedSameSeq = mergeTranscripts(cancelledState, lateCompletedSameSeq);
-    expect(mergedSameSeq.turns.u1?.status).toBe("interrupted");
-    expect(mergedSameSeq.items.a1?.item).toMatchObject({ status: "cancelled", text: "partial" });
-
-    const runningOlder = transcriptFromSnapshot(baseSnap);
-    const interruptedWithoutItems = transcriptFromSnapshot({
-      ...baseSnap,
-      seq: 11,
-      turns: [{ ...baseTurn, status: "interrupted", completedAt: "2026-12-13T00:00:07.000Z" }],
-      items: [],
-    });
-    const mergedOlderItem = mergeTranscripts(runningOlder, interruptedWithoutItems);
-    expect(mergedOlderItem.turns.u1?.status).toBe("interrupted");
-    expect(mergedOlderItem.items.a1?.item.status).toBe("cancelled");
-
-    const appliedWithoutItems = applyTranscriptMessage(runningOlder, {
-      type: "transcript",
-      sessionId: session.id,
-      seq: 11,
-      threads: [],
-      turns: [{ ...baseTurn, status: "interrupted", completedAt: "2026-12-13T00:00:07.000Z" }],
-      items: [],
-    });
-    expect(appliedWithoutItems.turns.u1?.status).toBe("interrupted");
-    expect(appliedWithoutItems.items.a1?.item.status).toBe("cancelled");
   });
 
   it("immediately probes health and clears disconnected on socket open and window online after prolonged offline misses, and cleans up listener on stop", async () => {

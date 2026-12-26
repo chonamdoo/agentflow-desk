@@ -10,6 +10,8 @@ import {
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
+import { requestedAfWrites } from "./support/af-calls";
+import { proxyPageTraffic } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -248,12 +250,12 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(runPanel).toContainText("stale-dir");
 
     const authHeaders = { authorization: `Bearer ${server.token}` };
-    const writesBeforeMissingReconcile = readAfCalls().filter((c) => c.kind === "write").length;
+    const writesBeforeMissingReconcile = requestedAfWrites(readAfCalls()).length;
     for (const invalidBody of [
       { project: "proj-c13", argv: ["--project", "proj-c13-other", "--all"] },
       { project: "proj-c13", argv: ["--project=proj-c13-other", "--all"] },
       { project: "proj-c13", run: "orphan-term", all: true },
-      { project: "proj-c13", argv: ["--all"] },
+      { project: "proj-c13", run: "orphan-term", argv: ["--all"] },
       { project: "proj-c13", run: "orphan-term", argv: ["--run", "other"] },
       { argv: ["--project", "proj-c13", "--project", "proj-c13-other", "--all"] },
       { project: "   ", all: true },
@@ -279,9 +281,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
         error: { code: "project_not_found" },
       });
     }
-    expect(readAfCalls().filter((c) => c.kind === "write")).toHaveLength(
-      writesBeforeMissingReconcile,
-    );
+    expect(requestedAfWrites(readAfCalls())).toHaveLength(writesBeforeMissingReconcile);
 
     const scopedAllReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
       headers: authHeaders,
@@ -555,7 +555,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(holdTrigger).toBeVisible();
   });
 
-  test("설정 화면 상태 뿌리 경로 및 불일치 경고 표시", async ({ page }) => {
+  test("설정 화면 데이터 폴더 경로 및 불일치 경고 표시", async ({ page }) => {
     seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/custom/af/state",
@@ -690,16 +690,14 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(approveBtn).toBeVisible();
     await expect(approveBtn).toHaveText("작업 승인하기");
 
-    const writesBeforeMismatch = readAfCalls().filter((call) => call.kind === "write").length;
+    const writesBeforeMismatch = requestedAfWrites(readAfCalls()).length;
     const [mismatchRes] = await Promise.all([
       page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/act"),
       approveBtn.click(),
     ]);
     expect(mismatchRes.status()).toBe(409);
     expect(await mismatchRes.json()).toMatchObject({ error: { code: "action_unavailable" } });
-    expect(readAfCalls().filter((call) => call.kind === "write")).toHaveLength(
-      writesBeforeMismatch,
-    );
+    expect(requestedAfWrites(readAfCalls())).toHaveLength(writesBeforeMismatch);
     await expect(inboxEntry).toBeVisible();
 
     seedE2eSnapshot(buildInboxSnapshot(server.afStateDir));
@@ -778,33 +776,36 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
   test("INBOX shows its loading state while the conflicts list is pending", async ({ page }) => {
     seedE2eSnapshot({ schema: "af-board/1", state_root: server.afStateDir, projects: [] });
-    await page.goto(server.launchUrl);
-    const setup = await page.request.post(`${server.url}/api/setup/complete`, { data: {} });
-    expect(setup.ok()).toBe(true);
-    const conflictsGate = Promise.withResolvers<void>();
-    const request = page.waitForRequest("**/api/conflicts");
-    const response = page.waitForResponse("**/api/conflicts");
-    await page.route(
-      "**/api/conflicts",
-      async (route) => {
-        await conflictsGate.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    const loading = page.getByRole("status", {
-      name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
-    });
+    const traffic = await proxyPageTraffic(() => server.url);
     try {
-      await page.goto(new URL("/inbox", server.launchUrl).href);
-      await request;
-      await expect(page.getByTestId("initial-connection")).toHaveCount(0);
-      await expect(loading).toBeVisible();
-      await expect(loading).toHaveAttribute("aria-busy", "true");
+      await page.goto(traffic.proxy.rewriteUrl(server.launchUrl));
+      const setup = await page.request.post(`${traffic.proxy.origin}/api/setup/complete`, {
+        data: {},
+      });
+      expect(setup.ok()).toBe(true);
+      const conflictsGate = Promise.withResolvers<void>();
+      const request = page.waitForRequest("**/api/conflicts");
+      const response = page.waitForResponse("**/api/conflicts");
+      traffic.onPageRequest("/api/conflicts", async () => {
+        await conflictsGate.promise;
+        return undefined;
+      });
+      const loading = page.getByRole("status", {
+        name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
+      });
+      try {
+        await page.goto(new URL("/inbox", traffic.proxy.origin).href);
+        await request;
+        await expect(page.getByTestId("initial-connection")).toHaveCount(0);
+        await expect(loading).toBeVisible();
+        await expect(loading).toHaveAttribute("aria-busy", "true");
+      } finally {
+        conflictsGate.resolve();
+      }
+      expect((await response).status()).toBe(200);
+      await expect(loading).toHaveCount(0);
     } finally {
-      conflictsGate.resolve();
+      await traffic.proxy.close();
     }
-    expect((await response).status()).toBe(200);
-    await expect(loading).toHaveCount(0);
   });
 });

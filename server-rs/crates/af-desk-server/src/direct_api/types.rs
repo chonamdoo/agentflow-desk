@@ -7,17 +7,25 @@ use af_desk_db::write_usage::UsageInitiatorKind;
 use af_vault::Zeroizing;
 use serde_json::Value;
 
-use crate::capability::Capability;
+use af_desk_core::capability::Capability;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DirectApiRuntime {
-    AnthropicMessages,
-    OpenaiResponses,
-    GoogleGenerateContent,
+macro_rules! direct_api_runtimes {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum DirectApiRuntime {
+            $($variant),+
+        }
+
+        impl DirectApiRuntime {
+            pub(crate) const ALL: [Self; [$(Self::$variant),+].len()] = [$(Self::$variant),+];
+        }
+    };
 }
 
+direct_api_runtimes!(AnthropicMessages, OpenaiResponses, GoogleGenerateContent);
+
 impl DirectApiRuntime {
-    pub(crate) fn from_harness(raw: &str) -> Option<Self> {
+    pub fn from_harness(raw: &str) -> Option<Self> {
         match af_desk_db::direct_api_binding::canonical_direct_api_harness(raw)? {
             "anthropic-messages" => Some(Self::AnthropicMessages),
             "openai-responses" => Some(Self::OpenaiResponses),
@@ -26,7 +34,7 @@ impl DirectApiRuntime {
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::AnthropicMessages => "anthropic-messages",
             Self::OpenaiResponses => "openai-responses",
@@ -246,7 +254,7 @@ impl DirectApiErrorDetails for DirectApiError {
 }
 
 impl DirectApiError {
-    pub(crate) fn new(code: &'static str, http_status: u16, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, http_status: u16, message: impl Into<String>) -> Self {
         Self {
             code,
             http_status,
@@ -328,6 +336,6 @@ pub enum DirectApiCallOutcome {
         response: DirectApiResponse,
         turn_pin: DirectApiTurnPin,
     },
-    Replayed(DirectApiCallRecord),
+    Replayed(Box<DirectApiCallRecord>),
     OverrunLocked(DirectApiCallRecord),
 }

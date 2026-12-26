@@ -12,7 +12,7 @@ import {
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
-import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
+import { QueryClient, QueryClientContext, useQueries, useQuery } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { ChevronDown, Square, X } from "lucide-react";
 import {
@@ -20,6 +20,7 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   useCallback,
   useContext,
@@ -30,6 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import {
   ComposerForm,
@@ -47,7 +49,6 @@ import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
-import { DsContextMenu } from "@/components/ui/context-menu";
 import {
   ActionSheetDialog,
   applyAtMention,
@@ -108,7 +109,7 @@ import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
-import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
+import { unifiedConnectorsQuery } from "../channels/unified-connectors";
 import {
   AttachmentStrip,
   filesToAttachments,
@@ -123,6 +124,7 @@ import {
   suggestionStatus,
 } from "../composer/suggestion-menu";
 import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
+import type { BotAnswerView } from "./bot-answer";
 import { BotAvatarEditor } from "./bot-avatar-editor";
 import {
   applyWorkBoardSnapshot,
@@ -164,8 +166,11 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotForgottenMemory } from "./bot-forgotten-memory";
+import { BotHelpersPanel } from "./bot-helpers-panel";
 import { BotMemoryPanel } from "./bot-memory-panel";
-import { BotMessageSearch } from "./bot-message-search";
+import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
+import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
@@ -185,6 +190,7 @@ import {
   type BotGenUiBlockRow,
   type BotModelSelection,
   type BotResultChecklistResult,
+  type BotRoomChange,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
   type BotSubagentConfigStatus,
@@ -197,6 +203,7 @@ import {
   fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
+  type PostStopBotRoomResult,
   patchBot,
   patchBotResultChecklistItem,
   postBotRoomMessage,
@@ -211,6 +218,7 @@ import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
+import { EndRoomButton, RoomSettings } from "./room-settings";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -235,6 +243,9 @@ interface ChecklistServerState {
   readonly checklist: BotResultChecklistResponse | null;
   readonly failure: ChecklistFailure | null;
 }
+
+const BOT_CAPABILITIES_CHANGED_MESSAGE =
+  "다른 화면에서 이 봇의 권한이 바뀌어 저장하지 않았어요. 최신 값을 다시 불러와요. 확인한 뒤 다시 눌러 주세요.";
 
 let nextChecklistScope = 0;
 
@@ -319,12 +330,14 @@ export interface BotRosterItem {
   role: string;
   originTemplateId?: string | null;
   isPrimary: boolean;
+  roomEligible?: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;
   effectiveWriteScope?: BotEffectiveWriteScopeView;
   subagentConfigStatus?: BotSubagentConfigStatus;
   soulSha256: string;
+  answer?: BotAnswerView;
   modelLabel: string;
   harnessLabel: string;
   instructionsMd?: string | null;
@@ -343,13 +356,12 @@ export interface BotRosterItem {
     expiresAt?: string;
   }>;
   guards: Array<{ actionClass: string; mode: string }>;
-  capabilities: Array<{ capability: string; granted: boolean }>;
+  capabilities: Array<{ capability: string; granted: boolean; scopeJson?: string }>;
   routines: Array<{
     routineId: string;
     name: string;
     triggerKind: string;
-    precheckStatus: "ok" | "quiet" | "failed" | "paused";
-    lastTickResult: string;
+    paused: boolean;
     promptMd?: string;
     scheduleMode?: RoutineScheduleMode;
     timezone?: string;
@@ -426,6 +438,8 @@ export interface BotRoomSummary {
   name: string;
   memberCount: number;
   members?: readonly string[];
+  coordinatorBotId?: string;
+  turnOwner?: string;
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
   haltReason?: string;
@@ -458,6 +472,7 @@ export interface BotWorkspaceProps {
   studios: WorkspaceLinkItem[];
   afProjects: WorkspaceLinkItem[];
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
+  readonly settlingApprovalIds?: readonly string[];
   onTakeControl?: (botId: string) => void;
   onHandBackControl?: (botId: string) => void;
   onAutonomyChange?: (botId: string, level: 0 | 1 | 2 | 3) => void;
@@ -487,6 +502,8 @@ export interface BotWorkspaceProps {
   } | null;
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
   readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
+  readonly onChangeRoom?: (roomId: string, change: BotRoomChange) => Promise<PostStopBotRoomResult>;
+  readonly onEndRoom?: (roomId: string) => Promise<PostStopBotRoomResult>;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly activeConversationId?: string | null;
   readonly onSubmitGenUiForm?: (
@@ -590,12 +607,7 @@ const ROOM_STATE_ORDER: readonly RoomState[] = [
   "ESTOPPED",
 ];
 
-const ENDED_RUN_STATES: ReadonlySet<string> = new Set([
-  "DONE",
-  "FAILED",
-  "CANCELLED",
-  "ESTOPPED",
-]);
+const ENDED_RUN_STATES: ReadonlySet<string> = new Set(["DONE", "FAILED", "CANCELLED", "ESTOPPED"]);
 
 function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComputerState {
   if (state === "bot_control") return "AUTONOMOUS";
@@ -688,6 +700,7 @@ function formatBotStatusKo(status: BotRosterItem["status"]): string {
 }
 
 interface BotSlashEntry {
+  readonly skillId?: string;
   readonly name: string;
   readonly description: string;
   readonly kind: "command" | "skill";
@@ -1304,6 +1317,7 @@ export function BotWorkspace({
   needsYouCards,
   afProjects,
   onDispatchTicket,
+  settlingApprovalIds,
   onTakeControl,
   onHandBackControl,
   onAutonomyChange,
@@ -1328,6 +1342,8 @@ export function BotWorkspace({
   streamingChatMessage = null,
   roomWorkingItems,
   onStopRoom,
+  onChangeRoom,
+  onEndRoom,
   genUiBlocks = [],
   activeConversationId = null,
   onSubmitGenUiForm,
@@ -1377,6 +1393,8 @@ export function BotWorkspace({
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
+  const messageSearchRef = useRef<BotMessageSearchHandle>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
@@ -1414,19 +1432,33 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [msgContextMenu, setMsgContextMenu] = useState<{
-    messageId: string;
-    sender: string;
-    content: string;
-    x: number;
-    y: number;
-  } | null>(null);
+  const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
+  const openMessageMenu = (
+    event: MouseEvent<HTMLElement>,
+    messageId: string,
+    sender: string,
+    content: string,
+  ) =>
+    setMsgContextMenu({
+      messageId,
+      sender,
+      content,
+      ...messageMenuPlace(event, botRunsListRef.current),
+    });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
+  const toggleInspectorFromMenu = () => {
+    flushSync(() => setInspectorOpen(!inspectorOpen));
+    const panel = inspectorRef.current;
+    panel?.scrollIntoView({ block: "start" });
+    panel
+      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.focus({ preventScroll: true });
+  };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
-  const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
-    [],
-  );
+  const [workflowOptionsByBotId, setWorkflowOptionsByBotId] = useState<
+    Record<string, readonly WorkflowDefinitionRecordWeb[]>
+  >({});
   const [runBusyStartedAt, setRunBusyStartedAt] = useState<number | null>(null);
   const [streamFallbackStartedAt, setStreamFallbackStartedAt] = useState<number | null>(null);
   const [roomStartedAt] = useState<number>(() => Date.now());
@@ -1464,23 +1496,31 @@ export function BotWorkspace({
   const activeBotIdRef = useRef<string | null>(null);
   const botSkillsSeqRef = useRef(0);
   const botSkillsAbortRef = useRef<AbortController | null>(null);
+  const refreshBotSkillsRef = useRef<(targetBotId: string) => Promise<void>>(async () => undefined);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
     readonly botId: string;
   } | null>(null);
-  const [availableConnectors, setAvailableConnectors] = useState<ExternalConnectorStatus[]>([]);
   const [browserStateByBotId, setBrowserStateByBotId] = useState<
     Record<string, BotBrowserActivityState>
   >({});
   const [browserWallBusyByBotId, setBrowserWallBusyByBotId] = useState<Record<string, boolean>>({});
   const [optimisticCapabilitiesByBotId, setOptimisticCapabilitiesByBotId] = useState<
-    Record<string, ReadonlyArray<{ readonly capability: string; readonly granted: boolean }>>
+    Record<
+      string,
+      ReadonlyArray<{
+        readonly capability: string;
+        readonly granted: boolean;
+        readonly scopeJson?: string;
+      }>
+    >
   >({});
   const [optimisticWriteModeByBotId, setOptimisticWriteModeByBotId] = useState<
     Record<string, BotWriteMode>
   >({});
+  const browserCapInFlightRef = useRef<Set<string>>(new Set());
   const [browserCapBusyByBotId, setBrowserCapBusyByBotId] = useState<Record<string, boolean>>({});
-  const [browserCapError, setBrowserCapError] = useState<string | null>(null);
+  const [browserCapErrorByBotId, setBrowserCapErrorByBotId] = useState<Record<string, string>>({});
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardProjection, setBoardProjection] = useState(() =>
     boardSnapshot
@@ -1538,14 +1578,30 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
+  const [shownBotId, setShownBotId] = useState<string | null>(activeBotId);
+  if (shownBotId !== activeBotId) {
+    setShownBotId(activeBotId);
+    setLiveComputerOpen(false);
+    setRoutinesDisclosureOpen(false);
+    setWorkflowsDisclosureOpen(false);
+    setMsgContextMenu(null);
+    setSlashDismissedAt(null);
+    setSlashActive(0);
+    setMentionDismissedAt(null);
+    setMentionActive(0);
+    setRunBusyStartedAt(null);
+    setStreamFallbackStartedAt(null);
+  }
+  const workflowOptions = activeBotId !== null ? (workflowOptionsByBotId[activeBotId] ?? []) : [];
   const sendBusy = useBotSendPending(activeBotId) || runBusy;
   useEffect(() => {
+    void activeBotId;
     if (sendBusy) {
       setRunBusyStartedAt((prev) => prev ?? Date.now());
     } else {
       setRunBusyStartedAt(null);
     }
-  }, [sendBusy]);
+  }, [sendBusy, activeBotId]);
   const authEpoch = useBotDraftStore((state) => state.authEpoch);
   const [claimedHandle, setClaimedHandle] = useState<BotDraftHandle | null>(null);
   useLayoutEffect(() => {
@@ -1627,13 +1683,14 @@ export function BotWorkspace({
 
   useLayoutEffect(() => {
     void activeBotId;
+    void effectiveRoomId;
     void selectedView;
     void promptLocked;
     setPendingStarter(null);
     composingPrompt.current = null;
     setRoomReplyMenuOpen(false);
     setRoomDragging(false);
-  }, [activeBotId, selectedView, promptLocked]);
+  }, [activeBotId, effectiveRoomId, selectedView, promptLocked]);
 
   const activeBotPackCopy = useMemo(
     () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
@@ -1831,6 +1888,14 @@ export function BotWorkspace({
             return { ...prev, [botId]: { ...current, pendingApproval: null } };
           });
           break;
+        case "bot.skill.pinned":
+        case "bot.skill.unpinned":
+        case "bot.skill.installed":
+        case "bot.skill.activated":
+          if (event.payload.botId === activeBotIdRef.current) {
+            void refreshBotSkillsRef.current(event.payload.botId);
+          }
+          break;
       }
     };
     const offBot = onBotEvent(handleEvent);
@@ -1854,7 +1919,7 @@ export function BotWorkspace({
     const nextMap = new Map<string, string>();
     for (const bot of bots) {
       const sig = bot.capabilities
-        .map((c) => `${c.capability}:${c.granted ? 1 : 0}`)
+        .map((c) => `${c.capability}:${c.granted ? 1 : 0}:${c.scopeJson ?? ""}`)
         .sort()
         .join(",");
       nextMap.set(bot.botId, sig);
@@ -1941,7 +2006,10 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
+  const readOnlyProviders = (useOptionalSnapshotData((s) => s.providers, undefined) ?? []).flatMap(
+    (p) => (p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : []),
+  );
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
@@ -1968,27 +2036,75 @@ export function BotWorkspace({
 
   const handleSetBrowserCapabilities = useCallback(
     async (botId: string, readEnabled: boolean, interactEnabled: boolean) => {
-      if (estopActive || bootHold || browserCapBusyByBotId[botId]) return;
+      if (
+        changesLocked ||
+        bootHold ||
+        browserCapBusyByBotId[botId] ||
+        browserCapInFlightRef.current.has(botId)
+      ) {
+        return;
+      }
       const targetBot = bots.find((b) => b.botId === botId);
       const baseCaps = optimisticCapabilitiesByBotId[botId] ?? targetBot?.capabilities ?? [];
-      const preserved = baseCaps.filter(
+      const grantedBaseCaps = baseCaps.filter((c) => c.granted);
+      const preserved = grantedBaseCaps.filter(
         (c) =>
           c.capability !== BOT_BROWSER_READ_CAPABILITY &&
           c.capability !== BOT_BROWSER_INTERACT_CAPABILITY,
       );
+      const existingRead = grantedBaseCaps.find(
+        (c) => c.capability === BOT_BROWSER_READ_CAPABILITY,
+      );
+      const existingInteract = grantedBaseCaps.find(
+        (c) => c.capability === BOT_BROWSER_INTERACT_CAPABILITY,
+      );
       const nextCapsRoster = [
         ...preserved,
-        ...(readEnabled ? [{ capability: BOT_BROWSER_READ_CAPABILITY, granted: true }] : []),
+        ...(readEnabled
+          ? [
+              {
+                capability: BOT_BROWSER_READ_CAPABILITY,
+                granted: true,
+                scopeJson: existingRead?.scopeJson ?? '{"enabled":true}',
+              },
+            ]
+          : []),
         ...(readEnabled && interactEnabled
-          ? [{ capability: BOT_BROWSER_INTERACT_CAPABILITY, granted: true }]
+          ? [
+              {
+                capability: BOT_BROWSER_INTERACT_CAPABILITY,
+                granted: true,
+                scopeJson: existingInteract?.scopeJson ?? "{}",
+              },
+            ]
           : []),
       ];
       const nextCapsPayload = nextCapsRoster.map((c) => ({
         capability: c.capability,
-        scopeJson: c.capability === BOT_BROWSER_READ_CAPABILITY ? '{"enabled":true}' : "{}",
+        scopeJson:
+          c.capability === BOT_BROWSER_READ_CAPABILITY
+            ? '{"enabled":true}'
+            : c.capability === BOT_BROWSER_INTERACT_CAPABILITY
+              ? "{}"
+              : (c.scopeJson ?? "{}"),
       }));
+      const expectedCapabilities: Array<{ capability: string; scopeJson: string }> = [];
+      let hasCompleteExpected = true;
+      for (const cap of grantedBaseCaps) {
+        if (typeof cap.scopeJson !== "string") {
+          hasCompleteExpected = false;
+          break;
+        }
+        expectedCapabilities.push({ capability: cap.capability, scopeJson: cap.scopeJson });
+      }
 
-      setBrowserCapError(null);
+      browserCapInFlightRef.current.add(botId);
+      setBrowserCapErrorByBotId((prev) => {
+        if (!(botId in prev)) return prev;
+        const next = { ...prev };
+        delete next[botId];
+        return next;
+      });
       setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: true }));
       setOptimisticCapabilitiesByBotId((prev) => ({ ...prev, [botId]: nextCapsRoster }));
 
@@ -1996,14 +2112,25 @@ export function BotWorkspace({
         if (onUpdateBotCapabilities) {
           await onUpdateBotCapabilities(botId, nextCapsPayload);
         } else {
-          const result = await patchBot(botId, { capabilities: nextCapsPayload });
+          const result = await patchBot(botId, {
+            capabilities: nextCapsPayload,
+            ...(hasCompleteExpected ? { expectedCapabilities } : {}),
+          });
           if (!result.ok) {
             setOptimisticCapabilitiesByBotId((prev) => {
               const next = { ...prev };
               delete next[botId];
               return next;
             });
-            setBrowserCapError(result.error);
+            if (result.code === "bot_capabilities_changed") {
+              setBrowserCapErrorByBotId((prev) => ({
+                ...prev,
+                [botId]: BOT_CAPABILITIES_CHANGED_MESSAGE,
+              }));
+              onRefreshWorkspace?.();
+            } else {
+              setBrowserCapErrorByBotId((prev) => ({ ...prev, [botId]: result.error }));
+            }
             return;
           }
         }
@@ -2014,10 +2141,12 @@ export function BotWorkspace({
           delete next[botId];
           return next;
         });
-        setBrowserCapError(
-          err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
-        );
+        setBrowserCapErrorByBotId((prev) => ({
+          ...prev,
+          [botId]: err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
+        }));
       } finally {
+        browserCapInFlightRef.current.delete(botId);
         setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: false }));
       }
     },
@@ -2025,7 +2154,7 @@ export function BotWorkspace({
       bootHold,
       bots,
       browserCapBusyByBotId,
-      estopActive,
+      changesLocked,
       onRefreshWorkspace,
       onUpdateBotCapabilities,
       optimisticCapabilitiesByBotId,
@@ -2116,6 +2245,14 @@ export function BotWorkspace({
 
   const activeBotConversationId =
     activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
+  const messageSearchKey = useMemo(
+    () => JSON.stringify([activeBot?.botId, activeBotConversationId]),
+    [activeBot?.botId, activeBotConversationId],
+  );
+  const avatarEditorKey = useMemo(
+    () => JSON.stringify([activeBot?.botId, draftEpoch]),
+    [activeBot?.botId, draftEpoch],
+  );
   const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
   const scopedStreamingChatMessage =
     streamingChatMessage &&
@@ -2202,6 +2339,7 @@ export function BotWorkspace({
   const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
   const ambientQueryClient = useContext(QueryClientContext);
   const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
+  const connectorsQuery = useQuery(unifiedConnectorsQuery, checklistQueryClient);
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
@@ -2211,8 +2349,13 @@ export function BotWorkspace({
   };
   const [checklistScope] = useState(() => nextChecklistScope++);
   const [checklistToggles, setChecklistToggles] = useState<readonly ChecklistToggle[]>([]);
-  const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
-  const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const [botMaterialBlockedByBotId, setBotMaterialBlockedByBotId] = useState<
+    Record<string, BlockedMaterialSend>
+  >({});
+  const botMaterialBlocked = activeBotId ? (botMaterialBlockedByBotId[activeBotId] ?? null) : null;
+  const [roomMaterialBlockedByScope, setRoomMaterialBlockedByScope] = useState<
+    Record<string, BlockedMaterialSend>
+  >({});
   const botMaterialRefRef = useRef(botMaterialRef);
   botMaterialRefRef.current = botMaterialRef;
   const roomMaterialRefRef = useRef(roomMaterialRef);
@@ -2608,12 +2751,15 @@ export function BotWorkspace({
         if (draftEpoch !== getComposerDraftAuthEpoch()) return;
         const materialReason = attachedRoomMaterial ? classifyMaterialApiError(result) : null;
         if (attachedRoomMaterial && materialReason) {
-          setRoomMaterialBlocked({
-            projectId: attachedRoomMaterial.projectId,
-            reason: materialReason,
-            material: attachedRoomMaterial,
-            serverMessage: result.error,
-          });
+          setRoomMaterialBlockedByScope((prev) => ({
+            ...prev,
+            [draftKey]: {
+              projectId: attachedRoomMaterial.projectId,
+              reason: materialReason,
+              material: attachedRoomMaterial,
+              serverMessage: result.error,
+            },
+          }));
         }
         if (
           replyTarget?.mode === "bot" &&
@@ -2633,7 +2779,12 @@ export function BotWorkspace({
       roomOutbox.completeSend(ticket);
       if (draftEpoch !== getComposerDraftAuthEpoch()) return;
       if (attachedRoomMaterial) {
-        setRoomMaterialBlocked(null);
+        setRoomMaterialBlockedByScope((prev) => {
+          if (!(draftKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[draftKey];
+          return next;
+        });
         const liveRoomMaterial = roomMaterialRefRef.current;
         if (
           liveRoomMaterial &&
@@ -2682,7 +2833,10 @@ export function BotWorkspace({
     token: string;
   } | null>(null);
   const deliveryLocked = botSendLocked || promptLocked || disconnected || estopActive;
-  const deliveryOwner = JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]);
+  const deliveryOwner = useMemo(
+    () => JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]),
+    [effectiveRoomId, scope, draftEpoch, deliveryLocked],
+  );
   useLayoutEffect(() => {
     void deliveryOwner;
     setResumeOffer(null);
@@ -3119,6 +3273,7 @@ export function BotWorkspace({
       });
     }
   }, []);
+  refreshBotSkillsRef.current = refreshBotSkills;
 
   useEffect(() => {
     if (selectedView !== "bot" || !activeBotId) {
@@ -3150,18 +3305,6 @@ export function BotWorkspace({
     };
   }, [selectedView, activeBotId, refreshBotSkills]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchUnifiedConnectors(controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && Array.isArray(res.connectors)) {
-          setAvailableConnectors(res.connectors);
-        }
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, []);
-
   const slashTrigger = useMemo(() => {
     const detected = detectTrigger(runPrompt, runPromptCaret);
     return detected?.kind === "command" ? detected : null;
@@ -3179,12 +3322,16 @@ export function BotWorkspace({
 
   const availableBotSkills = useMemo<BotSlashEntry[]>(() => {
     const skillMap = new Map<string, BotSlashEntry>();
+    const knownNames = new Set<string>();
     const stateMatchesBot = activeBotId !== null && botPinnedSkillsState.botId === activeBotId;
     if (stateMatchesBot && botPinnedSkillsState.kind === "ready") {
       for (const skill of botPinnedSkillsState.skills) {
+        const skillId = skill.skillId.trim();
         const name = (skill.name || skill.skillId).trim();
-        if (!name) continue;
-        skillMap.set(name, {
+        if (!skillId || !name) continue;
+        knownNames.add(name);
+        skillMap.set(skillId, {
+          skillId,
           name,
           description: skill.description,
           argumentHint: skill.argumentHint,
@@ -3196,9 +3343,12 @@ export function BotWorkspace({
       }
     } else if (!stateMatchesBot || botPinnedSkillsState.kind === "loading") {
       for (const skill of activeBot?.skills ?? []) {
+        const skillId = skill.skillId.trim();
         const name = (skill.name || skill.skillId).trim();
-        if (!name) continue;
-        skillMap.set(name, {
+        if (!skillId || !name) continue;
+        knownNames.add(name);
+        skillMap.set(skillId, {
+          skillId,
           name,
           description: skill.description ?? "",
           argumentHint: skill.argumentHint,
@@ -3208,8 +3358,8 @@ export function BotWorkspace({
       }
     }
     for (const skill of BOT_BUILTIN_SKILLS) {
-      if (!skillMap.has(skill.name)) {
-        skillMap.set(skill.name, { ...skill, pinned: false });
+      if (!skillMap.has(skill.name) && !knownNames.has(skill.name)) {
+        skillMap.set(`builtin:${skill.name}`, { ...skill, pinned: false });
       }
     }
     return [...skillMap.values()];
@@ -3229,7 +3379,7 @@ export function BotWorkspace({
           ? `/skill:${entry.name}`
           : `/${entry.name}`;
       return {
-        id: entry.name,
+        id: entry.skillId ?? entry.name,
         label,
         description: entry.description,
         argumentHint: entry.argumentHint ?? (isSkill ? "arguments" : undefined),
@@ -3483,7 +3633,12 @@ export function BotWorkspace({
         ? botModelSelectionState
         : null;
     const submittedModelSelection = submittedModelEntry?.value;
-    setBotMaterialBlocked(null);
+    setBotMaterialBlockedByBotId((prev) => {
+      if (!(submittedBotId in prev)) return prev;
+      const next = { ...prev };
+      delete next[submittedBotId];
+      return next;
+    });
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
     const retryKey = JSON.stringify([material, submittedModelSelection]);
     const clientMessageId =
@@ -3525,12 +3680,15 @@ export function BotWorkspace({
           restoreSubmittedDraft(res.error ?? null);
           const materialReason = attachedBotMaterial ? classifyMaterialApiError(res) : null;
           if (attachedBotMaterial && materialReason) {
-            setBotMaterialBlocked({
-              projectId: attachedBotMaterial.projectId,
-              reason: materialReason,
-              material: attachedBotMaterial,
-              serverMessage: res.error,
-            });
+            setBotMaterialBlockedByBotId((prev) => ({
+              ...prev,
+              [submittedBotId]: {
+                projectId: attachedBotMaterial.projectId,
+                reason: materialReason,
+                material: attachedBotMaterial,
+                serverMessage: res.error,
+              },
+            }));
           }
           return;
         }
@@ -3540,7 +3698,12 @@ export function BotWorkspace({
         setBotModelSelectionState((prev) => (prev === submittedModelEntry ? null : prev));
       }
       if (attachedBotMaterial) {
-        setBotMaterialBlocked(null);
+        setBotMaterialBlockedByBotId((prev) => {
+          if (!(submittedBotId in prev)) return prev;
+          const next = { ...prev };
+          delete next[submittedBotId];
+          return next;
+        });
         const liveBotMaterial = botMaterialRefRef.current;
         if (
           liveBotMaterial &&
@@ -3724,6 +3887,7 @@ export function BotWorkspace({
                     key={card.cardId}
                     card={card}
                     gateBlocked={estopActive}
+                    submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                     onDispatchTicket={onDispatchTicket}
                   />
                 ))}
@@ -3764,7 +3928,8 @@ export function BotWorkspace({
                   </div>
                 </div>
                 <BotMessageSearch
-                  key={JSON.stringify([activeBot.botId, activeBotConversationId])}
+                  ref={messageSearchRef}
+                  key={messageSearchKey}
                   botId={activeBot.botId}
                   conversationId={activeBotConversationId}
                   messages={chronologicalMessages}
@@ -3870,7 +4035,7 @@ export function BotWorkspace({
 
             {activeBot.autonomyLevel === 0 ||
             activeBot.status === "paused" ||
-            activeBot.routines.some((r) => r.precheckStatus === "paused") ? (
+            activeBot.routines.some((r) => r.paused) ? (
               <div
                 data-testid="bot-setup-guidance"
                 style={toneSurfaceStyle("needs")}
@@ -4147,7 +4312,9 @@ export function BotWorkspace({
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
                           사람 확인이 필요한 경우
                         </p>
-                        <p className="text-[11px]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
+                        <p className="text-[length:var(--t-2xs)]">
+                          봇 실행을 멈추고 사람의 확인을 기다립니다.
+                        </p>
                       </div>
                     </div>
                   </div>
@@ -4156,6 +4323,7 @@ export function BotWorkspace({
             ) : null}
 
             <BotBrowserCard
+              key={`browser:${activeBot.botId}`}
               botId={activeBot.botId}
               botName={activeBot.name}
               state={shownBrowserState}
@@ -4223,16 +4391,9 @@ export function BotWorkspace({
                             data-message-role="user"
                             data-message-owner={speaker.ownerId}
                             className="ds-card-enter flex flex-col items-end gap-[var(--s0_5u)] text-xs"
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              setMsgContextMenu({
-                                messageId: msg.messageId,
-                                sender: speaker.label,
-                                content: msg.content,
-                                x: event.clientX,
-                                y: event.clientY,
-                              });
-                            }}
+                            onContextMenu={(event) =>
+                              openMessageMenu(event, msg.messageId, speaker.label, msg.content)
+                            }
                           >
                             <div className="flex items-center gap-[var(--s1_5u)] px-[var(--s1u)] t-3xs text-muted-foreground">
                               <span data-testid={`bot-chat-msg-speaker-${msg.messageId}`}>
@@ -4290,16 +4451,9 @@ export function BotWorkspace({
                             data-message-final={phaseMeta.isFinal ? "true" : "false"}
                             data-coding-run-complete="false"
                             className="flex items-start gap-[var(--s2u)] text-xs"
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              setMsgContextMenu({
-                                messageId: msg.messageId,
-                                sender: speaker.label,
-                                content: cleanContent,
-                                x: event.clientX,
-                                y: event.clientY,
-                              });
-                            }}
+                            onContextMenu={(event) =>
+                              openMessageMenu(event, msg.messageId, speaker.label, cleanContent)
+                            }
                           >
                             <div
                               data-ctx-open={isCtxOpen ? "" : undefined}
@@ -4354,16 +4508,9 @@ export function BotWorkspace({
                           data-message-final={phaseMeta.isFinal ? "true" : "false"}
                           data-coding-run-complete="false"
                           className="flex items-start gap-2.5 text-xs"
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            setMsgContextMenu({
-                              messageId: msg.messageId,
-                              sender: speaker.label,
-                              content: cleanContent,
-                              x: event.clientX,
-                              y: event.clientY,
-                            });
-                          }}
+                          onContextMenu={(event) =>
+                            openMessageMenu(event, msg.messageId, speaker.label, cleanContent)
+                          }
                         >
                           <BotCharacter
                             seed={speaker.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
@@ -4531,7 +4678,7 @@ export function BotWorkspace({
                       : null}
                     {scopedStreamingChatMessage ? (
                       <li
-                        key={`streaming-${scopedStreamingChatMessage.messageId}`}
+                        key={`streaming-${activeBot.botId}-${scopedStreamingChatMessage.messageId}`}
                         data-testid="bot-chat-streaming"
                         data-progress-phase={liveBotProgress?.phase ?? "streaming"}
                         className="flex flex-col"
@@ -4606,7 +4753,7 @@ export function BotWorkspace({
                         : undefined;
                     return (
                       <GenUiSurface
-                        key={block.id}
+                        key={`${activeBot.botId}:${block.id}`}
                         agentName={activeBot.name}
                         block={block}
                         locale={lang}
@@ -4692,6 +4839,7 @@ export function BotWorkspace({
                       key={card.cardId}
                       card={card}
                       gateBlocked={estopActive}
+                      submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                       onDispatchTicket={onDispatchTicket}
                     />
                   ))}
@@ -4723,7 +4871,13 @@ export function BotWorkspace({
                     blocked={botMaterialBlocked}
                     busy={sendBusy}
                     onUnlink={() => {
-                      setBotMaterialBlocked(null);
+                      const targetBotId = activeBot.botId;
+                      setBotMaterialBlockedByBotId((prev) => {
+                        if (!(targetBotId in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[targetBotId];
+                        return next;
+                      });
                       onChangeBotMaterialRef?.(null);
                     }}
                     testIdPrefix="bot-material"
@@ -4787,7 +4941,7 @@ export function BotWorkspace({
                   data-testid="bot-starter-chips"
                   className="flex flex-col gap-1.5 px-3.5 pb-2.5"
                 >
-                  <p className="text-[10.5px] font-medium text-muted-foreground">
+                  <p className="text-[length:var(--t-2xs)] font-medium text-muted-foreground">
                     {t("bots.workspace.startersHeading")}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
@@ -5085,6 +5239,7 @@ export function BotWorkspace({
                           />
                         ) : (
                           <ComposerToolsMenu
+                            key={`tools:${activeBot.botId}`}
                             data-testid="bot-attach-btn"
                             alwaysMenu
                             disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
@@ -5220,7 +5375,7 @@ export function BotWorkspace({
                       : `/skill:${skill.name} `;
                     return (
                       <li
-                        key={skill.name}
+                        key={skill.skillId ?? skill.name}
                         className="flex items-center justify-between gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-(--s3u) py-(--s2u)"
                       >
                         <div className="min-w-0 flex-1">
@@ -5308,6 +5463,7 @@ export function BotWorkspace({
               const staleTarget = Boolean(selectedTarget && !activeRoomReplyTarget);
               const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[draftKey]);
+              const activeRoomMaterialBlocked = roomMaterialBlockedByScope[draftKey] ?? null;
               const pendingRetry = promptLocked ? null : roomOutbox.getPending(draftKey);
               const retry = pendingRetry?.payload;
               const heldRetry = roomHasExecutionHold(activeRoom, retry?.clientMessageId);
@@ -5345,37 +5501,22 @@ export function BotWorkspace({
               const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
                 roomWorkingItems && roomWorkingItems.length > 0
                   ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
-                  : activeRoom.activeChainStatus === "running" && activeRoomMembers.length > 0
-                    ? (() => {
-                        const participants = activeRoomMembers
-                          .map((member) => botsById.get(member.botId))
-                          .filter((bot): bot is BotRosterItem => bot !== undefined);
-                        const hasActive = participants.some(
-                          (b) =>
-                            b.status === "thinking" ||
-                            b.status === "browsing" ||
-                            b.status === "delegating",
-                        );
-                        return participants.map((participant, idx) => {
-                          const isBotActive =
-                            participant.status === "thinking" ||
-                            participant.status === "browsing" ||
-                            participant.status === "delegating" ||
-                            (!hasActive && idx === 0);
-                          return {
-                            id: participant.botId,
-                            bot: { id: participant.botId, name: participant.name },
-                            stage: participant.status === "browsing" ? "reading" : "thinking",
-                            status:
-                              participant.status === "paused"
-                                ? "stopped"
-                                : isBotActive
-                                  ? "running"
-                                  : "waiting",
-                            startedAt: roomStartedAt,
-                          } satisfies WorkingRoomItem;
-                        });
-                      })()
+                  : activeRoom.activeChainStatus === "running" && activeRoom.turnOwner
+                    ? activeRoomMembers
+                        .map((member) => botsById.get(member.botId))
+                        .filter((bot): bot is BotRosterItem => bot !== undefined)
+                        .map((participant) => ({
+                          id: participant.botId,
+                          bot: { id: participant.botId, name: participant.name },
+                          stage: "thinking",
+                          status:
+                            participant.status === "paused"
+                              ? "stopped"
+                              : participant.botId === activeRoom.turnOwner
+                                ? "running"
+                                : "waiting",
+                          startedAt: roomStartedAt,
+                        }))
                     : [];
               const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
                 (item) => item.status === "running" || item.status === "late",
@@ -5409,6 +5550,14 @@ export function BotWorkspace({
                       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                         참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                       </p>
+                      {roomAudience ? (
+                        <p
+                          data-testid="room-audience"
+                          className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground wrap-anywhere"
+                        >
+                          {t("bots.roomAudienceLabel", { members: roomAudience })}
+                        </p>
+                      ) : null}
                       {activeRoom.replyProgress && (
                         <RoomReplySummary progress={activeRoom.replyProgress} />
                       )}
@@ -5436,6 +5585,14 @@ export function BotWorkspace({
                           {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
                         </ToneBadge>
                       )}
+                      {onChangeRoom && !viewOnly && (
+                        <RoomSettings
+                          key={activeRoom.roomId}
+                          room={activeRoom}
+                          bots={orderedBots}
+                          onChange={onChangeRoom}
+                        />
+                      )}
                       {activeBot ? (
                         <button
                           type="button"
@@ -5448,7 +5605,10 @@ export function BotWorkspace({
                     </div>
                   </header>
 
-                  <details className="group min-w-0 space-y-2">
+                  <details
+                    key={`room-status-guide:${activeRoom.roomId}`}
+                    className="group min-w-0 space-y-2"
+                  >
                     <Button
                       asChild
                       variant="ghost"
@@ -5546,6 +5706,7 @@ export function BotWorkspace({
 
                   {roomWorkingItemsResolved.length > 0 ? (
                     <WorkingRoom
+                      key={`working:${activeRoom.roomId}`}
                       roomName={activeRoom.name}
                       items={roomWorkingItemsResolved}
                       testId="room-working-panel"
@@ -5570,6 +5731,15 @@ export function BotWorkspace({
                           ? "내용을 확인하고 ‘재개하고 보내기’를 눌러 대화를 이어가세요."
                           : "그룹 대화가 멈췄습니다."}
                       </p>
+                      {onEndRoom && !viewOnly && (
+                        <div className="mt-3">
+                          <EndRoomButton
+                            key={activeRoom.roomId}
+                            room={activeRoom}
+                            onEnd={onEndRoom}
+                          />
+                        </div>
+                      )}
                     </div>
                   ) : null}
 
@@ -5900,15 +6070,20 @@ export function BotWorkspace({
                       aria-label="그룹 대화 메시지 입력"
                       className={roomDragging ? "ring-2 ring-[var(--ring)]/25" : undefined}
                     >
-                      {(roomMaterialRef || roomMaterialBlocked) && (
+                      {(roomMaterialRef || activeRoomMaterialBlocked) && (
                         <div className="border-b border-[var(--line,var(--border))]">
                           <MaterialDraftBanner
                             lang={lang}
                             material={roomMaterialRef}
-                            blocked={roomMaterialBlocked}
+                            blocked={activeRoomMaterialBlocked}
                             busy={activeRoomSendBusy}
                             onUnlink={() => {
-                              setRoomMaterialBlocked(null);
+                              setRoomMaterialBlockedByScope((prev) => {
+                                if (!(draftKey in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[draftKey];
+                                return next;
+                              });
                               const retryablePending = roomOutbox.getPending(draftKey);
                               if (
                                 retryablePending &&
@@ -6200,25 +6375,13 @@ export function BotWorkspace({
                                 />
                               ) : (
                                 <ComposerToolsMenu
+                                  key={`tools:${activeRoom.roomId}`}
                                   data-testid="room-attach-btn"
                                   alwaysMenu
                                   disabled={draftLocked}
                                   onAttach={() => roomFileInputRef.current?.click()}
                                 />
                               )}
-                              {roomAudience ? (
-                                <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
-                                  <span
-                                    data-testid="room-audience-pill"
-                                    className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium text-[var(--fg3,var(--muted-foreground))]"
-                                    title={roomAudience}
-                                  >
-                                    <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
-                                      {t("bots.roomAudienceLabel", { members: roomAudience })}
-                                    </span>
-                                  </span>
-                                </div>
-                              ) : null}
                               <div className="relative min-w-24 flex-1">
                                 <button
                                   ref={roomReplyTriggerRef}
@@ -6456,6 +6619,7 @@ export function BotWorkspace({
 
       {inspectorOpen && activeBot ? (
         <section
+          ref={inspectorRef}
           aria-label="봇 설정"
           data-testid="bot-inspector"
           className="ds-drawer-enter flex min-w-0 flex-col gap-3 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:rounded-bl-none lg:rounded-tr-[15px] lg:border-t-0 lg:border-l"
@@ -6526,7 +6690,7 @@ export function BotWorkspace({
                     </div>
                   </div>
                   <BotAvatarEditor
-                    key={JSON.stringify([activeBot.botId, draftEpoch])}
+                    key={avatarEditorKey}
                     botId={activeBot.botId}
                     name={activeBot.name}
                     seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
@@ -6682,14 +6846,21 @@ export function BotWorkspace({
                       전체 봇 멈춤 또는 시작 확인 중에는 브라우저 권한을 변경할 수 없습니다.
                     </p>
                   ) : null}
-                  {browserCapError ? (
-                    <p className="mt-1.5 text-[10.5px] text-[var(--failed,var(--status-failed))]">
-                      {browserCapError}
+                  {browserCapErrorByBotId[activeBot.botId] ? (
+                    <p
+                      role="alert"
+                      className="mt-1.5 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
+                    >
+                      {browserCapErrorByBotId[activeBot.botId]}
                     </p>
                   ) : null}
                 </div>
 
-                <BotConnectorBindings botId={activeBot.botId} connectors={availableConnectors} />
+                <BotConnectorBindings
+                  key={`connector-bindings-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  connectors={connectorsQuery.data?.connectors ?? []}
+                />
 
                 <details
                   open={routinesDisclosureOpen}
@@ -6705,6 +6876,7 @@ export function BotWorkspace({
                   </summary>
                   <div data-testid="inspector-panel-routines" className="mt-2.5">
                     <RoutineEditor
+                      key={`routines:${activeBot.botId}`}
                       botId={activeBot.botId}
                       routines={activeBot.routines}
                       estopActive={estopActive}
@@ -6735,17 +6907,24 @@ export function BotWorkspace({
                   </summary>
                   <div data-testid="inspector-panel-workflows" className="mt-2.5">
                     <WorkflowBuilder
+                      key={`workflows:${activeBot.botId}`}
                       botId={activeBot.botId}
                       estopActive={estopActive}
                       bootHold={bootHold}
                       availableSkills={availableBotSkills
-                        .filter((sk) => sk.kind === "skill")
+                        .filter(
+                          (sk): sk is BotSlashEntry & { readonly skillId: string } =>
+                            sk.kind === "skill" && sk.pinned === true && Boolean(sk.skillId),
+                        )
                         .map((sk) => ({
-                          skillId: sk.name,
+                          skillId: sk.skillId,
                           name: sk.name,
                         }))}
                       onDefinitionsChanged={(defs) =>
-                        setWorkflowOptions(Array.isArray(defs) ? defs : [])
+                        setWorkflowOptionsByBotId((prev) => ({
+                          ...prev,
+                          [activeBot.botId]: Array.isArray(defs) ? defs : [],
+                        }))
                       }
                     />
                   </div>
@@ -6764,10 +6943,20 @@ export function BotWorkspace({
                 <BotRoutingPanel
                   key={activeBot.botId}
                   botId={activeBot.botId}
+                  answer={activeBot.answer}
                   estopActive={changesLocked}
+                  onAnswerChanged={onRefreshWorkspace}
+                />
+
+                <BotHelpersPanel
+                  key={`helpers:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={changesLocked || bootHold}
+                  onSaved={() => onRefreshWorkspace?.()}
                 />
 
                 <details
+                  key={`memory-disclosure:${activeBot.botId}`}
                   data-testid="inspector-disclosure-memory"
                   className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
                 >
@@ -6784,9 +6973,19 @@ export function BotWorkspace({
                     fallbackNotes={activeBot.memoryNotes}
                     onMemoryChanged={() => onRefreshWorkspace?.()}
                   />
+                  {viewOnly ? null : (
+                    <BotForgottenMemory
+                      key={`forgotten:${activeBot.botId}`}
+                      botId={activeBot.botId}
+                      noteCount={activeBot.memoryNotes.length}
+                      locked={changesLocked || Boolean(bootHold)}
+                      onRestored={() => onRefreshWorkspace?.()}
+                    />
+                  )}
                 </details>
 
                 <details
+                  key={`library-disclosure:${activeBot.botId}`}
                   data-testid="inspector-disclosure-library"
                   className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
                 >
@@ -6865,6 +7064,7 @@ export function BotWorkspace({
                 </details>
 
                 <details
+                  key={`usage-disclosure:${activeBot.botId}`}
                   data-testid="inspector-disclosure-usage"
                   className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
                 >
@@ -6906,7 +7106,7 @@ export function BotWorkspace({
                   </div>
                 </details>
 
-                <DiagnosticsDrawer bot={activeBot} />
+                <DiagnosticsDrawer key={`diagnostics:${activeBot.botId}`} bot={activeBot} />
 
                 {onToggleBotState || onDeleteBot ? (
                   <div className="flex flex-wrap gap-2 pt-0.5">
@@ -7172,31 +7372,22 @@ export function BotWorkspace({
                 {activeBot.routines.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
                     <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                      예약 실행 기록 ({activeBot.routines.length})
+                      예약된 반복 작업 ({activeBot.routines.length})
                     </p>
                     <ul className="flex flex-col gap-1.5">
-                      {activeBot.routines.map((rt) => {
-                        const skipTone: ToneKey =
-                          rt.precheckStatus === "quiet" || rt.precheckStatus === "paused"
-                            ? "refusal"
-                            : rt.precheckStatus === "failed"
-                              ? "failed"
-                              : "done";
-                        return (
-                          <li
-                            key={rt.routineId}
-                            className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium text-foreground">{rt.name}</div>
-                              <div className="truncate font-mono text-[10.5px] text-muted-foreground">
-                                {rt.triggerKind} · {rt.lastTickResult}
-                              </div>
-                            </div>
-                            <ToneBadge tone={skipTone}>{rt.precheckStatus}</ToneBadge>
-                          </li>
-                        );
-                      })}
+                      {activeBot.routines.map((rt) => (
+                        <li
+                          key={rt.routineId}
+                          className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
+                        >
+                          <div className="min-w-0 flex-1 truncate font-medium text-foreground">
+                            {rt.name}
+                          </div>
+                          <ToneBadge tone={rt.paused ? "refusal" : "done"}>
+                            {rt.paused ? "멈춤" : "활성"}
+                          </ToneBadge>
+                        </li>
+                      ))}
                     </ul>
                   </div>
                 ) : null}
@@ -7227,34 +7418,12 @@ export function BotWorkspace({
         </section>
       ) : null}
       {msgContextMenu ? (
-        <DsContextMenu
-          open
-          x={msgContextMenu.x}
-          y={msgContextMenu.y}
-          header={{ title: msgContextMenu.sender, subtitle: msgContextMenu.messageId }}
-          entries={[
-            { kind: "group", label: "복사" },
-            {
-              kind: "item",
-              id: "copy-message",
-              label: "메시지 복사",
-              onSelect: () => {
-                void navigator.clipboard?.writeText(msgContextMenu.content);
-              },
-            },
-            ...(activeBot
-              ? [
-                  {
-                    kind: "item" as const,
-                    id: "copy-bot-id",
-                    label: "봇 ID 복사",
-                    onSelect: () => {
-                      void navigator.clipboard?.writeText(activeBot.botId);
-                    },
-                  },
-                ]
-              : []),
-          ]}
+        <BotMessageMenu
+          target={msgContextMenu}
+          botId={activeBot?.botId}
+          settingsOpen={inspectorOpen}
+          onFind={() => messageSearchRef.current?.open()}
+          onToggleSettings={toggleInspectorFromMenu}
           onClose={() => setMsgContextMenu(null)}
         />
       ) : null}

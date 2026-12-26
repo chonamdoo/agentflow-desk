@@ -22,11 +22,17 @@ use crate::bot_chat_runner::{
     execute_bot_turn_with_gate, prepare_bot_chat_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::github_gh::GhCli;
+use crate::http_primitives::RouteRequest;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::runtime_state::BotRuntimeState;
+#[cfg(test)]
+use crate::timezone::budget_periods;
+pub use crate::timezone::resolve_timezone_offset;
+use crate::timezone::{CronTimezone, named_timezone_offset_minutes, parse_utc_offset_minutes};
 use crate::worktree_identity::WorktreeIdentity;
 use crate::worktree_retirement::{
     SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRetirement,
@@ -317,66 +323,6 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
     NaiveDate::from_ymd_opt(ny, nm, 1)?
         .pred_opt()
         .map(|d| d.day())
-}
-
-#[derive(Debug, Clone, Copy)]
-enum CronTimezone {
-    Iana(chrono_tz::Tz),
-    Local,
-    Fixed(FixedOffset),
-}
-
-impl CronTimezone {
-    fn resolve(tz_name: Option<&str>) -> Self {
-        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(name) = trimmed {
-            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
-                return Self::Iana(tz);
-            }
-            return Self::Fixed(resolve_timezone_offset(Some(name), 0));
-        }
-        if let Ok(env_tz) = std::env::var("TZ")
-            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
-        {
-            return Self::Iana(tz);
-        }
-        Self::Local
-    }
-
-    fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
-        match self {
-            Self::Iana(tz) => {
-                let local = dt_utc.with_timezone(&tz);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-            Self::Local => {
-                let local = dt_utc.with_timezone(&chrono::Local);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-            Self::Fixed(offset) => {
-                let local = dt_utc.with_timezone(&offset);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-        }
-    }
 }
 
 impl ParsedCron {
@@ -733,71 +679,6 @@ fn parse_dow_field(raw: &str, slots: &mut [bool; 7]) -> Result<(), String> {
         slots[0] = true;
     }
     Ok(())
-}
-
-/// Resolves a timezone string (IANA preset or `UTC±HH:MM`) to a `FixedOffset`, falling back to `fallback_offset_minutes`.
-pub fn resolve_timezone_offset(tz_name: Option<&str>, fallback_offset_minutes: i32) -> FixedOffset {
-    let fallback_mins = fallback_offset_minutes.clamp(-720, 840);
-    if let Some(raw) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(mins) = named_timezone_offset_minutes(raw)
-            && let Some(off) = FixedOffset::east_opt(mins * 60)
-        {
-            return off;
-        }
-        if let Some(mins) = parse_utc_offset_minutes(raw)
-            && let Some(off) = FixedOffset::east_opt(mins * 60)
-        {
-            return off;
-        }
-    }
-    FixedOffset::east_opt(fallback_mins * 60)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"))
-}
-
-fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
-    match name.to_ascii_lowercase().as_str() {
-        "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
-        "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
-        "america/los_angeles" | "pst" => Some(-480),
-        "america/denver" | "mst" => Some(-420),
-        "america/chicago" | "cst" => Some(-360),
-        "america/new_york" | "est" => Some(-300),
-        "europe/berlin" | "europe/paris" | "cet" => Some(60),
-        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" => Some(480),
-        "australia/sydney" => Some(600),
-        _ => None,
-    }
-}
-
-fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
-    let stripped = raw
-        .strip_prefix("UTC")
-        .or_else(|| raw.strip_prefix("utc"))
-        .or_else(|| raw.strip_prefix("GMT"))
-        .or_else(|| raw.strip_prefix("gmt"))
-        .unwrap_or(raw)
-        .trim();
-    if stripped.is_empty() {
-        return None;
-    }
-    let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
-        (1, r)
-    } else if let Some(r) = stripped.strip_prefix('-') {
-        (-1, r)
-    } else {
-        return None;
-    };
-    let (h_str, m_str) = match rest.split_once(':') {
-        Some((h, m)) => (h, m),
-        None => (rest, "0"),
-    };
-    let hours: i32 = h_str.parse().ok()?;
-    let mins: i32 = m_str.parse().ok()?;
-    if !(0..=14).contains(&hours) || !(0..=59).contains(&mins) {
-        return None;
-    }
-    let total = sign * (hours * 60 + mins);
-    (-720..=840).contains(&total).then_some(total)
 }
 
 /// Formats a canonical timezone display label from an east-of-UTC offset in minutes.
@@ -1182,13 +1063,21 @@ pub struct ScheduleCalendarQuery {
 }
 
 /// Builds the complete JSON response payload for `GET /api/schedules/calendar`.
-pub fn build_schedule_calendar(
+pub(crate) fn build_schedule_calendar(
     db: &DeskDb,
     query: ScheduleCalendarQuery,
+    scope: &crate::approved_recall::RecallProjectScope,
 ) -> Result<Value, DbError> {
-    let routines_raw = db.list_all_bot_routines()?;
-    let historical_runs = db.list_all_bot_routine_runs(query.start_ms, query.end_ms, 500)?;
-    let active_runs = db.list_active_bot_routine_runs()?;
+    let allowed = scope.allowed_in(db)?;
+    let mut routines_raw = db.list_all_bot_routines()?;
+    crate::mobile_project_scope::retain_rows_in_scope(db, scope, &mut routines_raw)?;
+    let historical_runs = db.list_all_bot_routine_runs_in_projects(
+        query.start_ms,
+        query.end_ms,
+        allowed.as_deref(),
+        500,
+    )?;
+    let active_runs = db.list_active_bot_routine_runs(allowed.as_deref())?;
 
     let mut routine_index: HashMap<(String, String), (String, String)> = HashMap::new();
     let mut routine_items = Vec::with_capacity(routines_raw.len());
@@ -1491,7 +1380,8 @@ pub fn build_schedule_calendar(
 /// Handles `GET /api/schedules/calendar` behind the standard API authentication gate.
 pub async fn handle_calendar_route(
     method: &Method,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    read_scope: &(dyn Fn() -> crate::approved_recall::RecallProjectScope + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     if *method != Method::GET {
         return None;
@@ -1539,11 +1429,11 @@ pub async fn handle_calendar_route(
         upcoming_limit,
         now_ms,
     };
-    let b1 = ctx.as_batch1();
-    let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query)).await;
+    let scope = read_scope();
+    let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query, &scope)).await;
     Some(match res {
         Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     })
 }
 
@@ -2045,7 +1935,7 @@ fn derive_title_and_prompt(original: &str, cleaned: &str) -> (String, String) {
 /// Handles `POST /api/schedules/parse` to convert a natural-language schedule sentence into routine fields.
 pub async fn handle_parse_schedule_route(
     method: &Method,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if *method != Method::POST {
         return None;
@@ -2625,7 +2515,7 @@ pub fn run_scheduler_tick_sync(
     Ok(started)
 }
 
-pub(crate) struct RoutineRunRequestOptions {
+pub struct RoutineRunRequestOptions {
     pub dry_run: bool,
     pub prompt_override: Option<String>,
     pub tz_offset_minutes: i32,
@@ -2645,7 +2535,7 @@ fn parse_optional_bool_field(
     }
 }
 
-pub(crate) fn parse_routine_run_request(
+pub fn parse_routine_run_request(
     body: &Value,
 ) -> Result<RoutineRunRequestOptions, (&'static str, String)> {
     let Some(obj) = body.as_object() else {
@@ -3269,7 +3159,7 @@ pub fn evaluate_bot_routine_dry_run_at(
     }))
 }
 
-pub(crate) async fn preview_bot_routine_dry_run(
+pub async fn preview_bot_routine_dry_run(
     db: &Arc<DeskDb>,
     bot_id: String,
     routine_id: String,
@@ -3290,7 +3180,7 @@ pub(crate) async fn preview_bot_routine_dry_run(
     .await
 }
 
-pub(crate) async fn dispatch_bot_routine_run(
+pub async fn dispatch_bot_routine_run(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,
@@ -3316,7 +3206,7 @@ pub(crate) async fn dispatch_bot_routine_run(
     .await
 }
 
-pub(crate) async fn dispatch_bot_routine_run_inner(
+pub async fn dispatch_bot_routine_run_inner(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,
@@ -3353,7 +3243,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let source_owned = trigger_source.to_string();
     let host_mode_dispatch = runtime.state.current_host_mode();
     let data_dir_dispatch = runtime.data_dir.clone();
-    let provider_update_dispatch = Arc::clone(&runtime.state.provider_update);
+    let provider_update_dispatch = Arc::clone(&runtime.state.env.provider_update);
     let (
         run,
         bid,
@@ -3725,12 +3615,12 @@ async fn wait_for_queued_routine_promotion(
 }
 
 struct ActiveRoutineRunGuard {
-    state: Arc<crate::routes_batch3::Batch3State>,
+    state: Arc<BotRuntimeState>,
     run_id: String,
 }
 
 impl ActiveRoutineRunGuard {
-    fn try_register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Option<Self> {
+    fn try_register(state: &Arc<BotRuntimeState>, run_id: &str) -> Option<Self> {
         let inserted = state
             .active_routine_run_ids
             .lock()
@@ -4207,6 +4097,25 @@ pub async fn run_worktree_cleanup_tick(
     lsp_manager: Option<Arc<LspManager>>,
     realtime: Option<Arc<Batch4State>>,
 ) -> usize {
+    run_worktree_cleanup_tick_with_github(
+        db,
+        data_dir,
+        now_ms,
+        lsp_manager,
+        realtime,
+        &GhCli::new(),
+    )
+    .await
+}
+
+pub async fn run_worktree_cleanup_tick_with_github(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    now_ms: i64,
+    lsp_manager: Option<Arc<LspManager>>,
+    realtime: Option<Arc<Batch4State>>,
+    github: &GhCli,
+) -> usize {
     let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
     if !wt_cfg.cleanup {
         return 0;
@@ -4292,13 +4201,22 @@ pub async fn run_worktree_cleanup_tick(
                     lsp_manager: lsp_manager.clone(),
                 },
             }
-            .begin(None);
+            .begin_with_github(None, github.clone());
             match cleanup.await {
                 Ok(result) if result.outcome.is_removed() && result.session.is_some() => {
                     removed += 1;
                     progressed = true;
                 }
-                Ok(_) | Err(_) => {
+                kept => {
+                    let log_line = match kept {
+                        Ok(result) => result.unfinished_log_line(&sid_done),
+                        Err(err) => Some(format!(
+                            "worktree cleanup: session {sid_done} stopped before it finished: {err}"
+                        )),
+                    };
+                    if let Some(line) = log_line {
+                        eprintln!("{line}");
+                    }
                     let sid_check = sid_done.clone();
                     let completed = run_db(db, move |d| {
                         let done = d.complete_pending_worktree_retirement(
@@ -4327,9 +4245,43 @@ pub async fn run_worktree_cleanup_tick(
     removed
 }
 
+struct WorktreeCleanupTimer {
+    last_started_ms: i64,
+    running: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WorktreeCleanupTimer {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            last_started_ms: now_ms,
+            running: None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    fn start_if_due(
+        &mut self,
+        now_ms: i64,
+        cleanup: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let is_due = now_ms.saturating_sub(self.last_started_ms) >= WORKTREE_CLEANUP_INTERVAL_MS;
+        if !is_due || self.is_running() {
+            return false;
+        }
+        self.last_started_ms = now_ms;
+        self.running = Some(tokio::spawn(cleanup));
+        true
+    }
+}
+
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<BotRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     power_gate: Arc<PowerGate>,
@@ -4344,7 +4296,7 @@ pub fn spawn_routine_scheduler(
     };
     tokio::spawn(async move {
         let mut sched_state = RoutineSchedulerState::new(now_millis());
-        let mut last_worktree_cleanup_ms = now_millis();
+        let mut worktree_cleanup = WorktreeCleanupTimer::new(now_millis());
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
@@ -4357,11 +4309,14 @@ pub fn spawn_routine_scheduler(
                     }
                     let tick_now = now_millis();
                     run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
-                    if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS {
-                        last_worktree_cleanup_ms = tick_now;
-                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now, runtime.state.lsp_manager(), Some(Arc::clone(&runtime.realtime))).await;
-                        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
-                    }
+                    let db = Arc::clone(&runtime.db);
+                    let realtime = Arc::clone(&runtime.realtime);
+                    let data_dir = runtime.data_dir.clone();
+                    let lsp_manager = runtime.state.lsp_manager();
+                    worktree_cleanup.start_if_due(tick_now, async move {
+                        let _ = run_worktree_cleanup_tick(&db, &data_dir, tick_now, lsp_manager, Some(Arc::clone(&realtime))).await;
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    });
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() {
@@ -4411,11 +4366,38 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ActiveRoutineRunGuard, Batch3State, Batch4State, BotChatRuntime, ParsedCron,
-        ScheduleCalendarQuery, build_schedule_calendar, dispatch_bot_routine_run,
-        expand_routine_occurrences, format_schedule_summary, parse_natural_language_schedule,
-        resolve_timezone_offset, select_due_slots,
+        ActiveRoutineRunGuard, Batch4State, BotChatRuntime, ParsedCron, ScheduleCalendarQuery,
+        WORKTREE_CLEANUP_INTERVAL_MS, WorktreeCleanupTimer, build_schedule_calendar,
+        dispatch_bot_routine_run, expand_routine_occurrences, format_schedule_summary,
+        parse_natural_language_schedule, resolve_timezone_offset, select_due_slots,
     };
+
+    #[tokio::test]
+    async fn worktree_retirement_sweep_waits_for_the_running_one_and_starts_after_it() {
+        let hour = WORKTREE_CLEANUP_INTERVAL_MS;
+        let finish = Arc::new(tokio::sync::Semaphore::new(0));
+        let cleanup = || {
+            let finish = Arc::clone(&finish);
+            async move {
+                let _ = finish.acquire().await;
+            }
+        };
+        let mut timer = WorktreeCleanupTimer::new(0);
+        assert!(!timer.start_if_due(hour - 1, cleanup()));
+        assert!(timer.start_if_due(hour, cleanup()));
+        assert!(!timer.start_if_due(2 * hour, cleanup()));
+
+        finish.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while timer.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup finished");
+        assert!(timer.start_if_due(2 * hour + 1, cleanup()));
+        assert!(!timer.start_if_due(3 * hour, cleanup()));
+    }
 
     fn ts_ms(iso: &str) -> i64 {
         DateTime::parse_from_rfc3339(iso)
@@ -4712,13 +4694,14 @@ mod tests {
             dispatch_bot_routine_run,
         };
         use crate::event_hub::Batch4State;
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let count_file = dir.join("cli-count.txt");
@@ -4735,7 +4718,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -4852,13 +4835,14 @@ mod tests {
 
         use super::{BotChatRuntime, dispatch_bot_routine_run};
         use crate::event_hub::Batch4State;
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let log = dir.join("sched-agy.log");
@@ -4891,7 +4875,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -5063,9 +5047,11 @@ mod tests {
         fs::set_permissions(&fake_codex, perms).expect("chmod");
 
         let db = Arc::new(DeskDb::open(&dir.join("desk.db"), None).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(fake_codex);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(fake_codex);
 
         let bot = db
             .create_bot(&json!({
@@ -5103,6 +5089,7 @@ mod tests {
                 upcoming_limit: 10,
                 now_ms: ts_ms("2026-12-04T00:10:00+09:00"),
             },
+            &crate::approved_recall::RecallProjectScope::Unrestricted,
         )
         .expect("build calendar");
         let rt_item = cal["routines"]
@@ -5517,13 +5504,14 @@ mod tests {
         use crate::power_gate::{
             BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
         };
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-power-gate-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let count_file = dir.join("cli-calls.txt");
@@ -5540,7 +5528,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -5943,13 +5931,14 @@ mod tests {
         use crate::power_gate::{
             BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
         };
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-q-cancel-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let bot = db
@@ -6280,7 +6269,6 @@ mod tests {
         use super::{BotChatRuntime, RoutineSchedulerState, run_routine_scheduler_tick};
         use crate::event_hub::Batch4State;
         use crate::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!(
             "af-sched-multi-wake-{}-{}",
@@ -6294,7 +6282,9 @@ mod tests {
             DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open db"),
         );
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let bot = db
             .create_bot(&json!({ "displayName": "Multi Wake Bot", "role": "assistant" }))
@@ -6470,5 +6460,48 @@ mod tests {
             )
         );
         assert_eq!(hourly_count, 5);
+    }
+
+    #[test]
+    fn budget_days_follow_the_zone_across_midnight_and_clock_changes() {
+        let utc = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .expect("time")
+                .with_timezone(&chrono::Utc)
+        };
+        let seoul = |raw: &str| super::budget_periods(Some("Asia/Seoul"), utc(raw)).expect("seoul");
+        let eight = seoul("2026-11-10T08:00:00+09:00");
+        assert_eq!(eight.day.to_string(), "2026-11-10");
+        assert_eq!(eight.day_start, utc("2026-11-10T00:00:00+09:00"));
+        assert_eq!(eight.month_start, utc("2026-11-01T00:00:00+09:00"));
+        assert_eq!(seoul("2026-11-10T09:00:00+09:00"), eight);
+        assert_eq!(seoul("2026-11-10T23:59:59+09:00"), eight);
+        assert_eq!(
+            seoul("2026-11-11T00:00:00+09:00").day_start,
+            eight.next_day_start
+        );
+        assert_eq!(
+            seoul("2026-11-30T23:59:59+09:00").month.to_string(),
+            "2026-11-01"
+        );
+        assert_eq!(
+            seoul("2026-12-01T00:00:00+09:00").month.to_string(),
+            "2026-12-01"
+        );
+
+        let new_york =
+            |raw: &str| super::budget_periods(Some("America/New_York"), utc(raw)).expect("ny");
+        let spring = new_york("2026-03-08T12:00:00-04:00");
+        assert_eq!(spring.day_start, utc("2026-03-08T00:00:00-05:00"));
+        assert_eq!(spring.next_day_start, utc("2026-03-09T00:00:00-04:00"));
+        assert_eq!(spring.month_start, utc("2026-03-01T00:00:00-05:00"));
+        let autumn = new_york("2026-11-01T12:00:00-05:00");
+        assert_eq!(autumn.day_start, utc("2026-11-01T00:00:00-04:00"));
+        assert_eq!(autumn.next_day_start, utc("2026-11-02T00:00:00-05:00"));
+
+        let no_midnight =
+            super::budget_periods(Some("America/Santiago"), utc("2026-09-06T12:00:00-03:00"))
+                .expect("santiago");
+        assert_eq!(no_midnight.day_start, utc("2026-09-06T01:00:00-03:00"));
     }
 }

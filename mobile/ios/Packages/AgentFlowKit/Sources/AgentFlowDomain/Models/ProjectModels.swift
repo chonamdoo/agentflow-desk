@@ -12,6 +12,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let afRun: String?
     public let linkedCardState: CardState?
     public let archivedAt: String?
+    public let createdAt: String?
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -29,7 +30,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         updatedAt: Date? = nil,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
-        archivedAt: String? = nil
+        archivedAt: String? = nil,
+        createdAt: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -42,6 +44,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.afRun = afRun
         self.linkedCardState = linkedCardState
         self.archivedAt = archivedAt
+        self.createdAt = createdAt
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -115,7 +118,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
-            archivedAt: archivedAt
+            archivedAt: archivedAt,
+            createdAt: createdAt
         )
     }
 
@@ -131,7 +135,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
-            archivedAt: archivedAt
+            archivedAt: archivedAt,
+            createdAt: createdAt
         )
     }
 }
@@ -568,19 +573,22 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let hasResolvedCardState: Bool
     public let reportedTodoLists: [SessionReportedTodoList]
     public let observedSubagents: [SessionObservedSubagent]
+    public let userQuestions: [SessionUserQuestion]
 
     public init(
         session: ProjectSessionSummary,
         messages: [ProjectSessionMessage] = [],
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
-        observedSubagents: [SessionObservedSubagent] = []
+        observedSubagents: [SessionObservedSubagent] = [],
+        userQuestions: [SessionUserQuestion] = []
     ) {
         self.session = session
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
+        self.userQuestions = userQuestions
     }
 }
 

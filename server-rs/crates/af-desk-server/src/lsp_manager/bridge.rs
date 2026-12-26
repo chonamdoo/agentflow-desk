@@ -18,12 +18,12 @@ use super::evidence::{
 use super::install::LspLanguage;
 use super::path_guard::CanonicalWorktreeRoot;
 use super::{LspManager, LspReadRequest};
-use crate::capability::{State, lsp_bridge_state_for_turn};
-use crate::providers::{IsolationScope, ResolvedPermission, SupportedProvider};
-use crate::readonly_brief_mcp::{
+pub use crate::capability::{State, lsp_bridge_state_for_turn};
+use crate::mcp_http::{
     MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
     handle_mcp_request,
 };
+use crate::providers::{IsolationScope, ResolvedPermission, SkillTransport, SupportedProvider};
 use crate::routes_wave0::json_response_opts;
 
 pub const LSP_BRIDGE_SERVER_NAME: &str = "afdesk_lsp";
@@ -31,7 +31,7 @@ pub const LSP_BRIDGE_TOKEN_ENV_VAR: &str = "AFDESK_LSP_BRIDGE_TOKEN";
 pub const LSP_BRIDGE_MCP_FILE_PREFIX: &str = "afdesk-lsp-bridge-mcp";
 
 pub fn cleanup_stale_lsp_bridge_mcp_files(data_dir: &Path) -> usize {
-    crate::work_items::cleanup_stale_tmp_mcp_files_with_prefix(data_dir, LSP_BRIDGE_MCP_FILE_PREFIX)
+    crate::mcp_http::cleanup_stale_tmp_mcp_files_with_prefix(data_dir, LSP_BRIDGE_MCP_FILE_PREFIX)
 }
 
 pub const LSP_TOOL_DEFINITION: &str = "lsp_definition";
@@ -160,8 +160,8 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
         Uuid::new_v4().simple()
     );
     let url = format!("http://127.0.0.1:{port}{MCP_PATH}");
-    let claude_config_guard = match input.provider {
-        SupportedProvider::Claude => {
+    let claude_config_guard = match input.provider.skill_transport() {
+        SkillTransport::StdioConfig => {
             let tmp_dir = input.data_dir.join("tmp");
             TempMcpConfigFile::create_with_prefix(
                 &tmp_dir,
@@ -172,9 +172,11 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
             )
             .ok()
         }
-        SupportedProvider::Codex | SupportedProvider::Agy => None,
+        SkillTransport::Host | SkillTransport::Stdio | SkillTransport::SandboxedStdio => None,
     };
-    if matches!(input.provider, SupportedProvider::Claude) && claude_config_guard.is_none() {
+    if input.provider.skill_transport() == SkillTransport::StdioConfig
+        && claude_config_guard.is_none()
+    {
         return None;
     }
     let mcp_config_path = claude_config_guard
@@ -659,9 +661,9 @@ fn bridge_tool_schemas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
     use crate::lsp_manager::install::StrictOfflineRejectSource;
     use crate::lsp_manager::{LspManagerConfig, SystemRssSampler};
-    use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
     use http_body_util::BodyExt;
     use tokio::sync::watch;
 

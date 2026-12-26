@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::session_purge::{hide_deleted_session_on_conn, purge_session_batch_on_conn};
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
@@ -14,6 +15,39 @@ pub const EVENTS_MIN_RETAIN_ROWS: i64 = 10_000;
 pub const EVENTS_MIN_RETAIN_DAYS: i64 = 7;
 pub const IDLE_SHRINK_MS: i64 = 30_000;
 pub const INCREMENTAL_VACUUM_PAGES: i64 = 128;
+pub const INCREMENTAL_VACUUM_MAX_PAGES: i64 = 2048;
+pub const INCREMENTAL_VACUUM_MAX_BYTES_PER_SLICE: i64 = 8 * 1024 * 1024;
+pub const INCREMENTAL_VACUUM_MIN_FREELIST_BYTES: i64 = 16 * 1024 * 1024;
+pub const INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES: i64 = 64 * 1024 * 1024;
+pub const SHORT_LIVED_SQLITE_CACHE_SIZE_KIB: i64 = -65_536;
+
+fn configure_short_lived_cache_size(conn: &Connection) -> Result<(), DbError> {
+    conn.pragma_update(None, "cache_size", SHORT_LIVED_SQLITE_CACHE_SIZE_KIB)?;
+    Ok(())
+}
+
+pub fn adaptive_incremental_vacuum_pages(
+    base_pages: i64,
+    freelist_pages: i64,
+    page_size: i64,
+) -> i64 {
+    if freelist_pages <= 0 {
+        return 0;
+    }
+    let safe_page_size = page_size.max(1);
+    let max_pages_by_bytes = (INCREMENTAL_VACUUM_MAX_BYTES_PER_SLICE / safe_page_size).max(1);
+    let max_pages = INCREMENTAL_VACUUM_MAX_PAGES.min(max_pages_by_bytes);
+    let base = base_pages.clamp(1, max_pages);
+    let freelist_bytes = freelist_pages.saturating_mul(safe_page_size);
+    let budget = if freelist_bytes >= INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES {
+        base.saturating_mul(16)
+    } else if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES {
+        base.saturating_mul(8)
+    } else {
+        base
+    };
+    budget.clamp(1, max_pages).min(freelist_pages)
+}
 pub const TEMP_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const UPLOAD_PART_TTL_MS: i64 = 60 * 60 * 1000;
 pub const BOT_SCREENSHOT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -594,6 +628,132 @@ pub fn read_live_memory_restore_snapshot(
     Ok(snapshot)
 }
 
+#[derive(Default)]
+struct LiveDeletions {
+    memory: MemoryRestoreSnapshot,
+    purges: Vec<HistoryPurgeRecord>,
+}
+
+struct HistoryPurgeRecord {
+    kind: String,
+    owner_id: String,
+    cursor_seq: i64,
+    requested_ms: i64,
+    done: i64,
+    finished_ms: Option<i64>,
+}
+
+fn read_history_purges(conn: &Connection) -> Result<Vec<HistoryPurgeRecord>, DbError> {
+    if !table_exists(conn, "history_purge")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT kind, owner_id, cursor_seq, requested_ms, done, finished_ms FROM history_purge",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(HistoryPurgeRecord {
+                kind: r.get(0)?,
+                owner_id: r.get(1)?,
+                cursor_seq: r.get(2)?,
+                requested_ms: r.get(3)?,
+                done: r.get(4)?,
+                finished_ms: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn read_live_history_purges(live_db_path: &Path) -> Result<Vec<HistoryPurgeRecord>, DbError> {
+    let conn = Connection::open_with_flags(live_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    read_history_purges(&conn)
+}
+
+fn reapply_staged_history_purges(
+    staged_db_path: &Path,
+    live_purges: &[HistoryPurgeRecord],
+) -> Result<(), DbError> {
+    let conn = Connection::open(staged_db_path)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = DELETE;",
+    )?;
+    configure_short_lived_cache_size(&conn)?;
+    with_write_tx(&conn, |tx| {
+        for rec in live_purges {
+            tx.execute(
+                "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(kind, owner_id) DO NOTHING",
+                params![
+                    rec.kind,
+                    rec.owner_id,
+                    rec.cursor_seq,
+                    rec.requested_ms,
+                    rec.done,
+                    rec.finished_ms
+                ],
+            )?;
+        }
+        for rec in read_history_purges(tx)? {
+            hide_purged_history_on_conn(tx, &rec.kind, &rec.owner_id, rec.requested_ms)?;
+            tx.execute(
+                "UPDATE history_purge SET cursor_seq = -1, done = 0, finished_ms = NULL
+                 WHERE kind = ?1 AND owner_id = ?2
+                   AND EXISTS (
+                       SELECT 1 FROM p4_room_messages WHERE ?1 = 'room' AND room_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM bot_chat_messages
+                       WHERE ?1 = 'bot_conversation' AND conversation_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM items WHERE ?1 = 'session' AND session_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM turns WHERE ?1 = 'session' AND session_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM item_search WHERE ?1 = 'session' AND session_id = ?2
+                   )",
+                params![rec.kind, rec.owner_id],
+            )?;
+            tombstone_conversation_refs_on_conn(tx, &rec.kind, &rec.owner_id)?;
+        }
+        Ok(())
+    })
+}
+
+fn hide_purged_history_on_conn(
+    conn: &Connection,
+    kind: &str,
+    owner_id: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    if kind == "session" {
+        return hide_deleted_session_on_conn(conn, owner_id, now);
+    }
+    if kind == "room" {
+        conn.execute(
+            "UPDATE p4_rooms
+             SET state = 'ARCHIVED', turn_owner = NULL, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+             WHERE room_id = ?2",
+            params![now, owner_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE bot_conversations
+             SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+             WHERE conversation_id = ?2",
+            params![now, owner_id],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
+        [owner_id],
+    )?;
+    Ok(())
+}
+
 pub fn reconcile_staged_memory_tombstones(
     staged_db_path: &Path,
     live_snapshot: &MemoryRestoreSnapshot,
@@ -608,6 +768,7 @@ pub fn reconcile_staged_memory_tombstones(
              PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = DELETE;",
         )?;
+        configure_short_lived_cache_size(&conn)?;
         for required_table in [
             "bot_memory_tombstones",
             "bot_memory_generation_floors",
@@ -895,6 +1056,7 @@ pub fn reconcile_staged_memory_tombstones(
 
     let ro = Connection::open_with_flags(staged_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ro.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    configure_short_lived_cache_size(&ro)?;
 
     if table_exists(&ro, "p4_bot_memory_notes")? {
         let leaked: i64 = ro.query_row(
@@ -1120,6 +1282,7 @@ pub fn apply_migrations_to_staged_db_path(
     migrations_dir: Option<&Path>,
 ) -> Result<(), DbError> {
     let stage_conn = Connection::open(staged_db_path)?;
+    configure_short_lived_cache_size(&stage_conn)?;
     crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)
 }
 
@@ -1137,7 +1300,7 @@ fn prepare_staged_backup_file<T>(
     backup_byte_len: u64,
     migrations_dir: Option<&Path>,
     staged_path: &Path,
-    live_memory_snapshot: &MemoryRestoreSnapshot,
+    live: &LiveDeletions,
     sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
 ) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
     cleanup_sqlite_staging_files(staged_path);
@@ -1184,16 +1347,18 @@ fn prepare_staged_backup_file<T>(
             if has_bots.is_none() || has_flags.is_none() {
                 return Err(DbError::InvalidInput {
                     code: "invalid_backup_schema",
-                    message: "Backup database is missing required Desk tables".to_string(),
+                    message: "Backup database is missing required Nara tables".to_string(),
                 });
             }
         }
         {
             let stage_conn = Connection::open(staged_path)?;
+            configure_short_lived_cache_size(&stage_conn)?;
             crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)?;
         }
         let outcome = sanitize_staged(db_path, staged_path)?;
-        let memory_report = reconcile_staged_memory_tombstones(staged_path, live_memory_snapshot)?;
+        let memory_report = reconcile_staged_memory_tombstones(staged_path, &live.memory)?;
+        reapply_staged_history_purges(staged_path, &live.purges)?;
         verify_sqlite_snapshot_readonly(staged_path, false)?;
         fsync_file(staged_path)?;
         Ok((outcome, memory_report))
@@ -1231,7 +1396,7 @@ pub fn restore_offline_verified_backup_staged<T>(
     }
 
     let mut live_journal_guard = LiveJournalModeGuard::new(db_path);
-    let live_memory_snapshot = if db_path.is_file() {
+    let live = if db_path.is_file() {
         {
             let live_conn = Connection::open(db_path)?;
             live_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
@@ -1252,9 +1417,12 @@ pub fn restore_offline_verified_backup_staged<T>(
             live_journal_guard.restore_wal = previous_mode.eq_ignore_ascii_case("wal");
             live_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
         }
-        read_live_memory_restore_snapshot(db_path)?
+        LiveDeletions {
+            memory: read_live_memory_restore_snapshot(db_path)?,
+            purges: read_live_history_purges(db_path)?,
+        }
     } else {
-        MemoryRestoreSnapshot::default()
+        LiveDeletions::default()
     };
 
     let file_name = db_path
@@ -1272,7 +1440,7 @@ pub fn restore_offline_verified_backup_staged<T>(
         meta.len(),
         migrations_dir,
         &staged_path,
-        &live_memory_snapshot,
+        &live,
         sanitize_staged,
     )?;
 
@@ -1468,6 +1636,7 @@ pub fn verify_sqlite_snapshot_readonly(
 ) -> Result<VerifiedBackupMeta, DbError> {
     let ro = Connection::open_with_flags(target_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ro.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    configure_short_lived_cache_size(&ro)?;
     if require_incremental {
         let mode: i64 = ro.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
         if mode != 2 {
@@ -1546,6 +1715,7 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
     let stage_result = (|| -> Result<u64, DbError> {
         {
             let stage_conn = Connection::open(&staging_path)?;
+            configure_short_lived_cache_size(&stage_conn)?;
             stage_conn.execute_batch(
                 "PRAGMA busy_timeout = 5000;
                  PRAGMA journal_mode = DELETE;
@@ -1555,6 +1725,7 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
         }
         let verified = verify_sqlite_snapshot_readonly(&staging_path, true)?;
         let ro = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        configure_short_lived_cache_size(&ro)?;
         let dst_parity = capture_migration_parity(&ro)?;
         if dst_parity != src_parity {
             return Err(DbError::Conflict {
@@ -1605,6 +1776,7 @@ pub fn vacuum_into_verified_from_path(
     {
         let conn = Connection::open(db_path)?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        configure_short_lived_cache_size(&conn)?;
         conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
     }
     match verify_sqlite_snapshot_readonly(target_path, false) {
@@ -1760,25 +1932,7 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                if kind == "room" {
-                    tx.execute(
-                        "UPDATE p4_rooms
-                         SET state = 'ARCHIVED', turn_owner = NULL, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
-                         WHERE room_id = ?2",
-                        params![now, owner_id],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE bot_conversations
-                         SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1
-                         WHERE conversation_id = ?2",
-                        params![now, owner_id],
-                    )?;
-                }
-                tx.execute(
-                    "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
-                    [owner_id],
-                )?;
+                hide_purged_history_on_conn(tx, kind, owner_id, now)?;
                 tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
                      VALUES (?1, ?2, -1, ?3, 0, NULL)
@@ -1896,6 +2050,15 @@ impl DeskDb {
                         jobs_completed: 0,
                     });
                 };
+
+                if kind == "session" {
+                    let (deleted_rows, finished) =
+                        purge_session_batch_on_conn(tx, &owner_id, cap, now)?;
+                    return Ok(HistoryPurgeOutcome {
+                        deleted_rows,
+                        jobs_completed: usize::from(finished),
+                    });
+                }
 
                 if kind == "room" {
                     let mut stmt = tx.prepare(
@@ -2228,9 +2391,7 @@ impl DeskDb {
         })
     }
 
-    /// Runs a single bounded `PRAGMA incremental_vacuum(pages)` slice when incremental mode is active and freelist exceeds thresholds.
-    pub fn run_incremental_vacuum_slice(&self, pages: i64) -> Result<bool, DbError> {
-        let clamped_pages = pages.clamp(1, 2048);
+    pub fn run_incremental_vacuum_adaptive(&self, base_pages: i64) -> Result<bool, DbError> {
         let ran = self.try_with_conn_maintenance(|conn| {
             let auto_vac: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
             if auto_vac != 2 {
@@ -2244,8 +2405,18 @@ impl DeskDb {
             let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
             let freelist_bytes = freelist_count.saturating_mul(page_size);
             let ten_percent_pages = page_count / 10;
-            if freelist_bytes >= 16 * 1024 * 1024 && freelist_count >= ten_percent_pages {
-                conn.execute_batch(&format!("PRAGMA incremental_vacuum({clamped_pages});"))?;
+            if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES
+                && freelist_count >= ten_percent_pages
+            {
+                let target_pages =
+                    adaptive_incremental_vacuum_pages(base_pages, freelist_count, page_size);
+                if target_pages <= 0 {
+                    return Ok(false);
+                }
+                let mut stmt =
+                    conn.prepare(&format!("PRAGMA incremental_vacuum({target_pages});"))?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
                 return Ok(true);
             }
             Ok(false)
@@ -3411,6 +3582,123 @@ mod tests {
             .expect("consume resume token bumps floor");
         assert!(epoch_after_consume > epoch_on_recreate);
         assert_eq!(resume_floor_after_consume, epoch_after_consume);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_incremental_vacuum_pages_scales_with_freelist_and_stays_bounded() {
+        use super::{
+            INCREMENTAL_VACUUM_MAX_PAGES, INCREMENTAL_VACUUM_PAGES,
+            adaptive_incremental_vacuum_pages,
+        };
+
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 0, 4096),
+            0
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 1024, 4096),
+            INCREMENTAL_VACUUM_PAGES
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 64, 4096),
+            64
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 4096, 4096),
+            INCREMENTAL_VACUUM_PAGES * 8
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 16_384, 4096),
+            INCREMENTAL_VACUUM_PAGES * 16
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 65_536, 4096),
+            INCREMENTAL_VACUUM_MAX_PAGES
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 8192, 16_384),
+            512
+        );
+    }
+
+    #[test]
+    fn adaptive_incremental_vacuum_reclaims_large_freelist_with_adaptive_tiers() {
+        use super::{
+            INCREMENTAL_VACUUM_PAGES, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
+            configure_short_lived_cache_size, vacuum_into_verified_from_path,
+        };
+        use rusqlite::OpenFlags;
+
+        let dir = unique_temp_dir("adaptive-inc-vacuum");
+        let db_path = dir.join("agentflow.db");
+        let backup_path = dir.join("backup.db");
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+
+        let long_lived_cache: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?))
+            .expect("read long-lived cache_size");
+        assert_ne!(long_lived_cache, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB);
+
+        db.with_conn(|conn| {
+            conn.execute_batch("CREATE TABLE vac_scratch (id INTEGER PRIMARY KEY, payload BLOB);")?;
+            let tx = conn.unchecked_transaction()?;
+            for id in 0..68i64 {
+                tx.execute(
+                    "INSERT INTO vac_scratch (id, payload) VALUES (?1, zeroblob(1048576))",
+                    params![id],
+                )?;
+            }
+            tx.commit()?;
+            conn.execute("DELETE FROM vac_scratch;", [])?;
+            Ok(())
+        })
+        .expect("seed freelist");
+
+        let read_freelist = || -> i64 {
+            db.with_conn(|conn| Ok(conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?))
+                .expect("read freelist_count")
+        };
+
+        let initial_freelist = read_freelist();
+        assert!(initial_freelist >= 16_384);
+
+        let ran_large = db
+            .run_incremental_vacuum_adaptive(INCREMENTAL_VACUUM_PAGES)
+            .expect("large adaptive vacuum");
+        assert!(ran_large);
+        let after_large = read_freelist();
+        assert_eq!(
+            initial_freelist - after_large,
+            INCREMENTAL_VACUUM_PAGES * 16
+        );
+        assert!(after_large < 16_384);
+
+        let ran_medium = db
+            .run_incremental_vacuum_adaptive(INCREMENTAL_VACUUM_PAGES)
+            .expect("medium adaptive vacuum");
+        assert!(ran_medium);
+        let after_medium = read_freelist();
+        assert_eq!(after_large - after_medium, INCREMENTAL_VACUUM_PAGES * 8);
+
+        let meta = vacuum_into_verified_from_path(&db_path, &backup_path).expect("vacuum into");
+        assert!(meta.integrity_ok);
+        assert!(meta.foreign_keys_ok);
+
+        let ro =
+            Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        configure_short_lived_cache_size(&ro).expect("set short-lived cache_size");
+        let ro_cache: i64 = ro
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .expect("read short-lived cache_size");
+        assert_eq!(ro_cache, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB);
+        drop(ro);
+
+        let long_lived_cache_after: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?))
+            .expect("re-read long-lived cache_size");
+        assert_eq!(long_lived_cache_after, long_lived_cache);
 
         let _ = fs::remove_dir_all(&dir);
     }

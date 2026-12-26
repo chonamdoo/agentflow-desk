@@ -11,7 +11,6 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -32,6 +31,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -128,7 +128,7 @@ fun SessionQuestionCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
-                disabledReason?.let {
+                disabledReason?.takeIf { it.isNotBlank() }?.let {
                     NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN, emphasized = false)
                 }
                 errorMessage?.let {
@@ -251,7 +251,7 @@ private fun SessionQuestionOptionRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (multiSelect) {
-            Checkbox(checked = selected, onCheckedChange = null, enabled = enabled)
+            DsCheckbox(checked = selected, enabled = enabled)
         } else {
             RadioButton(selected = selected, onClick = null, enabled = enabled)
         }

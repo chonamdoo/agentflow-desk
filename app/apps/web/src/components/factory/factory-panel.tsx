@@ -1,21 +1,33 @@
-import { type Project, spendTodayTokens, spendTodayUsd } from "@codeden/contracts";
+import {
+  type FactoryLimits,
+  NO_SIZE_LIMIT,
+  type Project,
+  spendTodayTokens,
+  spendTodayUsd,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
+import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
-import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
+import {
+  factoryKeys,
+  readyForYouCount,
+  useFactoryStatus,
+  useGlobalStopSetting,
+} from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
 import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
 import { ChecksColumn, IgnoredColumn, RecentColumn } from "./factory-columns";
-import { FactoryGuideButton } from "./factory-guide";
+import { FactoryGuideButton } from "./factory-guide-triggers";
 import { FactoryNotConnectedNotice } from "./factory-not-connected";
 import { KillSwitchButton } from "./kill-switch";
 import { LessonsCard } from "./lessons-card";
@@ -45,13 +57,8 @@ function Meter(props: {
         ? "var(--needs)"
         : "var(--done)";
   return (
-    <div className="stat min-w-[9rem] flex-1 px-3 py-2.5">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="l">{label}</span>
-        <span className="text-[13px] font-semibold whitespace-nowrap tabular-nums text-fg">
-          {display}
-        </span>
-      </div>
+    <div className="min-w-[9rem] flex-1 rounded-[var(--r-lg)] bg-[var(--card)] px-3 py-2.5 shadow-[var(--lift-1)]">
+      <NaraNum label={label} value={display} />
       {value !== null && (
         <div className="meter mt-2">
           <i style={{ width: `${pct}%`, background: tone }} />
@@ -83,12 +90,23 @@ function LoopState({ state, stopped }: { state: keyof typeof LOOP_LABEL; stopped
   );
 }
 
+function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): string {
+  const parts = [
+    maxReviewableLines === NO_SIZE_LIMIT
+      ? null
+      : `${maxReviewableLines.toLocaleString()} changed lines`,
+    maxReviewableFiles === NO_SIZE_LIMIT ? null : `${maxReviewableFiles.toLocaleString()} files`,
+  ].filter(Boolean);
+  return parts.length > 0 ? `up to ${parts.join(" and ")}` : "no size limit";
+}
+
 /**
  * The software / dark factory panel (§10.1, experimental): the live pipeline diagram, the
  * agent pool and budget, merge checks, recent results and the issues ignored for their author.
  */
 export function FactoryPanel({ project }: { project: Project }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isKo = lang === "ko";
   const projectId = project.id;
   const client = useClient();
   const queryClient = useQueryClient();
@@ -110,8 +128,12 @@ export function FactoryPanel({ project }: { project: Project }) {
   const digest = useMutation({
     mutationFn: () => client.factory.digest(projectId),
     onSuccess: (d) => {
-      toast.success("Digest ready in your inbox", {
-        description: `${d.shipped.length} shipped, ${d.rejected.length} rejected, ${d.waiting.length} waiting`,
+      toast.success(t("factory.digest.ready", { day: d.day }), {
+        description: t("factory.digest.counts", {
+          shipped: d.shipped.length,
+          rejected: d.rejected.length,
+          waiting: d.waiting.length,
+        }),
       });
       refresh();
     },
@@ -123,9 +145,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
-  const readyCount = f.inProgress.filter(
-    (w) => w.step === "merge" && w.stage === "verifying",
-  ).length;
+  const readyCount = readyForYouCount(f.inProgress);
   const budgetUsd = f.limits.dailyBudget.usd;
   const budgetTokens = f.limits.dailyBudget.tokens;
   const spendUsd = spendTodayUsd(f.spendToday);
@@ -152,7 +172,7 @@ export function FactoryPanel({ project }: { project: Project }) {
               ? "The scout and trusted issues feed the pipelines; "
               : "Trusted GitHub issues feed the pipelines; "}
             {f.limits.autoMerge
-              ? "AgentFlow merges when every check passes."
+              ? "Nara merges when every check passes."
               : "you merge the pull requests."}
           </div>
         </div>
@@ -239,8 +259,10 @@ export function FactoryPanel({ project }: { project: Project }) {
             display={
               spendUnverified
                 ? budgetUsd
-                  ? `${SPEND_UNVERIFIED} / ${usd(budgetUsd)}`
-                  : SPEND_UNVERIFIED
+                  ? `${isKo ? SPEND_UNVERIFIED : "Unverified"} / ${usd(budgetUsd)}`
+                  : isKo
+                    ? SPEND_UNVERIFIED
+                    : "Unverified"
                 : budgetUsd
                   ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
                   : useTokenSpend
@@ -304,10 +326,17 @@ export function FactoryPanel({ project }: { project: Project }) {
         />
         <ScorecardCard projectId={projectId} />
         {f.lastDigest && (
-          <details className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs">
+          <details
+            className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs"
+            data-testid="factory-last-digest"
+          >
             <summary className="cursor-pointer text-muted-foreground">
-              Digest {f.lastDigest.day}: {f.lastDigest.shipped.length} shipped,{" "}
-              {f.lastDigest.rejected.length} rejected, {f.lastDigest.waiting.length} waiting on you
+              {t("factory.digest.title", { day: f.lastDigest.day })}{" "}
+              {t("factory.digest.counts", {
+                shipped: f.lastDigest.shipped.length,
+                rejected: f.lastDigest.rejected.length,
+                waiting: f.lastDigest.waiting.length,
+              })}
             </summary>
             <pre className="mt-2 font-sans text-2xs leading-relaxed whitespace-pre-wrap text-foreground/85">
               {f.lastDigest.text}
@@ -316,7 +345,9 @@ export function FactoryPanel({ project }: { project: Project }) {
         )}
         <p className="text-3xs text-muted-foreground/80">
           {spendUnverified
-            ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+            ? isKo
+              ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+              : "Spend today · unverified"
             : spendTokens !== null && spendUsd === 0 && spendTokens > 0
               ? `${compact(spendTokens)} tokens today`
               : `${usd(spendUsd)} spent today`}{" "}
@@ -328,13 +359,10 @@ export function FactoryPanel({ project }: { project: Project }) {
           · auto-merge {f.limits.autoMerge ? "on" : "off"} · protected:{" "}
           {f.limits.protectedPaths.join(", ") || "from the vision"} · deploys{" "}
           {f.limits.allowDeploys ? "allowed" : "off"} · CI{" "}
-          {f.tuning.requireCi ? "required" : "optional"} ·{" "}
-          {f.tuning.maxChangedLines !== null
-            ? `up to ${f.tuning.maxChangedLines.toLocaleString()} changed lines`
-            : "no size limit"}
+          {f.tuning.requireCi ? "required" : "optional"} · {sizeText(f.limits)}
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
-          {f.lastTickAt && ` · last check ${ago(f.lastTickAt)}`}
+          {f.lastTickAt && ` · last check ${ago(f.lastTickAt, "en")}`}
         </p>
       </div>
       <AutonomyDialog project={project} open={limitsOpen} onOpenChange={setLimitsOpen} />

@@ -9,10 +9,12 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
-test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
-skills-sync = ["dep:af-skills-sync"]
+test-support = ["af-test-support-guard/enabled-by-af-desk-server", "af-desk-routes/test-support"]
+synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider", "af-desk-routes/synthetic-provider"]
+skills-sync = ["dep:af-skills-sync", "af-desk-routes/skills-sync"]
 
 [dependencies]
+af-desk-routes = { path = "../af-desk-routes" }
 af-journey-runner = { path = "../af-journey-runner" }
 af-review-gate = { path = "../af-review-gate" }
 af-policy = { path = "../af-policy" }
@@ -21,6 +23,7 @@ af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-factory-core = { path = "../af-factory-core" }
 af-protocol = { path = "../af-protocol" }
+af-qa-node = { path = "../af-qa-node" }
 af-redact = { path = "../af-redact" }
 af-vault = { path = "../af-vault" }
 af-skill-bundle = { path = "../af-skill-bundle" }
@@ -36,7 +39,6 @@ http-body-util = "0.1"
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
-idna = "1"
 libc = "0.2"
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
@@ -55,6 +57,7 @@ chrono-tz = "0.10"
 pty-process = { version = "0.5", features = ["async"] }
 
 [dev-dependencies]
+af-desk-routes = { path = "../af-desk-routes", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }
 af-test-support-guard = { path = "../af-test-support-guard" }
@@ -63,6 +66,15 @@ tokio = { version = "1", features = ["test-util"] }
 [[test]]
 name = "skills_sync_e2e"
 required-features = ["skills-sync"]
+
+[[test]]
+name = "fourth_provider_e2e"
+required-features = ["synthetic-provider"]
+
+[[test]]
+name = "all"
+path = "tests/suite/all.rs"
+test = false
 
 [[bin]]
 name = "fake_af_skill_mcp"

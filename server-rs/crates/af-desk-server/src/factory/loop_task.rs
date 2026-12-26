@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -30,9 +31,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
+use crate::capability::State;
 use crate::config::HostMode;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::af_port::is_valid_commit_sha;
+use crate::factory::health_port::{HealthPort, HttpsHealth};
 use crate::factory::ports::{
     AbortOutcome, AfPort, BoardCapacity, BoardRunObservation, BoardSnapshot, CostAmount, DoneSha,
     FactoryClock, GithubPort, InboxNotice, InboxPort, InboxPrRef, IssueSnapshot, IssueState,
@@ -46,8 +49,11 @@ use crate::factory::vision::{
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::routes_wave0::HostModeHandle;
+
+mod post_merge_revert;
+pub mod post_merge_watch;
 
 pub const FACTORY_WORKER_GH_UNAUTHENTICATED_REASON: &str = "gh_unauthenticated";
 pub const FACTORY_WORKER_DETACHED_REASON: &str = "no_autonomous_worker_attached";
@@ -128,6 +134,33 @@ impl FactoryLoopConfig {
     }
 }
 
+fn with_inbox_input<T>(
+    notice: &InboxNotice,
+    save: impl FnOnce(&FactoryInboxNoticeInput<'_>) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let pr_value = notice.pr.as_ref().map(serde_json::to_value).transpose()?;
+    let wire_kind = match &notice.kind {
+        InboxKind::ReadyToMerge => "pr_review",
+        InboxKind::Held { .. } => "conflict",
+        InboxKind::LoopPaused { .. } => "message",
+        InboxKind::SpecApproval => "spec_approval",
+    };
+    let priority = match notice.priority {
+        InboxPriority::High => "high",
+        InboxPriority::Normal => "normal",
+    };
+    save(&FactoryInboxNoticeInput {
+        project_id: &notice.project_id,
+        item_id: &notice.item_id,
+        core_kind: &notice.kind,
+        wire_kind,
+        priority,
+        title: &notice.title,
+        body: notice.detail.as_deref(),
+        pr: pr_value.as_ref(),
+    })
+}
+
 pub struct DbInboxPort {
     db: Arc<DeskDb>,
 }
@@ -141,35 +174,10 @@ impl DbInboxPort {
 impl InboxPort for DbInboxPort {
     fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let pr_value = notice
-                .pr
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|err| PortError::Io(err.to_string()))?;
-            let db = Arc::clone(&self.db);
-            run_db(&db, move |conn| {
-                let wire_kind = match &notice.kind {
-                    InboxKind::ReadyToMerge => "pr_review",
-                    InboxKind::Held { .. } => "conflict",
-                    InboxKind::LoopPaused { .. } => "message",
-                    InboxKind::SpecApproval => "spec_approval",
-                };
-                let priority = match notice.priority {
-                    InboxPriority::High => "high",
-                    InboxPriority::Normal => "normal",
-                };
-                conn.raise_factory_inbox_notice(&FactoryInboxNoticeInput {
-                    project_id: &notice.project_id,
-                    item_id: &notice.item_id,
-                    core_kind: &notice.kind,
-                    wire_kind,
-                    priority,
-                    title: &notice.title,
-                    body: notice.detail.as_deref(),
-                    pr: pr_value.as_ref(),
+            run_db(&self.db, move |db| {
+                with_inbox_input(&notice, |input| {
+                    db.raise_factory_inbox_notice(input).map(|_| ())
                 })
-                .map(|_| ())
             })
             .await
             .map_err(|err| PortError::Io(err.to_string()))
@@ -446,7 +454,7 @@ struct ProjectWorkerHandle {
 }
 
 impl ProjectWorkerHandle {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
             notify: Arc::new(Notify::new()),
@@ -491,6 +499,9 @@ pub struct FactorySupervisor {
     attach_supervisor: Mutex<Option<Arc<AfAttachSupervisor>>>,
     utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     global_kill_switch: AtomicBool,
+    post_merge_watch_open: AtomicBool,
+    health_port: Mutex<Arc<dyn HealthPort>>,
+    health_answers: Mutex<HashMap<String, (Timestamp, post_merge_watch::HealthAnswer)>>,
     viewer_login_cache: Mutex<Option<CachedViewerLogin>>,
     local_shutdown_tx: watch::Sender<bool>,
     server_shutdown_rx: watch::Receiver<bool>,
@@ -524,6 +535,11 @@ impl FactorySupervisor {
             attach_supervisor: Mutex::new(None),
             utility_executor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
+            post_merge_watch_open: AtomicBool::new(
+                post_merge_watch::capability_state() == State::Available,
+            ),
+            health_port: Mutex::new(Arc::new(HttpsHealth)),
+            health_answers: Mutex::new(HashMap::new()),
             viewer_login_cache: Mutex::new(None),
             local_shutdown_tx,
             server_shutdown_rx,
@@ -541,7 +557,7 @@ impl FactorySupervisor {
             .unwrap_or_else(|p| p.into_inner()) = attach;
     }
 
-    pub(crate) fn set_utility_executor(
+    pub fn set_utility_executor(
         &self,
         exec: Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>,
     ) {
@@ -1249,6 +1265,39 @@ impl FactorySupervisor {
         let mut last_gh_error: Option<String> = None;
         let healthy_worker = self.resolve_worker_status();
 
+        if items
+            .iter()
+            .any(|row| row.state.stage() == ItemStage::Watching)
+        {
+            let mut watch_ctx = PassWorkCtx {
+                project_id,
+                project: &project,
+                project_ref: &project_ref,
+                entry: &entry,
+                worker: &worker,
+                limits: &limits,
+                now,
+                now_rfc3339: &now_rfc3339,
+                gh_repo: repo
+                    .as_ref()
+                    .map_or(GhRepoState::Unconfigured, GhRepoState::Ready),
+                observed_issues: &BTreeMap::new(),
+                observed_prs: &BTreeMap::new(),
+                awaiting_merge_commit: &HashSet::new(),
+                loop_state: &mut loop_state,
+                progress: &mut progress,
+                last_error: &mut last_gh_error,
+                board_dirty: &mut false,
+                resume: &mut resume,
+            };
+            if let Some(report) = self
+                .process_post_merge_watches(&mut watch_ctx, &mut items)
+                .await?
+            {
+                return Ok(report);
+            }
+        }
+
         if repo.is_some() {
             if let Some(cached) = self.cached_viewer_login(now) {
                 viewer_login = Some(cached);
@@ -1631,17 +1680,7 @@ impl FactorySupervisor {
                         return Ok(report);
                     }
                     match self
-                        .apply_event_or_skip(
-                            project_id,
-                            &row.id,
-                            current_rev,
-                            ItemEvent::MergedObserved {
-                                sha,
-                                watch_main_ci: false,
-                                at: now,
-                            },
-                            &now_rfc3339,
-                        )
+                        .observe_merge(row, &limits, sha, now, &now_rfc3339)
                         .await?
                     {
                         Some(updated) => {
@@ -1651,7 +1690,10 @@ impl FactorySupervisor {
                             *row = updated;
                             progress.cleanup_events = progress.cleanup_events.saturating_add(1);
                             if prev_stage == ItemStage::Verifying
-                                && current_state.stage() == ItemStage::Merged
+                                && matches!(
+                                    current_state.stage(),
+                                    ItemStage::Merged | ItemStage::Watching
+                                )
                             {
                                 self.record_success_with_resume_sync(
                                     project_id,
@@ -3086,6 +3128,8 @@ impl FactorySupervisor {
                             .flatten()
                             .is_some();
                         if !already_open
+                            && !row.state.has_failed_after_merge()
+                            && !matches!(notice.kind, InboxKind::LoopPaused { .. })
                             && let Some(detail_text) = notice.detail.as_deref()
                             && detail_text.chars().count() > 200
                         {
@@ -3989,14 +4033,7 @@ impl FactorySupervisor {
             db.apply_item_event(&pid, &iid, expected_rev, &event, &ts)
         })
         .await;
-        match res {
-            Ok(row) => Ok(Some(row)),
-            Err(DbError::Conflict {
-                code: "factory_item_rev_mismatch" | "invalid_factory_transition",
-                ..
-            }) => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
+        post_merge_watch::skip_stale(res)
     }
 
     async fn sync_resume_from_db(
@@ -4146,12 +4183,19 @@ fn build_inbox_notice(
     kind: InboxKind,
     priority: InboxPriority,
 ) -> InboxNotice {
-    let pr = item.attached_pr().map(|pr| InboxPrRef {
-        number: pr.number,
-        url: pr.url.clone(),
-        state: "open".to_string(),
-        title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
-    });
+    let pr = item
+        .attached_pr()
+        .map(|pr| (pr.number, pr.url.as_str(), "open"))
+        .or(item
+            .post_merge
+            .as_ref()
+            .and_then(post_merge_watch::notice_pr))
+        .map(|(number, url, state)| InboxPrRef {
+            number,
+            url: url.to_string(),
+            state: state.to_string(),
+            title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
+        });
     let pr_detail = item
         .attached_pr()
         .map(|pr| format!("PR #{}: {} ({})", pr.number, pr.url, pr.head_sha));
@@ -4162,11 +4206,21 @@ fn build_inbox_notice(
         },
         _ => None,
     };
+    let failed_watch = item
+        .post_merge
+        .as_ref()
+        .filter(|_| item.has_failed_after_merge());
     let (title, detail) = match kind {
-        InboxKind::ReadyToMerge => (
-            format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
-            pr_detail,
-        ),
+        InboxKind::ReadyToMerge => match failed_watch {
+            Some(record) => {
+                let (title, detail) = post_merge_watch::post_merge_notice_text(item, record);
+                (title, Some(detail))
+            }
+            None => (
+                format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
+                pr_detail,
+            ),
+        },
         InboxKind::Held { reason } => {
             let reason_label = match reason {
                 HeldReason::ProtectedPath => "보호 경로 수정",
@@ -4239,10 +4293,24 @@ fn build_inbox_notice(
             };
             (title, detail)
         }
-        InboxKind::LoopPaused { reason } => (
-            format!("공장 루프 일시 정지: {reason:?}"),
-            Some(format!("이슈 #{}", item.issue.number)),
-        ),
+        InboxKind::LoopPaused { reason } => match item.post_merge.as_ref() {
+            Some(record) if reason == PauseReason::Regression => {
+                let (title, detail) = post_merge_watch::post_merge_notice_text(item, record);
+                (title, Some(detail))
+            }
+            _ => {
+                let label = match reason {
+                    PauseReason::DailyBudget => "하루 예산을 다 썼어요",
+                    PauseReason::DailyBudgetRequired => "하루 예산이 없어요",
+                    PauseReason::Failures => "연속으로 실패했어요",
+                    PauseReason::Regression => "병합 뒤 문제가 생겼어요",
+                };
+                (
+                    format!("공장이 멈췄어요: {label}"),
+                    Some(format!("이슈 #{}", item.issue.number)),
+                )
+            }
+        },
         InboxKind::SpecApproval => (
             format!(
                 "계획 승인 필요: #{} {}",
@@ -4346,62 +4414,10 @@ pub fn classify_by_keywords(title: &str) -> WorkType {
     WorkType::Chore
 }
 
-pub fn resolve_project_repo(project: &ProjectRecord) -> Option<RepoRef> {
-    if let Some(gh) = project.github.as_ref() {
-        if let (Some(owner), Some(name)) = (
-            gh.get("owner").and_then(Value::as_str),
-            gh.get("repo")
-                .or_else(|| gh.get("name"))
-                .and_then(Value::as_str),
-        ) && let Ok(parsed) = RepoRef::new(owner, name)
-        {
-            return Some(parsed);
-        }
-        if let Some(slug) = gh
-            .get("fullName")
-            .or_else(|| gh.get("slug"))
-            .and_then(Value::as_str)
-            && let Ok(parsed) = RepoRef::parse(slug)
-        {
-            return Some(parsed);
-        }
-    }
-    parse_github_origin_from_git_config(Path::new(&project.path))
-}
-
-fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
-    let config_path = repo_root.join(".git").join("config");
-    let raw = fs::read_to_string(config_path).ok()?;
-    let mut in_origin = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_origin = trimmed == "[remote \"origin\"]";
-            continue;
-        }
-        if !in_origin {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("url") {
-            return parse_github_remote_url(value.trim());
-        }
-    }
-    None
-}
-
-pub(crate) fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
-    let stripped = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
-        .or_else(|| url.strip_prefix("git@github.com:"))?;
-    let without_git = stripped.strip_suffix(".git").unwrap_or(stripped);
-    let clean = without_git.trim_end_matches('/');
-    RepoRef::parse(clean).ok()
-}
+#[cfg(test)]
+use crate::github_remote::parse_github_origin_from_git_config;
+pub use crate::github_remote::parse_github_remote_url;
+pub use crate::github_remote::resolve_project_repo;
 
 pub(crate) fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -4780,13 +4796,17 @@ fn write_common_loop_fields(dst: &mut Map<String, Value>, patch: LoopSummaryPatc
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use af_factory_core::{CiSnapshot, HeldReason, IssueRef, PrRef, RejectedReason, TrustKind};
+    use af_factory_core::{
+        CiSnapshot, HeldReason, IssueRef, PrRef, RejectedReason, TrustKind, WorkflowRun,
+    };
 
     use super::*;
+    use crate::factory::deployment_port::DeploymentPort;
     use crate::factory::ports::{
         AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
     };
+    use crate::factory::revert_port::RevertPort;
     use crate::routes_wave0::HostRuntimeState;
 
     const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -5856,13 +5876,21 @@ mod tests {
             self.inner.pr_status(repo, number)
         }
 
-        fn branch_ci<'a>(
+        fn commit_runs<'a>(
             &'a self,
             repo: &'a RepoRef,
-            branch: &'a str,
             sha: &'a str,
-        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-            self.inner.branch_ci(repo, branch, sha)
+            limit: usize,
+        ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
+            self.inner.commit_runs(repo, sha, limit)
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            self.inner.deployments()
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            self.inner.reverts()
         }
     }
 
@@ -6331,13 +6359,21 @@ mod tests {
             Box::pin(async { Err(PortError::NotFound("unused".to_string())) })
         }
 
-        fn branch_ci<'a>(
+        fn commit_runs<'a>(
             &'a self,
             _repo: &'a RepoRef,
-            _branch: &'a str,
             _sha: &'a str,
-        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-            Box::pin(async { Ok(CiSnapshot::default()) })
+            _limit: usize,
+        ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            unreachable!("this test watches no merge")
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            unreachable!("this test watches no merge")
         }
     }
 
@@ -7205,36 +7241,34 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "incomplete",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![failed_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "timeout",
-            )],
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![failed_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "timeout",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             2,
             vec![incomplete],
-            true,
         );
         let mut exhausted = make_v2_round(
             1,
@@ -7242,19 +7276,20 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "infra_human_review_required",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![
-                failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
-                failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![
+                    failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
+                    failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+                ],
             ],
         );
         exhausted["infraHold"] =
@@ -7265,24 +7300,28 @@ mod tests {
             &sha_base,
             &"9".repeat(64),
             "passed",
-            Some(&sha_base),
-            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &"9".repeat(64),
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &"9".repeat(64),
-                "approve",
-            )],
+            (
+                Some(&sha_base),
+                Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
+            ),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &"9".repeat(64),
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &"9".repeat(64),
+                    "approve",
+                )],
+            ],
         );
 
         let repo_dir = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
@@ -7295,24 +7334,25 @@ mod tests {
                     &sha_base,
                     &manifest_sha,
                     "incomplete",
-                    None,
-                    None,
-                    vec![ok_attempt(
-                        1,
-                        "s1",
-                        &sha_head,
-                        &sha_base,
-                        &manifest_sha,
-                        "approve",
-                    )],
-                    vec![failed_attempt(
-                        1,
-                        "s2",
-                        &sha_head,
-                        &sha_base,
-                        &manifest_sha,
-                        "timeout",
-                    )],
+                    (None, None),
+                    [
+                        vec![ok_attempt(
+                            1,
+                            "s1",
+                            &sha_head,
+                            &sha_base,
+                            &manifest_sha,
+                            "approve",
+                        )],
+                        vec![failed_attempt(
+                            1,
+                            "s2",
+                            &sha_head,
+                            &sha_base,
+                            &manifest_sha,
+                            "timeout",
+                        )],
+                    ],
                 ),
                 "incomplete_round",
             ),
@@ -7321,15 +7361,12 @@ mod tests {
         ] {
             write_v2_history_and_checkpoint(
                 &signer,
-                &signed_dir,
-                &history_dir,
+                (&signed_dir, &history_dir),
                 &h.project_id,
                 &repo_slug,
-                "main",
                 701,
                 rev,
                 vec![round],
-                true,
             );
             let obs = super::super::signed_readiness::Observation {
                 repo: repo_slug.clone(),
@@ -7368,36 +7405,37 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "passed",
-            Some(&sha_base),
-            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
+            (
+                Some(&sha_base),
+                Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
+            ),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             6,
             vec![current],
-            true,
         );
         let ready = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
@@ -7423,36 +7461,34 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "verification_failed",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             7,
             vec![revoked],
-            true,
         );
         let reverted = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
@@ -8982,7 +9018,7 @@ mod tests {
     }
 
     impl HookedAf {
-        fn new(inner: Arc<FakeAf>) -> Self {
+        pub fn new(inner: Arc<FakeAf>) -> Self {
             Self {
                 inner,
                 on_cost_since: Mutex::new(None),

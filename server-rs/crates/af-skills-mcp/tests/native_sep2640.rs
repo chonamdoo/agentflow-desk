@@ -103,28 +103,48 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
         assert_eq!(text, source);
         verify_read_bytes(&all_skills[0]["resources"][0], text).expect("advertised bytes");
 
-        let tdd = all_skills
+        for retired in [
+            "tdd",
+            "solid-architecture-review",
+            "code-generation-discipline",
+            "comment-authoring-discipline",
+        ] {
+            assert!(
+                !all_skills
+                    .iter()
+                    .any(|s| s["frontmatter"]["name"] == retired),
+                "retired skill '{retired}' must not be published"
+            );
+        }
+
+        let design = all_skills
             .iter()
-            .find(|s| s["frontmatter"]["name"] == "tdd")
-            .expect("tdd skill published");
-        let tdd_resources = tdd["resources"].as_array().expect("tdd resources");
-        assert!(tdd_resources.len() >= 3);
-        let mocking_res = tdd_resources
+            .find(|s| s["frontmatter"]["name"] == "codebase-design")
+            .expect("codebase-design skill published");
+        let design_resources = design["resources"].as_array().expect("design resources");
+        assert!(design_resources.len() >= 3);
+        let deepening_res = design_resources
             .iter()
-            .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
-            .expect("tdd mocking companion");
-        let mocking_read = call(&wire, "resources/read", json!({"uri": mocking_res["uri"]}));
-        validate_cacheable(&mocking_read["result"], CACHE_TTL_MS, "public")
+            .find(|r| {
+                r["uri"] == "skill://desk/releases/1.0.0/codebase-design/references/DEEPENING.md"
+            })
+            .expect("codebase-design deepening companion");
+        let deepening_read = call(
+            &wire,
+            "resources/read",
+            json!({"uri": deepening_res["uri"]}),
+        );
+        validate_cacheable(&deepening_read["result"], CACHE_TTL_MS, "public")
             .expect("companion read cacheable");
-        let mocking_text = mocking_read["result"]["contents"][0]["text"]
+        let deepening_text = deepening_read["result"]["contents"][0]["text"]
             .as_str()
-            .expect("mocking text");
-        verify_read_bytes(mocking_res, mocking_text).expect("companion bytes match digest");
+            .expect("deepening text");
+        verify_read_bytes(deepening_res, deepening_text).expect("companion bytes match digest");
 
         let unknown_companion = call(
             &wire,
             "resources/read",
-            json!({"uri": "skill://desk/releases/1.0.0/tdd/references/nonexistent.md"}),
+            json!({"uri": "skill://desk/releases/1.0.0/codebase-design/references/nonexistent.md"}),
         );
         assert_eq!(unknown_companion["error"]["code"], -32602);
 
@@ -151,13 +171,18 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
             }
         }
         assert!(all_resources.len() > expected_total);
-        let listed_mocking = all_resources
+        let listed_deepening = all_resources
             .iter()
-            .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
+            .find(|r| {
+                r["uri"] == "skill://desk/releases/1.0.0/codebase-design/references/DEEPENING.md"
+            })
             .expect("companion listed in native resources/list");
-        assert_eq!(listed_mocking["name"], "tdd/references/mocking.md");
-        assert_eq!(listed_mocking["mimeType"], "text/markdown");
-        assert_eq!(listed_mocking["digest"], mocking_res["digest"]);
+        assert_eq!(
+            listed_deepening["name"],
+            "codebase-design/references/DEEPENING.md"
+        );
+        assert_eq!(listed_deepening["mimeType"], "text/markdown");
+        assert_eq!(listed_deepening["digest"], deepening_res["digest"]);
         let listed_schema = all_resources
             .iter()
             .find(|r| {

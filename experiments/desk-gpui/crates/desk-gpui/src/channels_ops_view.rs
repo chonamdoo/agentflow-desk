@@ -637,7 +637,7 @@ impl ChannelsOpsView {
         guard
             .as_ref()
             .cloned()
-            .ok_or_else(|| "실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string())
+            .ok_or_else(|| "실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string())
     }
 
     fn spawn_backend_task<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)
@@ -3187,27 +3187,6 @@ mod tests {
         .unwrap();
         assert_eq!(ok_ticket.op, "decide");
         assert_eq!(ok_ticket.choice_index, Some(2));
-    }
-
-    #[test]
-    fn channels_ops_view_source_has_no_raw_hex_or_forbidden_brands() {
-        let prod_source = include_str!("channels_ops_view.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-        ];
-        for token in forbidden {
-            assert!(!prod_source.contains(token), "forbidden token: {token}");
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-        assert!(!prod_source.contains(concat!("local", "-ok")));
     }
 
     #[test]

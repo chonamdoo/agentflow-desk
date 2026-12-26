@@ -2,82 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use af_desk_db::pm_swarm::HomeTargetBinding;
 use af_desk_db::{DbError, DeskDb, ProjectRecord};
+#[cfg(test)]
 use chrono::NaiveDate;
 use serde_json::{Value, json};
 
-pub const HOME_TURN_CONTEXT_MAX_BYTES: usize = 256;
+pub use crate::home_text::{HOME_TURN_CONTEXT_MAX_BYTES, format_home_turn_context, truncate_utf8};
+
 pub const AMBIGUOUS_PROJECT_TARGET_KIND: &str = "ambiguous_project_target";
 pub const AMBIGUOUS_CANDIDATE_OPTION_PREFIX: &str = "cand_";
 const AMBIGUOUS_CANDIDATES_MAX: usize = 20;
-
-pub fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn sanitize_name(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn format_home_turn_context(
-    utc_date: NaiveDate,
-    project_names: &[String],
-    fleet_counter: Option<&str>,
-) -> String {
-    let cleaned: Vec<String> = project_names
-        .iter()
-        .map(|raw| sanitize_name(raw))
-        .filter(|name| !name.is_empty())
-        .collect();
-    let head = format!(
-        "[Turn Context]\nCurrent UTC date: {}.\nRegistered projects: {}",
-        utc_date.format("%Y-%m-%d"),
-        cleaned.len()
-    );
-    let tail = ". Use get_project_brief for details.";
-    let counter = fleet_counter
-        .map(sanitize_name)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let room = HOME_TURN_CONTEXT_MAX_BYTES.saturating_sub(head.len() + tail.len() + 1);
-            format!("\n{}", truncate_utf8(&line, room))
-        })
-        .unwrap_or_default();
-    let budget = HOME_TURN_CONTEXT_MAX_BYTES - counter.len();
-    let mut names = String::new();
-    let mut listed = 0usize;
-    for name in &cleaned {
-        let sep = if listed == 0 { " (" } else { ", " };
-        let more = cleaned.len() - listed - 1;
-        let reserve = if more > 0 { ", …)".len() } else { ")".len() };
-        if head.len() + names.len() + sep.len() + name.len() + reserve + tail.len() > budget {
-            break;
-        }
-        names.push_str(sep);
-        names.push_str(name);
-        listed += 1;
-    }
-    if listed > 0 {
-        names.push_str(if listed < cleaned.len() {
-            ", …)"
-        } else {
-            ")"
-        });
-    }
-    let full = format!("{head}{names}{tail}");
-    format!("{}{counter}", truncate_utf8(&full, budget))
-}
 
 pub fn raw_message_sha256(text: &str) -> String {
     af_desk_db::write::sha256_lower_hex(text.as_bytes())
@@ -133,8 +66,13 @@ fn candidate(project: &ProjectRecord) -> TargetCandidate {
     }
 }
 
-pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution, DbError> {
-    let matches = db.find_active_projects_by_name(name)?;
+pub fn resolve_named_target(
+    db: &DeskDb,
+    name: &str,
+    visible: impl Fn(&str) -> bool,
+) -> Result<TargetResolution, DbError> {
+    let mut matches = db.find_active_projects_by_name(name)?;
+    matches.retain(|project| visible(&project.id));
     if let [only] = matches.as_slice() {
         return Ok(TargetResolution::Exact(candidate(only)));
     }
@@ -148,10 +86,11 @@ pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution,
     let released = db
         .list_projects(true)?
         .iter()
-        .any(|p| p.archived_at.is_some() && p.matches_normalized_target(&wanted));
+        .any(|p| p.archived_at.is_some() && p.matches_normalized_target(&wanted) && visible(&p.id));
     let candidates = db
         .list_projects(false)?
         .iter()
+        .filter(|p| visible(&p.id))
         .take(AMBIGUOUS_CANDIDATES_MAX)
         .map(candidate)
         .collect();
@@ -314,7 +253,7 @@ mod tests {
         let targets = ["  legacy 이름 ", alias];
         for target in targets {
             assert_eq!(
-                resolve_named_target(&db, target).expect("active"),
+                resolve_named_target(&db, target, |_| true).expect("active"),
                 TargetResolution::Exact(candidate(&old))
             );
         }
@@ -328,7 +267,7 @@ mod tests {
         .expect("archive project");
         for target in targets {
             assert_eq!(
-                resolve_named_target(&db, target).expect("archived"),
+                resolve_named_target(&db, target, |_| true).expect("archived"),
                 TargetResolution::Ambiguous {
                     reason: AmbiguityReason::ReleasedName,
                     candidates: Vec::new(),
@@ -546,8 +485,11 @@ mod tests {
                 target_epoch: "2026-12-01T00:00:00Z".to_string(),
             },
         ];
-        let dup_card =
-            ambiguous_target_card(&binding, AmbiguityReason::MultipleMatches, &duplicate_target);
+        let dup_card = ambiguous_target_card(
+            &binding,
+            AmbiguityReason::MultipleMatches,
+            &duplicate_target,
+        );
         assert!(dup_card.get("a2ui").is_none());
     }
 }

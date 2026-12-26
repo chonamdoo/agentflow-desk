@@ -1,15 +1,17 @@
 import {
   type ItemOf,
-  LoginToolId,
+  type LoginToolId,
   type ProviderAccountsListResponse,
   type SetupStatus,
   splitSender,
+  UNKNOWN_ITEM_NOTICE,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
   Circle,
+  CircleDot,
   ClipboardList,
   Info,
   ListTodo,
@@ -19,9 +21,18 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useChatAccountUnavailableForTurn,
+} from "@/components/composer/account-unavailable";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
+import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -29,14 +40,18 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useProjectArchived, useSession, useSetupStatus } from "@/lib/queries";
+import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import type { TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
+import { useUiStore } from "@/stores/ui";
 import { Markdown } from "../markdown";
+import { UsageLimitCard } from "./usage-limit-card";
 
 /** A proposed plan, clipped when long, with copy and expand. */
 export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const long = item.text.length > 700;
   return (
@@ -52,7 +67,7 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
           className="ml-auto text-muted-foreground"
           onClick={() => void copyWithFeedback(item.text, "Plan copied")}
         >
-          Copy
+          {t("setup.copy")}
         </Button>
       </div>
       <div className={cn("relative px-4 py-3", long && !expanded && "max-h-64 overflow-hidden")}>
@@ -74,8 +89,69 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
   );
 }
 
+export function isTodoListActive(
+  item: ItemOf<"todo_list">,
+  transcript: TranscriptState | undefined,
+): boolean {
+  if (item.status === "failed" || item.status === "cancelled") return false;
+  if (!transcript) return false;
+  const entry = transcript.items[item.id];
+  if (!entry) return false;
+  return transcript.turns[entry.turnId]?.status === "running";
+}
+
+export function TodoRow({
+  todo,
+  active,
+}: {
+  todo: ItemOf<"todo_list">["todos"][number];
+  active: boolean;
+}) {
+  const running = todo.status === "in_progress" && active;
+  return (
+    <li className="flex min-w-0 items-start gap-[var(--s2u)] text-[length:var(--t-ui)]">
+      {todo.status === "completed" ? (
+        <CheckCircle2
+          data-todo-icon="completed"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 text-[var(--done,var(--status-done))]"
+        />
+      ) : running ? (
+        <Loader2
+          data-todo-icon="running"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 animate-spin text-[var(--running,var(--status-running))]"
+        />
+      ) : todo.status === "in_progress" ? (
+        <CircleDot
+          data-todo-icon="stopped"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3,var(--muted-foreground))]"
+        />
+      ) : (
+        <Circle
+          data-todo-icon="pending"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3,var(--muted-foreground))]/50"
+        />
+      )}
+      <span
+        className={cn(
+          "min-w-0 flex-1 wrap-anywhere",
+          todo.status === "completed" &&
+            "text-[var(--fg3,var(--muted-foreground))] line-through decoration-[var(--fg3,var(--muted-foreground))]/40",
+        )}
+      >
+        {todo.text}
+      </span>
+    </li>
+  );
+}
+
 /** The agent's todo list with progress. */
-export function TodoCard({ item }: { item: ItemOf<"todo_list"> }) {
+export function TodoCard({
+  item,
+  active = false,
+}: {
+  item: ItemOf<"todo_list">;
+  active?: boolean;
+}) {
   const done = item.todos.filter((t) => t.status === "completed").length;
   const pct = item.todos.length ? (done / item.todos.length) * 100 : 0;
   return (
@@ -93,34 +169,26 @@ export function TodoCard({ item }: { item: ItemOf<"todo_list"> }) {
           style={{ width: `${pct}%` }}
         />
       </div>
-      <ul className="space-y-1">
+      <ul className="space-y-[var(--s1u)]">
         {item.todos.map((t, i) => (
-          <li key={t.id ?? i} className="flex items-start gap-2 text-[13px]">
-            {t.status === "completed" ? (
-              <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-done" />
-            ) : t.status === "in_progress" ? (
-              <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-status-running" />
-            ) : (
-              <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/50" />
-            )}
-            <span
-              className={cn(
-                "min-w-0 wrap-break-word",
-                t.status === "completed" &&
-                  "text-muted-foreground line-through decoration-muted-foreground/40",
-              )}
-            >
-              {t.text}
-            </span>
-          </li>
+          <TodoRow key={t.id ?? i} todo={t} active={active} />
         ))}
       </ul>
     </div>
   );
 }
 
+function unknownKindOf({ data }: ItemOf<"notice">) {
+  return data && typeof data === "object" && "kind" in data && typeof data.kind === "string"
+    ? data.kind
+    : null;
+}
+
 /** Typed notices render as slim, quiet rows. */
 export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
+  const { t } = useI18n();
+  const unknown = item.code === UNKNOWN_ITEM_NOTICE ? unknownKindOf(item) : null;
+  const code = unknown ?? item.code;
   const warn = item.level === "warning";
   const Icon = warn ? AlertTriangle : Info;
   return (
@@ -133,10 +201,8 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
       )}
     >
       <Icon className="size-3.5 shrink-0" />
-      <span className="min-w-0 truncate">{item.message}</span>
-      {item.code && (
-        <span className="ml-auto shrink-0 font-mono text-3xs opacity-60">{item.code}</span>
-      )}
+      <span className="min-w-0 truncate">{unknown ? t("thread.item.unknown") : item.message}</span>
+      {code && <span className="ml-auto shrink-0 font-mono text-3xs opacity-60">{code}</span>}
     </div>
   );
 }
@@ -152,13 +218,14 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const session = useSession(sessionId);
-  const tool = LoginToolId.safeParse(session?.provider);
+  const tool = session?.provider;
   const accountId = session?.accountId;
   const archived = useProjectArchived(session?.projectId);
   const offline = useConnectionStore((state) => state.disconnected);
   const { data } = useSetupStatus();
   const openFix = useSetupFixStore((s) => s.open);
-  const check = tool.success ? data?.checks.find((c) => c.id === tool.data) : undefined;
+  const check = data?.checks.find((c) => c.id === tool);
+  const descriptor = useSnapshotData((s) => s.providers?.find((p) => p.id === tool), undefined);
   const [verifiedSession, setVerifiedSession] = useState<typeof session>();
   const attempt = useRef(0);
   const active = Boolean(session && retryTurnId && !archived && !session.archivedAt);
@@ -176,19 +243,19 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     onError: (e) => toast.error(t("setup.loginCommandError"), { description: e.message }),
   });
   const signIn = () => {
-    if (!tool.success || accountId != null || isClientDisconnected()) return;
+    if (!tool || accountId != null || isClientDisconnected()) return;
     const token = ++attempt.current;
     setVerifiedSession(undefined);
     const onRechecked = (status: SetupStatus) => {
       if (token !== attempt.current) return;
-      const result = status.checks.find((entry) => entry.id === tool.data);
+      const result = status.checks.find((entry) => entry.id === tool);
       if (result?.state === "ok" && result.loggedIn) setVerifiedSession(session);
     };
     if (check?.fix?.kind === "login") openFix(check, onRechecked);
     else
-      loginCommand.mutate(tool.data, {
+      loginCommand.mutate(tool, {
         onSuccess: (res) => {
-          if (token === attempt.current && res.tool === tool.data)
+          if (token === attempt.current && res.tool === tool)
             openFix(
               { label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } },
               onRechecked,
@@ -215,6 +282,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     onError: (e) => toast.error(t("setup.recheckError"), { description: e.message }),
   });
   const sending = useRef(false);
+  const retryClientMessageIdRef = useRef<string | null>(null);
   const retry = useMutation({
     networkMode: "always",
     retry: false,
@@ -251,10 +319,23 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (splitSender(text, from).from !== "user" || relayedForUser || checksRound !== undefined)
         throw new Error(t("authRetry.changed"));
       if (isClientDisconnected()) throw createOfflineApiError(lang);
-      await client.sendMessage(sessionId, { text, attachments }, "send");
+      const clientMessageId = retryClientMessageIdRef.current ?? createClientMessageId();
+      retryClientMessageIdRef.current = clientMessageId;
+      await client.sendMessage(sessionId, { text, attachments }, "send", { clientMessageId });
+    },
+    onSuccess: () => {
+      retryClientMessageIdRef.current = null;
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
     },
     onError: (error) => {
       sending.current = false;
+      if (!shouldPreserveClientMessageIdOnError(error)) {
+        retryClientMessageIdRef.current = null;
+      }
+      if (
+        reportAccountUnavailable(queryClient, sessionId, verifiedSession?.accountId ?? null, error)
+      )
+        return;
       toast.error(t("role.sendError"), { description: error.message });
     },
   });
@@ -264,9 +345,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     retry.mutate();
   };
   const baseProvider =
-    session?.provider === "claude"
-      ? "Claude"
-      : (check?.label ?? session?.provider ?? t("authRetry.provider"));
+    descriptor?.displayName || check?.label || session?.provider || t("authRetry.provider");
   const cachedAccounts =
     queryClient.getQueryData<ProviderAccountsListResponse>(providerAccountsKey)?.accounts;
   const matchedAccount =
@@ -281,6 +360,11 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     : null;
   const provider = accountDisplayName ? `${baseProvider} · ${accountDisplayName}` : baseProvider;
   const scopedLogin = active && accountId != null && !verified;
+  const noLogin =
+    accountId == null &&
+    !verified &&
+    descriptor?.loginCommand !== undefined &&
+    !descriptor.loginCommand;
   return (
     <div role="status" className="auth-recovery">
       <span>
@@ -310,7 +394,9 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
               ? t("authRetry.sent")
               : verified
                 ? t("authRetry.unsent")
-                : t("authRetry.hint")}
+                : noLogin
+                  ? t("authRetry.noLogin", { provider: baseProvider })
+                  : t("authRetry.hint")}
           </p>
         )}
         {!verified && (
@@ -340,10 +426,10 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
             </Button>
           </div>
         )}
-        {active && !scopedLogin && (tool.success || verified) && !retry.isSuccess && (
+        {active && !scopedLogin && !noLogin && (tool || verified) && !retry.isSuccess && (
           <Button
             type="button"
-            className="h-auto min-h-10 rounded-[11px] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
+            className="h-auto min-h-10 rounded-[var(--r-button)] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
             disabled={offline || loginCommand.isPending || retry.isPending}
             onClick={verified ? resend : signIn}
           >
@@ -355,21 +441,96 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   );
 }
 
+function PlainErrorCard({
+  item,
+  pending,
+  onRetry,
+}: {
+  item: ItemOf<"error">;
+  pending: boolean;
+  onRetry: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
+      <div className="flex items-start gap-2.5">
+        <OctagonX className="mt-0.5 size-4 shrink-0 text-status-failed" />
+        <div className="min-w-0 flex-1">
+          <p className="text-[length:var(--t-ui)] font-medium text-foreground">
+            {item.error.message}
+          </p>
+          {item.error.detail && (
+            <pre className="mt-1.5 font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
+              {item.error.detail}
+            </pre>
+          )}
+        </div>
+        {item.error.retryable && (
+          <Button size="xs" variant="outline" onClick={onRetry} disabled={pending}>
+            <RotateCcw /> {t("update.retry")}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AccountUnavailableCard({
+  item,
+  sessionId,
+  retryTurnId,
+  pending,
+  onRetry,
+}: {
+  item: ItemOf<"error">;
+  sessionId: string;
+  retryTurnId: string;
+  pending: boolean;
+  onRetry: () => void;
+}) {
+  const unavailable = useChatAccountUnavailableForTurn(sessionId, retryTurnId);
+  if (!unavailable) {
+    return <PlainErrorCard item={item} pending={pending} onRetry={onRetry} />;
+  }
+  return (
+    <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06]">
+      <AccountUnavailableNotice sessionId={sessionId} />
+    </div>
+  );
+}
+
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
   const client = useClient();
+  const queryClient = useQueryClient();
+  const session = useSession(sessionId);
   const { lang, t } = useI18n();
   const retryInFlightRef = useRef(false);
+  const retryClientMessageIdRef = useRef<{ sessionId: string; id: string } | null>(null);
   const retry = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: () => {
+    mutationFn: (clientMessageId: string) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send");
+      return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send", {
+        clientMessageId,
+      });
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSuccess: () => {
+      retryClientMessageIdRef.current = null;
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+    },
+    onError: (e, clientMessageId) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        retryClientMessageIdRef.current = { sessionId, id: clientMessageId };
+      } else {
+        retryClientMessageIdRef.current = null;
+      }
+      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
+      toast.error(t("role.sendError"), { description: e.message });
+    },
     onSettled: () => {
       retryInFlightRef.current = false;
     },
@@ -380,8 +541,12 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const existing = retryClientMessageIdRef.current;
+    const clientMessageId =
+      existing?.sessionId === sessionId ? existing.id : createClientMessageId();
+    retryClientMessageIdRef.current = null;
     retryInFlightRef.current = true;
-    retry.mutate();
+    retry.mutate(clientMessageId);
   };
   if (item.error.code === "auth_required") {
     return (
@@ -393,24 +558,26 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       />
     );
   }
-  return (
-    <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
-      <div className="flex items-start gap-2.5">
-        <OctagonX className="mt-0.5 size-4 shrink-0 text-status-failed" />
-        <div className="min-w-0 flex-1">
-          <p className="text-[13px] font-medium text-foreground">{item.error.message}</p>
-          {item.error.detail && (
-            <pre className="mt-1.5 font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
-              {item.error.detail}
-            </pre>
-          )}
-        </div>
-        {item.error.retryable && (
-          <Button size="xs" variant="outline" onClick={handleRetry} disabled={retry.isPending}>
-            <RotateCcw /> Retry
-          </Button>
-        )}
-      </div>
-    </div>
-  );
+  if (item.error.code === "account_unavailable" && retryTurnId) {
+    return (
+      <AccountUnavailableCard
+        item={item}
+        sessionId={sessionId}
+        retryTurnId={retryTurnId}
+        pending={retry.isPending}
+        onRetry={handleRetry}
+      />
+    );
+  }
+  if (item.error.code === "usage_limit_reached") {
+    return (
+      <UsageLimitCard
+        item={item}
+        sessionId={sessionId}
+        latestTurnId={retryTurnId}
+        retry={{ pending: retry.isPending, run: handleRetry }}
+      />
+    );
+  }
+  return <PlainErrorCard item={item} pending={retry.isPending} onRetry={handleRetry} />;
 }

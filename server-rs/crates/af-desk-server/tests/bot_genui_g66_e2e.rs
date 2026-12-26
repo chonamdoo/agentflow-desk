@@ -201,6 +201,7 @@ async fn g66_genui_persists_across_restart_and_forwards_approved_submit_to_runne
         &fx.bin_dir.join("codex"),
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 for arg do last=$arg; done
 printf '%s\n---TURN---\n' "$last" >> "{}"
@@ -632,6 +633,15 @@ async fn bot_genui_routes_through_express_and_fails_closed_on_invalid_payloads()
                 "blockId": "blk-bad-title",
                 "kind": "form",
                 "title": "AgentFlow 검증 요약",
+                "fields": [{ "id": "memo", "label": "메모" }]
+            }),
+        ),
+        (
+            "blk-bad-title-nara",
+            json!({
+                "blockId": "blk-bad-title-nara",
+                "kind": "form",
+                "title": "Nara 검증 요약",
                 "fields": [{ "id": "memo", "label": "메모" }]
             }),
         ),

@@ -177,7 +177,7 @@ fn provider_received_text(
             .prompt
             .clone();
     }
-    inv.args.join("\n")
+    [inv.args.join("\n"), inv.input.clone().unwrap_or_default()].join("\n")
 }
 
 #[tokio::test]
@@ -539,12 +539,12 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
 
         let script = match provider {
             "claude" => format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
                  echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-1\",\"result\":\"done\"}}'\n",
                 cap = capture_file.display()
             ),
             "codex" => format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
                  echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-1\"}}'\n\
                  echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
                 cap = capture_file.display()
@@ -1223,18 +1223,97 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             coding_inst_text
         };
         assert!(
-            coding_receipts.len() == 1
-                && coding_receipts[0].slug == "code-generation-discipline"
-                && coding_receipts[0].pinned_ref.contains("@sha256:"),
-            "provider={provider} coding receipts={coding_receipts:?}"
+            coding_receipts.is_empty(),
+            "provider={provider} empty-stack coding turn must not auto-inject unhooked discipline skills: {coding_receipts:?}"
         );
         assert!(coding_inst_text.contains(rule));
         assert!(!coding_skills_text.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID));
-        assert!(coding_skills_text.contains("code-generation-discipline@sha256:"));
-        assert!(coding_skills_text.contains(READONLY_STAGED_SKILLS_DIR_NAME));
-        assert!(coding_skills_text.contains("SKILL.md"));
-        assert!(!coding_skills_text.contains("[truncated to prompt budget]"));
-        let staged_root = coding_prepared
+        assert!(!coding_skills_text.contains("code-generation-discipline@sha256:"));
+        assert!(!coding_skills_text.contains("comment-authoring-discipline@sha256:"));
+        assert!(!coding_skills_text.contains("solid-architecture-review@sha256:"));
+        assert!(!coding_skills_text.contains("tdd@sha256:"));
+        let explicit_cg = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            "/skill:code-generation-discipline Implement helper",
+        )
+        .await;
+        assert!(
+            explicit_cg.loaded_receipt.is_empty(),
+            "retired code-generation-discipline must not load via slash pin: {:?}",
+            explicit_cg.loaded_receipt
+        );
+        let opt_in_cg = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            "Use code-generation-discipline to implement helper",
+        )
+        .await;
+        assert!(
+            opt_in_cg.loaded_receipt.is_empty(),
+            "retired code-generation-discipline must not load via opt-in query: {:?}",
+            opt_in_cg.loaded_receipt
+        );
+        let explicit_active = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            "/skill:codebase-design Implement helper",
+        )
+        .await;
+        assert_eq!(explicit_active.loaded_receipt.len(), 1);
+        assert_eq!(explicit_active.loaded_receipt[0].slug, "codebase-design");
+        assert_eq!(explicit_active.loaded_receipt[0].source, "owner_pin");
+        let explicit_carrier = if provider == "claude" {
+            explicit_active.effective_prompt.as_str()
+        } else {
+            explicit_active
+                .instructions
+                .as_deref()
+                .expect("explicit active instructions")
+        };
+        assert!(explicit_carrier.contains("codebase-design@sha256:"));
+        let (design_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "purpose": "codebase-design",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "maxAutoSkills": 1 }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("design session");
+        let opt_in_active = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &design_sess,
+            &design_sess.cwd,
+            "Implement helper",
+        )
+        .await;
+        assert_eq!(opt_in_active.loaded_receipt.len(), 1);
+        assert_eq!(opt_in_active.loaded_receipt[0].slug, "codebase-design");
+        let active_carrier = if provider == "claude" {
+            opt_in_active.effective_prompt.as_str()
+        } else {
+            opt_in_active
+                .instructions
+                .as_deref()
+                .expect("opt-in active instructions")
+        };
+        assert!(active_carrier.contains("codebase-design@sha256:"));
+        assert!(active_carrier.contains(READONLY_STAGED_SKILLS_DIR_NAME));
+        assert!(active_carrier.contains("SKILL.md"));
+        assert!(!active_carrier.contains("[truncated to prompt budget]"));
+        let staged_root = opt_in_active
             .staged_skills_dir
             .as_ref()
             .expect("staged_skills_dir must be populated");
@@ -1242,12 +1321,12 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             staged_root
                 .join(format!(
                     "{}@{}",
-                    coding_receipts[0].slug, coding_receipts[0].version
+                    opt_in_active.loaded_receipt[0].slug, opt_in_active.loaded_receipt[0].version
                 ))
                 .join("SKILL.md"),
         )
         .expect("read staged coding SKILL.md");
-        assert!(staged_coding.contains(&coding_receipts[0].slug));
+        assert!(staged_coding.contains(&opt_in_active.loaded_receipt[0].slug));
         assert!(coding_inst_text.contains(RESPONSE_STYLE_SECTION_HEADER));
         assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 
@@ -1731,9 +1810,11 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             "provider={provider} unexpected implicit principles: {slugs:?}"
         );
         assert!(
-            slugs
-                .iter()
-                .any(|s| matches!(*s, "code-generation-discipline" | "tdd" | "codebase-design")),
+            !slugs.contains(&"code-generation-discipline"),
+            "provider={provider} must not auto-inject unhooked code-generation-discipline: {slugs:?}"
+        );
+        assert!(
+            slugs.contains(&"codebase-design"),
             "provider={provider} must select Rust/coding skills for server-rs cwd: {slugs:?}"
         );
 
@@ -1794,6 +1875,7 @@ async fn claude_compact_boundary_and_manual_compact_reinject_full_skills_t_r3() 
     let fake_claude = env.root.join("fake-claude-tr3");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{calls_dir}"
 MODE_FILE="{mode_file}"
@@ -2511,31 +2593,11 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
         "Add graceful shutdown to main.go",
     )
     .await;
-    assert!(!go_coding.loaded_receipt.is_empty());
-    assert!(
-        go_coding
-            .loaded_receipt
-            .iter()
-            .all(|r| r.slug != MANDATORY_CODING_PRINCIPLES_SKILL_ID)
-    );
+    assert!(go_coding.loaded_receipt.is_empty());
     let go_inst = go_coding.instructions.as_deref().expect("go instructions");
     assert!(go_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
-    assert!(go_inst.contains("code-generation-discipline@sha256:"));
-    assert!(go_inst.contains(READONLY_STAGED_SKILLS_DIR_NAME));
-    let go_staged_dir = go_coding
-        .staged_skills_dir
-        .as_ref()
-        .expect("go coding staged dir");
-    let go_staged_md = fs::read_to_string(
-        go_staged_dir
-            .join(format!(
-                "{}@{}",
-                go_coding.loaded_receipt[0].slug, go_coding.loaded_receipt[0].version
-            ))
-            .join("SKILL.md"),
-    )
-    .expect("read go staged SKILL.md");
-    assert!(go_staged_md.contains(&go_coding.loaded_receipt[0].slug));
+    assert!(!go_inst.contains("code-generation-discipline@sha256:"));
+    assert!(!go_inst.contains("coding-and-review-principles@sha256:"));
 
     let (review_sess, _) = db
         .create_session(
@@ -2548,7 +2610,7 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
             af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("review session");
-    let cpp_review = prepare_session_turn_context(
+    let cpp_coding_fallback = prepare_session_turn_context(
         &db,
         &env.data_dir,
         &review_sess,
@@ -2556,7 +2618,27 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
         "Review helper.cpp changes",
     )
     .await;
-    assert!(!cpp_review.loaded_receipt.is_empty());
+    assert!(
+        cpp_coding_fallback.loaded_receipt.is_empty(),
+        "manifestless prompt without code-review phrase falls back to Coding with 0 unhooked skills: {:?}",
+        cpp_coding_fallback.loaded_receipt
+    );
+    let cpp_review = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &review_sess,
+        &review_sess.cwd,
+        "Code review helper.cpp changes",
+    )
+    .await;
+    assert!(
+        cpp_review
+            .loaded_receipt
+            .iter()
+            .any(|r| r.slug == "code-review"),
+        "manifestless C++ code review must load code-review: {:?}",
+        cpp_review.loaded_receipt
+    );
     assert!(
         cpp_review
             .loaded_receipt
@@ -2776,7 +2858,7 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
         let capture_file = env.root.join("codex-capture.txt");
         let fake_codex = env.root.join("codex");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
              echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-boff-1\"}}'\n\
              echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
             cap = capture_file.display()
@@ -3243,7 +3325,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
                 assert!(plan.skill_mcp.is_none());
                 assert!(plan.extra_readable_dirs.contains(&staged_dir));
                 let staged_skill = staged_dir
-                    .join("coding-and-review-principles@1.1.0")
+                    .join("coding-and-review-principles@2.0.0")
                     .join("SKILL.md");
                 let options = json!([
                     { "optionId": "allow", "kind": "allow_once" },

@@ -239,7 +239,7 @@ pub enum AttachDecision {
     },
 }
 
-fn non_empty_str(val: &Value, key: &str) -> Option<String> {
+pub fn non_empty_str(val: &Value, key: &str) -> Option<String> {
     val.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -562,6 +562,8 @@ pub fn exec_args_has_non_interactive_permission(
             non_interactive
         }
         SupportedProvider::Agy => false,
+        #[cfg(feature = "synthetic-provider")]
+        _ => false,
     }
 }
 

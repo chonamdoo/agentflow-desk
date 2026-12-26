@@ -1,0 +1,151 @@
+use super::{Capabilities, ReadOnlySupport, SupportedProvider};
+
+/// Where a provider records that the user switched one of its skills off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOverrideStore {
+    SettingsJson,
+    ConfigToml,
+}
+
+/// The skill folder a provider reads inside a project and how it switches skills off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillSpec {
+    pub project_dir: Option<&'static str>,
+    pub override_store: Option<SkillOverrideStore>,
+}
+
+pub fn capabilities_of(raw: &str) -> Option<&'static Capabilities> {
+    SupportedProvider::from_id(raw)
+        .ok()
+        .map(|provider| &provider.descriptor().capabilities)
+}
+
+pub fn asks_interactive_questions(raw: &str) -> bool {
+    capabilities_of(raw).is_some_and(|capabilities| capabilities.interactive_question)
+}
+
+pub fn supports_subagent_stop(raw: &str) -> bool {
+    capabilities_of(raw).is_some_and(|capabilities| capabilities.subagent_stop)
+}
+
+pub fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
+    SupportedProvider::from_id(raw).is_ok_and(|provider| provider.stream_dialect().is_none())
+}
+
+pub fn reads_project_skill_dir(raw: &str, dir: &str) -> bool {
+    SupportedProvider::from_id(raw)
+        .is_ok_and(|provider| provider.descriptor().skills.project_dir == Some(dir))
+}
+
+pub fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {
+    let mut dirs: Vec<(&'static str, &'static str)> = Vec::new();
+    for provider in SupportedProvider::ALL {
+        if let Some(dir) = provider.descriptor().skills.project_dir
+            && dirs.iter().all(|(known, _)| *known != dir)
+        {
+            dirs.push((dir, provider.id()));
+        }
+    }
+    dirs
+}
+
+pub fn sole_reader_of_project_skill_dir(dir: &str) -> Option<&'static str> {
+    let mut readers = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().skills.project_dir == Some(dir));
+    let first = readers.next()?;
+    readers.next().is_none().then(|| first.id())
+}
+
+pub fn read_only_refusal(reason: &str) -> String {
+    let names: Vec<&str> = SupportedProvider::ALL
+        .into_iter()
+        .map(SupportedProvider::descriptor)
+        .filter(|descriptor| descriptor.capabilities.read_only == ReadOnlySupport::Native)
+        .map(|descriptor| descriptor.display_name)
+        .collect();
+    format!("{reason} Select {} instead.", names.join(" or "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::StreamDialect;
+
+    #[test]
+    fn feature_checks_follow_the_declared_flags_for_every_provider_and_a_new_one() {
+        for provider in SupportedProvider::ALL {
+            let descriptor = provider.descriptor();
+            let capabilities = descriptor.capabilities;
+            assert_eq!(
+                supports_subagent_stop(provider.id()),
+                capabilities.subagent_stop,
+                "{}",
+                provider.id()
+            );
+            assert_eq!(
+                descriptor.skills.override_store.is_some(),
+                capabilities.skill_switches,
+                "{}",
+                provider.id()
+            );
+            if capabilities.subagent_stop || capabilities.hooks {
+                assert_eq!(
+                    provider.stream_dialect(),
+                    Some(StreamDialect::ClaudeStreamJson),
+                    "{} needs its own subagent stop or hook reader",
+                    provider.id()
+                );
+            }
+            if capabilities.history_hide {
+                assert_eq!(
+                    provider.stream_dialect(),
+                    Some(StreamDialect::CodexJsonl),
+                    "{} needs its own history listing",
+                    provider.id()
+                );
+            }
+            if let Some(dir) = descriptor.skills.project_dir {
+                assert!(reads_project_skill_dir(provider.id(), dir));
+            }
+        }
+        for provider in SupportedProvider::ALL {
+            let descriptor = provider.descriptor();
+            assert_eq!(
+                asks_interactive_questions(provider.id()),
+                descriptor.capabilities.interactive_question
+            );
+            if let Some(dir) = descriptor.skills.project_dir {
+                assert_eq!(
+                    project_skill_dirs()
+                        .iter()
+                        .filter(|(known, _)| *known == dir)
+                        .count(),
+                    1,
+                    "{dir}"
+                );
+            }
+        }
+        assert!(capabilities_of("newcli").is_none());
+        assert!(!supports_subagent_stop("newcli"));
+        assert!(!chooses_screen_action_by_move_calls("newcli"));
+        assert!(!reads_project_skill_dir("newcli", ".agents/skills"));
+        assert_eq!(sole_reader_of_project_skill_dir(".agents/skills"), None);
+        assert_eq!(
+            sole_reader_of_project_skill_dir(".claude/skills"),
+            Some("claude")
+        );
+        assert!(reads_project_skill_dir("antigravity", ".agents/skills"));
+    }
+
+    #[test]
+    fn a_read_only_refusal_names_the_providers_that_enforce_it() {
+        let message = read_only_refusal("No lock.");
+        assert!(
+            message.starts_with("No lock. Select Claude or Codex"),
+            "{message}"
+        );
+        assert!(message.ends_with(" instead."), "{message}");
+        assert!(!message.contains("Antigravity"), "{message}");
+    }
+}

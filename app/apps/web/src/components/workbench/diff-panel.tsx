@@ -14,6 +14,17 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { CommentPolicyCard } from "@/components/ui/decision-card";
 import {
@@ -31,24 +42,35 @@ import {
   parseCommentPolicyBoundary,
   SESSION_DIFF_CACHE,
 } from "@/lib/decision-queries";
-import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { cardKeys, DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { drawablePatch } from "@/lib/diff-patch";
 import {
   type CommentAnchor,
   captureRange,
   diffScopeKey,
+  fileEntry,
   type ReviewRange,
   scopeFromKey,
 } from "@/lib/diff-review";
 import { relatedSessions } from "@/lib/fork-origin";
 import { ageShort } from "@/lib/format";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
-import { type ReviewComment, sessionComments, useDiffReviewStore } from "@/stores/diff-review";
+import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
+import {
+  isUnsavedEdit,
+  type ReviewComment,
+  sessionComments,
+  useDiffReviewStore,
+} from "@/stores/diff-review";
 import { useResolvedTheme } from "@/stores/theme";
 import { CollapsedFile, MoreFiles } from "./diff-collapsed";
 import { CompareLegend, CompareMenuItems, sessionName } from "./diff-compare";
 import { DiffLinePicker } from "./diff-line-picker";
+import { PlainPatch } from "./diff-plain";
 import {
   LineComments,
   OutdatedComments,
@@ -76,10 +98,12 @@ function scopeLabel(
   turns: { id: string; label: string }[],
   compareWith: Session | undefined,
 ): string {
-  if (scope.kind === "session") return "All changes";
-  if (scope.kind === "uncommitted") return "Uncommitted";
-  if (scope.kind === "compare") return `vs ${sessionName(compareWith)}`;
-  return turns.find((t) => t.id === scope.turnId)?.label ?? "Turn";
+  if (scope.kind === "session") return translateCurrent("diff.allChanges");
+  if (scope.kind === "uncommitted") return translateCurrent("diff.uncommitted");
+  if (scope.kind === "compare") {
+    return translateCurrent("diff.vsSession", { name: sessionName(compareWith) });
+  }
+  return turns.find((t) => t.id === scope.turnId)?.label ?? translateCurrent("diff.turnFallback");
 }
 
 /**
@@ -97,10 +121,21 @@ function restoreTarget(scope: DiffScope): Omit<RestoreFilesRequest, "paths"> | n
  * sessions (§9, §12.3).
  */
 export function DiffPanel({ sessionId }: { sessionId: string }) {
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const archived = Boolean(session?.archivedAt);
+  const commentsReadOnly = archived || viewOnly;
+  const commentsReadOnlyReason = archived
+    ? lang === "ko"
+      ? "보관한 대화라 의견을 남길 수 없어요."
+      : "This conversation is archived, so comments cannot be added or sent."
+    : viewOnly
+      ? VIEW_ONLY_SEND_REASON
+      : null;
   const sessions = useSnapshotData((s) => s.sessions, noSessions);
   // The session it was forked, handed off or reviewed from, by id: it may be archived and out
   // of the snapshot (§6).
@@ -134,18 +169,24 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const restore = useMutation({
     mutationFn: (paths?: string[]) => {
       const target = restoreTarget(scope);
-      if (!target) throw new Error("Pick a turn or the whole session to restore");
+      if (!target) throw new Error(t("diff.restorePickTarget"));
       return client.restoreFiles(sessionId, { ...target, ...(paths ? { paths } : {}) });
     },
     onSuccess: (r) => {
       const n = r.restored.length + r.deleted.length;
-      toast.success(n ? `Restored ${n} file${n === 1 ? "" : "s"}` : "Nothing to restore");
+      toast.success(
+        n === 0
+          ? t("diff.nothingToRestore")
+          : n === 1
+            ? t("diff.restoredOne")
+            : t("diff.restoredMany", { count: n }),
+      );
       void queryClient.invalidateQueries({ queryKey: decisionKeys.sessionDiffs(sessionId) });
       for (const key of ["files", "file", "git-status"]) {
         void queryClient.invalidateQueries({ queryKey: [key, sessionId] });
       }
     },
-    onError: (e) => toast.error("Restore failed", { description: e.message }),
+    onError: (e) => toast.error(t("diff.restoreFailed"), { description: e.message }),
   });
   const files = data?.files ?? noFiles;
   const commentPolicyBoundary = useMemo(
@@ -157,6 +198,18 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const commentPolicyError =
     data?.commentPolicyError ??
     (commentPolicyBoundary.status === "error" ? commentPolicyBoundary.error : undefined);
+  const removedByRestore = useMemo(() => {
+    const first = new Map<string, string>();
+    for (const r of data?.fileEvidence?.files ?? []) {
+      if (r.state === "applied" && !first.has(r.path)) first.set(r.path, r.action);
+    }
+    for (const f of files) if (!first.has(f.path)) first.set(f.path, f.change);
+    return new Set(
+      [...first].flatMap(([path, change]) =>
+        change === "add" || change === "rename" ? [path] : [],
+      ),
+    );
+  }, [data?.fileEvidence, files]);
   const add = files.reduce((n, f) => n + f.additions, 0);
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).
@@ -173,6 +226,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   // Until it's loaded, none are on screen, so the review bar offers a way to every open one.
   const ready = !isLoading && !failed;
   const anchors = useReviewAnchors(sessionId, scopeKey, ready ? files : null);
+  const reviewBarVisible = useDiffReviewStore(
+    (s) =>
+      Boolean(session) &&
+      sessionComments(s, sessionId).some(
+        (c) => c.body.trim() !== "" || (isUnsavedEdit(c) && !(ready && c.scopeKey === scopeKey)),
+      ),
+  );
   const [page, setPage] = useState<{ key: string; shown: number }>({
     key: "",
     shown: DIFF_LIMITS.filesPerPage,
@@ -180,9 +240,10 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const listKey = `${sessionId}\0${scopeKey}`;
   const shown = page.key === listKey ? page.shown : DIFF_LIMITS.filesPerPage;
   const drawn = useMemo(
-    () => visibleFiles(files, shown, (f) => anchors.byPath.has(f.path)),
+    () => visibleFiles(files, shown, (f) => anchors.byFile.has(f)),
     [files, shown, anchors],
   );
+  const keys = useMemo(() => cardKeys(files), [files]);
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -214,17 +275,24 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   if (notGitRepo) {
     return (
       <div className="flex h-full flex-col" data-testid="diff-panel">
-        <EmptyState icon={<FileDiff />} title="Not a git repository" className="h-full">
-          No diff to show: this session runs in{" "}
-          <code className="font-mono text-[12px] break-all">{session?.cwd ?? "its folder"}</code>,
-          which isn't a git repository, so AgentFlow can't track its changes.
+        <EmptyState icon={<FileDiff />} title={t("diff.notGitRepo")} className="h-full">
+          {t("diff.notGitRepoBefore")}
+          <code className="font-mono text-[length:var(--t-ui)] break-all">
+            {session?.cwd ?? t("diff.itsFolder")}
+          </code>
+          {t("diff.notGitRepoAfter")}
         </EmptyState>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col" data-testid="diff-panel">
+    <div
+      className="flex h-full flex-col"
+      data-part="view"
+      data-view-kind="diff"
+      data-testid="diff-panel"
+    >
       <GitBar sessionId={sessionId} title={session?.title ?? session?.purpose ?? "Update"} />
       <div className="flex h-10 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-2 whitespace-nowrap scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-12">
         <DropdownMenu>
@@ -236,10 +304,10 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-64">
             <DropdownMenuItem onSelect={() => setScope({ kind: "session" })}>
-              All changes in this session
+              {t("diff.allChangesSession")}
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setScope({ kind: "uncommitted" })}>
-              Uncommitted
+              {t("diff.uncommitted")}
             </DropdownMenuItem>
             <CompareMenuItems
               related={related}
@@ -247,22 +315,22 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             />
             {(data?.turns.length ?? 0) > 0 && <DropdownMenuSeparator />}
             {(data?.turns.length ?? 0) > 0 && (
-              <DropdownMenuLabel className="text-2xs">By turn</DropdownMenuLabel>
+              <DropdownMenuLabel className="text-2xs">{t("diff.byTurn")}</DropdownMenuLabel>
             )}
-            {[...(data?.turns ?? [])].reverse().map((t) => (
+            {[...(data?.turns ?? [])].reverse().map((turn) => (
               <DropdownMenuItem
-                key={t.id}
-                onSelect={() => setScope({ kind: "turn", turnId: t.id })}
+                key={turn.id}
+                onSelect={() => setScope({ kind: "turn", turnId: turn.id })}
               >
-                <span className="flex-1">{t.label}</span>
-                <span className="text-2xs text-muted-foreground">{ageShort(t.at)}</span>
+                <span className="flex-1">{turn.label}</span>
+                <span className="text-2xs text-muted-foreground">{ageShort(turn.at, lang)}</span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
         {files.length > 0 && (
           <span className="inline-flex items-center gap-1.5 text-2xs text-[var(--fg3,var(--muted-foreground))] tabular-nums">
-            <span>{files.length} files</span>
+            <span>{t("diff.filesCount", { count: files.length })}</span>
             <span className="rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-1.5 py-px font-mono text-diff-add">
               +{add}
             </span>
@@ -280,8 +348,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
               void refetch();
               void queryClient.invalidateQueries({ queryKey: ["git-status", sessionId] });
             }}
-            aria-label="Refresh diff"
-            title="Refresh"
+            aria-label={t("diff.refreshDiff")}
+            title={t("diff.refresh")}
           >
             <RefreshCw className={cn(isFetching && "animate-spin")} />
           </Button>
@@ -292,14 +360,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
               className="text-xs text-muted-foreground"
               disabled={restore.isPending}
               onClick={() => {
-                if (window.confirm("Put every file in this diff back to how it was?"))
-                  restore.mutate(undefined);
+                if (window.confirm(t("diff.restoreAllConfirm"))) restore.mutate(undefined);
               }}
-              title={
-                scope.kind === "turn" ? "Undo this turn's file changes" : "Undo all session changes"
-              }
+              title={t(
+                scope.kind === "turn" ? "diff.restoreTurnTitle" : "diff.restoreSessionTitle",
+              )}
             >
-              <RotateCcw /> Restore
+              <RotateCcw /> {t("diff.restore")}
             </Button>
           )}
           <Button
@@ -307,8 +374,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             size="icon-sm"
             className={cn("text-muted-foreground", wrap && "text-foreground")}
             onClick={() => setWrap((v) => !v)}
-            aria-label="Toggle wrap"
-            title="Wrap lines"
+            aria-label={t("diff.toggleWrap")}
+            title={t("diff.wrapLines")}
           >
             <WrapText />
           </Button>
@@ -317,8 +384,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             size="icon-sm"
             className="text-muted-foreground"
             onClick={() => setSplit((v) => !v)}
-            aria-label="Toggle split view"
-            title={split ? "Unified" : "Split"}
+            aria-label={t("diff.toggleSplit")}
+            title={t(split ? "diff.unified" : "diff.split")}
           >
             {split ? <Rows2 /> : <Columns2 />}
           </Button>
@@ -329,6 +396,15 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
       )}
       {session && (
         <ReviewBar session={session} scopeKey={scopeKey} diffShown={ready} onShow={show} />
+      )}
+      {commentsReadOnlyReason && !comparing && !reviewBarVisible && (
+        <p
+          role="status"
+          data-testid="diff-comment-readonly-reason"
+          className="shrink-0 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] px-3 py-1.5 text-2xs text-muted-foreground"
+        >
+          {commentsReadOnlyReason}
+        </p>
       )}
       <div ref={body} className="min-h-0 flex-1 overflow-y-auto pb-10 scroll-pb-10 scroll-thin">
         {commentPolicy && (
@@ -349,7 +425,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         )}
         {anchors.outdated.length > 0 && (
           <div className="p-2 pb-0">
-            <OutdatedComments sessionId={sessionId} ids={anchors.outdated} />
+            <OutdatedComments
+              sessionId={sessionId}
+              ids={anchors.outdated}
+              readOnly={commentsReadOnly}
+            />
           </div>
         )}
         {isLoading ? (
@@ -360,7 +440,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         ) : failed ? (
           <EmptyState
             icon={<FileDiff />}
-            title={comparing ? "Couldn't compare" : "Couldn't load the diff"}
+            title={t(comparing ? "diff.compareFailed" : "diff.loadFailed")}
             className="h-full"
           >
             {error?.message}
@@ -368,32 +448,41 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         ) : files.length === 0 ? (
           <EmptyState
             icon={<FileDiff />}
-            title={comparing ? `Same code as ${sessionName(compareWith)}` : "No changes yet"}
+            title={
+              comparing
+                ? t("diff.sameCodeAs", { name: sessionName(compareWith) })
+                : t("diff.noChangesYet")
+            }
             className={
               anchors.outdated.length > 0 || commentPolicy || commentPolicyError
                 ? undefined
                 : "h-full"
             }
           >
-            {comparing
-              ? "This session's files match its latest checkpoint."
-              : noCheckpoints
-                ? "Diffs appear once the session's first checkpoint is written."
-                : "Diffs appear here from the session's turn checkpoints."}
+            {t(
+              comparing
+                ? "diff.sameCodeBody"
+                : noCheckpoints
+                  ? "diff.noCheckpointsBody"
+                  : "diff.emptyBody",
+            )}
           </EmptyState>
         ) : (
           <div className="space-y-3 p-2">
             {drawn.map((f) => (
               <FilePatch
-                key={f.path}
+                key={keys.get(f)}
                 sessionId={sessionId}
                 scopeKey={scopeKey}
                 file={f}
-                annotations={anchors.byPath.get(f.path) ?? noComments}
+                files={files}
+                annotations={anchors.byFile.get(f) ?? noComments}
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
-                commentable={!comparing}
-                onRestore={canRestore ? () => restore.mutate([f.path]) : undefined}
+                commentable={!comparing && !commentsReadOnly}
+                readOnlyComments={commentsReadOnly}
+                removedByRestore={removedByRestore.has(f.path)}
+                onRestore={canRestore && f.path ? () => restore.mutate([f.path]) : undefined}
               />
             ))}
             {drawn.length < files.length && (
@@ -414,15 +503,19 @@ function FilePatch({
   sessionId,
   scopeKey,
   file,
+  files,
   annotations,
   ranges,
   options,
   commentable,
+  readOnlyComments,
+  removedByRestore,
   onRestore,
 }: {
   sessionId: string;
   scopeKey: string;
   file: DiffFile;
+  files: DiffFile[];
   /** This file's lines with comments under them (`useReviewAnchors`). */
   annotations: CommentAnchor[];
   /** Where each placed comment's lines are now, by comment id. */
@@ -430,28 +523,35 @@ function FilePatch({
   options: { theme: "dark" | "light"; split: boolean; wrap: boolean };
   /** Whether lines can be picked and commented on (not in a comparison). */
   commentable: boolean;
+  readOnlyComments: boolean;
+  removedByRestore: boolean;
   onRestore?: () => void;
 }) {
   const card = useCommentButtonLabels();
+  const { t } = useI18n();
   const [opened, setOpened] = useState(() => !isLargePatch(file));
   const open = opened || annotations.length > 0;
   const [picked, setPicked] = useState<SelectedLineRange | null>(null);
   const editingId = useDiffReviewStore(
     (s) =>
       sessionComments(s, sessionId).findLast(
-        (c) => c.path === file.path && c.scopeKey === scopeKey && c.draft !== undefined,
+        (c) => c.draft !== undefined && annotations.some((a) => a.metadata.includes(c.id)),
       )?.id,
   );
   const editingRange = editingId ? ranges.get(editingId) : undefined;
   const onComment = useCallback(
     (selected: SelectedLineRange) => {
       const { range, quote } = captureRange(file.patch, selected);
-      useDiffReviewStore.getState().start(sessionId, { path: file.path, scopeKey, range, quote });
+      const entry = fileEntry(files, file);
+      useDiffReviewStore
+        .getState()
+        .start(sessionId, { path: file.path, scopeKey, range, quote, entry });
       queueMicrotask(() => setPicked(null));
     },
-    [sessionId, scopeKey, file.path, file.patch],
+    [sessionId, scopeKey, file, files],
   );
-  const pickLines = commentable && !file.binary && open;
+  const patch = useMemo(() => (open ? drawablePatch(file) : null), [file, open]);
+  const pickLines = commentable && !file.binary && patch !== null;
   const actions =
     pickLines || onRestore ? (
       <div className="flex items-center gap-1">
@@ -466,17 +566,37 @@ function FilePatch({
           />
         )}
         {onRestore && (
-          <Button
-            variant="secondary"
-            size="xs"
-            className={hoverReveal}
-            onClick={onRestore}
-            aria-label={`Restore ${file.path}`}
-            title={`Restore ${file.path}`}
-          >
-            <RotateCcw />
-            <span className={cardLabel}>Restore file</span>
-          </Button>
+          <AlertDialog key={`${sessionId}\0${scopeKey}`}>
+            <AlertDialogTrigger asChild>
+              <Button
+                variant="secondary"
+                size="xs"
+                className={hoverReveal}
+                aria-label={t("diff.restoreFileAria", { path: file.path })}
+                title={t("diff.restoreFileAria", { path: file.path })}
+              >
+                <RotateCcw />
+                <span className={cardLabel}>{t("diff.restoreFile")}</span>
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("diff.restoreFileTitle")}</AlertDialogTitle>
+                <AlertDialogDescription className="break-all">
+                  {file.path}
+                  {removedByRestore && (
+                    <span className="block">{t("diff.restoreFileRemoves")}</span>
+                  )}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
+                <AlertDialogAction onClick={onRestore}>
+                  {t("diff.restoreFileConfirm")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
       </div>
     ) : null;
@@ -489,15 +609,17 @@ function FilePatch({
       {file.binary ? (
         <div className="flex items-center gap-2 py-1.5 pr-1.5 pl-3">
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
-            {file.path} · binary file changed
+            {t("diff.binaryChanged", { path: file.path })}
           </span>
           {actions}
         </div>
       ) : !open ? (
         <CollapsedFile file={file} actions={actions} onOpen={() => setOpened(true)} />
+      ) : patch === null ? (
+        <PlainPatch file={file} wrap={options.wrap} actions={actions} />
       ) : (
         <PatchDiff
-          patch={file.patch}
+          patch={patch}
           options={{
             theme: { dark: "pierre-dark", light: "pierre-light" },
             themeType: options.theme,
@@ -512,7 +634,9 @@ function FilePatch({
           }}
           selectedLines={picked ?? editingRange ?? null}
           lineAnnotations={annotations}
-          renderAnnotation={(a) => <LineComments sessionId={sessionId} ids={a.metadata} />}
+          renderAnnotation={(a) => (
+            <LineComments sessionId={sessionId} ids={a.metadata} readOnly={readOnlyComments} />
+          )}
           renderHeaderMetadata={() => actions}
         />
       )}

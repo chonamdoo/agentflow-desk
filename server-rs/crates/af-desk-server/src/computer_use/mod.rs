@@ -19,14 +19,14 @@ use af_desk_db::bot_policy::{
 };
 use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::tool_schema::{builtin_tool_input_schema, validate_args};
-use af_desk_db::write_bots::CreateBotApprovalBoundInput;
+use af_desk_db::write_bots::{COMPUTER_USE_ACTION_ID_PREFIX, CreateBotApprovalBoundInput};
 use af_desk_db::{DbError, DeskDb};
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
-use tokio::time::timeout;
+pub use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::computer_use::helper_client::{
@@ -46,7 +46,10 @@ use crate::computer_use::takeover::{
 };
 use crate::computer_use::tree_diff::TreeDiffStore;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::routes_batch1::run_db;
+use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
+pub use crate::mobile_project_scope::bot_in_scope;
+use crate::recall_scope::RecallProjectScope;
 
 const CIRCUIT_CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CIRCUIT_CRASH_THRESHOLD: usize = 3;
@@ -185,7 +188,7 @@ struct HelperCircuitBreaker {
 }
 
 impl HelperCircuitBreaker {
-    fn is_open(&mut self, now: Instant) -> bool {
+    pub fn is_open(&mut self, now: Instant) -> bool {
         if let Some(until) = self.open_until {
             if now < until {
                 return true;
@@ -445,9 +448,10 @@ impl ComputerUseManager {
         }
     }
 
-    pub async fn status(
+    pub(crate) async fn status(
         &self,
         db: &Arc<DeskDb>,
+        scope: RecallProjectScope,
     ) -> Result<ComputerStatusResponse, ComputerRouteError> {
         let estop_active = run_db(db, |d| d.is_estop_active()).await?;
         let helper_bin = self.helper_binary();
@@ -483,11 +487,24 @@ impl ComputerUseManager {
                 )
             };
 
-        let active_sessions = self
+        let mut active_sessions = self
             .takeover
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active_sessions();
+        if scope.is_restricted() {
+            active_sessions = run_db(db, move |d| {
+                let aliases = Registry::aliases(d)?;
+                let mut visible = Vec::new();
+                for session in active_sessions {
+                    if bot_in_scope(d, &aliases, &scope, &session.bot_id)? {
+                        visible.push(session);
+                    }
+                }
+                Ok(visible)
+            })
+            .await?;
+        }
 
         Ok(ComputerStatusResponse {
             platform,
@@ -682,8 +699,8 @@ impl ComputerUseManager {
         });
     }
 
-    #[cfg(test)]
-    async fn active_helper_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn active_helper_count(&self) -> usize {
         self.sessions.lock().await.len()
     }
 
@@ -868,7 +885,8 @@ impl ComputerUseManager {
                 } else {
                     let bid_for_create = canonical_bot_id.clone();
                     let run_id = format!("cu-run-{}", Uuid::new_v4().simple());
-                    let action_id = format!("cu-act-{}", Uuid::new_v4().simple());
+                    let action_id =
+                        format!("{COMPUTER_USE_ACTION_ID_PREFIX}{}", Uuid::new_v4().simple());
                     let eff_class_str = decision.effective_class.as_str().to_string();
                     let sha_for_create = payload_sha256.clone();
                     let ttl_sec = decision
@@ -1534,135 +1552,15 @@ fn build_action_summary(method: &str, active_app: Option<&str>, result: &Value) 
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_helpers {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command as StdCommand, Stdio};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use af_desk_db::DeskDb;
-    use af_desk_db::bot_policy::{ActionClass, BotCapability};
-    use http::{Method, Request, StatusCode};
-    use http_body_util::{BodyExt, Full};
-    use hyper_util::rt::TokioIo;
-    use serde_json::{Value, json};
-    use tokio::net::TcpStream;
-
-    use crate::computer_use::helper_client::{
-        HelperClient, HelperClientError, HelperSpawnConfig, prepare_helper_runtime_files,
-    };
-    use crate::computer_use::protocol::{AxNodeSnapshot, ComputerActionRequest, TakeoverMode};
-    use crate::computer_use::safety::{
-        BLOCKED_BUNDLE_IDS, MAX_TEXT_INPUT_CHARS, is_blocked_bundle_id, is_dangerous_shortcut,
-        validate_action_safety,
-    };
-    use crate::computer_use::takeover::{ArbiterOwner, TakeoverRegistry, TakeoverState};
-    use crate::computer_use::tree_diff::{TreeDiffStore, compute_tree_diff};
-    use crate::computer_use::{ComputerRouteError, ComputerUseManager, classify_computer_method};
-    use crate::config::{Config, HostMode};
-    use crate::event_hub::Batch4State;
-    use crate::server::spawn_server;
-
-    #[tokio::test]
-    async fn background_reservation_is_scoped_and_released_on_cancellation() {
-        let manager = ComputerUseManager::new();
-        let pending = async {
-            let invalid = manager.join_background_queue("first");
-            let _checking = invalid.accepted.lock().await;
-            std::future::pending::<()>().await;
-        };
-        let mut task = Box::pin(pending);
-        tokio::select! {
-            biased;
-            _ = &mut task => panic!("expected pending press"),
-            _ = std::future::ready(()) => {}
-        }
-        let mut valid = manager.join_background_queue("first");
-        let same_batch = manager.join_background_queue("first");
-        let other = manager.join_background_queue("other");
-        assert!(valid.accepted.try_lock().is_err());
-        assert!(!*other.accepted.try_lock().unwrap());
-        drop(task);
-        *valid.accepted.lock().await = true;
-        valid.owner = true;
-        drop(valid);
-        let later = manager.join_background_queue("first");
-        assert!(*same_batch.accepted.lock().await);
-        drop(same_batch);
-        assert!(!*later.accepted.lock().await);
-        let retry = manager.join_background_queue("first");
-        assert!(Arc::ptr_eq(&retry.accepted, &later.accepted));
-        drop((retry, later, other));
-        assert!(
-            manager
-                .pending_background_presses
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pending_invalid_approval_cannot_reject_an_approved_background_press() {
-        let root = unique_temp_dir("approval-race");
-        let helper = write_mock_helper_script(&root, "unverified_write", None);
-        let mgr = ComputerUseManager::with_test_helper(helper, Duration::from_secs(5));
-        let db = open_test_db(&root);
-        let bot = create_test_bot(&db, "Approval Race", 3);
-        let rt = Arc::new(Batch4State::default());
-        let params =
-            json!({"bundleId":"com.example.button","windowId":17,"backgroundButton":"유지"});
-        let payload = super::compute_action_payload_sha256(&bot, "click", &params);
-        let request = |approval_id| ComputerActionRequest {
-            method: "click".to_owned(),
-            params: params.clone(),
-            approval_id,
-        };
-        let first = mgr
-            .execute_action(&db, &rt, &bot, request(None))
-            .await
-            .unwrap();
-        assert_eq!(first.status, "approval_required");
-        let aid = first.approval_id.unwrap();
-        db.approve_bot_approval_only(&bot, &aid, "local-human")
-            .unwrap();
-        let invalid = mgr.join_background_queue(&payload);
-        let checking = invalid.accepted.lock().await;
-        let valid = mgr.execute_action(&db, &rt, &bot, request(Some(aid.clone())));
-        tokio::pin!(valid);
-        let ready = async {
-            loop {
-                if mgr.pending_background_presses.lock().unwrap()[&payload].participants == 2 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::select! {
-            result = &mut valid => panic!("premature decision: {:?}", result.unwrap().reason),
-            _ = ready => (),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("valid click never queued"),
-        }
-        drop(checking);
-        drop(invalid);
-        let result = valid.await.unwrap();
-        assert_eq!(result.status, "unverified", "{:?}", result.reason);
-        assert_eq!(result.approval_id.as_deref(), Some(aid.as_str()));
-        let retry = mgr
-            .execute_action(&db, &rt, &bot, request(Some(aid)))
-            .await
-            .unwrap();
-        assert_eq!(retry.status, "denied");
-        mgr.terminate_all_helpers().await;
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    pub fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1673,28 +1571,7 @@ mod tests {
         dir
     }
 
-    fn migrations_dir() -> PathBuf {
-        af_desk_db::test_support::migrations_dir()
-    }
-
-    fn open_test_db(dir: &Path) -> Arc<DeskDb> {
-        let db =
-            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open test db");
-        Arc::new(db)
-    }
-
-    fn create_test_bot(db: &DeskDb, name: &str, autonomy_level: i64) -> String {
-        let created = db
-            .create_bot(&json!({
-                "name": name,
-                "kind": "specialist",
-                "autonomyLevel": autonomy_level
-            }))
-            .expect("create bot");
-        created["botId"].as_str().expect("botId string").to_string()
-    }
-
-    fn write_mock_helper_script(dir: &Path, mode: &str, pid_file: Option<&Path>) -> PathBuf {
+    pub fn write_mock_helper_script(dir: &Path, mode: &str, pid_file: Option<&Path>) -> PathBuf {
         let script_path = dir.join(format!("mock_helper_{mode}.py"));
         let pid_literal = pid_file
             .map(|p| {
@@ -1862,6 +1739,152 @@ if __name__ == "__main__":
         }
         script_path
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::bot_policy::{ActionClass, BotCapability};
+    use serde_json::json;
+
+    use super::test_helpers::{unique_temp_dir, write_mock_helper_script};
+    use crate::computer_use::helper_client::{
+        HelperClient, HelperClientError, HelperSpawnConfig, prepare_helper_runtime_files,
+    };
+    use crate::computer_use::protocol::{AxNodeSnapshot, ComputerActionRequest, TakeoverMode};
+    use crate::computer_use::safety::{
+        BLOCKED_BUNDLE_IDS, MAX_TEXT_INPUT_CHARS, is_blocked_bundle_id, is_dangerous_shortcut,
+        validate_action_safety,
+    };
+    use crate::computer_use::takeover::{ArbiterOwner, TakeoverRegistry, TakeoverState};
+    use crate::computer_use::tree_diff::{TreeDiffStore, compute_tree_diff};
+    use crate::computer_use::{ComputerRouteError, ComputerUseManager, classify_computer_method};
+    use crate::event_hub::Batch4State;
+    use crate::recall_scope::RecallProjectScope;
+
+    #[tokio::test]
+    async fn background_reservation_is_scoped_and_released_on_cancellation() {
+        let manager = ComputerUseManager::new();
+        let pending = async {
+            let invalid = manager.join_background_queue("first");
+            let _checking = invalid.accepted.lock().await;
+            std::future::pending::<()>().await;
+        };
+        let mut task = Box::pin(pending);
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("expected pending press"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut valid = manager.join_background_queue("first");
+        let same_batch = manager.join_background_queue("first");
+        let other = manager.join_background_queue("other");
+        assert!(valid.accepted.try_lock().is_err());
+        assert!(!*other.accepted.try_lock().unwrap());
+        drop(task);
+        *valid.accepted.lock().await = true;
+        valid.owner = true;
+        drop(valid);
+        let later = manager.join_background_queue("first");
+        assert!(*same_batch.accepted.lock().await);
+        drop(same_batch);
+        assert!(!*later.accepted.lock().await);
+        let retry = manager.join_background_queue("first");
+        assert!(Arc::ptr_eq(&retry.accepted, &later.accepted));
+        drop((retry, later, other));
+        assert!(
+            manager
+                .pending_background_presses
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_invalid_approval_cannot_reject_an_approved_background_press() {
+        let root = unique_temp_dir("approval-race");
+        let helper = write_mock_helper_script(&root, "unverified_write", None);
+        let mgr = ComputerUseManager::with_test_helper(helper, Duration::from_secs(5));
+        let db = open_test_db(&root);
+        let bot = create_test_bot(&db, "Approval Race", 3);
+        let rt = Arc::new(Batch4State::default());
+        let params =
+            json!({"bundleId":"com.example.button","windowId":17,"backgroundButton":"유지"});
+        let payload = super::compute_action_payload_sha256(&bot, "click", &params);
+        let request = |approval_id| ComputerActionRequest {
+            method: "click".to_owned(),
+            params: params.clone(),
+            approval_id,
+        };
+        let first = mgr
+            .execute_action(&db, &rt, &bot, request(None))
+            .await
+            .unwrap();
+        assert_eq!(first.status, "approval_required");
+        let aid = first.approval_id.unwrap();
+        db.approve_bot_approval_only(&bot, &aid, "local-human")
+            .unwrap();
+        let invalid = mgr.join_background_queue(&payload);
+        let checking = invalid.accepted.lock().await;
+        let valid = mgr.execute_action(&db, &rt, &bot, request(Some(aid.clone())));
+        tokio::pin!(valid);
+        let ready = async {
+            loop {
+                if mgr.pending_background_presses.lock().unwrap()[&payload].participants == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut valid => panic!("premature decision: {:?}", result.unwrap().reason),
+            _ = ready => (),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("valid click never queued"),
+        }
+        drop(checking);
+        drop(invalid);
+        let result = valid.await.unwrap();
+        assert_eq!(result.status, "unverified", "{:?}", result.reason);
+        assert_eq!(result.approval_id.as_deref(), Some(aid.as_str()));
+        let retry = mgr
+            .execute_action(&db, &rt, &bot, request(Some(aid)))
+            .await
+            .unwrap();
+        assert_eq!(retry.status, "denied");
+        mgr.terminate_all_helpers().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn migrations_dir() -> PathBuf {
+        af_desk_db::test_support::migrations_dir()
+    }
+
+    fn open_test_db(dir: &Path) -> Arc<DeskDb> {
+        let db =
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open test db");
+        Arc::new(db)
+    }
+
+    fn create_test_bot(db: &DeskDb, name: &str, autonomy_level: i64) -> String {
+        let created = db
+            .create_bot(&json!({
+                "name": name,
+                "kind": "specialist",
+                "autonomyLevel": autonomy_level
+            }))
+            .expect("create bot");
+        created["botId"].as_str().expect("botId string").to_string()
+    }
 
     #[cfg(unix)]
     fn write_status_only_helper(dir: &Path, label: &str, status_line: &str) -> PathBuf {
@@ -1913,7 +1936,10 @@ if __name__ == "__main__":
         ] {
             let helper = write_status_only_helper(&temp, label, &format!("{{{base}{extra}}}"));
             let mgr = ComputerUseManager::with_test_helper(helper, Duration::from_secs(3));
-            let status = mgr.status(&db).await.expect("status");
+            let status = mgr
+                .status(&db, RecallProjectScope::Unrestricted)
+                .await
+                .expect("status");
             assert!(status.helper_available, "{label}");
             assert!(status.screen_recording_granted, "{label}");
             assert!(!status.accessibility_granted, "{label}");
@@ -1925,47 +1951,6 @@ if __name__ == "__main__":
             }
         }
         let _ = fs::remove_dir_all(&temp);
-    }
-
-    async fn http_req(
-        port: u16,
-        token: &str,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value, String) {
-        let stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect");
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .expect("handshake");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let bytes = body
-            .map(|v| serde_json::to_vec(&v).expect("encode"))
-            .unwrap_or_default();
-        let req = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", format!("127.0.0.1:{port}"))
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {token}"))
-            .body(Full::new(bytes::Bytes::from(bytes)))
-            .expect("build req");
-        let resp = sender.send_request(req).await.expect("send req");
-        let status = resp.status();
-        let raw = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("collect")
-            .to_bytes();
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
-        (status, parsed, text)
     }
 
     #[cfg(unix)]
@@ -3110,381 +3095,6 @@ if __name__ == "__main__":
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!is_process_alive(helper_pid));
 
-        let _ = fs::remove_dir_all(&temp);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn http_routes_sse_stream_and_mcp_tools_work_end_to_end() {
-        let temp = unique_temp_dir("http-e2e");
-        let lock_home = temp.join("home");
-        let data_dir = temp.join("data");
-        fs::create_dir_all(&lock_home).expect("lock home");
-        fs::create_dir_all(&data_dir).expect("data dir");
-
-        let pid_file = temp.join("server_helper.pid");
-        let helper_bin = write_mock_helper_script(&temp, "normal", Some(&pid_file));
-
-        let token = "cu-e2e-test-token-0123456789abcdef";
-        let cfg = Config {
-            port: 0,
-            host: "127.0.0.1".to_string(),
-            token: token.to_string(),
-            allowed_origins: Vec::new(),
-            legacy_upstream: None,
-            shadow_log: None,
-            lock_home,
-            data_dir: Some(data_dir.clone()),
-            web_dir: None,
-            migrations_dir: Some(migrations_dir()),
-            version: "0.2.0-cu".to_string(),
-            instance_id: "cu-e2e".to_string(),
-            attach_port: None,
-            headless_host: false,
-            host_mode: HostMode::Normal,
-            resume_cmd: None,
-        };
-
-        let srv = spawn_server(cfg, None).await.expect("spawn server");
-        srv.computer_use().set_test_helper(Some(helper_bin));
-        srv.computer_use().set_dry_run_os_commands(true);
-        let port = srv.port();
-
-        let (st, created_bot, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/api/bots",
-            Some(json!({ "name": "CU Route Bot", "kind": "specialist", "autonomyLevel": 2 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let bot_id = created_bot
-            .get("botId")
-            .or_else(|| created_bot.get("bot").and_then(|b| b.get("botId")))
-            .and_then(Value::as_str)
-            .expect("botId")
-            .to_string();
-
-        let (st, _, _) = http_req(
-            port,
-            token,
-            Method::PUT,
-            &format!("/api/bots/{bot_id}/capabilities"),
-            Some(json!({
-                "capability": "computer.app",
-                "scope": { "bundleIds": ["com.apple.Safari"] }
-            })),
-        )
-        .await;
-        assert!(st.is_success());
-
-        let (st, status_json, _) =
-            http_req(port, token, Method::GET, "/api/computer/status", None).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(status_json["platform"], "macos");
-        assert_eq!(status_json["helperAvailable"], true);
-        assert_eq!(status_json["accessibilityGranted"], true);
-        assert_eq!(status_json["screenRecordingGranted"], true);
-        assert_eq!(status_json["sessionLocked"], false);
-        assert_eq!(status_json["estopActive"], false);
-        assert_eq!(status_json["activeSessions"], json!([]));
-
-        let (st, open_ok, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/api/computer/permissions/open",
-            Some(json!({ "pane": "accessibility" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(open_ok, json!({ "ok": true, "pane": "accessibility" }));
-
-        let (st, bad_open, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/api/computer/permissions/open",
-            Some(json!({ "pane": "accessibility", "extraField": true })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert_eq!(bad_open["error"]["code"], "invalid_request_body");
-
-        let (st, bad_reset, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/api/computer/permissions/reset",
-            Some(json!({ "scope": "invalid_scope" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert_eq!(bad_reset["error"]["code"], "invalid_request_body");
-
-        let (st, bad_action, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/bots/{bot_id}/computer/action"),
-            Some(json!({ "method": "ping", "unknown": 1 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert_eq!(bad_action["error"]["code"], "invalid_request_body");
-
-        let (st, bad_takeover, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/bots/{bot_id}/computer/takeover"),
-            Some(json!({ "mode": "bogus" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert_eq!(bad_takeover["error"]["code"], "invalid_request_body");
-
-        let (st, reset_ok, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/api/computer/permissions/reset",
-            Some(json!({ "scope": "all" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(reset_ok["ok"], true);
-        assert_eq!(
-            reset_ok["commands"],
-            json!([
-                "tccutil reset Accessibility com.agentflow.desk.computer-use",
-                "tccutil reset ScreenCapture com.agentflow.desk.computer-use"
-            ])
-        );
-
-        let (st, state1, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/bots/{bot_id}/computer/action"),
-            Some(json!({
-                "method": "get_app_state",
-                "params": { "bundleId": "com.apple.Safari" }
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(state1["status"], "executed");
-        assert_eq!(state1["untrusted"], true);
-        assert_eq!(state1["result"]["untrusted"], true);
-        let diff1 = state1["treeDiff"].as_str().unwrap_or_default();
-        assert!(diff1.contains("<computer_use_untrusted_output>"));
-        assert!(diff1.contains("+ n1 AXButton"));
-
-        let (st, state2, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/bots/{bot_id}/computer/action"),
-            Some(json!({
-                "method": "get_app_state",
-                "params": { "bundleId": "com.apple.Safari" }
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let diff2 = state2["treeDiff"].as_str().unwrap_or_default();
-        assert!(diff2.contains("~ n1 AXButton"));
-        assert!(diff2.contains("+ n3 AXTextField"));
-        assert!(diff2.contains("- n2 AXStaticText"));
-
-        let (st, _, sse_body) = http_req(
-            port,
-            token,
-            Method::GET,
-            &format!("/api/bots/{bot_id}/computer/stream?once=1"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let data_line = sse_body
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .expect("sse status data line");
-        let sse_json: Value = serde_json::from_str(data_line).expect("parse sse json");
-        assert_eq!(sse_json["takeoverState"], "idle");
-        assert_eq!(sse_json["arbiterOwner"], "none");
-        assert_eq!(sse_json["activeApp"], "Safari");
-        assert_eq!(sse_json["helperAvailable"], true);
-        assert_eq!(sse_json["estopped"], false);
-        assert!(sse_json["lastActionSummary"].as_str().is_some());
-
-        let (st, tools_resp, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/mcp",
-            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let tool_names: Vec<&str> = tools_resp["result"]["tools"]
-            .as_array()
-            .expect("tools array")
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        for expected in [
-            "computer_list_apps",
-            "computer_list_windows",
-            "computer_get_app_state",
-            "computer_click",
-            "computer_set_value",
-            "computer_type_text",
-            "computer_press_key",
-            "computer_scroll",
-            "computer_activate_app",
-        ] {
-            assert!(
-                tool_names.contains(&expected),
-                "missing MCP tool {expected}"
-            );
-        }
-
-        let (st, mcp_list, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/mcp",
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "computer_list_apps",
-                    "arguments": { "botId": bot_id }
-                }
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(mcp_list["result"]["isError"], false);
-        assert_eq!(
-            mcp_list["result"]["structuredContent"]["status"],
-            "executed"
-        );
-
-        let (st, mcp_blocked, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/mcp",
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "computer_click",
-                    "arguments": {
-                        "botId": bot_id,
-                        "bundleId": "com.1password.1password",
-                        "refId": "pw1"
-                    }
-                }
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(mcp_blocked["result"]["isError"], true);
-        assert_eq!(
-            mcp_blocked["result"]["structuredContent"]["status"],
-            "denied"
-        );
-
-        let (st, mcp_estop, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/mcp",
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "desk.bots.estop",
-                    "arguments": { "enabled": true }
-                }
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(mcp_estop["result"]["structuredContent"]["estop"], true);
-        assert_eq!(srv.computer_use().active_helper_count().await, 0);
-
-        let (st, clear_estop, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/mcp",
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "desk.bots.estop",
-                    "arguments": { "enabled": false }
-                }
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(clear_estop["result"]["structuredContent"]["estop"], false);
-
-        let (st, respawn_act, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/bots/{bot_id}/computer/action"),
-            Some(json!({ "method": "ping", "params": {} })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(respawn_act["status"], "executed");
-        assert_eq!(srv.computer_use().active_helper_count().await, 1);
-
-        let (st, http_estop, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            "/api/bots/estop",
-            Some(json!({ "enabled": true })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(http_estop["estop"], true);
-        assert_eq!(srv.computer_use().active_helper_count().await, 0);
-
-        let (st, stop_resp, _) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/bots/{bot_id}/computer/stop"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(
-            stop_resp,
-            json!({
-                "botId": bot_id,
-                "stopped": true,
-                "takeoverState": "idle",
-                "arbiterOwner": "none"
-            })
-        );
-
-        srv.shutdown().await;
         let _ = fs::remove_dir_all(&temp);
     }
 }

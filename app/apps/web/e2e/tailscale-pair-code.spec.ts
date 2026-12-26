@@ -1,45 +1,16 @@
 import { rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
-
-const HOST = "desk.example-tailnet.ts.net";
-
-const tailscale = (state: string, offline: string) => `#!/bin/sh
-if [ "$1 $2" = "status --json" ]; then
-  if [ -f '${offline}' ]; then
-    printf '{"BackendState":"Stopped"}\\n'
-  else
-    printf '{"BackendState":"Running","CertDomains":["${HOST}"],"Self":{"DNSName":"${HOST}.","TailscaleIPs":["100.64.0.9"]}}\\n'
-  fi
-  exit 0
-fi
-if [ "$1 $2 $3" = "serve status --json" ]; then
-  if [ -s '${state}' ]; then
-    IFS='|' read -r port target < '${state}'
-    printf '{"Web":{"${HOST}:%s":{"Handlers":{"/":{"Proxy":"%s"}}}}}\\n' "$port" "$target"
-  else
-    printf '{}\\n'
-  fi
-  exit 0
-fi
-if [ "$1 $2" = "serve --bg" ]; then
-  printf '%s|%s\\n' "\${4#--https=}" "$5" > '${state}'
-  exit 0
-fi
-[ "$1" = "serve" ] && : > '${state}' && exit 0
-exit 1
-`;
+import { withTailscaleStub } from "./support/tailscale-stub";
 
 test("the phone pairing code says when it ends and goes away then", async ({ page }) => {
   let offline = "";
   const server = await startE2eServer({
     env: (base, env) => {
-      const bin = join(base, "tailscale-stub");
-      offline = join(base, "tailscale-offline");
-      writeFileSync(bin, tailscale(join(base, "tailscale-serve"), offline), { mode: 0o755 });
+      const stub = withTailscaleStub(base, env);
+      offline = stub.offline;
       writeFileSync(offline, "");
-      return { ...env, AFDESK_TAILSCALE_BIN: bin };
+      return stub.env;
     },
   });
   try {
@@ -61,7 +32,7 @@ test("the phone pairing code says when it ends and goes away then", async ({ pag
     await page.getByTestId("tailscale-toggle").click();
     const answer = page.waitForResponse((res) => res.url().endsWith("/network/tailscale/pair"));
     await page.getByTestId("tailscale-pair-button").click();
-    const { expiresAt } = await (await answer).json();
+    const { expiresAt, pairUri, verificationCode } = await (await answer).json();
     const left = Date.parse(expiresAt) - (await page.evaluate(() => Date.now()));
     expect(left).toBeGreaterThan(280_000);
     expect(left).toBeLessThanOrEqual(300_000);
@@ -70,6 +41,8 @@ test("the phone pairing code says when it ends and goes away then", async ({ pag
     );
     const card = page.getByTestId("tailscale-pairing-card");
     const first = await card.getByTestId("tailscale-pair-uri").textContent();
+    await expect(card.getByTestId("tailscale-mobile-deeplink")).toHaveText(pairUri);
+    await expect(card.getByTestId("tailscale-verification-code")).toHaveText(verificationCode);
     await page.clock.runFor(left + 2_000);
     await expect(card).toHaveCount(0);
     await expect(page.getByTestId("tailscale-pairing-expired")).toContainText(

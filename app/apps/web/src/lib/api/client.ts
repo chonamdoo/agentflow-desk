@@ -1,30 +1,24 @@
 import type {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
-  AfCompareDiagnosticsRequest,
-  AfCompareDiagnosticsResponse,
-  AfDiagnosticsStateResponse,
-  AfDiagnosticsToggle,
   AfOperationResult,
-  AfRecordUiRenderRequest,
-  AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
-  BotResultChecklistResponse,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
+  CreateEmptyProjectRequest,
   CreateProjectRequest,
   CreateProjectResponse,
+  DeleteSessionResponse,
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
-  DismissInboxResponse,
   ExecutionBackendsResponse,
   ExecutionDecision,
   FeatureStatusResponse,
@@ -48,7 +42,6 @@ import type {
   MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
-  PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
   ProjectMaterialPreviewResponse,
@@ -68,7 +61,6 @@ import type {
   ResolveConflictResponse,
   RestoreFilesRequest,
   RestoreFilesResponse,
-  RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
   RevokeRecallMemoryResponse,
@@ -104,10 +96,11 @@ import type {
   UserInputInit,
   WorktreeRemovalTarget,
 } from "@codeden/contracts";
-import type { ProviderBinding } from "@codeden/contracts/bots";
+import type { BotAnswerChange, ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
+import type { BotBackupsApi } from "./bot-backups-api";
 import type { DecisionMetricsApi } from "./decision-metrics-api";
 import type { DiagnosticsApi } from "./diagnostics-api";
 import type { FactoryApi } from "./factory-api";
@@ -126,6 +119,7 @@ import type { AuthApi, NetworkApi } from "./network-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
+import type { SelfImprovementApi } from "./self-improvement-api";
 import type { StudiosApi } from "./studios-api";
 import type {
   AfCompositionsApi,
@@ -192,6 +186,12 @@ export interface UpsertProviderBindingBody {
   readonly adapter?: string | null;
 }
 
+export interface SwitchBotBindingBody {
+  readonly bindingId: string;
+  readonly expectedBindingGeneration: number;
+  readonly clearBotModel: boolean;
+}
+
 export interface SetBotRouteStepInput {
   readonly seq: number;
   readonly stepKey: string;
@@ -204,6 +204,17 @@ export interface SetBotRouteStepInput {
 export interface SetBotRouteStepsBody {
   readonly routineKey?: string;
   readonly steps: readonly SetBotRouteStepInput[];
+}
+
+export interface InboxDismissResult {
+  dismissed: number;
+  ids: string[];
+  kept: number;
+}
+
+export interface InboxRestoreResult {
+  restored: number;
+  ids: string[];
 }
 
 /**
@@ -262,13 +273,13 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
     input: UserInputInit,
     mode: SendMode,
-    opts?: { materialRef?: MaterialRef },
+    opts?: { materialRef?: MaterialRef; clientMessageId?: string },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
-   * "Compact now": the provider compacts the conversation as a turn of its own
-   * (`ProviderCapabilities.compact`). Rejects with 409 while a turn runs or messages wait.
+   * "Compact now": the next turn starts from a handoff of the conversation. A running turn is
+   * interrupted and the waiting messages then go out in order. Rejects with 409 when archived.
    */
   compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
@@ -294,6 +305,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     list(
       projectId: string,
       opts?: { limit?: number; q?: string },
+      callOpts?: { signal?: AbortSignal },
     ): Promise<ProjectMaterialsListResponse>;
     preview(
       projectId: string,
@@ -310,15 +322,6 @@ export interface CodeDenClient extends AfCompositionsApi {
     }): Promise<RecallMemoryListResponse>;
     approveMemory(body: ApproveRecallMemoryRequest): Promise<ApproveRecallMemoryResponse>;
     revokeMemory(memoryId: string): Promise<RevokeRecallMemoryResponse>;
-  };
-  botResultChecklists?: {
-    get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;
-    patchItem(
-      botId: string,
-      blockId: string,
-      itemId: string,
-      body: PatchBotResultChecklistItemRequest,
-    ): Promise<BotResultChecklistResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**
@@ -350,6 +353,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
   archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
   unarchiveSession(sessionId: string): Promise<Session>;
+  deleteSession(sessionId: string): Promise<DeleteSessionResponse>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
   removeSessionWorktree(
     sessionId: string,
@@ -383,16 +387,12 @@ export interface CodeDenClient extends AfCompositionsApi {
    * one more attempt); resolves with the resolved item when it starts.
    */
   retryInbox(itemId: string): Promise<InboxItem>;
-  /**
-   * Dismiss several items in one request. Items that wait on the user (`inboxWaitsOnYou`) and
-   * ids that aren't open are skipped; the answer lists the ones dismissed, for Undo.
-   */
-  dismissInbox(itemIds: string[]): Promise<DismissInboxResponse>;
-  /** Undo a bulk dismiss: reopen those of `itemIds` it closed that are still dismissed. */
-  restoreInbox(itemIds: string[]): Promise<RestoreInboxResponse>;
+  dismissInbox(itemIds: string[]): Promise<InboxDismissResult>;
+  restoreInbox(itemIds: string[]): Promise<InboxRestoreResult>;
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
+  createEmptyProject(input: CreateEmptyProjectRequest): Promise<AfOperationResult>;
   cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
@@ -433,16 +433,13 @@ export interface CodeDenClient extends AfCompositionsApi {
   getHealth(): Promise<HealthResponse>;
   getHostStatus(): Promise<HostStatusResponse>;
   resumeHost(): Promise<HostResumeResponse>;
-  getAfState(): Promise<AfState>;
-  getAfDiagnostics(): Promise<AfDiagnosticsStateResponse>;
-  compareAfDiagnostics(input: AfCompareDiagnosticsRequest): Promise<AfCompareDiagnosticsResponse>;
-  reportAfRender(input: AfRecordUiRenderRequest): Promise<void>;
-  toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
   readonly studios: StudiosApi;
   readonly decisionMetrics: DecisionMetricsApi;
   readonly diagnostics: DiagnosticsApi;
+  readonly botBackups: BotBackupsApi;
+  readonly selfImprovement: SelfImprovementApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;
@@ -488,15 +485,27 @@ export interface CodeDenClient extends AfCompositionsApi {
   gitPush(sessionId: string, req: GitPushRequest): Promise<GitPushResponse>;
   listFiles(sessionId: string): Promise<SessionFileList>;
   readFile(sessionId: string, path: string): Promise<SessionFileContent>;
-  searchMentions(sessionId: string, query: string): Promise<MentionCandidate[]>;
+  searchMentions(
+    sessionId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The session's `/` commands and skills for the composer, sorted by name. */
-  listSlashCommands(sessionId: string): Promise<SlashCommand[]>;
+  listSlashCommands(sessionId: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** `@` mention candidates from the project folder, for the New session draft. */
-  searchProjectMentions(projectId: string, query: string): Promise<MentionCandidate[]>;
+  searchProjectMentions(
+    projectId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The `/` commands and skills `provider` would load in the project (the New session draft). */
-  listProjectSlashCommands(projectId: string, provider: string): Promise<SlashCommand[]>;
+  listProjectSlashCommands(
+    projectId: string,
+    provider: string,
+    signal?: AbortSignal,
+  ): Promise<SlashCommand[]>;
   /** Global `/` commands and skills for Home / role drafts before a session exists. */
-  listGlobalSlashCommands?(provider?: string): Promise<SlashCommand[]>;
+  listGlobalSlashCommands?(provider?: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** The project's checks a new session would freeze (§9 Project checks), for the draft. */
   listProjectChecks(projectId: string): Promise<ProjectCheck[]>;
   getProjectReviewOutcomes?(
@@ -531,6 +540,12 @@ export interface CodeDenClient extends AfCompositionsApi {
     bindingId: string,
     body: UpsertProviderBindingBody,
   ): Promise<ProviderBinding>;
+  previewProviderBinding(
+    bindingId: string,
+    body: UpsertProviderBindingBody,
+  ): Promise<BotAnswerChange[]>;
+  previewBotBinding(botId: string, body: SwitchBotBindingBody): Promise<BotAnswerChange[]>;
+  switchBotBinding(botId: string, body: SwitchBotBindingBody): Promise<void>;
   listBotRouteSteps(botId: string, routineKey?: string): Promise<BotRouteStepRecord[]>;
   setBotRouteSteps(botId: string, body: SetBotRouteStepsBody): Promise<BotRouteStepRecord[]>;
   readonly providerAccounts: ProviderAccountsApi;

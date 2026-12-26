@@ -14,7 +14,7 @@ pub mod provider_cli_update;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
-pub use af_policy::{policy_scalars, swarm_scalars};
+pub use af_policy::{image_engines, policy_scalars, providers, swarm_scalars};
 pub mod settings;
 pub mod usage;
 
@@ -61,7 +61,9 @@ pub use feature_discovery::{
     FeatureStatusResponse, LspInstallMode, LspServerAvailability, LspUnavailableCode,
 };
 pub use host_mode::{
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
+    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
+    HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
+    HostStatusResponse, ParseHostModeError,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

@@ -23,7 +23,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiRequestError, useClient } from "@/lib/api";
-import { ageShort } from "@/lib/format";
+import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { PatchDialog } from "./patch-dialog";
 
@@ -42,6 +42,12 @@ const DYNAMIC_CONFIG_KINDS = new Set<AgentConfigFile["kind"]>([
   "auto_memory",
 ]);
 
+export interface ConfigFileEdit {
+  readonly draft: string;
+  readonly baseContent: string;
+  readonly baseSha256: string | null;
+}
+
 /**
  * Edit one native agent-config file in place (§12.4): CodeMirror, a server-side diff preview
  * before every write, optimistic concurrency on the file's hash, and delete with a backup.
@@ -49,6 +55,8 @@ const DYNAMIC_CONFIG_KINDS = new Set<AgentConfigFile["kind"]>([
  */
 export function ConfigFileEditor({
   file,
+  edit: localEdit,
+  onEdit: setLocalEdit,
   placeholder,
   onChanged,
   onDeleted,
@@ -56,6 +64,8 @@ export function ConfigFileEditor({
   onBack,
 }: {
   file: AgentConfigFile;
+  edit: ConfigFileEdit | null;
+  onEdit: (next: (prev: ConfigFileEdit | null) => ConfigFileEdit | null) => void;
   placeholder?: string;
   /** Called after a save or delete so lists can refresh. */
   onChanged: () => void;
@@ -67,7 +77,7 @@ export function ConfigFileEditor({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const locator = locatorOf(file);
   const key = ["agent-config-file", locator.root, locator.projectId ?? "", locator.path];
   const isDynamicPath = DYNAMIC_CONFIG_KINDS.has(file.kind);
@@ -77,11 +87,6 @@ export function ConfigFileEditor({
     queryFn: () => client.agentConfig.read(locator),
     enabled: !(isDynamicPath && deleted),
   });
-  const [localEdit, setLocalEdit] = useState<{
-    readonly draft: string;
-    readonly baseContent: string;
-    readonly baseSha256: string | null;
-  } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [review, setReview] = useState(false);
   const [diff, setDiff] = useState<AgentConfigDiff | undefined>();
@@ -117,13 +122,12 @@ export function ConfigFileEditor({
     });
   };
   const adoptLatest = () => {
-    setLocalEdit(null);
+    setLocalEdit(() => null);
     setReloadNonce((n) => n + 1);
   };
-  const stableDocKeyRef = useRef(`${file.absolutePath}-0-0`);
-  if (!localEdit) {
-    stableDocKeyRef.current = `${file.absolutePath}-${content.dataUpdatedAt}-${reloadNonce}`;
-  }
+  const docKey = `${file.absolutePath}-${content.data?.sha256 ?? ""}-${reloadNonce}`;
+  const stableDocKeyRef = useRef(docKey);
+  if (!localEdit) stableDocKeyRef.current = docKey;
   const dirty = content.data !== undefined && draft !== content.data.content;
 
   const openReview = async () => {
@@ -138,22 +142,26 @@ export function ConfigFileEditor({
   };
 
   const save = useMutation({
-    mutationFn: () =>
-      client.agentConfig.write({
-        ...locator,
-        content: draft,
-        expectedSha256,
-      }),
-    onSuccess: (res) => {
+    mutationFn: (sent: { content: string; expectedSha256: string | null }) =>
+      client.agentConfig.write({ ...locator, ...sent }),
+    onSuccess: (res, sent) => {
       const updatedFile: AgentConfigFileContent = res.file ?? {
         ...locator,
         absolutePath: content.data?.absolutePath ?? file.absolutePath,
         exists: true,
-        content: draft,
+        content: sent.content,
         sha256: "sha256" in res ? res.sha256 : null,
       };
       queryClient.setQueryData(key, updatedFile);
-      setLocalEdit(null);
+      setLocalEdit((prev) =>
+        prev && prev.draft !== sent.content
+          ? {
+              draft: prev.draft,
+              baseContent: updatedFile.content,
+              baseSha256: updatedFile.sha256,
+            }
+          : null,
+      );
       setReview(false);
       onChanged();
       toast.success(`Saved ${file.name}`, {
@@ -182,6 +190,7 @@ export function ConfigFileEditor({
     mutationFn: () => client.agentConfig.remove(locator, { folder: file.kind === "skill" }),
     onSuccess: (res) => {
       setConfirmDelete(false);
+      setLocalEdit(() => null);
       if (isDynamicPath) {
         setDeleted(true);
         void queryClient.cancelQueries({ queryKey: key, exact: true });
@@ -242,7 +251,7 @@ export function ConfigFileEditor({
         )}
         <span aria-hidden className="hidden max-md:block max-md:basis-full" />
         <span className="ml-auto shrink-0 font-mono text-3xs text-fg4">
-          {file.modifiedAt ? `edited ${ageShort(file.modifiedAt)} ago` : ""}
+          {file.modifiedAt ? t("time.edited", { ago: ago(file.modifiedAt, lang) }) : ""}
         </span>
         <Button
           size="xs"
@@ -325,7 +334,7 @@ export function ConfigFileEditor({
         title={`Review changes to ${file.name}`}
         diff={diff}
         error={diffError}
-        onConfirm={() => save.mutate()}
+        onConfirm={() => save.mutate({ content: draft, expectedSha256 })}
         saving={save.isPending}
       />
       <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
@@ -335,13 +344,13 @@ export function ConfigFileEditor({
             <AlertDialogDescription>
               {file.kind === "skill" ? "The whole skill folder is removed" : "The file is removed"}{" "}
               from <code className="font-mono text-2xs">{file.absolutePath}</code>. A backup copy is
-              kept in AgentFlow's backups folder.
+              kept in Nara's backups folder.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
             <AlertDialogAction variant="destructive" onClick={() => remove.mutate()}>
-              Delete
+              {t("common.delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

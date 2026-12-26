@@ -4,7 +4,9 @@ import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { Segmented, SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { ProjectTokenSaverRow } from "@/components/settings/token-saver";
-import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { useOwnerCap } from "@/lib/autonomy-cap";
+import { useI18n } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
 import { useEnabledProviders, useSnapshotData } from "@/lib/queries";
 import { SessionsKeepingLevel } from "./sessions-keeping-level";
@@ -25,6 +27,8 @@ export function ProjectSettings({ project }: { project: Project }) {
     "supervised",
   );
   const { setSessionDefaults } = useProjectActions();
+  const { t } = useI18n();
+  const cap = useOwnerCap();
   const level = project.autonomy ?? globalAutonomy;
   const inherits = project.defaultProvider === null;
   const toSettings = (
@@ -96,19 +100,33 @@ export function ProjectSettings({ project }: { project: Project }) {
       </SettingRow>
       <SettingRow
         label="Permissions"
-        help={`What new sessions start with. Default: ${AUTONOMY[globalAutonomy].short}, from Settings → Autonomy.`}
+        help={`What new sessions start with. Default: ${t(`composer.level.${globalAutonomy}`)}, from Settings → Autonomy.`}
         stacked
       >
         <Segmented<AutonomyLevel | typeof SETTINGS_DEFAULT>
+          wrap
           value={project.autonomy ?? SETTINGS_DEFAULT}
           onChange={(v) =>
             void setSessionDefaults(project, { autonomy: v === SETTINGS_DEFAULT ? null : v })
           }
           options={[
             { value: SETTINGS_DEFAULT, label: "Default" },
-            ...AUTONOMY_LEVELS.map((level) => ({ value: level, label: AUTONOMY[level].short })),
+            ...AUTONOMY_LEVELS.map((level) => ({
+              value: level,
+              label: t(`composer.level.${level}`),
+            })),
           ]}
         />
+        {cap !== "full" && (
+          <>
+            <p className="mt-2 text-2xs text-muted-foreground" data-testid="project-owner-cap">
+              {t("settings.cap.project", { level: t(`composer.level.${cap}`) })}
+            </p>
+            <p className="mt-2 text-2xs text-muted-foreground">
+              {t("settings.cap.codingReadOnly")}
+            </p>
+          </>
+        )}
         <SessionsKeepingLevel projectId={project.id} level={level} />
       </SettingRow>
       <ProjectTokenSaverRow project={project} />

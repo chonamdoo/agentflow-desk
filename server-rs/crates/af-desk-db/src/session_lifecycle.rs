@@ -6,6 +6,7 @@ use crate::models::{
     InboxItemRecord, SessionRecord, serialize_session_record_value, validate_session_role,
 };
 use crate::read::{SESSION_SELECT, get_inbox_item_on_conn, get_session_on_conn, row_to_session};
+use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::write::{append_event_on_conn, now_iso, with_write_tx};
 use crate::write_sessions::{create_session_on_conn, finalize_aborted_subagents_on_conn};
 use crate::write_usage::UsageInitiatorKind;
@@ -882,6 +883,16 @@ impl DeskDb {
         } else {
             None
         };
+        let stop_reason = (next_turn_status == "interrupted").then(|| {
+            match extract_msg_str(msg, &["stopReason", "stop_reason", "reason"]) {
+                Some("user" | "user_stop") => crate::models::TURN_STOP_REASON_USER_STOP,
+                Some("runner_restart" | "server_restart") => {
+                    crate::models::TURN_STOP_REASON_SERVER_RESTART
+                }
+                Some("policy_stop") => crate::models::TURN_STOP_REASON_POLICY_STOP,
+                _ => crate::models::TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+            }
+        });
         let now = now_iso();
 
         self.with_conn(|conn| {
@@ -925,21 +936,36 @@ impl DeskDb {
                 if let Some(ref tid) = turn_id {
                     tx.execute(
                         "UPDATE turns
-                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error)
-                         WHERE session_id = ?4 AND id = ?5 AND status = 'running'",
-                        params![next_turn_status, now, turn_error_json, session_id, tid],
+                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error), stop_reason = COALESCE(?4, stop_reason)
+                         WHERE session_id = ?5 AND id = ?6 AND status = 'running'",
+                        params![
+                            next_turn_status,
+                            now,
+                            turn_error_json,
+                            stop_reason,
+                            session_id,
+                            tid
+                        ],
                     )?;
                 } else {
                     tx.execute(
                         "UPDATE turns
-                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error)
-                         WHERE session_id = ?4 AND status = 'running'",
-                        params![next_turn_status, now, turn_error_json, session_id],
+                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error), stop_reason = COALESCE(?4, stop_reason)
+                         WHERE session_id = ?5 AND status = 'running'",
+                        params![
+                            next_turn_status,
+                            now,
+                            turn_error_json,
+                            stop_reason,
+                            session_id
+                        ],
                     )?;
                 }
 
                 if next_turn_status != "completed" {
                     finalize_aborted_subagents_on_conn(tx, Some(session_id), &now)?;
+                } else {
+                    cancel_open_tool_calls_on_conn(tx, Some(session_id), &now)?;
                 }
 
                 let updated = get_session_on_conn(tx, session_id)?;

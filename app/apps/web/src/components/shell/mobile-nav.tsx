@@ -1,13 +1,16 @@
+import type { Project } from "@codeden/contracts";
 import { Link, useParams, useRouterState } from "@tanstack/react-router";
-import { Folder, Home, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
+import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
+import { useNaraSheetGuard } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
@@ -46,18 +49,20 @@ export function MobileNavDrawer() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const lastPathRef = useRef(pathname);
   const { t } = useI18n();
+  const navSheetGuard = useNaraSheetGuard(open, "shell-mobile-nav");
   useEffect(() => {
     lastPathRef.current = pathname;
     setOpen(false);
   }, [pathname, setOpen]);
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet open={open && !navSheetGuard.blocked} onOpenChange={setOpen}>
       <SheetContent
+        ref={navSheetGuard.bindRef}
         side="left"
         showCloseButton={false}
         data-e810-shell="true"
-        className="gap-0 border-sidebar-border bg-[var(--sunk,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
+        className="gap-0 border-sidebar-border bg-[var(--rail,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>
@@ -70,6 +75,8 @@ export function MobileNavDrawer() {
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+
 export function MobileBottomNav({
   activeTab,
   showBots,
@@ -77,25 +84,25 @@ export function MobileBottomNav({
   activeTab: MobileTabId | null;
   showBots: boolean;
 }) {
-  const { data: snapshot } = useSnapshot();
+  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const params = useParams({ strict: false }) as { projectId?: string };
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const { t } = useI18n();
   const confirmCount = useConfirmCount();
 
-  const projects = snapshot?.projects ?? [];
+  const lastProjectId = useLayoutStore((s) => s.lastConversation?.projectId);
+  const open = projects.filter((project) => !project.archivedAt);
   const activeProject =
-    (params.projectId
-      ? projects.find((project) => project.id === params.projectId && !project.archivedAt)
-      : undefined) ?? projects.find((project) => !project.archivedAt);
+    open.find((project) => project.id === params.projectId) ??
+    open.find((project) => project.id === lastProjectId) ??
+    open[0];
 
-  const isHome = activeTab === "home";
   const isInbox = activeTab === "inbox";
   const isProjects = activeTab === "projects";
   const isBots = activeTab === "bots";
 
   const tabClass =
-    "outline-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-[-2px]";
+    "outline-none transition-colors focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]";
 
   return (
     <nav
@@ -104,16 +111,6 @@ export function MobileBottomNav({
       className="mobile-bottom-nav shrink-0"
     >
       <div data-testid="mobile-bottom-nav-pill">
-        <Link
-          to="/"
-          data-testid="mobile-tab-home"
-          data-active={isHome ? "true" : "false"}
-          aria-current={isHome ? "page" : undefined}
-          className={tabClass}
-        >
-          <Home className="size-5 shrink-0" />
-          <span>{t("nav.home")}</span>
-        </Link>
         <Link
           to="/inbox"
           data-testid="mobile-tab-inbox"

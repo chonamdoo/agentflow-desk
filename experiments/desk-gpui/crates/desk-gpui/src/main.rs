@@ -10,7 +10,11 @@ mod backend;
 pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
-pub(crate) mod bot_avatars;
+pub mod bot_avatars;
+pub use desk_pane_bots;
+pub use desk_pane_chat;
+pub use desk_pane_ops;
+pub use desk_ui_kit::{generated_spacing, generated_tokens};
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
 pub(crate) mod bots_pane;
@@ -90,7 +94,7 @@ pub(crate) mod swarm_view;
 pub(crate) mod task_pane;
 #[cfg(any(test, feature = "test-support"))]
 mod test_server_bin;
-pub(crate) mod theme;
+pub mod theme;
 pub(crate) mod thread_pane;
 mod ui_components;
 pub(crate) mod workbench_git_pane;
@@ -501,7 +505,7 @@ async fn project_archive_entries(
 ) -> Result<Vec<DirectoryEntry>, &'static str> {
     let client = backend
         .current_desk_client()
-        .ok_or("Desk 서버에 연결한 뒤 보관함을 다시 여세요.")?;
+        .ok_or("Nara 서버에 연결한 뒤 보관함을 다시 여세요.")?;
     let mut entries = Vec::new();
     let mut cursors = HashSet::new();
     let mut cursor = None;
@@ -1604,13 +1608,12 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
             } else {
                 project_name.as_str()
             };
-            let suffix =
-                "을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.";
+            let suffix = "을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.";
             let start = PREFIX.len();
             let end = start + target.len();
             let secondary_body = if *workspace_count > 0 {
                 Some(format!(
-                    "이 프로젝트의 작업 {workspace_count}개도 AgentFlow에서 제거됩니다."
+                    "이 프로젝트의 작업 {workspace_count}개도 Nara에서 제거됩니다."
                 ))
             } else {
                 None
@@ -2973,7 +2976,7 @@ impl DeskApp {
                                     div()
                                         .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.text_tertiary))
-                                        .child("로컬 Desk 서버 및 저장소에서 실행"),
+                                        .child("로컬 Nara 서버 및 저장소에서 실행"),
                                 ),
                         ),
                 )
@@ -6562,6 +6565,31 @@ impl DeskApp {
         }
     }
 
+    fn decide_swarm_plan(
+        &mut self,
+        batch_id: &str,
+        plan_sha: &str,
+        action: desk_protocol::orchestration::SwarmBatchDecisionAction,
+        cx: &mut Context<Self>,
+    ) {
+        let guard = self.swarm_action_guard();
+        if let Ok(req) = self
+            .swarm_batches_state
+            .begin_decision(batch_id, plan_sha, action, guard)
+        {
+            self.sync_swarm_submit_guard();
+            self.backend.decide_swarm_batch(
+                req.project_id,
+                req.batch_id,
+                req.plan_sha,
+                req.action,
+                req.generation,
+                req.compositions_shown,
+            );
+            cx.notify();
+        }
+    }
+
     fn reconcile_swarm_decision_tracking(&mut self) {
         let active_pid = self.swarm_batches_state.active_project_id();
         let locked_pairs = {
@@ -9661,7 +9689,7 @@ impl DeskApp {
                     }
                     CenterMode::Automations => {
                         self.automations_pane.update(cx, |pane, cx| {
-                            pane.reload(cx);
+                            pane.refresh(cx);
                         });
                     }
                     CenterMode::Connections => {
@@ -9849,7 +9877,7 @@ impl DeskApp {
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {
                     self.automations_pane.update(cx, |pane, cx| {
-                        pane.reload(cx);
+                        pane.refresh(cx);
                     });
                 }
                 if self.center_mode == CenterMode::Schedule {
@@ -17446,7 +17474,7 @@ impl DeskApp {
         }
         let Some(base_url) = self.backend.current_base_url() else {
             self.server_error = Some(crate::banners::format_connection_error_ko(
-                "Not connected to Desk server",
+                "Not connected to Nara server",
             ));
             cx.notify();
             return;
@@ -18418,7 +18446,7 @@ impl DeskApp {
                             .whitespace_nowrap()
                             .text_color(danger_fg)
                             .child(format!(
-                                "Desk 서버 연결 오류: {}",
+                                "Nara 서버 연결 오류: {}",
                                 crate::banners::format_connection_error_ko(err)
                             )),
                     ),
@@ -20305,21 +20333,7 @@ impl DeskApp {
                                 }),
                                 on_decide: Arc::new(move |batch_id, plan_sha, action, _, cx| {
                                     app_swarm_decide.update(cx, |this, cx| {
-                                        let guard = this.swarm_action_guard();
-                                        if let Ok(req) = this
-                                            .swarm_batches_state
-                                            .begin_decision(&batch_id, &plan_sha, action, guard)
-                                        {
-                                            this.sync_swarm_submit_guard();
-                                            this.backend.decide_swarm_batch(
-                                                req.project_id,
-                                                req.batch_id,
-                                                req.plan_sha,
-                                                req.action,
-                                                req.generation,
-                                            );
-                                            cx.notify();
-                                        }
+                                        this.decide_swarm_plan(&batch_id, &plan_sha, action, cx);
                                     });
                                 }),
                                 on_toggle_retry_ref: Arc::new(move |batch_id, slice_ref, _, cx| {
@@ -22284,7 +22298,7 @@ impl DeskApp {
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
             let server = self.settings_pane.read(cx).server_version.trim();
             let info = format!(
-                "AgentFlow Desk {} · 서버 {} · 프로젝트 {}개",
+                "Nara {} · 서버 {} · 프로젝트 {}개",
                 env!("CARGO_PKG_VERSION"),
                 if server.is_empty() {
                     "버전 확인 불가"
@@ -23100,7 +23114,7 @@ fn resolve_context_label(
 ) -> String {
     match mode {
         CenterMode::Home => "홈".to_string(),
-        CenterMode::WorkspaceEmpty => "AgentFlow".to_string(),
+        CenterMode::WorkspaceEmpty => "Nara".to_string(),
         CenterMode::Setup => "초기 설정".to_string(),
         CenterMode::Confirm => {
             if confirm_count > 0 {
@@ -23491,7 +23505,7 @@ pub(crate) fn render_workspace_empty_surface(
                                 .text_size(px(type_scale::legacy::T26))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
-                                .child("AgentFlow"),
+                                .child("Nara"),
                         )
                         .child(
                             div()
@@ -24619,7 +24633,7 @@ fn platform_titlebar_options() -> TitlebarOptions {
     #[cfg(not(target_os = "macos"))]
     {
         TitlebarOptions {
-            title: Some("AgentFlow Desk".into()),
+            title: Some("Nara".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }
@@ -24774,7 +24788,7 @@ pub fn run() -> Result<()> {
             }
             ResolvedConnection::DiscoveryFailed { error } => {
                 if args.bench_report.is_some() {
-                    bail!("No running Desk server found: {error}");
+                    bail!("No running Nara server found: {error}");
                 }
                 (
                     Some(error),
@@ -26165,7 +26179,7 @@ mod tests {
         );
         assert_eq!(
             resolve_context_label(CenterMode::WorkspaceEmpty, None, None, None, None, 0),
-            "AgentFlow"
+            "Nara"
         );
         assert_eq!(
             resolve_context_label(CenterMode::Setup, None, None, None, None, 0),
@@ -26751,11 +26765,11 @@ mod tests {
         assert_eq!(proj_copy.confirm_label, "제거");
         assert_eq!(
             proj_copy.body,
-            "이 작업은 agentflow-desk을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "이 작업은 agentflow-desk을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다."
         );
         assert_eq!(
             proj_copy.secondary_body.as_deref(),
-            Some("이 프로젝트의 작업 2개도 AgentFlow에서 제거됩니다.")
+            Some("이 프로젝트의 작업 2개도 Nara에서 제거됩니다.")
         );
         assert_eq!(
             &proj_copy.body[proj_copy.highlight_range.clone()],
@@ -30917,6 +30931,7 @@ mod tests {
                 observed_model: None,
                 model_observation_status: None,
                 effort: Some("medium".to_string()),
+                composition: None,
                 af_run_id: Some(run_id.to_string()),
                 board_provider: None,
                 board_card_state: None,

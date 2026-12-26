@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
+use af_desk_db::material_refs::MaterialDelivery;
+use af_desk_db::room_summary::RoomQueuedLaunchTicket;
 use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
     MAX_VISITS_PER_BOT, PIPELINE_MAX_HOPS, RoomActionProposalInsert, RoomBotTurnCommit,
@@ -24,22 +26,26 @@ use crate::agy_routing::{
 };
 use crate::bot_chat_runner::{
     bot_progress_label, build_bot_identity_prompt, build_deep_drill_pass1_role_prompt,
-    extract_rewritten_prompt, is_deep_drill_bot, is_mention_prefix_boundary, resolve_bot_provider,
-    resolve_bot_provider_target, strip_mention_boundary, strip_prefix_case_insensitive,
-    strip_rewritten_prompt_tags, tool_profile_for_bot,
+    extract_rewritten_prompt, is_deep_drill_bot, is_mention_prefix_boundary,
+    localize_answer_language, resolve_bot_provider, resolve_bot_provider_target,
+    strip_mention_boundary, strip_prefix_case_insensitive, strip_rewritten_prompt_tags,
+    tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::decision_evidence::{
     ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE, ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
+use crate::http_primitives::run_db;
+use crate::project_materials::{
+    TurnRecipient, prompt_with_material, recheck_material, withdraw_unused_start,
+};
+pub use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn_with_evidence};
 use crate::providers::{
     AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
-    ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,
+    ProfileDirEnv, SupportedProvider, TurnExecutionEvidenceSink, TurnInstructions, TurnRequest,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
+use crate::runtime_state::{ActiveRoomRunHandle, BotRuntimeState};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,
@@ -47,7 +53,7 @@ use crate::session_runner::{
     resolve_agy_env_for_session,
 };
 
-const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
+pub(crate) use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSCRIPT_MESSAGES: usize = 24;
 const MAX_TRANSCRIPT_BYTES: usize = 16_384;
@@ -58,7 +64,7 @@ const MAX_EXECUTION_HOPS: usize = PIPELINE_MAX_HOPS as usize;
 #[derive(Clone)]
 pub struct RoomRunnerRuntime {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<BotRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
 }
@@ -87,7 +93,7 @@ pub struct RoomRunRequest {
 }
 
 struct ActiveRoomRunGuard {
-    state: Arc<Batch3State>,
+    state: Arc<BotRuntimeState>,
     room_id: String,
     run_id: String,
     _activity_tx: tokio::sync::watch::Sender<u64>,
@@ -110,7 +116,7 @@ impl Drop for ActiveRoomRunGuard {
 }
 
 /// Returns true if a background multi-bot execution task is currently active for `room_id`.
-pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
+pub fn has_active_room_run(state: &BotRuntimeState, room_id: &str) -> bool {
     state
         .active_room_runs
         .lock()
@@ -121,7 +127,7 @@ pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
 /// Returns true if `room_id` has an active room turn running, awaiting any post-`COMPLETED` runner teardown.
 pub async fn has_blocking_active_room_run(
     db: &Arc<DeskDb>,
-    state: &Batch3State,
+    state: &BotRuntimeState,
     room_id: &str,
 ) -> bool {
     loop {
@@ -149,7 +155,7 @@ pub async fn has_blocking_active_room_run(
 }
 
 /// Cancels any currently running multi-bot execution task for `room_id`.
-pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
+pub fn cancel_active_room_run(state: &BotRuntimeState, room_id: &str) -> bool {
     let mut guard = state
         .active_room_runs
         .lock()
@@ -161,9 +167,9 @@ pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
     false
 }
 
-pub(crate) fn halt_active_room_run(
+pub fn halt_active_room_run(
     db: &DeskDb,
-    state: &Batch3State,
+    state: &BotRuntimeState,
     room_id: &str,
     body: &Value,
 ) -> Result<Value, af_desk_db::DbError> {
@@ -176,27 +182,12 @@ pub(crate) fn halt_active_room_run(
     )
 }
 
-pub fn cancel_all_active_room_runs(state: &Batch3State) -> usize {
-    let handles: Vec<ActiveRoomRunHandle> = {
-        let mut guard = state
-            .active_room_runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.drain().map(|(_, handle)| handle).collect()
-    };
-    let count = handles.len();
-    for handle in handles {
-        let _ = handle.cancel_tx.send(());
-    }
-    count
-}
-
 /// Registers cancellation tracking synchronously and spawns the multi-bot room runner task.
 pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
     spawn_room_run_with_queue(runtime, req, None);
 }
 
-pub(crate) fn spawn_room_run_with_queue(
+pub fn spawn_room_run_with_queue(
     runtime: RoomRunnerRuntime,
     req: RoomRunRequest,
     queue_seq: Option<i64>,
@@ -433,7 +424,7 @@ enum RoomControlAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedRoomResponse {
+pub struct ParsedRoomResponse {
     content: String,
     handoff_summary: Option<String>,
     handoff_to: Option<String>,
@@ -1182,7 +1173,7 @@ fn format_room_transcript_entry(
     Some(format!("[{speaker}]: {neutralized}"))
 }
 
-pub(crate) fn format_shared_room_transcript_with_summary(
+pub fn format_shared_room_transcript_with_summary(
     messages: &[Value],
     bots_by_id: &HashMap<String, Value>,
     exclude_message_id: Option<&str>,
@@ -1191,9 +1182,7 @@ pub(crate) fn format_shared_room_transcript_with_summary(
     let boundary = messages.iter().rposition(is_chain_summary_message);
     let room_summary_block = boundary
         .and_then(|ix| format_room_transcript_entry(&messages[ix], bots_by_id))
-        .map(|line| {
-            crate::routes_batch3::room_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES)
-        });
+        .map(|line| crate::chain_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES));
     let delta = boundary.map_or(messages, |ix| &messages[ix + 1..]);
     let entries: Vec<String> = delta
         .iter()
@@ -1506,7 +1495,7 @@ struct BotTurnFailure {
 }
 
 impl BotTurnFailure {
-    fn new(
+    pub fn new(
         error: CliTurnError,
         provider: Option<String>,
         model: Option<String>,
@@ -1583,6 +1572,7 @@ struct RoomCliRunParams<'a> {
     estop_epoch: i64,
     readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: &'a [SavedChatAttachment],
+    material: Option<&'a MaterialDelivery>,
     extra_readable_dirs: &'a [PathBuf],
     cwd_kind: crate::workspace_isolation::BotCwdKind,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -1706,7 +1696,7 @@ pub fn write_room_queue_launch_receipt(
     af_desk_db::write::write_json_atomic(&path, &val)
 }
 
-pub(crate) fn read_room_queue_launch_receipt(
+pub fn read_room_queue_launch_receipt(
     data_dir: &Path,
     room_id: &str,
     request_id: &str,
@@ -1855,9 +1845,13 @@ async fn resolve_room_account_env(
     let auth_generation = resolved.auth_generation;
     let mut env = resolved.env.env;
     if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
-        for (k, v) in
-            resolve_agy_env_for_session(&runtime.state, &runtime.db, &runtime.data_dir, account_id)
-                .await
+        for (k, v) in resolve_agy_env_for_session(
+            &runtime.state.env,
+            &runtime.db,
+            &runtime.data_dir,
+            account_id,
+        )
+        .await
         {
             env.entry(k).or_insert(v);
         }
@@ -1929,7 +1923,7 @@ fn effective_room_turn(
     }
 }
 
-pub(crate) struct RoomOpening<'a> {
+pub struct RoomOpening<'a> {
     pub reply: &'a RoomReplyTarget,
     pub explicit: Option<&'a str>,
     pub content: &'a str,
@@ -1937,7 +1931,7 @@ pub(crate) struct RoomOpening<'a> {
     pub grant: af_protocol::policy::ElevationGrant,
 }
 
-pub(crate) fn room_opening_rejection(
+pub fn room_opening_rejection(
     db: &DeskDb,
     room: &Value,
     room_id: Option<&str>,
@@ -2158,6 +2152,19 @@ async fn run_room_cli_pass(
             0,
         ));
     }
+    let material_started_before = params.material.is_some_and(MaterialDelivery::started);
+    let (user_prompt, refused_material) = match prompt_with_material(
+        &params.runtime.db,
+        &params.runtime.data_dir,
+        params.prompt,
+        params.material,
+        TurnRecipient::Bot(params.bot_id),
+    )
+    .await
+    {
+        Ok(prompt) => (prompt, None),
+        Err(err) => (params.prompt.to_string(), Some(err)),
+    };
     let staged_ro_attachments = if effective_permission.policy()
         == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
         && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
@@ -2225,7 +2232,7 @@ async fn run_room_cli_pass(
         Some(params.provider.skill_transport()),
         effective_permission,
         params.turn_context,
-        (params.prompt, params.skill_request),
+        (user_prompt.as_str(), params.skill_request),
     )
     .await;
     let external_mcp_session = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
@@ -2509,6 +2516,7 @@ async fn run_room_cli_pass(
     let _provider_turn_guard = match params
         .runtime
         .state
+        .env
         .provider_update
         .try_acquire_turn_guard(params.provider)
     {
@@ -2528,6 +2536,18 @@ async fn run_room_cli_pass(
             ));
         }
     };
+    let refused_material = match refused_material {
+        Some(err) => Some(err),
+        None => recheck_material(
+            &params.runtime.db,
+            &params.runtime.data_dir,
+            params.material,
+            TurnRecipient::Bot(params.bot_id),
+        )
+        .await
+        .err(),
+    };
+    let refused_material = &refused_material;
     let launch =
         |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
             Box::pin(async move {
@@ -2549,9 +2569,7 @@ async fn run_room_cli_pass(
                                     || tool_profile_for_bot(bot) == tool_profile)
                         },
                         |principal| {
-                            crate::routes_batch3::bots_platform::current_room_owner(
-                                &state, &room_id, principal,
-                            )
+                            crate::runtime_state::current_room_owner(&state, &room_id, principal)
                         },
                     )
                 })
@@ -2583,6 +2601,12 @@ async fn run_room_cli_pass(
                         Some(ticket)
                     }
                 };
+                if let Some(refused) = refused_material {
+                    if let Some(ticket) = ticket {
+                        keep_refused_queue_request(params, ticket).await?;
+                    }
+                    return Err(CliTurnError::new(refused.code, refused.message.clone()));
+                }
                 let mut child = match cmd.spawn() {
                     Ok(child) => child,
                     Err(err) => {
@@ -2673,6 +2697,7 @@ async fn run_room_cli_pass(
                 Ok(child)
             })
         };
+    let evidence_sink = TurnExecutionEvidenceSink::default();
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -2680,7 +2705,7 @@ async fn run_room_cli_pass(
         if let Some(server) = &native_routing {
             server.decision_gate().open();
         }
-        let mut cli_fut = std::pin::pin!(run_turn(
+        let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
             params.cli,
             &transport,
             TurnHandles {
@@ -2692,6 +2717,7 @@ async fn run_room_cli_pass(
                 launch_gate: Some(&launch),
                 cancel_rx: Some(acp_cancel_rx),
             },
+            Some(Arc::clone(&evidence_sink)),
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_room_progress(
@@ -2747,6 +2773,15 @@ async fn run_room_cli_pass(
     let effective_model_used: Option<String> = params.model.map(ToString::to_string);
     if let Some(session) = readonly_mcp_session {
         session.server.close();
+    }
+    if !matches!(&pass_outcome, RoomPassOutcome::Finished(result) if result.is_ok()) {
+        withdraw_unused_start(
+            &params.runtime.db,
+            params.material,
+            material_started_before,
+            &evidence_sink,
+        )
+        .await;
     }
 
     match pass_outcome {
@@ -2868,6 +2903,20 @@ async fn run_room_cli_pass(
     }
 }
 
+async fn keep_refused_queue_request(
+    params: &RoomCliRunParams<'_>,
+    ticket: RoomQueuedLaunchTicket,
+) -> Result<(), CliTurnError> {
+    let room_id = params.snapshot.room_id.clone();
+    run_db(&params.runtime.db, move |db| {
+        db.commit_room_queue_launch_dispatched(&room_id, &ticket, None)
+    })
+    .await
+    .map_err(|err| CliTurnError::new("room_queue_launch_uncertain", err.to_string()))?;
+    sync_db_events_and_notify(&params.runtime.db, &params.runtime.realtime).await;
+    Ok(())
+}
+
 struct RoomBotExecParams<'a> {
     reply_attempt: Option<&'a ReplyAttempt>,
     runtime: &'a RoomRunnerRuntime,
@@ -2886,6 +2935,7 @@ struct RoomBotExecParams<'a> {
     estop_epoch: i64,
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
+    material: Option<&'a MaterialDelivery>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -2912,6 +2962,7 @@ async fn execute_single_room_bot_cli(
         estop_epoch,
         suppress_bot_deep_drill,
         attachments,
+        material,
         elevation_grant,
         initiator_kind,
     } = *exec;
@@ -3030,8 +3081,12 @@ async fn execute_single_room_bot_cli(
         }
     };
     let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
-    let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
-        Ok(cli) => cli,
+    let cli = match ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
+    {
+        Ok(cli) => {
+            cli.with_project_ci_env(&runtime.db, bot["projectId"].as_str())
+                .await
+        }
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure::new(
                 err,
@@ -3118,6 +3173,7 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance: tools_guidance.as_deref(),
             });
+            role_prompt = localize_answer_language(role_prompt, &runtime.data_dir);
             let single_perm = crate::providers::resolve_bot_turn_permission(
                 crate::providers::BotTurnPermissionInput {
                     profile: tool_profile,
@@ -3175,6 +3231,7 @@ async fn execute_single_room_bot_cli(
                     estop_epoch,
                     readonly_mcp_budget: &readonly_mcp_budget,
                     attachments,
+                    material,
                     extra_readable_dirs: &extra_readable_dirs,
                     cwd_kind: room_cwd_kind,
                     elevation_grant,
@@ -3186,15 +3243,18 @@ async fn execute_single_room_bot_cli(
         }
 
         let role = bot["role"].as_str().unwrap_or("assistant");
-        let identity = build_bot_identity_prompt(&display_name, role);
+        let identity = localize_answer_language(
+            build_bot_identity_prompt(&display_name, role),
+            &runtime.data_dir,
+        );
         let pass1_instructions = instructions
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let pass1_turn_instructions = TurnInstructions::compose(
-            Some(build_deep_drill_pass1_role_prompt(
-                &identity,
-                pass1_instructions,
+            Some(localize_answer_language(
+                build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
+                &runtime.data_dir,
             )),
             shared_instructions.clone(),
         );
@@ -3235,6 +3295,7 @@ async fn execute_single_room_bot_cli(
                 estop_epoch,
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
+                material,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
@@ -3295,8 +3356,13 @@ async fn execute_single_room_bot_cli(
             mode_contract,
             tools_guidance: tools_guidance.as_deref(),
         });
-        let pass2_turn_instructions =
-            TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
+        let pass2_turn_instructions = TurnInstructions::compose(
+            Some(localize_answer_language(
+                pass2_role_prompt,
+                &runtime.data_dir,
+            )),
+            shared_instructions,
+        );
         let pass2_prompt_with_budget = append_room_hop_budget_notice(&pass2_prompt, remaining_hops);
         let pass2_label = bot_progress_label(&display_name, "pass2");
         match run_room_cli_pass(
@@ -3329,6 +3395,7 @@ async fn execute_single_room_bot_cli(
                 estop_epoch,
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
+                material,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
@@ -3474,7 +3541,7 @@ struct ChainPassGuard {
 }
 
 impl ChainPassGuard {
-    fn new(db: Arc<DeskDb>, chain_id: Option<String>, pass_id: String, active: bool) -> Self {
+    pub fn new(db: Arc<DeskDb>, chain_id: Option<String>, pass_id: String, active: bool) -> Self {
         Self {
             db,
             chain_id,
@@ -3631,6 +3698,7 @@ struct RoomDeepDrillEntryParams<'a> {
     run_id: &'a str,
     bot: &'a Value,
     raw_prompt: &'a str,
+    material: Option<&'a MaterialDelivery>,
     effective_max_hops: usize,
     estop_epoch: i64,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -3799,13 +3867,16 @@ async fn run_room_deep_drill_entry_pass1(
         };
     };
     let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
-    let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd)
+    let Ok(cli) = ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
             tokens_used: 0,
         };
     };
+    let cli = cli
+        .with_project_ci_env(&runtime.db, bot["projectId"].as_str())
+        .await;
     let Ok((account_env, account_auth_generation)) =
         resolve_room_account_env(runtime, provider, account_id.as_deref()).await
     else {
@@ -3817,7 +3888,10 @@ async fn run_room_deep_drill_entry_pass1(
     let extra_readable_dirs = collect_room_extra_readable_dirs(runtime, &snapshot.room_id, &[]);
     let display_name = sanitize_display_name(bot, &bot_id);
     let role = bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let shared_instructions = EffectiveInstructions::load_for_bot(
         &runtime.data_dir,
         None,
@@ -3829,9 +3903,9 @@ async fn run_room_deep_drill_entry_pass1(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let pass1_turn_instructions = TurnInstructions::compose(
-        Some(build_deep_drill_pass1_role_prompt(
-            &identity,
-            pass1_instructions,
+        Some(localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
+            &runtime.data_dir,
         )),
         shared_instructions,
     );
@@ -3869,6 +3943,7 @@ async fn run_room_deep_drill_entry_pass1(
             estop_epoch,
             readonly_mcp_budget: &readonly_mcp_budget,
             attachments: &[],
+            material: params.material,
             extra_readable_dirs: &extra_readable_dirs,
             cwd_kind: room_cwd_kind,
             elevation_grant: af_protocol::policy::ElevationGrant::Absent,
@@ -3965,6 +4040,7 @@ async fn execute_room_chain(
     let mut trigger_message_id = req.trigger_message_id.clone();
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
+    let mut material: Option<MaterialDelivery> = None;
 
     let (mut active_members, mut active_bots, mut bots_by_id) =
         load_active_member_bots(runtime, &initial_snapshot.members).await;
@@ -4162,6 +4238,31 @@ async fn execute_room_chain(
                 }
             }
         };
+        let entry_material = match trigger_message_id.clone() {
+            Some(message_id) => {
+                let rid = req.room_id.clone();
+                let loaded = run_db(&runtime.db, move |db| {
+                    db.room_message_material(&rid, &message_id)
+                })
+                .await;
+                let Ok(material) = loaded else {
+                    entry_pass_guard.settle_now(0).await;
+                    halt_room_with_guard(
+                        runtime,
+                        &req.room_id,
+                        json!({
+                            "reason": "room_attachment_unavailable",
+                            "expectedChainId": expected_chain_id,
+                            "turnSeq": entry_snapshot.turn_seq,
+                        }),
+                    )
+                    .await;
+                    return;
+                };
+                material
+            }
+            None => None,
+        };
         match run_room_deep_drill_entry_pass1(
             &RoomDeepDrillEntryParams {
                 runtime,
@@ -4169,6 +4270,7 @@ async fn execute_room_chain(
                 run_id,
                 bot: entry_bot,
                 raw_prompt: &initial_task_prompt,
+                material: entry_material.as_ref(),
                 effective_max_hops,
                 estop_epoch,
                 elevation_grant: active_elevation_grant,
@@ -4419,10 +4521,11 @@ async fn execute_room_chain(
                         &rid,
                         &message_id,
                     )?;
-                    Ok((message_id, files))
+                    let material = db.room_message_material(&rid, &message_id)?;
+                    Ok((message_id, files, material))
                 })
                 .await;
-                let Ok((message_id, files)) = files else {
+                let Ok((message_id, files, owner_material)) = files else {
                     halt_room_with_guard(
                         runtime,
                         &req.room_id,
@@ -4437,10 +4540,12 @@ async fn execute_room_chain(
                 };
                 loaded_message_id = Some(message_id);
                 attachments = files;
+                material = owner_material;
             }
         } else {
             loaded_message_id = None;
             attachments.clear();
+            material = None;
         }
 
         let pre_turn_max_seq = snapshot
@@ -4572,6 +4677,7 @@ async fn execute_room_chain(
                 estop_epoch,
                 suppress_bot_deep_drill,
                 attachments: &attachments,
+                material: material.as_ref(),
                 elevation_grant: active_elevation_grant,
                 initiator_kind: active_initiator_kind,
             },
@@ -4855,7 +4961,7 @@ async fn execute_room_chain(
                     crate::triangulation::spawn_auto_room_card_triangulation(
                         crate::triangulation::AutoRoomTriangulationRequest {
                             db: Arc::clone(&runtime.db),
-                            state: Arc::clone(&runtime.state),
+                            state: Arc::clone(&runtime.state.env),
                             realtime: Arc::clone(&runtime.realtime),
                             data_dir: runtime.data_dir.clone(),
                             room_id: req.room_id.clone(),
@@ -5032,7 +5138,7 @@ async fn execute_room_chain(
                         let state = Arc::clone(&runtime.state);
                         if let Ok(Some((queued_item, reopened))) = run_db(&runtime.db, move |db| {
                             db.pop_verified_room_queue(&rid_queue, |principal| {
-                                crate::routes_batch3::bots_platform::current_room_owner(
+                                crate::runtime_state::current_room_owner(
                                     &state, &rid_queue, principal,
                                 )
                             })
@@ -5251,7 +5357,7 @@ async fn commit_room_bot_turn_with_recovery(
     None
 }
 
-pub(crate) fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
+pub fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
     let Some(obj) = val.and_then(Value::as_object) else {
         return RoomReplyTarget::Auto;
     };
@@ -5336,7 +5442,7 @@ fn room_grounding_scope(
     )
 }
 
-pub(crate) async fn parse_and_ground_room_response(
+pub async fn parse_and_ground_room_response(
     scope: &crate::decision_grounding::RoomGroundingScope,
     provider: &str,
     raw_text: &str,
@@ -5753,7 +5859,9 @@ mod tests {
             .to_string();
         let runtime = RoomRunnerRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -5865,6 +5973,7 @@ mod tests {
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         db.create_provider_account(&json!({
@@ -5908,6 +6017,7 @@ mod tests {
             estop_epoch: 0,
             readonly_mcp_budget: &budget,
             attachments: &[],
+            material: None,
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
@@ -5952,7 +6062,9 @@ mod tests {
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let runtime = RoomRunnerRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -5987,6 +6099,7 @@ mod tests {
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -6027,6 +6140,7 @@ mod tests {
                 estop_epoch: 0,
                 readonly_mcp_budget: &budget,
                 attachments: &[],
+                material: None,
                 extra_readable_dirs: &[],
                 cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
@@ -6143,7 +6257,9 @@ mod tests {
 
         let runtime = RoomRunnerRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -6176,7 +6292,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let script = format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"Room review complete\"}}'\n",
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"Room review complete\"}}'\n",
                 captured_args_path.display()
             );
             std::fs::write(&mock_cli, script).expect("write mock");
@@ -6189,6 +6305,7 @@ mod tests {
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -6225,6 +6342,7 @@ mod tests {
             estop_epoch: 0,
             readonly_mcp_budget: &budget,
             attachments: &[],
+            material: None,
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
@@ -7096,7 +7214,11 @@ mod tests {
         .expect("heavy evidence room proposal must pass validation");
         assert!(proposal_spec_to_db_insert(&heavy_spec).is_some());
 
-        for hostile_reason in ["<script>alert(1)</script>", "AgentFlow 검증 요약"] {
+        for hostile_reason in [
+            "<script>alert(1)</script>",
+            "AgentFlow 검증 요약",
+            "Nara 검증 요약",
+        ] {
             assert!(
                 crate::agy_routing::validate_action_proposal(&json!({
                     "reason": hostile_reason,
@@ -7522,10 +7644,12 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
         db.create_or_upsert_p4_room(&json!({"roomId":"room"}))
             .unwrap();
-        let state = Batch3State::default();
+        let bot = crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        ));
         let (_activity, activity_rx) = tokio::sync::watch::channel(0u64);
         let (cancel_tx, mut cancelled) = oneshot::channel();
-        state.active_room_runs.lock().unwrap().insert(
+        bot.active_room_runs.lock().unwrap().insert(
             "room".to_string(),
             ActiveRoomRunHandle {
                 run_id: "new".to_string(),
@@ -7533,7 +7657,7 @@ mod tests {
                 activity_rx,
             },
         );
-        let rejected = halt_active_room_run(&db, &state, "room", &json!({"turnSeq":-1}));
+        let rejected = halt_active_room_run(&db, &bot, "room", &json!({"turnSeq":-1}));
         assert!(matches!(
             rejected,
             Err(af_desk_db::DbError::Conflict {
@@ -7545,10 +7669,10 @@ mod tests {
             cancelled.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        let halted = halt_active_room_run(&db, &state, "room", &json!({})).unwrap();
+        let halted = halt_active_room_run(&db, &bot, "room", &json!({})).unwrap();
         assert_eq!(halted["state"], "HALTED_LOOP");
         assert_eq!(cancelled.try_recv(), Ok(()));
-        assert!(!has_active_room_run(&state, "room"));
+        assert!(!has_active_room_run(&bot, "room"));
     }
 
     #[tokio::test]
@@ -7573,13 +7697,15 @@ mod tests {
         }))
         .expect("create room");
 
-        let state = Arc::new(Batch3State::default());
-        assert!(!has_blocking_active_room_run(&db, &state, "room-race-1").await);
+        let bot = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
+        assert!(!has_blocking_active_room_run(&db, &bot, "room-race-1").await);
 
         let (tx1, rx1) = tokio::sync::watch::channel(0u64);
         let (cancel_tx1, _cancel_rx1) = oneshot::channel();
         {
-            let mut guard = state.active_room_runs.lock().expect("lock");
+            let mut guard = bot.active_room_runs.lock().expect("lock");
             guard.insert(
                 "room-race-1".to_string(),
                 ActiveRoomRunHandle {
@@ -7594,7 +7720,7 @@ mod tests {
             &json!({ "senderRole": "user", "content": "Run turn" }),
         )
         .expect("open turn");
-        assert!(has_blocking_active_room_run(&db, &state, "room-race-1").await);
+        assert!(has_blocking_active_room_run(&db, &bot, "room-race-1").await);
 
         db.commit_p4_room_bot_turn(&af_desk_db::rooms::RoomBotTurnCommit {
             room_id: "room-race-1".to_string(),
@@ -7616,14 +7742,15 @@ mod tests {
         .expect("commit completed");
 
         let db2 = Arc::clone(&db);
-        let state2 = Arc::clone(&state);
-        let handle = tokio::spawn(async move {
-            has_blocking_active_room_run(&db2, &state2, "room-race-1").await
-        });
+        let bot2 = Arc::clone(&bot);
+        let handle =
+            tokio::spawn(
+                async move { has_blocking_active_room_run(&db2, &bot2, "room-race-1").await },
+            );
         tokio::task::yield_now().await;
         {
             let guard = ActiveRoomRunGuard {
-                state: Arc::clone(&state),
+                state: Arc::clone(&bot),
                 room_id: "room-race-1".to_string(),
                 run_id: "r-active".to_string(),
                 _activity_tx: tx1,
@@ -8033,7 +8160,9 @@ mod tests {
 
         let runtime = RoomRunnerRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -8082,6 +8211,7 @@ mod tests {
                 estop_epoch: 0,
                 suppress_bot_deep_drill: true,
                 attachments: &[],
+                material: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -8135,6 +8265,7 @@ mod tests {
                 estop_epoch: 0,
                 suppress_bot_deep_drill: true,
                 attachments: &[],
+                material: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -8189,6 +8320,7 @@ mod tests {
                 estop_epoch: 0,
                 suppress_bot_deep_drill: true,
                 attachments: &[],
+                material: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },

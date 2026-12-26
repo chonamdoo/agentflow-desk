@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { Timestamp } from "./common";
+import { Id, Timestamp } from "./common";
 
 /**
  * Network access (§15.1): an opt-in way to open CodeDen from a phone or tablet on the same
@@ -391,6 +391,7 @@ export type TailscaleEnableRequest = z.infer<typeof TailscaleEnableRequest>;
 export const TailscalePairRequest = z.object({
   label: z.string().max(120).optional(),
   scope: MobileScope.default("mobile:standard"),
+  projectIds: z.array(Id).optional(),
 });
 export type TailscalePairRequest = z.infer<typeof TailscalePairRequest>;
 
@@ -398,9 +399,13 @@ export const TailscalePairResponse = z.object({
   pairId: z.string(),
   code: z.string(),
   qrUri: z.string(),
+  pairUri: z.string().min(1).optional(),
+  verificationCode: z.string().min(1).optional(),
+  verificationVersion: z.int().positive().optional(),
   scope: MobileScope,
   host: z.string(),
   expiresAt: Timestamp,
+  nodeId: z.string().min(1).optional(),
 });
 export type TailscalePairResponse = z.infer<typeof TailscalePairResponse>;
 

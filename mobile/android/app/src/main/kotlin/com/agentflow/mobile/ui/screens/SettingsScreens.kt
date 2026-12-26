@@ -60,11 +60,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.BudgetLevel
-import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
@@ -80,6 +79,7 @@ import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.prefs.DisplayMode
+import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
@@ -128,7 +128,7 @@ fun SettingsScreen(
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
     updatesState: UpdatesUiState? = null,
     onRefreshUpdates: (() -> Unit)? = null,
-    onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
+    onRequestProviderCliUpdate: ((ProviderId) -> Unit)? = null,
     projects: List<RegisteredProject> = emptyList(),
     start: SettingsStart = SettingsStart.INDEX,
     afParityViewModel: com.agentflow.mobile.viewmodel.AfParityViewModel? = null,
@@ -274,7 +274,7 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(horizontal = AgentFlowLegacySpacing.dp15)) {
                     SettingsRow(
                         title = "알림",
-                        subtitle = "승인이 필요할 때만 보냅니다",
+                        subtitle = approvalAlertWording(),
                         trailing = {
                             DsSwitch(prefs.notificationsEnabled, { on ->
                                 if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
@@ -487,10 +487,10 @@ fun SettingsScreen(
         item { SectionLabel("정보") }
         item {
             DsCard {
-                KeyValueRow("Android 앱", "AgentFlow Mobile ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
+                KeyValueRow("Android 앱", "Nara ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
                 KeyValueRow("앱 업데이트", effectiveUpdatesState.androidApp.channelLabel)
                 KeyValueRow(
-                    "원격 Desk 서버",
+                    "원격 Nara 서버",
                     UpdateAccessPolicy.serverDiagnosticsSummary(
                         fallbackServerVersion = serverVersion,
                         status = effectiveUpdatesState.overview.serverUpdate,
@@ -525,7 +525,7 @@ fun SettingsScreen(
                     host?.let { add(AuthorityEntry("권한", PrimaryUiLabels.mobileScopeLabelKo(it.scope))) }
                     add(
                         AuthorityEntry(
-                            "Desk 서버",
+                            "Nara 서버",
                             UpdateAccessPolicy.serverDiagnosticsSummary(
                                 fallbackServerVersion = serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) },
                                 status = effectiveUpdatesState.overview.serverUpdate,
@@ -593,7 +593,7 @@ fun SettingsScreen(
 @Composable
 private fun rememberHiltUpdatesBinding(
     host: HostProfile?,
-): Triple<UpdatesUiState, () -> Unit, (CliProviderId) -> Unit> {
+): Triple<UpdatesUiState, () -> Unit, (ProviderId) -> Unit> {
     val viewModel: UpdatesViewModel = hiltViewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
     androidx.compose.runtime.LaunchedEffect(host?.id, host?.baseUrl, host?.scope, host?.pairedAtEpochMs) {

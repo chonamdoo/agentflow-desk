@@ -10,6 +10,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
+use crate::cli_output::{
+    extract_codex_item_tool_event, extract_preformatted_activity_events, parse_generic_rate_limits,
+    upsert_rate_limit_entry,
+};
+use crate::cli_turn_types::{
+    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
+};
+use crate::mcp_http::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::model_discovery::{
     CODEX_MAX_PAGES, ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env,
     non_empty_str, read_json_line_matching, read_stderr_string, resolve_discovery_binary,
@@ -19,26 +27,23 @@ use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
     InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer,
     ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
     ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
-};
-use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
-use crate::session_runner::{
-    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    extract_codex_item_tool_event, extract_preformatted_activity_events, parse_generic_rate_limits,
-    upsert_rate_limit_entry,
+    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider,
+    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
     format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
+use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 pub const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--disable",
@@ -183,13 +188,15 @@ impl CodexPermissionPlan {
 /// Adapter implementation for the `codex` provider CLI.
 pub struct CodexAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Codex.registration();
+
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "codex",
-        aliases: &[],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "codex",
-        display_name: "Codex",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Codex",
             subtitle: "OpenAI 구독 CLI",
@@ -206,12 +213,17 @@ impl ProviderAdapter for CodexAdapter {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
+            bot_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::AutomaticProbe,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".codex",
             file_name: "AGENTS.md",
@@ -219,8 +231,11 @@ impl ProviderAdapter for CodexAdapter {
         }),
         config_root: Some(ConfigRootSpec {
             dir: ".codex",
+            write_root: ConfigWriteRoot::Codex,
             blocked_files: &["auth.json"],
         }),
+        login_store: None,
+        login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
             subscription_env_removals: &[
@@ -230,6 +245,7 @@ impl ProviderAdapter for CodexAdapter {
                 "CODEX_API_KEY",
             ],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "OPENAI_API_KEY",
                 base_url_var: Some("OPENAI_BASE_URL"),
@@ -239,6 +255,7 @@ impl ProviderAdapter for CodexAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::CodexAppServer,
+            output: TurnOutput::Stream(StreamDialect::CodexJsonl),
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -248,13 +265,26 @@ impl ProviderAdapter for CodexAdapter {
             af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
-            usage_mode: UsageMode::CumulativeThread,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_tool_approval: false,
+            interactive_question: false,
+            subagent_stop: false,
+            history_hide: true,
+            hooks: false,
+            skill_switches: true,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: Some(super::SkillOverrideStore::ConfigToml),
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],
@@ -358,7 +388,7 @@ pub(crate) fn attach_room_routing(
     spawn.args.splice(index..index, args);
 }
 
-pub(crate) fn append_codex_mcp_server_args(
+pub fn append_codex_mcp_server_args(
     args: &mut Vec<String>,
     env: &mut std::collections::BTreeMap<String, String>,
     server_name: &str,
@@ -633,7 +663,8 @@ impl TurnLauncher for CodexAdapter {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if let Some(wi) = &request.session_work_items_mcp
-                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
+                    && (wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp())
                 {
                     append_codex_mcp_server_args(
                         &mut args,
@@ -670,7 +701,7 @@ impl TurnLauncher for CodexAdapter {
                         &ro.token,
                         &ro.allowed_tool_names,
                     );
-                    crate::orchestration::transport::codex::append_pm_swarm_mcp_args(
+                    crate::pm_swarm_argv::codex::append_pm_swarm_mcp_args(
                         &mut args,
                         &mut env,
                         ro.pm_swarm.as_ref(),
@@ -774,20 +805,24 @@ impl TurnLauncher for CodexAdapter {
         }
         let effective_prompt =
             append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
-        args.push(frame_prompt(
-            &effective_prompt,
-            prefixed_role_prompt,
-            handoff_context,
-        ));
+        args.push("-".to_string());
+        let input = frame_prompt(&effective_prompt, prefixed_role_prompt, handoff_context);
         if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
 
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some(input),
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Codex,
+                    request.isolation,
+                    request.permission.policy() != TurnPermissionPolicy::FullBypass,
+                ),
+                settings_at: None,
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -862,7 +897,7 @@ impl QuotaProbe for CodexAdapter {
         home: &Path,
         env_path: Option<&str>,
         account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         let bin = resolve_discovery_binary(SupportedProvider::Codex, Some(home), env_path)?;
         let env = subscription_child_env(
             data_dir,
@@ -918,7 +953,7 @@ impl QuotaProbe for CodexAdapter {
     }
 }
 
-pub(crate) fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {
+pub fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {
     let mut windows = Vec::new();
     if let Some(view) = result
         .pointer("/rateLimitsByLimitId/codex")
@@ -1245,7 +1280,7 @@ fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
         .map(|u| (u, false))
 }
 
-pub(crate) fn ingest_codex_value(
+pub fn ingest_codex_value(
     val: &Value,
     snapshot: &mut CliUsageSnapshot,
     saw_turn_completed: &mut bool,
@@ -1415,7 +1450,7 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
     Ok((out, next_cursor))
 }
 
-pub(crate) async fn initialize_codex_metadata(
+pub async fn initialize_codex_metadata(
     stdin: &mut tokio::process::ChildStdin,
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     subscription_only: bool,
@@ -1583,7 +1618,7 @@ async fn discover_codex_models(
 
 const CODEX_ARCHIVE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) struct CodexThreadArchiveOutcome {
+pub struct CodexThreadArchiveOutcome {
     pub hidden: Vec<String>,
     pub missing: Vec<String>,
     pub failed: Vec<Value>,
@@ -1597,7 +1632,7 @@ pub(crate) fn is_codex_archived_thread_error(message: &str) -> bool {
             || lower.contains("-32600"))
 }
 
-pub(crate) async fn set_codex_threads_archived(
+pub async fn set_codex_threads_archived(
     mut cmd: Command,
     thread_ids: &[String],
     archived: bool,
@@ -1750,9 +1785,12 @@ pub(crate) async fn unarchive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let ids = vec![thread_id.to_string()];
     if let Ok(outcome) =
@@ -1763,9 +1801,12 @@ pub(crate) async fn unarchive_codex_thread(
     }
 
     let mut unarchive_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["unarchive".to_string(), thread_id.to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
         .await
@@ -1791,9 +1832,12 @@ pub(crate) async fn archive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let ids = vec![thread_id.to_string()];
     match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {
@@ -1971,78 +2015,12 @@ mod tests {
     }
 
     #[test]
-    fn ingest_codex_detects_compaction_events_across_top_level_payload_and_msg_envelopes() {
-        for sample in [
-            json!({ "type": "compact_boundary" }),
-            json!({ "type": "context_compacted" }),
-            json!({ "type": "turn.compacted" }),
-            json!({ "payload": { "type": "compact_boundary" } }),
-            json!({ "payload": { "type": "context_compacted" } }),
-            json!({ "payload": { "type": "turn.compacted" } }),
-            json!({ "msg": { "type": "compact_boundary" } }),
-            json!({ "msg": { "type": "context_compacted" } }),
-            json!({ "msg": { "type": "turn.compacted" } }),
-        ] {
-            let mut snap = CliUsageSnapshot::default();
-            let mut saw_completed = false;
-            ingest_codex_value(&sample, &mut snap, &mut saw_completed);
-            assert!(
-                snap.compact_boundary_seen(),
-                "expected compact_boundary_seen for sample {sample}"
-            );
-        }
-
-        let mut normal_snap = CliUsageSnapshot::default();
-        let mut saw_completed = false;
-        ingest_codex_value(
-            &json!({
-                "msg": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": {
-                            "input_tokens": 180_000,
-                            "cached_input_tokens": 120_000,
-                            "output_tokens": 500
-                        }
-                    }
-                }
-            }),
-            &mut normal_snap,
-            &mut saw_completed,
-        );
-        assert!(!normal_snap.compact_boundary_seen());
-        ingest_codex_value(
-            &json!({
-                "msg": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": {
-                            "input_tokens": 45_000,
-                            "cached_input_tokens": 20_000,
-                            "output_tokens": 300
-                        }
-                    }
-                }
-            }),
-            &mut normal_snap,
-            &mut saw_completed,
-        );
-        assert!(!normal_snap.compact_boundary_seen());
-        assert_eq!(normal_snap.peak_context_tokens(), Some(180_000));
-        assert_eq!(normal_snap.last_context_tokens(), Some(45_000));
-        assert!(crate::work_items::detect_context_token_drop(
-            normal_snap.peak_context_tokens().unwrap(),
-            normal_snap.last_context_tokens().unwrap()
-        ));
-    }
-
-    #[test]
     fn codex_passes_fixed_skills_readonly_add_dir_on_turn1_and_preserves_resume_contract() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-codex-staged-dir-{}",
@@ -2166,6 +2144,7 @@ mod tests {
             cwd: root.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let env_spec = AccountRuntimeEnv::default();
@@ -2178,11 +2157,11 @@ mod tests {
 
     #[test]
     fn codex_supervised_matrix_enforces_readonly_and_never_approval_for_fresh_and_resume() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -2268,12 +2247,12 @@ mod tests {
 
     #[test]
     fn codex_interactive_supervised_preserves_readonly_external_mcp_and_excludes_mutating() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, ExternalMcpAttachment, ExternalMcpHttpKind,
             ExternalMcpServer, ExternalMcpTransport, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());

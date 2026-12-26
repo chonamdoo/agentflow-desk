@@ -1,7 +1,8 @@
 [Unit]
-Description=AgentFlow Desk Server (headless host)
+Description=Nara Server (headless host)
 ConditionUser=afdesk
 ConditionPathExists=/run/afdesk/start-ok
+ConditionPathExists=!/var/lib/afdesk/deploy/server-hold
 After=afdesk-root.service
 Wants=afdesk-root.service
 
@@ -15,7 +16,7 @@ Environment=AFDESK_TAILSCALE_MOBILE=1
 Environment=AFDESK_HOST_MODE_FILE=/run/afdesk/mode
 Environment=AFDESK_SSH_ATTACH_PORT=4327
 Environment=CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential
-ExecStart=/usr/local/bin/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327
+ExecStart=/opt/afdesk/current/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327 --migrations-dir /opt/afdesk/current/drizzle
 Restart=always
 RestartSec=2
 RestartPreventExitStatus=78

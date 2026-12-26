@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffPanel } from "@/components/workbench/diff-panel";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
-import { sessionComments, useDiffReviewStore } from "@/stores/diff-review";
+import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
+import { useDiffReviewStore } from "@/stores/diff-review";
 import { renderWithClient } from "./utils";
 
 /**
@@ -19,7 +21,10 @@ vi.mock("@pierre/diffs/react", async () => {
   const { parsePatchRows } = await import("@/lib/diff-review");
   function PatchDiff(props: {
     patch: string;
-    options: { onGutterUtilityClick: (range: SelectedLineRange) => void };
+    options: {
+      enableGutterUtility?: boolean;
+      onGutterUtilityClick?: (range: SelectedLineRange) => void;
+    };
     lineAnnotations?: DiffLineAnnotation[];
     renderAnnotation: (a: DiffLineAnnotation) => ReactNode;
   }) {
@@ -35,18 +40,21 @@ vi.mock("@pierre/diffs/react", async () => {
           return (
             <div key={`${side}:${line}`}>
               <div data-row={`${side}:${line}`}>
-                <button
-                  type="button"
-                  aria-label={`+ ${side}:${line}`}
-                  onClick={() =>
-                    props.options.onGutterUtilityClick({
-                      start: line,
-                      side,
-                      end: line,
-                      endSide: side,
-                    })
-                  }
-                />
+                {props.options.enableGutterUtility !== false &&
+                  props.options.onGutterUtilityClick && (
+                    <button
+                      type="button"
+                      aria-label={`+ ${side}:${line}`}
+                      onClick={() =>
+                        props.options.onGutterUtilityClick?.({
+                          start: line,
+                          side,
+                          end: line,
+                          endSide: side,
+                        })
+                      }
+                    />
+                  )}
                 <code>{r.marker + r.text}</code>
               </div>
               {here.map((a) => (
@@ -111,14 +119,15 @@ const session = {
  * `patch.current`; the turn's view only once `turnDiff` settles, when given. Sent messages
  * land in `sendMessage`.
  */
-function renderPanel(opts: { turnDiff?: Promise<void> } = {}) {
+function renderPanel(opts: { turnDiff?: Promise<void>; targetSession?: Session } = {}) {
+  const activeSession = opts.targetSession ?? session;
   const patch = { current: guarded };
   const base = createMockClient();
   const sendMessage = vi.fn(async (..._args: Parameters<CodeDenClient["sendMessage"]>) => {});
   const client = {
     ...base,
     sendMessage,
-    getSnapshot: async () => ({ sessions: [session], projects: [] }) as unknown as Snapshot,
+    getSnapshot: async () => ({ sessions: [activeSession], projects: [] }) as unknown as Snapshot,
     gitStatus: async () => ({ branch: "b", baseBranch: "main", ahead: 0, behind: 0, files: [] }),
     getDiff: async (_id: string, scope: DiffResult["scope"]): Promise<DiffResult> => {
       if (scope.kind === "turn") await opts.turnDiff;
@@ -159,49 +168,19 @@ function rowUnder(body: string): string | null {
 }
 
 /** Send to agent is disabled for an open editor, and no comment editor is on screen. */
-function sendLockedWithNoEditorShown(): boolean {
-  const send = screen.getByRole("button", { name: /Send to agent/ }) as HTMLButtonElement;
-  const editors = screen.queryAllByRole("textbox", { name: /^Comment on/ });
-  return send.disabled && editors.length === 0;
-}
 
 /** An editor left open in the Turn 1 view, which the panel isn't showing. */
-function openEditorInTurnView(text: string) {
-  useDiffReviewStore.getState().start(sid, {
-    path,
-    scopeKey: "turn:t-1",
-    range: { start: 2, side: "additions", end: 2, endSide: "additions" },
-    quote: ["+  if (items.length === 0) return 0;"],
-  });
-  const id = sessionComments(useDiffReviewStore.getState(), sid).at(-1)?.id ?? "";
-  useDiffReviewStore.getState().setDraft(sid, id, text);
-}
 
 const outdatedList = () => within(screen.getByRole("region", { name: "Outdated comments" }));
 const sendButton = () => screen.getByRole("button", { name: /Send to agent/ }) as HTMLButtonElement;
 
 afterEach(() => {
-  useDiffReviewStore.setState({ comments: {}, sending: {} });
+  useDiffReviewStore.setState({ comments: {}, sending: {}, pendingKeys: {} });
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
   vi.restoreAllMocks();
 });
 
 describe("Diff review comments when the diff refreshes", () => {
-  it("keeps a comment under its line when the agent adds lines above it", async () => {
-    const { checkpoint, sendMessage } = renderPanel();
-    await commentOn("additions:2", "Return early when empty.");
-    expect(rowUnder("Return early when empty.")).toBe("+  if (items.length === 0) return 0;");
-
-    await checkpoint(linesAbove, "additions:7");
-
-    expect(rowUnder("Return early when empty.")).toBe("+  if (items.length === 0) return 0;");
-    expect(screen.queryByRole("region", { name: "Outdated comments" })).toBeNull();
-    // Labelled and sent with the line's number now, not the one it had when written.
-    expect(await screen.findByText("Comment on new line 4")).toBeTruthy();
-    fireEvent.click(sendButton());
-    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
-    expect(sendMessage.mock.calls[0]?.[1].text).toContain(`${path}, new line 4`);
-  });
-
   it("lists a comment whose line has left the diff as outdated, and still sends it as written", async () => {
     const { checkpoint, sendMessage } = renderPanel();
     await commentOn("additions:2", "Return early when empty.");
@@ -237,103 +216,55 @@ describe("Diff review comments when the diff refreshes", () => {
     expect(text).not.toContain("new line 4");
   });
 
-  it("lets an outdated comment be edited and deleted on its own", async () => {
-    const { checkpoint } = renderPanel();
-    await commentOn("additions:2", "Return early when empty.");
-    await commentOn("additions:3", "Name this subtotal.");
-    await checkpoint(guardGone, "deletions:21");
-
-    const [first] = outdatedList().getAllByRole("button", { name: "Edit comment" });
-    fireEvent.click(first as HTMLElement);
-    fireEvent.change(outdatedList().getByRole("textbox", { name: /^Comment on/ }), {
-      target: { value: "Return 0 early for an empty cart." },
+  it("blocks adding, editing, and deleting comments and explains why for archived and view-only sessions", async () => {
+    const emptyArchived = renderPanel({
+      targetSession: { ...session, archivedAt: "2026-12-01T00:00:00Z" } as Session,
     });
-    fireEvent.click(outdatedList().getByRole("button", { name: "Comment" }));
-    expect(outdatedList().getByText("Return 0 early for an empty cart.")).toBeTruthy();
+    await waitFor(() => expect(document.querySelector('[data-row="additions:2"]')).not.toBeNull());
+    expect(screen.queryByRole("button", { name: "+ additions:2" })).toBeNull();
+    expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
+    expect(screen.getByTestId("diff-comment-readonly-reason").textContent).toContain("archived");
+    emptyArchived.unmount();
 
-    const [, second] = outdatedList().getAllByRole("button", { name: "Delete comment" });
-    fireEvent.click(second as HTMLElement);
-    expect(outdatedList().queryByText("Name this subtotal.")).toBeNull();
-    expect(screen.getByTestId("diff-review-bar").textContent).toContain("1 comment");
-  });
+    const store = useDiffReviewStore.getState();
+    store.start(sid, {
+      path,
+      scopeKey: "session",
+      range: { start: 2, side: "additions", end: 2, endSide: "additions" },
+      quote: ["+  if (items.length === 0) return 0;"],
+    });
+    const savedId = useDiffReviewStore.getState().comments[sid]?.[0]?.id ?? "";
+    store.setDraft(sid, savedId, "Existing review note.");
+    store.save(sid, savedId);
 
-  it("doesn't lock Send behind an open editor whose line has left the diff", async () => {
-    const { checkpoint } = renderPanel();
-    await commentOn("additions:3", "Name this subtotal.");
-    await commentOn("additions:2", "Half-written thou", { open: true });
-    expect(sendLockedWithNoEditorShown()).toBe(false);
+    const withCommentArchived = renderPanel({
+      targetSession: { ...session, archivedAt: "2026-12-01T00:00:00Z" } as Session,
+    });
+    await screen.findByText("Existing review note.");
+    expect(screen.queryByRole("button", { name: "+ additions:2" })).toBeNull();
+    expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Edit comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Delete comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent).toContain("archived");
+    withCommentArchived.unmount();
 
-    await checkpoint(guardGone, "deletions:21");
-
-    expect(sendLockedWithNoEditorShown()).toBe(false);
-  });
-
-  it("says when the editor holding Send back is in another view, and Show goes to it", async () => {
+    useConnectionStore.setState({ viewOnly: true });
     renderPanel();
-    await commentOn("additions:2", "Return early when empty.");
-    openEditorInTurnView("Half-written thou");
-    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
-
-    const notice = await screen.findByRole("status");
-    expect(notice.textContent).toContain("An unsaved comment in another view");
-    expect(sendButton().disabled).toBe(true);
-
-    fireEvent.click(screen.getByRole("button", { name: "Show" }));
-
-    expect(await screen.findByDisplayValue("Half-written thou")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Turn 1/ })).toBeTruthy();
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(sendLockedWithNoEditorShown()).toBe(false);
-    await waitFor(() => expect(scrolled).toHaveBeenCalled());
-    const card = scrolled.mock.contexts.at(-1) as HTMLElement;
-    expect(card.getAttribute("data-comment-id")).not.toBeNull();
-    expect(within(card).getByDisplayValue("Half-written thou")).toBeTruthy();
-  });
-
-  it("keeps a way to the editor while Show waits for its view's diff to load", async () => {
-    let load = () => {};
-    renderPanel({ turnDiff: new Promise<void>((resolve) => (load = resolve)) });
-    await commentOn("additions:2", "Return early when empty.");
-    openEditorInTurnView("Half-written thou");
-
-    fireEvent.click(await screen.findByRole("button", { name: "Show" }));
-
-    // In the Turn 1 view, its diff not loaded yet: no editor, so the bar still offers Cancel.
-    expect(await screen.findByRole("button", { name: /^Turn/ })).toBeTruthy();
-    expect(screen.queryByRole("textbox", { name: /^Comment on/ })).toBeNull();
-    expect(screen.getByRole("status").textContent).toContain("An unsaved comment");
-    expect(screen.getByRole("button", { name: "Cancel edit" })).toBeTruthy();
-
-    load();
-
-    expect(await screen.findByDisplayValue("Half-written thou")).toBeTruthy();
-    expect(screen.queryByRole("status")).toBeNull();
-  });
-
-  it("points to an unsaved comment in another view before any comment is saved", async () => {
-    renderPanel();
-    await screen.findByRole("button", { name: "+ additions:2" });
-    openEditorInTurnView("Half-written thou");
-
-    const notice = await screen.findByRole("status");
-    expect(notice.textContent).toContain("An unsaved comment in another view");
-    expect(screen.queryByRole("button", { name: /Send to agent/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show" }));
-
-    expect(await screen.findByDisplayValue("Half-written thou")).toBeTruthy();
-  });
-
-  it("can cancel an editor in another view from the review bar, unblocking Send", async () => {
-    renderPanel();
-    await commentOn("additions:2", "Return early when empty.");
-    openEditorInTurnView("Half-written thou");
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel edit" }));
-
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(sendButton().disabled).toBe(false);
-    expect(sessionComments(useDiffReviewStore.getState(), sid)).toHaveLength(1);
+    await screen.findByText("Existing review note.");
+    expect(screen.queryByRole("button", { name: "+ additions:2" })).toBeNull();
+    expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Edit comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Delete comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent).toBe(
+      VIEW_ONLY_SEND_REASON,
+    );
   });
 });

@@ -72,9 +72,53 @@ function capWorkersWhenBusy(): Promise<void> {
   return run.codedenBusyCheck;
 }
 
+const VALUE_FLAGS = new Set(
+  [
+    "-c -p -r -t --config --configLoader --testNamePattern --project --reporter --root --dir",
+    "--environment --pool --mode --maxWorkers --maxConcurrency --shard --outputFile --sequence",
+    "--retry --repeats --bail --testTimeout --hookTimeout --teardownTimeout --slowTestThreshold",
+    "--exclude --coverage.exclude --changed --diff --vmMemoryLimit --execArgv --fsModuleCachePath",
+    "--attachmentsDir --tagsFilter --browser --experimental",
+  ]
+    .join(" ")
+    .split(" "),
+);
+
+const SUBCOMMANDS = new Set(["run", "watch", "bench", "related", "list", "typecheck"]);
+const GLOB_OR_REGEX_META = /[*?[\]{}()|^$+]/;
+const SINGLE_TEST_FILE = /(?:^|[/\\])[^/\\]*[A-Za-z0-9_-]\.(?:test|spec)\.[cm]?[jt]sx?$/;
+
+function isSingleTestFileRun(args: string[]): boolean {
+  const files: string[] = [];
+  let skipNext = false;
+  let sawSubcommand = false;
+  for (const arg of args) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (arg === "--") break;
+    if (VALUE_FLAGS.has(arg)) {
+      skipNext = true;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    if (files.length === 0 && !sawSubcommand && SUBCOMMANDS.has(arg)) {
+      if (arg === "related") return false;
+      sawSubcommand = true;
+      continue;
+    }
+    files.push(arg);
+  }
+  if (files.length !== 1) return false;
+  const target = files[0];
+  return !GLOB_OR_REGEX_META.test(target) && SINGLE_TEST_FILE.test(target);
+}
+
 async function checkBusy(): Promise<void> {
   if (process.env.VITEST_MAX_WORKERS) return;
   if (process.argv.some((arg) => arg.startsWith("--maxWorkers"))) return;
+  if (isSingleTestFileRun(process.argv.slice(2))) return;
   const idle = await idleShare(300);
   if (idle >= 0.5) return;
   const workers = Math.max(2, Math.floor(availableParallelism() / 4));

@@ -7,11 +7,10 @@ use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
+use crate::post_merge_watch::{LimitsWriter, limits_to_store};
 use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
@@ -87,17 +86,10 @@ pub struct QaArtifactInput<'a> {
     pub bytes: i64,
 }
 
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339()
-}
-
-pub fn now_millis() -> i64 {
-    Utc::now().timestamp_millis()
-}
-
-pub fn new_uuid() -> String {
-    Uuid::new_v4().to_string()
-}
+pub use af_desk_db_core::{
+    append_event_on_conn, append_serialized_event_on_conn, new_uuid, now_iso, now_millis,
+    sha256_lower_hex, with_write_tx,
+};
 
 pub fn slugify(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -117,41 +109,6 @@ pub fn slugify(input: &str) -> String {
     } else {
         trimmed
     }
-}
-
-pub fn append_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &Value,
-) -> Result<i64, DbError> {
-    append_serialized_event_on_conn(conn, session_id, event_type, payload)
-}
-
-fn append_serialized_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &impl serde::Serialize,
-) -> Result<i64, DbError> {
-    let payload_str = serde_json::to_string(payload)?;
-    let ts = now_iso();
-    conn.execute(
-        "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
-        params![session_id, event_type, payload_str, ts],
-    )?;
-    let seq = conn.last_insert_rowid();
-    if let Some(sid) = session_id {
-        conn.execute(
-            "INSERT INTO session_event_head (session_id, seq, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_id) DO UPDATE SET
-               seq = MAX(session_event_head.seq, excluded.seq),
-               updated_at = excluded.updated_at",
-            params![sid, seq, now_millis()],
-        )?;
-    }
-    Ok(seq)
 }
 
 pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
@@ -187,29 +144,6 @@ fn write_atomic_json_file(path: &Path, val: &Value, durable: bool) -> Result<(),
         let _ = fs::remove_file(tmp);
     }
     result
-}
-
-pub fn sha256_lower_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-pub(crate) fn with_write_tx<T>(
-    conn: &Connection,
-    f: impl FnOnce(&Connection) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f(conn) {
-        Ok(val) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
@@ -443,7 +377,17 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
+        self.update_project_as(id, patch, LimitsWriter::OWNER)
+    }
+
+    pub fn update_project_as(
+        &self,
+        id: &str,
+        patch: &Value,
+        writer: LimitsWriter,
+    ) -> Result<ProjectRecord, DbError> {
         let no_comment_policy =
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
@@ -470,6 +414,15 @@ impl DeskDb {
                         "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ks), now, pid],
                     )?;
+                    if ks {
+                        let _ = crate::completion_checks::record_stop_for_project_on_conn(
+                            tx,
+                            &pid,
+                            crate::completion_checks::STOP_PROJECT_PAUSED,
+                            Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                            &now,
+                        )?;
+                    }
                 }
                 if let Some(ncp) = no_comment_policy {
                     tx.execute(
@@ -550,11 +503,11 @@ impl DeskDb {
                     });
                 }
                 if let Some(val) = patch_clone.get("factoryLimits") {
-                    let s = if val.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(val)?)
-                    };
+                    let stored = get_project_on_conn(tx, &pid)?.factory_limits;
+                    let s = limits_to_store(stored.as_ref(), val, writer)?
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![s, now, pid],
@@ -720,7 +673,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the local Desk owner can modify LSP or bot memory restore settings."
+                message: "Only the local Nara owner can modify LSP or bot memory restore settings."
                     .into(),
             });
         }
@@ -733,7 +686,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the Desk owner can modify policy or opt-in settings.".into(),
+                message: "Only the Nara owner can modify policy or opt-in settings.".into(),
             });
         }
         crate::settings::validate_settings_patch(patch)?;
@@ -931,23 +884,7 @@ impl DeskDb {
     }
 
     pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
-                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at,
-                        default_display_number, display_alias, auth_generation
-                 FROM provider_accounts
-                 WHERE archived_at IS NULL
-                 ORDER BY priority ASC, created_at ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_provider_account_json)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_provider_accounts_on_conn)
     }
 
     pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
@@ -1435,7 +1372,7 @@ impl DeskDb {
                             return Err(DbError::Forbidden {
                                 code: "owner_required",
                                 message:
-                                    "Only the Desk owner can manage direct API provider accounts."
+                                    "Only the Nara owner can manage direct API provider accounts."
                                         .to_string(),
                             });
                         }
@@ -2153,10 +2090,6 @@ impl DeskDb {
         })
     }
 
-    pub fn prune_orphaned_home_bound_turns(&self) -> Result<usize, DbError> {
-        self.with_conn(prune_orphaned_home_bound_turns_on_conn)
-    }
-
     pub fn set_automation_schedule_flag(
         &self,
         automation_id: &str,
@@ -2359,10 +2292,13 @@ impl DeskDb {
         let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
+                let changed = tx.execute(
+                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5 AND (?1 <> 'cancelled' OR status IN ('queued', 'running'))",
                     params![status, session_id, err_json, finished_at, run_id],
                 )?;
+                if changed == 0 {
+                    return Ok(());
+                }
                 let ev = match status {
                     "completed" => "automation.run.completed",
                     "failed" => "automation.run.failed",
@@ -2961,6 +2897,17 @@ impl DeskDb {
     }
 
     pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
+        self.find_github_pr_scoped(pr_ref, project_id, |row_pid, eff_pid| {
+            eff_pid.is_none_or(|pid| row_pid == pid)
+        })
+    }
+
+    pub fn find_github_pr_scoped(
+        &self,
+        pr_ref: &str,
+        project_id: Option<&str>,
+        mut project_matches: impl FnMut(&str, Option<&str>) -> bool,
+    ) -> Result<Value, DbError> {
         let trimmed = pr_ref.trim().trim_matches('/');
         if trimmed.is_empty() {
             return Err(DbError::InvalidInput {
@@ -3018,7 +2965,9 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .filter(|pr| {
-                    eff_pid.is_none_or(|pid| pr["projectId"].as_str() == Some(pid))
+                    pr["projectId"]
+                        .as_str()
+                        .is_some_and(|row_pid| project_matches(row_pid, eff_pid))
                         && suffix.as_deref().is_none_or(|sfx| {
                             pr["url"]
                                 .as_str()
@@ -3112,15 +3061,30 @@ impl DeskDb {
     }
 
     pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {
+        self.list_qa_requests_matching(|_| true)
+    }
+
+    pub fn list_qa_requests_matching(
+        &self,
+        mut keep: impl FnMut(&Value) -> bool,
+    ) -> Result<Vec<Value>, DbError> {
         let mono = now_mono_ms();
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             let sql = format!("SELECT {QA_REQUEST_COLS} FROM qa_requests ORDER BY created_at DESC");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], row_to_qa_request_json)?;
+            let mut node_online_cache = HashMap::new();
             let mut out = Vec::new();
             for row in rows {
-                out.push(hydrate_qa_request_on_conn(conn, row?)?);
+                let req = row?;
+                if keep(&req) {
+                    out.push(hydrate_qa_request_on_conn(
+                        conn,
+                        req,
+                        Some(&mut node_online_cache),
+                    )?);
+                }
             }
             Ok(out)
         })
@@ -3746,6 +3710,24 @@ impl DeskDb {
     }
 }
 
+pub(crate) fn list_provider_accounts_on_conn(conn: &Connection) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                default_effort, created_at, updated_at, archived_at,
+                default_display_number, display_alias, auth_generation
+         FROM provider_accounts
+         WHERE archived_at IS NULL
+         ORDER BY priority ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_provider_account_json)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let default_display_number = r.get::<_, i64>(15).unwrap_or(1).max(1);
     let display_alias: Option<String> = r.get::<_, Option<String>>(16).unwrap_or(None);
@@ -4319,7 +4301,11 @@ fn row_to_qa_attempt_json(
     }))
 }
 
-fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value, DbError> {
+fn hydrate_qa_request_on_conn(
+    conn: &Connection,
+    mut req: Value,
+    node_online_cache: Option<&mut HashMap<(String, Vec<String>), bool>>,
+) -> Result<Value, DbError> {
     let request_id = req
         .get("requestId")
         .and_then(Value::as_str)
@@ -4345,7 +4331,17 @@ fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value
                 .collect()
         })
         .unwrap_or_default();
-    let node_online = is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?;
+    let node_online = match node_online_cache {
+        Some(cache) => match cache.entry((project_id, required_platforms)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let online =
+                    is_any_qa_node_online_for_request(conn, &entry.key().0, &entry.key().1)?;
+                *entry.insert(online)
+            }
+        },
+        None => is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?,
+    };
     let mut artifacts_by_attempt = load_qa_artifacts_grouped(conn, &request_id, None)?;
     let sql = format!(
         "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC"
@@ -4379,7 +4375,7 @@ fn get_qa_request_on_conn(conn: &Connection, request_id: &str) -> Result<Value, 
             code: "qa_request_not_found",
             message: format!("No QA request {request_id}"),
         })?;
-    hydrate_qa_request_on_conn(conn, req)
+    hydrate_qa_request_on_conn(conn, req, None)
 }
 
 pub(crate) fn list_qa_requests_for_room_on_conn(
@@ -4393,9 +4389,21 @@ pub(crate) fn list_qa_requests_for_room_on_conn(
     let rows = stmt.query_map([room_id], row_to_qa_request_json)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(hydrate_qa_request_on_conn(conn, row?)?);
+        out.push(hydrate_qa_request_on_conn(conn, row?, None)?);
     }
     Ok(out)
+}
+
+pub(crate) fn count_qa_requests_for_room_on_conn(
+    conn: &Connection,
+    room_id: &str,
+) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM qa_requests WHERE room_id = ?1",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
 }
 
 pub(crate) fn get_qa_attempt_on_conn(
@@ -4758,13 +4766,18 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    let disabled = disabled_providers_from_settings(&base);
     if crate::settings::read_provider_allowlist(&base).is_some() {
+        let (changed, truncated) =
+            enroll_new_providers_on_conn(tx, data_dir, &mut base, &disabled)?;
+        if changed {
+            persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
+        }
         return Ok(crate::settings::ProviderPolicySeed {
             settings: base,
-            truncated: Vec::new(),
+            truncated,
         });
     }
-    let disabled = disabled_providers_from_settings(&base);
     let (models_by_provider, accounts_by_provider) =
         collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
     let mut groups = Vec::new();
@@ -4789,16 +4802,100 @@ fn ensure_initial_provider_policy_seeded_on_conn(
         providers.insert("allowlist".to_string(), val);
     }
     crate::settings::normalize_provider_policy_in_place(&mut base);
-    match announce {
-        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, &base)?,
-        SeedAnnounce::Silent => {
-            write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
-        }
-    }
+    write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+    persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
     Ok(crate::settings::ProviderPolicySeed {
         settings: base,
         truncated,
     })
+}
+
+fn persist_seeded_settings_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+    announce: SeedAnnounce,
+) -> Result<(), DbError> {
+    match announce {
+        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, settings),
+        SeedAnnounce::Silent => {
+            write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
+        }
+    }
+}
+
+const ALLOWLIST_SEED_RECORD_KEY: &str = "provider_allowlist_seeded";
+
+fn read_allowlist_seed_record_on_conn(conn: &Connection) -> Result<BTreeSet<String>, DbError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [ALLOWLIST_SEED_RECORD_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match stored {
+        Some(raw) => Ok(serde_json::from_str(&raw)?),
+        None => Ok(af_protocol::providers::ALLOWLIST_PREDATES_SEED_RECORD_IDS
+            .iter()
+            .map(ToString::to_string)
+            .collect()),
+    }
+}
+
+fn write_allowlist_seed_record_on_conn<S: AsRef<str>>(
+    conn: &Connection,
+    providers: impl IntoIterator<Item = S>,
+) -> Result<(), DbError> {
+    let ids: BTreeSet<String> = providers
+        .into_iter()
+        .map(|id| id.as_ref().to_string())
+        .collect();
+    set_policy_flag_on_tx(
+        conn,
+        ALLOWLIST_SEED_RECORD_KEY,
+        &serde_json::to_string(&ids)?,
+        Utc::now().timestamp_millis(),
+    )
+}
+
+fn enroll_new_providers_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &mut Value,
+    disabled: &[String],
+) -> Result<(bool, Vec<crate::settings::ProviderAllowlistTruncation>), DbError> {
+    let mut seeded = read_allowlist_seed_record_on_conn(tx)?;
+    let recorded = seeded.len();
+    let unseeded: Vec<&str> = crate::settings::TRANSIT_PROVIDER_IDS
+        .iter()
+        .copied()
+        .filter(|id| !seeded.contains(*id))
+        .collect();
+    if unseeded.is_empty() {
+        return Ok((false, Vec::new()));
+    }
+    let (models, accounts) = collect_seed_models_and_accounts_on_conn(tx, data_dir, settings);
+    let mut changed = false;
+    let mut truncated = Vec::new();
+    for id in unseeded {
+        if !crate::settings::is_provider_disabled(id, disabled) {
+            let group = provider_allowlist_group(id, &models[id], &accounts[id]);
+            let (added, cut) = append_allowlist_groups(settings, vec![group]);
+            changed |= added;
+            truncated.extend(cut);
+            let enrolled = crate::settings::read_provider_allowlist(settings)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.provider == id));
+            if !enrolled {
+                continue;
+            }
+        }
+        seeded.insert(id.to_string());
+    }
+    if seeded.len() > recorded {
+        write_allowlist_seed_record_on_conn(tx, &seeded)?;
+    }
+    Ok((changed, truncated))
 }
 
 fn bump_provider_account_key_generation_on_conn(
@@ -4969,14 +5066,41 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    crate::settings_names::validate_changed_settings(
+        patch,
+        &base,
+        &crate::settings::read_usage_settings_json(data_dir),
+    )?;
+    if let Some(patch_projects) = patch.get("projects").and_then(Value::as_object)
+        && let Some(base_projects) = base.get("projects").and_then(Value::as_object)
+    {
+        for (pid, val) in patch_projects {
+            if val.is_null()
+                && base_projects
+                    .get(pid)
+                    .and_then(Value::as_object)
+                    .is_some_and(|e| e.contains_key("completionChecks"))
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: format!(
+                        "projects.{pid}.completionChecks cannot be removed via PATCH /api/settings"
+                    ),
+                });
+            }
+        }
+    }
     let prev_disabled = disabled_providers_from_settings(&base);
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
+    crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
     crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::sync_compaction_fields(&mut base, Some(patch));
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
     crate::settings::normalize_provider_policy_in_place(&mut base);
@@ -4991,6 +5115,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
             tx,
             &next_disabled,
             &newly_disabled,
+        )?;
+        crate::completion_checks::record_stop_for_providers_on_conn(
+            tx,
+            &newly_disabled,
+            &now_iso(),
         )?;
     }
     let explicit_allowlist = patch
@@ -5021,6 +5150,9 @@ fn apply_settings_patch_on_conn_with_reply_style(
                 .into_iter()
                 .map(|p| provider_allowlist_group(p, &models[p], &accounts[p]))
                 .collect();
+            if crate::settings::read_provider_allowlist(&base).is_none() {
+                write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+            }
             let (_, truncated) = append_allowlist_groups(&mut base, groups);
             log_allowlist_truncation("owner_provider_enable", &truncated);
         }
@@ -5062,7 +5194,7 @@ pub(crate) fn write_settings_file_best_effort(data_dir: &Path, settings: &Value)
     let _ = write_atomic_json_file(&data_dir.join("settings.json"), settings, true);
 }
 
-fn persist_settings_on_conn(
+pub(crate) fn persist_settings_on_conn(
     tx: &Connection,
     data_dir: &Path,
     settings: &Value,
@@ -5093,7 +5225,7 @@ fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
-fn is_map_delete_container(path: &[&str]) -> bool {
+pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]

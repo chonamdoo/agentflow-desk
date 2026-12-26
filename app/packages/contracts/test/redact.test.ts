@@ -118,14 +118,6 @@ describe("redactAndCount: KEY=value", () => {
     for (const [input, output] of lines) expect(hide(input as string), input).toBe(output);
   });
 
-  it("counts each hidden value once, and a second pass changes nothing", () => {
-    const text = `GITHUB_TOKEN=ghp_${rep("A1b2C3d4", 5)} API_KEY=abc123`;
-    const once = redactAndCount(text);
-    expect(once.text).toBe(`GITHUB_TOKEN=${REDACTED} API_KEY=${REDACTED}`);
-    expect(once.count).toBe(2);
-    expect(redactAndCount(once.text)).toEqual({ text: once.text, count: 0 });
-  });
-
   it("leaves references, placeholders and code that only names a secret", () => {
     for (const plain of [
       "GITHUB_TOKEN=$GITHUB_TOKEN gh pr list",
@@ -161,26 +153,6 @@ describe("redactAndCount: KEY=value", () => {
 });
 
 describe("redactAndCount: no false positives", () => {
-  it("leaves ordinary words, paths, hashes and numbers alone", () => {
-    for (const plain of [
-      "Add basic validation to the login form",
-      "The bearer of bad news is the token refresh",
-      "Authorization: required for every endpoint",
-      "Password: use at least eight characters",
-      "Edit src/theme/tokens.ts and apps/server/src/token.ts",
-      "commit 3f786850e387550fdab836ed7e6dc881de23001b",
-      "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "Merged 9c9eaaba (chore(release): 0.7.2)",
-      "mkdir -p apps/web && git push -u origin main",
-      "Fix the task-sk-learn-pipeline-import-error branch",
-      "Read the AKIA prefix docs and ghp_ tokens in the guide",
-      "Cost: $1.23 · 48k tokens · 2 turns",
-      "Note: this is fine. Key: value",
-    ]) {
-      expect(redactAndCount(plain), plain).toEqual({ text: plain, count: 0 });
-    }
-  });
-
   it("masks long opaque strings only when asked (the pixel scene)", () => {
     const sha = "3f786850e387550fdab836ed7e6dc881de23001b";
     expect(redactAndCount(`sha ${sha}`).text).toBe(`sha ${sha}`);

@@ -786,6 +786,7 @@ done
     );
     *srv.state
         .batch3_state
+        .env
         .test_provider_bin
         .lock()
         .expect("lock") = Some(fake_agy);
@@ -809,7 +810,7 @@ done
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&srv.state.batch3_state),
+        state: Arc::clone(&srv.state.batch3_state.session),
         realtime: Arc::clone(&srv.state.batch4_state),
         data_dir: srv.data_dir.clone(),
         session: sess_err.clone(),
@@ -911,6 +912,7 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
         "fake-claude",
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 cfg=""
 prev=""
@@ -930,7 +932,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
             claude_capture.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(claude_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(claude_cli);
 
     let (sess_c, _) = db
         .create_session(
@@ -952,7 +954,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_c.clone(),
@@ -1012,7 +1014,7 @@ done
             agy_log.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(agy_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(agy_cli);
     let (sess_a, _) = db
         .create_session(
             &json!({
@@ -1033,7 +1035,7 @@ done
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_a.clone(),
@@ -1064,6 +1066,7 @@ done
         "fake-codex",
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 for a in "$@"; do
   printf '%s\n' "$a" >> "{}"
@@ -1076,7 +1079,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             codex_env_log.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(codex_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(codex_cli);
     let (sess_x, _) = db
         .create_session(
             &json!({
@@ -1097,7 +1100,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_x.clone(),
@@ -1658,6 +1661,7 @@ done
     fn write_recording_provider_cli(path: &Path, root: &Path) {
         let script = format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 ROOT='{}'
 case "${{1:-}}" in

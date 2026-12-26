@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::skill_script_approvals::SkillScripts;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 use crate::write_bots::{canonical_json_string, inspect_text_clean};
 
@@ -36,6 +37,12 @@ pub struct SkillTreeFile {
     pub bytes: u64,
     pub sha256: String,
     pub executable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkillActivation {
+    Activated(Value),
+    ApprovalRequired(Value),
 }
 
 fn inspect_json_clean(raw: &str) -> Result<(), DbError> {
@@ -194,7 +201,7 @@ pub(crate) fn check_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     if matches!(val.as_deref(), Some("1") | Some("true") | Some("on")) {
         return Err(DbError::Forbidden {
             code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         });
     }
     Ok(())
@@ -1617,7 +1624,16 @@ impl DeskDb {
         &self,
         bot_id: &str,
         input: &Value,
-    ) -> Result<Value, DbError> {
+    ) -> Result<SkillActivation, DbError> {
+        self.activate_bot_skill_for_session(bot_id, input, true)
+    }
+
+    pub fn activate_bot_skill_for_session(
+        &self,
+        bot_id: &str,
+        input: &Value,
+        scripts_in_scope: bool,
+    ) -> Result<SkillActivation, DbError> {
         let run_id = json_str(input, "runId", "run_id")
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1651,12 +1667,6 @@ impl DeskDb {
         if let Some(ref said) = script_approval_id {
             inspect_text_clean(said)?;
         }
-        let actor = json_str(input, "actor", "actor")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("owner")
-            .to_string();
-        inspect_text_clean(&actor)?;
 
         let (actual_tree_sha256, files) = compute_skill_tree_sha256(skill_dir)?;
         if !files.iter().any(|f| f.rel_path == "SKILL.md") {
@@ -1667,19 +1677,7 @@ impl DeskDb {
         }
         let (instructions_bytes, _) = validate_skill_md_file(skill_dir)?;
 
-        let script_files: Vec<(String, String)> = files
-            .iter()
-            .filter(|f| f.executable)
-            .map(|f| (f.rel_path.clone(), f.sha256.clone()))
-            .collect();
-        if !script_files.is_empty() && script_approval_id.is_none() {
-            return Err(DbError::Forbidden {
-                code: "script_execution_not_approved",
-                message: format!(
-                    "Skill {skill_id} contains executable or script files and requires explicit scriptApprovalId"
-                ),
-            });
-        }
+        let script_files: Vec<&SkillTreeFile> = files.iter().filter(|f| f.executable).collect();
 
         let bot = self.get_bot(bot_id)?;
         let resolved_bot_id = bot
@@ -1785,47 +1783,41 @@ impl DeskDb {
                     }
                 }
 
+                let mut kept_approval_id = None;
                 if !script_files.is_empty() {
-                    let Some(ref said) = script_approval_id else {
+                    if !scripts_in_scope {
                         return Err(DbError::Forbidden {
-                            code: "script_execution_not_approved",
-                            message: "Executable skill files require scriptApprovalId".to_string(),
-                        });
-                    };
-                    let expected_script_sha = compute_script_execution_binding_sha256(
-                        &resolved_bot_id,
-                        &skill_id,
-                        &pinned_tree_sha256,
-                        &script_files,
-                    );
-                    let changed = tx.execute(
-                        "UPDATE bot_approvals \
-                         SET status = 'consumed', approved_at = COALESCE(approved_at, ?1), consumed_at = ?1, approved_by = ?2 \
-                         WHERE approval_id = ?3 AND bot_id = ?4 AND run_id = ?5 AND action_class = 'write_scoped' \
-                         AND payload_sha256 = ?6 AND policy_epoch = ?7 \
-                         AND status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at > ?1 \
-                         AND (channel IS NULL OR lower(channel) != 'email')",
-                        params![
-                            now,
-                            actor,
-                            said,
-                            resolved_bot_id,
-                            run_id,
-                            expected_script_sha,
-                            live_epoch
-                        ],
-                    )?;
-                    if changed != 1 {
-                        return Err(DbError::Conflict {
-                            code: "script_approval_rejected",
-                            message: format!(
-                                "Script approval {said} missing, expired, mismatched, or already consumed"
-                            ),
+                            code: "project_forbidden",
+                            message: "This session is not permitted to access this bot's project."
+                                .to_string(),
                         });
                     }
+                    let scripts = SkillScripts {
+                        bot_id: &resolved_bot_id,
+                        run_id: &run_id,
+                        skill_id: &skill_id,
+                        tree_sha256: &pinned_tree_sha256,
+                        policy_epoch: live_epoch,
+                        files: &script_files,
+                    };
+                    let Some(kept) =
+                        scripts.kept_approval_on_tx(tx, script_approval_id.as_deref())?
+                    else {
+                        return match script_approval_id {
+                            Some(ref said) => Err(DbError::Conflict {
+                                code: "script_approval_rejected",
+                                message: format!(
+                                    "Script approval {said} is not approved for this skill content and policy"
+                                ),
+                            }),
+                            None => Ok(SkillActivation::ApprovalRequired(
+                                scripts.request_approval_on_tx(tx, now)?,
+                            )),
+                        };
+                    };
                     if catalog_manifest.is_some() {
-                        for (rel_path, file_sha) in &script_files {
-                            if rel_path.starts_with("scripts/") {
+                        for file in &script_files {
+                            if file.rel_path.starts_with("scripts/") {
                                 tx.execute(
                                     "INSERT INTO bot_skill_script_approvals \
                                      (bot_id, skill_id, rel_path, tree_sha256, script_sha256, approval_id, approved_by, approved_at) \
@@ -1836,16 +1828,17 @@ impl DeskDb {
                                     params![
                                         resolved_bot_id,
                                         skill_id,
-                                        rel_path,
+                                        file.rel_path,
                                         pinned_tree_sha256,
-                                        file_sha,
-                                        said,
-                                        now
+                                        file.sha256,
+                                        kept.approval_id,
+                                        kept.approved_at
                                     ],
                                 )?;
                             }
                         }
                     }
+                    kept_approval_id = Some(kept.approval_id);
                 }
 
                 let existing_act: Option<(i64, String, i64, i64)> = tx
@@ -1863,7 +1856,7 @@ impl DeskDb {
                             message: format!("Activated skill {skill_id} tree changed mid-run"),
                         });
                     }
-                    return Ok(json!({
+                    return Ok(SkillActivation::Activated(json!({
                         "ok": true,
                         "alreadyActive": true,
                         "runId": run_id,
@@ -1875,8 +1868,9 @@ impl DeskDb {
                         "instructionsBytes": existing_bytes,
                         "activatedAt": activated_at,
                         "scriptsApproved": !script_files.is_empty(),
+                        "scriptApprovalId": kept_approval_id,
                         "files": files
-                    }));
+                    })));
                 }
 
                 let active_count: i64 = tx.query_row(
@@ -1921,11 +1915,12 @@ impl DeskDb {
                         "skillId": skill_id,
                         "seq": next_seq,
                         "treeSha256": pinned_tree_sha256,
-                        "scriptsApproved": !script_files.is_empty()
+                        "scriptsApproved": !script_files.is_empty(),
+                        "scriptApprovalId": kept_approval_id
                     }),
                 )?;
 
-                Ok(json!({
+                Ok(SkillActivation::Activated(json!({
                     "ok": true,
                     "alreadyActive": false,
                     "runId": run_id,
@@ -1936,8 +1931,9 @@ impl DeskDb {
                     "treeSha256": pinned_tree_sha256,
                     "instructionsBytes": instructions_bytes,
                     "scriptsApproved": !script_files.is_empty(),
+                    "scriptApprovalId": kept_approval_id,
                     "files": files
-                }))
+                })))
             })
         })
     }

@@ -36,9 +36,9 @@
 
 ### 1.1 `R1-A + R3-1`: 컨텍스트 텔레메트리 정상화 및 Codex `last_token_usage` 별도 추출 `[Class A 영구 코어]`
 
-- **대상 경로**: `server-rs/crates/af-desk-db/src/{models.rs,read.rs}`, `server-rs/crates/af-desk-server/src/providers/codex.rs`, `experiments/desk-gpui/crates/desk-gpui/src/{main.rs,thread_pane.rs}`
+- **대상 경로**: `server-rs/crates/af-desk-db-core/src/models.rs`, `server-rs/crates/af-desk-db/src/read.rs`, `server-rs/crates/af-desk-server/src/providers/codex.rs`, `experiments/desk-gpui/crates/desk-gpui/src/{main.rs,thread_pane.rs}`
 - **관측 원인 (G1·G3)**:
-  - `af-desk-db/src/models.rs:367-371`의 `UsageSessionSummary`에는 `session_id`, `totals`, `turns`만 있고 `latest_turn_context_tokens`가 누락되어 `desk-protocol/src/usage.rs:433`이 항상 `None`으로 역직렬화됐다.
+  - `af-desk-db-core/src/models.rs:740`의 `UsageSessionSummary`에는 `session_id`, `totals`, `turns`만 있고 `latest_turn_context_tokens`가 누락되어 `desk-protocol/src/usage.rs:433`이 항상 `None`으로 역직렬화됐다.
   - `desk-gpui/src/main.rs:417-459`는 `None`일 때 `sum(input + cache_read + cache_write) / turns`로 폴백해 실측 세션 `ff9e4068-5639-4b2b-91d9-12c9cad17a65`(12행, turn 12 실제 `last_context_tokens = 47,929`)에서 `24,557,239 / 12 = 2,046,436` → `현재 누적 2.0M 토큰`으로 150K 배너(`thread_pane.rs:6739, 6760, 6812`)를 42.7배 오발화했다.
   - `providers/codex.rs:646-672`는 `total_token_usage`를 우선 반환하고 `last_token_usage`를 폴백으로만 사용해 Codex 19행 전부가 `last_context_tokens = 0`이었다.
 - **확정 결정**:
@@ -133,12 +133,12 @@
 | 항목 | 계층 | 보류 핵심 사유 | 연관 게이트 | 재개 조건 (모두 충족 시 착수) |
 |---|---|---|---|---|
 | **R1-B** (프로바이더 네이티브 압축 연동) | Class B / 어댑터 | 상주 스트림·RPC 기반 패턴과 달리 Desk는 one-shot CLI(`claude -p --resume`, `codex exec`) 호출 구조. G6에서 one-shot 온디맨드 압축 미지원 확인. 호스트 DC1·비밀 마스킹·스킬 재주입 보장 불가 | **G6**, **G2**, **S6+** | ① 업스트림 CLI의 one-shot 압축 공식 지원 또는 상주 스트림/app-server RPC 전환 결정 ② G2·R3-6(b) 원장 정합 완료 ③ 압축 직후 핀 스킬 재주입 회귀 시험 통과 |
-| **R1-C** (보조 LLM 요약 및 쓰기 세션 자동 reseed) | Class B 하네스 | 진행 중 쓰기 코딩 세션을 4 KiB 체크포인트+최근 6턴으로 끊으면 파일·도구 상태 유실 위험. 보조 LLM 요약은 비용·지연·오프라인 시험 부담 큼. G4 세분화 표본 부족(`N=8<20`) | **G4**, **G1/G3**, **S5** | ① R1-A+R3-1 완료로 전 프로바이더 단일 턴 점유량 안정 계측 ② G4 `(provider, source)`별 `N >= 20` 및 TTL 분포 확정 ③ 수동 `"요약 이어서 새 작업"` 버튼 또는 유휴+TTL 만료 한정 자동 reseed로 범위 축소 ④ 결정적 `af-checkpoint/2` 한계 실증 후 보조 LLM 재검토 |
+| **R1-C** (보조 LLM 요약 및 쓰기 세션 자동 reseed) | Class B 하네스 | 진행 중 쓰기 코딩 세션을 4 KiB 체크포인트+최근 6턴으로 끊으면 파일·도구 상태 유실 위험. 보조 LLM 요약은 비용·지연·오프라인 시험 부담 큼. G4 세분화 표본 부족(`N=8<20`) | **G4**, **G1/G3**, **S5** | ① R1-A+R3-1 완료로 전 프로바이더 단일 턴 점유량 안정 계측 ② G4 `(provider, source)`별 `N >= 20` 및 TTL 분포 확정 ③ 수동 `"요약 이어서 새 작업"` 버튼 또는 유휴+TTL 만료 한정 자동 reseed로 범위 축소 ④ 결정적 `af-checkpoint/2` 한계 실증 후 보조 LLM 재검토. **일부만 소유자 결정으로 예외(2026-12-23 승인, §6):** `쉬는 대화 미리 압축`만 진행한다. ②와 ④는 채워지지 않았고 ①은 확인하지 않았다. 나머지 R1-C는 계속 보류한다 |
 | **R2-1 본체** (실제 read-only `side-chat`·`review` 우측 패널) | Class A 격리 + UI | `sessions_inbox_orch.rs:140`은 세션 단위 락(`session_lock(&sid)`)뿐이며 spawn 시점 canonical worktree 1-writer 강제와 프로바이더 3종 read-only 강제 검증이 선결 필요 | **G5**, **R1-A**, **R3-3 결합** | ① R2-1 단계 0 및 R1-A+R3-1 완료 ② spawn 시점 canonical worktree 1-writer 락 구현 ③ Claude·Codex·Agy read-only 쓰기 차단 부정 시험 통과 ④ `ADR-0008` SSOT 기반 GPUI 우측 패널 슬롯·다크/라이트·실측 검증 ⑤ R3-3과 워크트리 비공유 보장 |
 | **R2-3** (격리 세션 2분할 뷰 + 자동 워크트리) | UI + 워크트리 정책 | 병렬 분할 터미널 워크스페이스 가시성을 안전하게 얻으려면 격리 워크트리 1:1 패턴이 필수이나, `+ 새 작업` 자동 워크트리 생성(디스크·빌드 캐시·merge-back) 정책과 2-slot `ThreadPane` 구독 2배 부하 설계가 선결 과제 | **R2-1 본체** | ① R2-1 본체 출하 후 병렬 모니터링 마찰 재측정 ② `+ 새 작업` 자동 워크트리 생성·캐시·merge-back 정책의 별도 ADR 승인 ③ 2-slot `ThreadPane`의 realtime/usage 구독 공유(중복 제거) 설계 |
 | **R3-2** (Claude·Codex 봇 및 룸 영구 `resume`) | 격리 정책 (소유자 게이트) | G9 확인 결과 `ADR-0015`(C1, §2.5, §3.2)가 저장소 경계(`CLAUDE_CONFIG_DIR` 외부 잔존·백업 제외·비밀 비잔존), B-2 결속, 미확보 오류 시그니처, 미측정 구독 가중치를 이유로 명시적 비활성 유지. G4 표본 부족(`N=8`) 및 대부분 `idle_gap >= 1h` | **G9**, **G4**, **G1/G3**, **D3** | ① `ADR-0015 §2.5` 요건(최소 2주 계측 + G4 `N >= 20` 및 TTL 이내 재호출 실익 입증) ② 외부 트랜스크립트 격리·파기·비밀 마스킹 설계(R2-1 child 격리와 통합 검토) ③ `CLAUDE_SESSION_NOT_FOUND_SIGNATURES` 및 Codex reseed 경로 검증 ④ 소유자 명시 승인 |
 | **R3-3** (QA/버그 봇 테스트 실행 티어) | 권한·샌드박스 (소유자 게이트) | `"읽기 전용 테스트"`는 모순(`cargo test`·`npm test` 등은 임의 코드 실행·디스크 쓰기 수반). 동일 워크트리 사용 시 R2-1 1-writer 붕괴. `ADR-0012`·`ADR-0016`의 `IsolationScope::Bot` 상한(`ReadOnlyExplorer`/`NoTools`)과 충돌 | **G9**, **R2-1 결합** | ① `"read-only test"` 개념 폐기 및 전용 격리 테스트 티어 재정의 ② 전용 `bot_worktrees` + 네트워크 차단 샌드박스 + `action_ticket`/소유자 승인 경계 설계 ③ `IMPLEMENTER-GUIDE §5` 멈추고 묻는 조건에 따른 소유자 사전 승인 |
-| **R3-6(b)** (`result.usage` vs `modelUsage` 및 비용 누적 원장 의미 버전 전환) | Class A 원장 정합 | G1에서 혼합 의미·`reported_cost_usd` 누적 중복 확정했으나, G2에서 실제 캡처된 멀티턴 `--resume` 비비밀 `stream-json` 픽스처가 0건. 의미 버전 없이 파서만 바꾸면 과거·신규 원장 집계가 오염됨 | **G2**, **G1** | ① 비비밀 실측 멀티턴 `--resume` Claude `stream-json` 샘플(성공·실패·타임아웃·재시드) 캡처 및 오프라인 픽스처 고정 ② `usage_ledger` 의미 버전 컬럼 마이그레이션 및 구간 분리 집계 구현 ③ 레거시 DB 업그레이드(`ADR-0020 D3`) 및 비용 중복 0건 회귀 시험 통과 |
+| **R3-6(b)** (`result.usage` vs `modelUsage` 및 비용 누적 원장 의미 버전 전환) | Class A 원장 정합 | G1에서 혼합 의미·`reported_cost_usd` 누적 중복 확정했으나, G2에서 실제 캡처된 멀티턴 `--resume` 비비밀 `stream-json` 픽스처가 0건. 의미 버전 없이 파서만 바꾸면 과거·신규 원장 집계가 오염됨 | **G2**, **G1** | ① 비비밀 실측 멀티턴 `--resume` Claude `stream-json` 샘플(성공·실패·타임아웃·재시드) 캡처 및 오프라인 픽스처 고정 ② `usage_ledger` 의미 버전 컬럼 마이그레이션 및 구간 분리 집계 구현 ③ 레거시 DB 업그레이드(`ADR-0020 D3`) 및 비용 중복 0건 회귀 시험 통과<br>**비용만 먼저 풂(2026-12-23 소유자 승인, #2676)**: CLI가 대화 전체의 누적 비용을 알리면 새 턴부터 앞 턴과의 차이만 저장한다. 기준값이 없거나 값이 줄어든 턴은 0이 아니라 모름(`NULL`)으로 둔다. ①~③은 나머지(`modelUsage` 폴백 토큰, 의미 버전 컬럼, 구간 분리 집계)에만 적용한다. 이미 저장된 행은 고치지 않는다. 그래서 `reported_cost_usd`에는 누적값인 옛 행과 차이만 담은 새 행이 섞여 있고, 열로는 구분되지 않는다. |
 
 ---
 
@@ -166,7 +166,7 @@
 
 | 게이트 | 검증 대상 | 실측 결과 (원시 코드 · 읽기 전용 DB · CLI `--help` 기준) | 판정 및 후속 영향 |
 |---|---|---|---|
-| **G1** | `ff9e4068-5639-4b2b-91d9-12c9cad17a65` 12행(`usage_ledger`) 행별 분석 (D1·D2) | • **Codex**(`gpt-6.2-astra`, 5행): `sum(in+cr+cw) = 11,789,414`(48.0%), 5행 전부 `last_context_tokens = 0`, `api_request_count = 1`, `reported_cost_usd = NULL`. Row 5(`in=181,126, cr=11,083,264`)는 `desk_flags['codex_cum:...']` 확인 결과 `apply_codex_cumulative_delta`(`write_usage.rs:298-408`)가 행 1–4 합계(`in=67,680, cr=457,344`)를 이미 차감한 단일 멀티스텝 턴 증가분.<br>• **Claude**(`claude-opus-5-5`, 7행): `sum(in+cr+cw) = 12,767,825`(52.0%). `r21(0.7302)` → `r26(2.4878)` → `r29(3.8862)` → `r37(5.2347)` → `r38 failed timeout(5.2347, r37과 비용 완전 중복, 8.38M 토큰)` → `r53(req=17, last_ctx=187,500 == in+cr+cw, cost=9.2490)` → `r58(req=15, last_ctx=47,929 == in+cr+cw, cost=0.6484 재설정)`.<br>• 보조 증거(`cda439ec`): 완료 4행 합계(`in=8, cr=20,253, cw=24,647, cost=0.2086`)가 후속 `failed` 행 60·61에 그대로 중복 기록됨. | **D1·D2 확정.** 동일 컬럼에 멀티스텝 턴 합계, 실패 턴 누적 `modelUsage` 폴백, 단일 스텝 `result.usage`가 혼재하고, Claude `reported_cost_usd`는 `PerTurnDelta`(`session_runner.rs:3642-3659`) 아래 차분 없이 누적 중복 합산됨 → `R1-A+R3-1` 즉시 진행, `R3-6(b)`는 G2+의미 버전으로 보류 |
+| **G1** | `ff9e4068-5639-4b2b-91d9-12c9cad17a65` 12행(`usage_ledger`) 행별 분석 (D1·D2) | • **Codex**(`gpt-6.2-astra`, 5행): `sum(in+cr+cw) = 11,789,414`(48.0%), 5행 전부 `last_context_tokens = 0`, `api_request_count = 1`, `reported_cost_usd = NULL`. Row 5(`in=181,126, cr=11,083,264`)는 `desk_flags['codex_cum:...']` 확인 결과 `apply_codex_cumulative_delta`(`af-desk-db-usage/src/write_usage.rs:393-537`)가 행 1–4 합계(`in=67,680, cr=457,344`)를 이미 차감한 단일 멀티스텝 턴 증가분.<br>• **Claude**(`claude-opus-5-5`, 7행): `sum(in+cr+cw) = 12,767,825`(52.0%). `r21(0.7302)` → `r26(2.4878)` → `r29(3.8862)` → `r37(5.2347)` → `r38 failed timeout(5.2347, r37과 비용 완전 중복, 8.38M 토큰)` → `r53(req=17, last_ctx=187,500 == in+cr+cw, cost=9.2490)` → `r58(req=15, last_ctx=47,929 == in+cr+cw, cost=0.6484 재설정)`.<br>• 보조 증거(`cda439ec`): 완료 4행 합계(`in=8, cr=20,253, cw=24,647, cost=0.2086`)가 후속 `failed` 행 60·61에 그대로 중복 기록됨. | **D1·D2 확정.** 동일 컬럼에 멀티스텝 턴 합계, 실패 턴 누적 `modelUsage` 폴백, 단일 스텝 `result.usage`가 혼재하고, Claude `reported_cost_usd`는 `PerTurnDelta`(`session_runner.rs:3642-3659`) 아래 차분 없이 누적 중복 합산됨 → `R1-A+R3-1` 즉시 진행, `R3-6(b)`는 G2+의미 버전으로 보류 |
 | **G2** | `server-rs/` 내 Claude `stream-json` 테스트 픽스처 | `tests/usage_ledger_e2e.rs`, `providers/claude.rs:947-1025`, `session_runner.rs:6584`에 **합성 픽스처만 존재**(실제 캡처된 멀티턴 `--resume` 비비밀 샘플 **0건**). 파서(`providers/claude.rs:515-565, 653-662, 670-746`)는 `total_cost_usd`를 그대로 읽고, `result.usage` 우선 후 `!snapshot.has_tokens()`일 때만 `modelUsage` 폴백. | **샘플 부재 확정.** `R3-6(b)` 원장 의미 전환 보류 유지 |
 | **G3** | `server-rs/` 내 Codex JSONL 픽스처 및 추출 경로 | 합성 픽스처만 존재(실측 멀티스텝 JSONL **0건**). `session_runner.rs:6742` 및 `providers/codex.rs:646-672, 689-704`에서 `extract_codex_token_count_usage`가 `total_token_usage`(`is_cumulative=true`)를 `last_token_usage`보다 우선 반환하고 `turn.completed.usage`가 덮어쓰며 `last_context_tokens`·`peak_context_tokens`를 전혀 채우지 않음. | **구조 확정.** `R1-A+R3-1`에서 `total_token_usage`와 별개로 `last_token_usage` 추출 경로 신설 |
 | **G4** | `usage_ledger`의 `cache_write_5m` vs `cache_write_1h` 및 `idle_gap_ms` 분포 | 전체 61행 중 **`cache_write_5m_tokens`는 61/61행 전부 `0`**. ADR-0015 이후 세분화 비영(non-zero) 행은 총 **`N = 8`**(`claude/bot` 5/5행 100% 1h `118,874`; `claude/user` 3/3행 100% 1h `12,713`; `claude/room` 16행은 전부 ADR-0015 이전; `codex` 19행 전부 `cw = 0`). `idle_gap_ms` 분포: `claude/bot`(6건 중 `<5m` 1건 7.5s, `5m..1h` **0건**, `>=1h` 5건 1.04h–23.99h), `claude/user`(5건 중 `<5m` 1건 실패 58.7s, `5m..1h` **0건**, `>=1h` 4건 1.24h–26.67h), `codex/bot`(2건: 94.6s, 23.97h). | **표본 미달(`N = 8 < 20`, `5m..1h` 0건).** 관측분은 100% 1h이나 통계적 근거 부족 → `R1-C`, `R3-2` 보류 유지 |
@@ -228,3 +228,45 @@
 
 1. **정기 리뷰 주기**: 메이저 프로바이더 모델·CLI 출시 시 또는 최소 **3~6개월 주기**로 `ADR-0002`/`ADR-0022`에 등록된 모든 Class B 하네스(`auto_mode_fallback`, `turn_context_dedup`, `work_items` 컴팩션 재주입, 선제 스킬 덤프 정책)의 실측 발동률과 절감 바이트를 재평가한다.
 2. **삭제 우선 원칙**: 업스트림 CLI·모델이 네이티브로 해결해 실익이 없거나 신모델 성능을 제약하는 규칙·하네스는 유지하지 않고 단일 diff로 삭제(Unship)하며, Class A 불변식(권한·격리·예산·증거 기반 원장·결정론적 CI)만 영구 코어로 남긴다.
+
+---
+
+## 6. `쉬는 대화 미리 압축` — 소유자 결정으로 예외 (2026-12-23 승인)
+
+> **승인됨(2026-12-23).** 소유자가 2026-12-22에 이 기능을 넣기로 결정했고 2026-12-23에 아래 문구와 `CONTRACTS.md` §48.4를 승인했다. 조건은 다음과 같다. 기본은 꺼짐이다. 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다(6.2).
+
+### 6.1 하는 일
+
+오래 쉰 긴 세션에 다음 메시지가 오면, 식은 캐시 전체를 다시 쓰지 않는다. 기존 재시드 경로로 요약과 최근 대화만 새 프로바이더 세션에 보낸다. 쉬는 동안에는 아무 일도 하지 않는다. 돌아오지 않는 대화에는 비용이 0이다.
+
+설정은 둘이다. `compaction.idleCompactEnabled`(기본 `false`)와 `compaction.idleCompactMinUsedPercent`(정수 40–90, 기본 50)다.
+
+### 6.2 재개 조건 대조
+
+| R1-C 재개 조건 | 상태 | 근거 |
+|---|---|---|
+| ① 전 프로바이더 단일 턴 점유량 안정 계측 | 확인 안 함 | 이 작업에서 다시 재지 않았다. 점유량이 `0`이거나 창 크기를 모르면 압축하지 않는다 |
+| ② `(provider, source)`별 `N >= 20`과 TTL 분포 확정 | **미충족. 소유자 결정으로 예외** | 마지막 실측은 `N = 8`이다(G4). 이 작업에서 운영 DB를 다시 재지 않았다 |
+| ③ 유휴와 TTL 만료로 범위 축소 | 충족 | 두 조건을 모두 만족할 때만 실행한다. 아래 6.3의 시험이 경계를 확인한다 |
+| ④ `af-checkpoint/2` 한계 실증 | **미충족. 소유자 결정으로 예외** | 새 LLM 요약은 넣지 않았다. 기존 재시드의 요약을 그대로 쓴다 |
+
+`R1-B`와 `ADR-0033` P2(프로바이더 CLI의 압축을 호스트가 거는 방식)는 재개하지 않는다. 이 기능은 CLI 압축이 아니라 호스트 재시드다.
+
+### 6.3 안전 경계
+
+- 캐시 수명은 직전 턴의 원장 값으로만 정한다. `cache_write_1h_tokens > 0`이면 1시간이다. 그 밖은 모두 모름이며 압축하지 않는다.
+- `cache_write_5m_tokens`만 있는 행은 수명으로 쓰지 않는다. 프로바이더가 수명을 알려 주지 않은 때에도 같은 값이 저장되어 둘을 구분할 수 없다.
+- 실행 중인 턴, 실행 중인 자식 세션, 승인·질문 대기, 끝나지 않은 직전 턴, `af` 결속 세션, 제공자 위임 세션은 제외한다.
+- 봇 대화는 이 설정을 받지 않는다(`CONTRACTS.md` §48).
+- 사용량 임계값도 함께 넘었으면 임계값 압축으로 한 번만 센다.
+
+### 6.4 남은 위험
+
+1. 재시드하면 프로바이더 세션 안의 파일 읽기와 도구 상태가 사라진다. 미완료 작업 목록과 핀 스킬은 기존 재주입 경로로 다시 보낸다.
+2. 절감액은 재지 않았다. 1시간 캐시를 쓴 `claude` 세션에서만 발동한다. `codex`와 `agy`는 수명을 기록하지 않아 발동하지 않는다.
+3. 새 세션의 첫 턴이 실패해도 예전 세션으로 돌아가지 않는다. 기존 재시드와 같다.
+
+### 6.5 Class와 삭제 조건
+
+- **Class B**다. 판정과 설정은 `af-desk-db/src/idle_compaction.rs` 한 곳에 둔다. 끄는 스위치는 `af-desk-server`에만 둔다(`af-desk-db`는 Class A라 스위치를 참조할 수 없다). `AFDESK_B_OFF=1`이면 턴 시작 때 판정하지 않고, 세션 사용량 응답에서도 `idle`을 뺀다.
+- **삭제 조건**은 둘 중 하나다. 프로바이더 CLI가 식은 캐시를 스스로 줄인다. 또는 출시 뒤 원장 표본 `N >= 20`에서 유휴 뒤 `cache_write` 절감이 확인되지 않는다.

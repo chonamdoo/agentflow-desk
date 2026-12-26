@@ -185,6 +185,26 @@ impl ProjectionWriter {
         &self.db_path
     }
 
+    pub fn recover_interrupted_write(&self) -> Result<(), DbError> {
+        let mut journal = self.db_path.clone().into_os_string();
+        journal.push("-journal");
+        if !is_plain_file(Path::new(&journal))
+            || !is_plain_file(&self.db_path)
+            || !has_valid_sqlite_header(&self.db_path)
+        {
+            return Ok(());
+        }
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        Ok(())
+    }
+
     pub fn apply_snapshot_json(&self, raw_json: &str) -> Result<ProjectionApplyReport, DbError> {
         let parsed: Value =
             serde_json::from_str(raw_json.trim()).map_err(|err| DbError::InvalidInput {
@@ -884,17 +904,7 @@ fn run_in_immediate_tx<T>(
     conn: &Connection,
     f: impl FnOnce() -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f() {
-        Ok(val) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
+    crate::write::with_write_tx(conn, |_| f())
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -955,6 +965,10 @@ fn is_existing_projection_db_intact(db_path: &Path) -> bool {
     conn.query_row("PRAGMA quick_check(1);", [], |r| r.get::<_, String>(0))
         .ok()
         .is_some_and(|v| v == "ok")
+}
+
+fn is_plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 fn has_valid_sqlite_header(db_path: &Path) -> bool {

@@ -1,5 +1,6 @@
 import { type AfPresetSummary, type AfProjectState, InboxItem } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
@@ -194,6 +195,51 @@ describe("M2 C20 UI components", () => {
     });
   });
 
+  it.each([
+    {
+      answer: { code: null, stdout: "", stderr: "Timed out", timedOut: true },
+      status: 504,
+      unconfirmed: true,
+    },
+    { answer: { ...cliSuccess, code: 2, stderr: "sha_mismatch" }, status: 200, unconfirmed: false },
+  ])("says a merge that ran out of time is unconfirmed: $status", async (reply) => {
+    const snapshot = await snapshotResponse({
+      id: project,
+      path: "/repos/project-1",
+      prs: [
+        {
+          run: "run-1",
+          sha: "0123456789abcdef0123456789abcdef01234567",
+          url: "https://github.com/org/repo/pull/99",
+          merged: false,
+        },
+      ],
+      runs: [{ run: "run-1", project, desired: "done", card_state: "PR_OPEN" }],
+      cards: [
+        { key: "card:1", origin: "card:1", run: "run-1", title: "PR", card_state: "PR_OPEN" },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("/api/af/merge")
+          ? Response.json(reply.answer, { status: reply.status })
+          : Response.json(snapshot),
+      ),
+    );
+    const unconfirmed = vi.spyOn(toast, "warning");
+    const failed = vi.spyOn(toast, "error");
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+    fireEvent.click(await screen.findByTestId("af-action-merge"));
+    await waitFor(() =>
+      expect(unconfirmed.mock.calls.length + failed.mock.calls.length).toBeGreaterThan(0),
+    );
+    expect(unconfirmed.mock.calls).toEqual(
+      reply.unconfirmed ? [["Could not confirm whether it was merged"]] : [],
+    );
+    expect(failed).toHaveBeenCalledTimes(reply.unconfirmed ? 0 : 1);
+  });
+
   it("shows presets in AfStartDialog and submits the selected preset name to /api/af/start", async () => {
     const presets: AfPresetSummary[] = [
       { name: "claude-deep", provider: "claude", model: "claude-opus-4-6", effort: "high" },
@@ -266,7 +312,7 @@ describe("M2 C20 UI components", () => {
 
   it("groups conflict inbox items under problems and renders overlapping file paths in AfInboxCard", async () => {
     const conflictItem = InboxItem.parse({
-      id: `af:${project}:conflict:run-1:run-2`,
+      id: `af:${project}:card-1:conflict`,
       kind: "conflict",
       status: "open",
       title: "Overlapping edits between run-1 and run-2",
@@ -285,8 +331,10 @@ describe("M2 C20 UI components", () => {
       resolution: {
         af: {
           project,
-          runs: ["run-1", "run-2"],
-          files: ["src/auth/login.ts", "src/routes/api.ts"],
+          cardKey: "card-1",
+          run: "run-1",
+          overlappingRuns: ["run-2"],
+          overlappingPaths: ["src/auth/login.ts", "src/routes/api.ts"],
         },
       },
     });
@@ -304,7 +352,7 @@ describe("M2 C20 UI components", () => {
 
     renderWithClient(<AfInboxCard item={conflictItem} />, createMockClient());
     const card = await screen.findByTestId(`af-inbox-entry-${conflictItem.id}`);
-    expect(card.textContent).toContain("파일 충돌");
+    expect(card.textContent).toContain("File conflict");
     const filesEl = within(card).getByTestId("af-inbox-conflict-files");
     expect(filesEl.textContent).toContain("src/auth/login.ts");
     expect(filesEl.textContent).toContain("src/routes/api.ts");
@@ -337,10 +385,16 @@ describe("M2 C20 UI components", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() => {
-      expect(send).toHaveBeenCalledWith("pm", "p-storefront", {
-        text: "Summarize running cards",
-        attachments: [],
-      });
+      expect(send).toHaveBeenCalledWith(
+        "pm",
+        "p-storefront",
+        {
+          text: "Summarize running cards",
+          attachments: [],
+        },
+        "queue",
+        { clientMessageId: expect.any(String) },
+      );
     });
   });
 });

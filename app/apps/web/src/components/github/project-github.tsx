@@ -41,7 +41,7 @@ import {
 import { toast } from "sonner";
 import { PrBadge } from "@/components/common/bits";
 import { ConflictCard, type ConflictOutcome } from "@/components/project/conflict-card";
-import { AUTONOMY, AUTONOMY_LEVELS, supportsReadOnly } from "@/components/thread/autonomy";
+import { AUTONOMY_LEVELS, supportsReadOnly } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -54,7 +54,9 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { ago } from "@/lib/format";
+import { invalidateGithubQueries } from "@/lib/github-checks";
 import { useI18n } from "@/lib/i18n";
 import {
   buildStartRequest,
@@ -156,6 +158,7 @@ function PrRow({
   onOpen: () => void;
   onRowKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
 }) {
+  const { lang, t } = useI18n();
   return (
     <li
       data-item-id={pr.id}
@@ -181,14 +184,16 @@ function PrRow({
             <span className="shrink-0 font-mono text-2xs tabular-nums text-[var(--fg3)]">
               #{pr.number}
             </span>
-            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-medium text-[var(--fg)]">
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
               {pr.title}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-3xs text-[var(--fg4)]">
             <span className="truncate">{pr.author ?? "unknown"}</span>
             <span className="max-w-full truncate">{pr.headBranch}</span>
-            <span className="tabular-nums">updated {ago(pr.updatedAt)}</span>
+            <span className="tabular-nums">
+              {t("time.updated", { ago: ago(pr.updatedAt, lang) })}
+            </span>
             <ReviewDecisionBadge decision={pr.reviewDecision} />
             <ChecksBadge checks={pr.checks} />
             {pr.sessionId && (
@@ -229,7 +234,7 @@ function IssueRow({
   onStart: () => void;
   onRowKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const inProgress = issue.sessionIds.length > 0;
   const stateTone = inProgress
     ? "var(--running)"
@@ -288,7 +293,7 @@ function IssueRow({
           >
             {issue.author ? (
               <>
-                <span className="grid size-4 place-items-center rounded-full bg-[var(--agent-3)] text-[9px] font-bold text-[var(--tile-bg)]">
+                <span className="grid size-4 place-items-center rounded-full bg-[var(--agent-3)] text-[length:var(--t-3xs)] font-bold text-[var(--tile-bg)]">
                   {authorInitial}
                 </span>
                 <span className="max-w-24 truncate">{issue.author}</span>
@@ -314,7 +319,7 @@ function IssueRow({
             </span>
           )}
 
-          <span className="tabular-nums">{ago(issue.updatedAt)}</span>
+          <span className="tabular-nums">{ago(issue.updatedAt, lang)}</span>
 
           {issue.sessionIds[0] && (
             <Link
@@ -482,6 +487,7 @@ function IssueStartDialog({
   issue: GithubIssue;
   onOpenChange: (open: boolean) => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -500,6 +506,7 @@ function IssueStartDialog({
   );
   const [providerId, setProviderId] = useState<string>(defaultResolved.provider?.id ?? "");
   const [autonomy, setAutonomy] = useState<AutonomyLevel>(defaultResolved.autonomy);
+  const capNote = useCapNote(useOwnerCap());
   const [serverConflict, setServerConflict] = useState<{
     record: ConflictRecord;
     request: StartSessionRequestInit;
@@ -703,8 +710,8 @@ function IssueStartDialog({
             >
               {availableLevels.map((lvl) => (
                 <option key={lvl} value={lvl}>
-                  {AUTONOMY[lvl].short}
-                  {AUTONOMY[lvl].label !== AUTONOMY[lvl].short ? ` · ${AUTONOMY[lvl].label}` : ""}
+                  {t(`composer.level.${lvl}`)}
+                  {capNote(lvl) ? ` · ${capNote(lvl)}` : ""}
                 </option>
               ))}
             </select>
@@ -718,7 +725,7 @@ function IssueStartDialog({
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancel
+            {t("ambient.cancel")}
           </Button>
           <Button
             data-testid="issue-start-confirm"
@@ -747,6 +754,7 @@ function ProjectGithubWorkspace({
   onSubTabChange?: (next: GithubSubTab) => void;
   hideSubTabs?: boolean;
 }) {
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const isKo = useLocaleStore((s) => s.language) === "ko";
@@ -799,7 +807,7 @@ function ProjectGithubWorkspace({
   });
   const sync = useMutation({
     mutationFn: () => client.github.sync(project.id),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["github"] }),
+    onSuccess: () => void invalidateGithubQueries(queryClient),
     onError: (e) => toast.error("Sync failed", { description: e.message }),
   });
 
@@ -1215,8 +1223,8 @@ function ProjectGithubWorkspace({
                 : "Sync failed"
               : syncStatus?.lastSyncAt
                 ? isKo
-                  ? `동기화 ${ago(syncStatus.lastSyncAt)}`
-                  : `Synced ${ago(syncStatus.lastSyncAt)}`
+                  ? `동기화 ${ago(syncStatus.lastSyncAt, lang)}`
+                  : `Synced ${ago(syncStatus.lastSyncAt, lang)}`
                 : isKo
                   ? "아직 동기화되지 않음"
                   : "Not synced yet"}
@@ -1453,12 +1461,12 @@ function ProjectGithubWorkspace({
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--failed)]" />
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="text-xs font-medium text-[var(--fg)]">
-                  Couldn't load {subTab === "issues" ? "issues" : "pull requests"}
+                  {t("github.listLoadFailed", {
+                    kind: t(subTab === "issues" ? "github.kindIssues" : "github.kindPrs"),
+                  })}
                 </p>
                 <p className="break-words text-2xs text-[var(--fg3)]">{activeQueryError.message}</p>
-                <p className="text-3xs text-[var(--fg4)]">
-                  Retry only re-reads the list. No sync, merge, or session start is triggered.
-                </p>
+                <p className="text-3xs text-[var(--fg4)]">{t("github.listRetryHint")}</p>
               </div>
             </div>
             <Button
@@ -1472,7 +1480,7 @@ function ProjectGithubWorkspace({
               }}
             >
               <RefreshCw className={cn("size-3.5", activeFetching && "animate-spin")} />
-              {activeFetching ? "Retrying…" : "Retry"}
+              {t(activeFetching ? "github.retrying" : "update.retry")}
             </Button>
           </div>
         ) : activePageData.items.length === 0 ? (

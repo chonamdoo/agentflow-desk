@@ -86,7 +86,6 @@ import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.QaVerdict
-import com.agentflow.mobile.core.model.RemoteAbortCopy
 import com.agentflow.mobile.core.model.RemoteAlivePolicy
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -644,7 +643,7 @@ fun QaListScreen(
         if (!connected) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "호스트에 연결하면 모바일 QA 요청과 결과를 볼 수 있습니다.",
                 )
             }
@@ -877,7 +876,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = summaryEntries,
                         )
@@ -946,7 +945,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = listOf(
                                 AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"),
@@ -1370,89 +1369,5 @@ internal fun QaOverallBadge(status: QaOverallStatus, modifier: Modifier = Modifi
     ) {
         Icon(icon, contentDescription = null, tint = textColor, modifier = Modifier.size(13.dp))
         Text(status.labelKo, style = MaterialTheme.typography.labelSmall, color = textColor)
-    }
-}
-
-@Composable
-fun StopHandoffScreen(
-    runId: String,
-    exitCode: Int?,
-    onBack: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = AgentFlowTokens.colors
-    val resolvedCode = exitCode ?: 75
-    val copy = RemoteAbortCopy.forExitCode(resolvedCode)
-    val warnShape = RoundedCornerShape(AgentFlowRadius.lg)
-    val cmdShape = RoundedCornerShape(AgentFlowRadius.md)
-    ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "뒤로") }
-        item { ScreenTitle("데스크톱으로 넘겼습니다", subtitle = runId) }
-        item {
-            if (resolvedCode == 75) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .dashedBorder(tokens.fg.copy(alpha = 0.30f), AgentFlowRadius.lg)
-                        .padding(AgentFlowSpacing.s4u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                ) {
-                    Text(copy.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg2)
-                    Text(copy.body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                    Text(copy.retryGuidance, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .lift1Shadow(shape = warnShape, isDark = tokens.isDark)
-                        .clip(warnShape)
-                        .background(tokens.s1, warnShape)
-                        .background(tokens.needs.copy(alpha = 0.10f), warnShape)
-                        .innerTopHighlight(
-                            highlightColor = tokens.hl,
-                            shape = warnShape,
-                            borderColor = tokens.needs.copy(alpha = 0.46f),
-                        )
-                        .padding(AgentFlowLegacySpacing.dp15),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    Text(
-                        copy.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = tokens.accessibleToneTextColor(StatusTone.NEEDS),
-                    )
-                    Text(copy.body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
-                    Text(copy.retryGuidance, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                }
-            }
-        }
-        item { SectionLabel("터미널에 붙여넣기") }
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(cmdShape)
-                    .background(tokens.sunk, cmdShape)
-                    .border(AgentFlowBorder.hairline, tokens.line2, cmdShape)
-                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowLegacySpacing.dp13),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("$", style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg4)
-                Text(
-                    "af abort --run $runId",
-                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg,
-                )
-            }
-        }
-        item {
-            NoticeBox(
-                title = "아직 멈추지 않았을 수 있습니다",
-                body = "응답이 끊겨도 미접수로 단정하지 않습니다. 다시 연결된 뒤 보드 상태를 확인하세요.",
-                tone = NoticeTone.DANGER,
-            )
-        }
     }
 }

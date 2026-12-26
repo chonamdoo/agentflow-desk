@@ -8,9 +8,10 @@ import type {
   InvestigationOutcome,
   MergeCheckName,
   PipelineStep,
-  WorkType,
 } from "@codeden/contracts";
+import { WorkType } from "@codeden/contracts";
 import type { Tone } from "@/lib/format";
+import { type MessageKey, t } from "@/lib/i18n";
 
 /** The autonomy ladder (§10.1), climbed one step at a time. */
 export const MODES: readonly AutonomyMode[] = [
@@ -85,7 +86,7 @@ export const PR_STATE_LABEL: Record<FactoryPrState, { label: string; tone: Tone;
   waiting_for_you: {
     label: "Waiting for you",
     tone: "waiting",
-    help: "A person merges this one (auto-merge is off, a protected area or an untrusted author), or its checks failed: then Retry sends it back to a fresh review, and new commits on it are re-reviewed by themselves. The factory keeps it free of merge conflicts meanwhile.",
+    help: "A person merges this one (auto-merge is off, a protected area or an untrusted author), or its checks failed. New commits alone do not restart checks for red CI or protected areas; use Retry when you want a fresh review.",
   },
   stuck: {
     label: "Stuck",
@@ -140,12 +141,14 @@ export function stepLabel(step: PipelineStep, type: WorkType | null): string {
     case "analyze":
       return "Analyze feature";
     case "implement":
+      if (type === null) return t("factory.step.work");
       return type === "bug"
         ? "Create fix"
         : type === "docs"
           ? "Implement docs change"
           : "Implement feature";
     case "review":
+      if (type === null) return t("factory.step.checks");
       return type === "bug" ? "Review fix" : type === "docs" ? "Checks" : "Review feature";
     case "merge":
       return "Merge";
@@ -157,8 +160,6 @@ export function stepLabel(step: PipelineStep, type: WorkType | null): string {
       return "Stopped";
   }
 }
-
-// ---------------------------------------------------------------- plain-language hints
 
 const LANE_INTRO = "Each issue is sorted into a lane by type, and each lane has its own steps.";
 
@@ -180,39 +181,86 @@ export function issueHelp(dark: boolean): string {
 export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: boolean): string {
   switch (step) {
     case "intake":
-      return "One quick model call reads each new issue and sorts it into the Bug, Feature or Documentation lane (a type label on the issue decides it instead). It then waits for a free agent.";
+      return t("factory.stepHelp.intake");
     case "queued":
-      return "Waiting for a free agent. Reviews, revise rounds and rebases of open pull requests get free agents first; then items are picked by priority, then age. At the open pull request limit nothing new starts until one merges, and an item likely to touch the files of an open pull request waits behind items that don't.";
+      return "Waiting for a build to start. Items let in by hand go first, then items from trusted authors, oldest issue first. No new build starts while Agents at once or PRs open at most is full.";
     case "reproduce":
       return "An agent writes a failing test or probe that shows the bug. Once it's reproduced, the same agent moves on to the fix; if it can't be, the work stops and the issue asks for more information.";
     case "analyze":
       return "An agent checks whether the feature exists already and fits the vision, then posts a spec with acceptance criteria on the issue. An accepted spec moves it on to Implement; otherwise the work stops with the reason.";
     case "implement":
+      if (type === null) return t("factory.stepHelp.work");
       return type === "bug"
         ? "The same agent fixes the bug in its own worktree and opens a pull request with its test results. The pull request moves it on to review."
         : type === "docs"
           ? "An agent makes the documentation change in its own worktree and opens a pull request. The pull request moves it on to the checks."
           : "The same agent builds the feature to the spec in its own worktree and opens a pull request with test results, and screenshots for UI changes. The pull request moves it on to review.";
     case "review":
-      return type === "docs"
-        ? "The merge checks run on the pull request; a change that touches only documentation skips the agent review. With every check green it moves on to Merge."
-        : "A separate reviewer agent checks the pull request while the merge checks run. Approved with every check green, it moves on to Merge; otherwise it goes back to the builder to revise.";
+      return t("factory.stepHelp.checks");
     case "merge":
       return autoMerge
-        ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
+        ? "With every check green, Nara merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
         : "With every check green, the pull request is ready for you: review it and merge it on GitHub.";
     case "ignored":
       return "Opened by someone who isn't a trusted author, so the factory leaves it alone until you let it in.";
     case "done":
       return "Merged.";
     case "stopped":
-      return "The work stopped: not reproduced, declined, failed or closed. Retry runs it again: with its pull request still open, that pull request goes back to a fresh review; otherwise the work starts over. A failed pull request that gets new commits is re-reviewed by itself.";
+      return "The work stopped: not reproduced, declined, failed or closed. Retry runs it again: with its pull request still open, that pull request goes back to a fresh review; otherwise the work starts over. Red CI and protected areas are not re-checked on new commits alone.";
   }
+}
+
+const WORK_TYPE_KEYS: Record<string, MessageKey> = {
+  chore: "factory.type.chore",
+  refactor: "factory.type.refactor",
+  security: "factory.type.security",
+};
+
+export function workTypeName(workType: string | null | undefined): string {
+  if (!workType) return t("factory.type.none");
+  const own = WorkType.safeParse(workType);
+  if (own.success) return TYPE_LABEL[own.data];
+  const key = Object.hasOwn(WORK_TYPE_KEYS, workType) ? WORK_TYPE_KEYS[workType] : undefined;
+  return key ? t(key) : workType;
+}
+
+const STOP_REASON_KEYS: Partial<Record<FactoryItemStage, Record<string, MessageKey>>> = {
+  failed: {
+    aborted_by_human: "factory.reason.stoppedByPerson",
+    aborted: "factory.reason.runStopped",
+    run_aborted: "factory.reason.runStopped",
+    run_failed: "factory.reason.runFailed",
+  },
+  rejected: {
+    pr_closed: "factory.reason.prClosed",
+    issue_closed: "factory.reason.issueClosed",
+    dismissed: "factory.reason.dismissed",
+  },
+  escalated: {
+    protected_path: "factory.held.protectedPath",
+    too_large: "factory.held.tooLarge",
+    diff_incomplete: "factory.held.diffIncomplete",
+    comment_policy: "factory.held.commentPolicy",
+    ci_red: "factory.held.ciRed",
+    item_budget: "factory.held.itemBudget",
+    needs_human: "factory.held.needsHuman",
+    publish_failed: "factory.held.publishFailed",
+    issue_closed: "factory.held.issueClosed",
+  },
+};
+
+export function stopReasonText(stage: FactoryItemStage, reason: string | null): string | null {
+  if (!reason) return null;
+  if (/\s/.test(reason)) return reason;
+  const keys = STOP_REASON_KEYS[stage];
+  const key = keys && Object.hasOwn(keys, reason) ? keys[reason] : undefined;
+  if (key) return t(key);
+  return stage === "failed" ? t("factory.reason.startRefused", { code: reason }) : reason;
 }
 
 /** The revise loop under each review node. */
 export const REVISE_HELP =
-  "When the reviewer asks for changes or a merge check fails, the work goes back to the same builder to revise it, a few times at most. The number is how many are being revised now.";
+  "The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes. When CI or a merge check fails, the item stops and waits for you.";
 
 /** The dark factory's scout. */
 export const SCOUT_HELP =
@@ -229,15 +277,11 @@ export function checkNowHelp(dark: boolean): string {
 
 /** The work-in-progress limit (`maxOpenPrs`). */
 export const WIP_HELP =
-  "The work-in-progress limit. With this many factory pull requests open, the factory finishes them before it starts more: no new build starts from the queue, the scout files nothing, and free agents go to reviews, fixes and rebases until one merges or closes. Builds that haven't opened their pull request yet take room too, since each will. Fixes for failing checks on the default branch still start. Pull requests of failed or escalated work, which wait for you, don't count (work that failed for a reason outside its code goes back by itself, so its pull request does, unless it waits on a provider that is signed out or at its usage limit). Fewer open PRs means fewer merge conflicts between them.";
+  "With this many factory pull requests being checked or waiting to merge, no new build starts until one merges or closes.";
 
 /** Work waiting on a provider (`FactoryWip.note`). */
 export const PROVIDER_WAIT_HELP =
   "Work that failed for a reason outside its code, such as its agent's provider being signed out or at its usage limit, goes back by itself once that provider can work again. Until then its pull request doesn't count toward PRs open at most, so new work carries on with the other providers. Sign the provider in (or wait for its limit to reset) to let it continue.";
-
-/** Who gets a free agent first. */
-export const SLOT_ORDER_HELP =
-  "A free agent goes to reviews first (PRs whose CI passed, then rebases and revise rounds, then PRs whose CI still runs), then to builds, and to the scout last. Work in progress is never interrupted.";
 
 /** "Finishing open work (2 of 2 PRs open)". */
 export function wipLabel(wip: { openPrs: number; limit: number }): string {

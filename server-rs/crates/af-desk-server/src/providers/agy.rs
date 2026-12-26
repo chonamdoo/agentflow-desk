@@ -11,10 +11,15 @@ use tokio::process::{ChildStdin, Command};
 
 use crate::agy_account::{
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyUsageProvenance, assess_agy_account_profile,
-    canonical_agy_account_scope_key, global_agy_acp_session_tracker, resolve_agy_account_env,
+    canonical_agy_account_scope_key, resolve_agy_account_env,
 };
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
+pub use crate::cli_output::extract_claude_or_agy_tool_events;
+use crate::cli_turn_types::{
+    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
+    UsageSnapshotSink, pgid_reap_grace_duration,
+};
 use crate::model_discovery::{
     ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary,
 };
@@ -40,44 +45,38 @@ use crate::providers::drivers::{
     frame_prompt, json_f64, json_i64, non_empty_trimmed, parse_json_values_fwd,
     parse_single_json_payload, reap_child_process_group,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest,
+    TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
-};
-use crate::session_runner::{
-    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    UsageSnapshotSink, extract_claude_or_agy_tool_events, pgid_reap_grace_duration,
 };
 use crate::setup_status::{
     CommandRun, DEFAULT_COMMAND_TIMEOUT, SetupCheck, SetupProbeEnv, base_provider_check,
     elapsed_ms, find_executable, fix_cmd, locate_provider_binary, parse_version,
 };
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
 const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 static GLOBAL_AGY_QUOTA_CACHE: LazyLock<AgyQuotaProbeCache> =
     LazyLock::new(AgyQuotaProbeCache::default);
 
-pub(crate) fn current_agy_auth_generation(scope_key: &str) -> u64 {
-    GLOBAL_AGY_QUOTA_CACHE
-        .provenance()
-        .current_generation(scope_key)
+pub(crate) fn process_agy_auth_records() -> &'static AgyProvenanceUsageCache {
+    GLOBAL_AGY_QUOTA_CACHE.provenance()
 }
 
-pub(crate) fn bump_agy_auth_generation(scope_key: &str) -> u64 {
-    let next = GLOBAL_AGY_QUOTA_CACHE
-        .provenance()
-        .bump_generation(scope_key);
-    global_agy_acp_session_tracker().invalidate_account(scope_key);
-    next
+#[cfg(any(test, feature = "test-support"))]
+pub fn global_agy_acp_session_tracker() -> &'static crate::agy_account::AgyAcpSessionTracker {
+    process_agy_auth_records().acp_sessions()
 }
 
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
@@ -91,13 +90,15 @@ pub struct AcpPermission {
 /// Adapter implementation for the `agy` (Antigravity ACP) provider.
 pub struct AgyAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Agy.registration();
+
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "agy",
-        aliases: &["antigravity"],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "agy",
-        display_name: "Antigravity",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Antigravity (agy)",
             subtitle: "Antigravity 구독 CLI",
@@ -114,18 +115,29 @@ impl ProviderAdapter for AgyAdapter {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
             handoff_on_resume: true,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
+            bot_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
             reasoning_effort: AGY_ACP_MODEL_DISCOVERY_ENABLED,
+            visual_decision: VisualDecisionSupport::ListedModels,
         },
         quota_refresh: QuotaRefreshPolicy::ManualOnly,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".gemini",
             file_name: "GEMINI.md",
             project_legacy_file: None,
         }),
         config_root: None,
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
+            files: &["oauth_creds.json"],
+            data_dirs: &[crate::agy_account::REVIEW_HOME_DIR],
+        }),
+        login_dir_rule: LoginDirRule::AcpSettings,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::AgyHome,
             subscription_env_removals: &[
@@ -136,6 +148,7 @@ impl ProviderAdapter for AgyAdapter {
                 "GOOGLE_CLOUD_LOCATION",
             ],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "GEMINI_API_KEY",
                 base_url_var: None,
@@ -145,6 +158,7 @@ impl ProviderAdapter for AgyAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,
+            output: TurnOutput::AcpEvents,
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -154,18 +168,31 @@ impl ProviderAdapter for AgyAdapter {
             af_coding_delegation: false,
             text_only_one_shot: false,
             supports_isolated_bot_resume: true,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
                 crate::providers::ReadOnlyLockSpec {
                     capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
                     unavailable_message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
                 },
             ),
-            usage_mode: UsageMode::DeduplicatedAcpSession,
-            live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_tool_approval: true,
+            interactive_question: false,
+            subagent_stop: false,
+            history_hide: false,
+            hooks: false,
+            skill_switches: false,
+            cli_memory: crate::providers::CliMemory::Unknown,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: None,
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,
             opt_in_auto_update: false,
             update_argv: &["update"],
@@ -233,6 +260,7 @@ impl TurnLauncher for AgyAdapter {
         let fallback_prompt_with_attachments =
             append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
+            provider: SupportedProvider::Agy,
             prompt: frame_prompt(
                 &prompt_with_attachments,
                 prefixed_role_prompt,
@@ -260,7 +288,8 @@ impl TurnLauncher for AgyAdapter {
                 .flatten(),
             session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
                 && request.session_work_items_mcp.as_ref().is_some_and(|wi| {
-                    wi.is_report_only() || request.permission.allows_session_work_items_mcp()
+                    wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp()
                 }))
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),
@@ -337,9 +366,16 @@ impl TurnLauncher for AgyAdapter {
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
+                input: None,
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Agy,
+                    request.isolation,
+                    perm.sandbox,
+                ),
+                settings_at: None,
             },
             plan: Box::new(plan),
         }
@@ -860,7 +896,6 @@ async fn probe_agy_usage_with_provenance_and_version(
     });
     if options.allow_system_dirs && report.failure_kind == Some(AgyUsageFailureKind::AuthExpired) {
         let bumped_gen = cache.bump_generation(&scope_key);
-        global_agy_acp_session_tracker().invalidate_account(&scope_key);
         report.auth_generation = bumped_gen;
         let bumped_key = AgyUsageProvenanceCacheKey {
             account_id: scope_key,
@@ -1196,11 +1231,11 @@ impl JsonStreamIngestor for AgyStreamIngestor {
     }
 }
 
-pub(crate) fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
+pub fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
     StreamingUsageTracker::with_ingestor(Box::new(AgyStreamIngestor), sink)
 }
 
-pub(crate) fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
+pub fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
     if stdout.trim().is_empty() {
         return None;
     }
@@ -1209,7 +1244,7 @@ pub(crate) fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapsho
     tracker.finish()
 }
 
-pub(crate) fn parse_agy_captured_output(
+pub fn parse_agy_captured_output(
     stdout: &str,
     truncated: bool,
     streamed_files: Option<bool>,
@@ -1357,7 +1392,7 @@ struct ScratchDiscoveryDir {
 }
 
 impl ScratchDiscoveryDir {
-    fn create() -> Self {
+    pub fn create() -> Self {
         let seq = AGY_DISCOVERY_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -75,7 +75,7 @@ export function PatchDialog({
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription className="font-mono text-2xs break-all">
-            {diff?.absolutePath ?? "Preparing the diff…"}
+            {diff?.absolutePath ?? (error ? null : "Preparing the diff…")}
             {diff && (
               <span className="ml-2 font-sans">
                 <span className="text-status-done">+{diff.additions}</span>{" "}
@@ -104,7 +104,7 @@ export function PatchDialog({
             <ShieldCheck className="size-3.5 text-status-done" />
             {diff?.exists === false
               ? "Creates the file in place."
-              : "The current file is backed up to AgentFlow's backups folder first."}
+              : "The current file is backed up to Nara's backups folder first."}
           </span>
           <div className="flex gap-2">
             <Button variant="ghost" onClick={() => onOpenChange(false)}>

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::project_materials::encode_material_id;
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
     build_cli_invocation, build_enriched_path, extract_cli_error, parse_cli_output,
@@ -22,6 +23,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -68,6 +70,14 @@ impl Drop for ChildServer {
 }
 
 async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> ChildServer {
+    spawn_server_subprocess_with_env(root, fake_provider_bin, &[]).await
+}
+
+async fn spawn_server_subprocess_with_env(
+    root: &Path,
+    fake_provider_bin: &Path,
+    envs: &[(&str, &Path)],
+) -> ChildServer {
     use std::io::{BufRead, BufReader};
 
     let lock_home = root.join("lock");
@@ -83,6 +93,7 @@ async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> Child
     let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .envs(envs.iter().copied())
         .args([
             "--host",
             "127.0.0.1",
@@ -248,8 +259,23 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     assert_eq!(st, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().unwrap();
     let snap = wait_for_session_idle(server.port, sid, 1).await;
-    let record = &snap["items"][1];
-    assert_eq!(record["item"]["kind"], "assistant_message");
+    let items = snap["items"].as_array().unwrap();
+    let kinds: Vec<_> = items
+        .iter()
+        .map(|record| record["item"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message",
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "assistant_message"
+        ]
+    );
+    let record = &items[5];
     assert_eq!(record["turnId"], snap["turns"][0]["id"]);
     assert_eq!(
         fs::read_to_string(provider.with_extension("actual")).unwrap(),
@@ -270,8 +296,9 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     .unwrap();
     assert_eq!(st, StatusCode::OK);
     let next = wait_for_session_idle(server.port, sid, 2).await;
-    assert_eq!(next["items"][3]["item"]["kind"], "assistant_message");
-    assert!(next["items"][3]["item"].get("fileEvidence").is_none());
+    assert_eq!(next["items"].as_array().unwrap().len(), 8);
+    assert_eq!(next["items"][7]["item"]["kind"], "assistant_message");
+    assert!(next["items"][7]["item"].get("fileEvidence").is_none());
     let (st, diff) = http_req(
         server.port,
         Method::POST,
@@ -407,7 +434,7 @@ async fn post_session_with_initial_text_creates_per_chat_pm_runs_fake_cli_and_re
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          case \"$*\" in\n\
            *--resume*)\n\
@@ -910,9 +937,10 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             "read-only",
             "-c",
             "approval_policy=\"never\"",
-            "fix bug"
+            "-"
         ]
     );
+    assert_eq!(codex_fresh.input.as_deref(), Some("fix bug"));
     let codex_resume = build_cli_invocation(
         "codex",
         "next step",
@@ -963,9 +991,10 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             "sandbox_mode=\"read-only\"",
             "-c",
             "approval_policy=\"never\"",
-            "next step"
+            "-"
         ]
     );
+    assert_eq!(codex_resume.input.as_deref(), Some("next step"));
     let codex_jsonl = concat!(
         r#"{"type":"thread.started","thread_id":"th-777"}"#,
         "\n",
@@ -1038,6 +1067,7 @@ async fn agy_session_injects_resolved_agy_home_env_into_spawned_cli() {
     let fake_cli = root.join("fake-agy");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf '%s
 ' "$*" > "{args}"
@@ -1164,7 +1194,7 @@ async fn ws_receives_turn_lifecycle_events_and_resume_recovery_runs_last_user_pr
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          echo '{{\"result\":\"복구 완료\",\"session_id\":\"rec-tok-1\"}}'\n",
         calls_log.display()
@@ -1315,7 +1345,7 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          echo \"$@\" >> \"{}\"\n\
          echo '{{\"result\":\"첨부 확인 완료\",\"session_id\":\"att-sess-1\"}}'\n",
         calls_log.display()
@@ -1691,7 +1721,7 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-cli");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          case \"$1\" in\n\
            exec)\n\
@@ -1930,7 +1960,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-codex-logger");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{}\"\n\
          echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
          echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n",
@@ -2481,7 +2511,7 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     let counter_file = root.join("call-count.txt");
     let fake_cli = root.join("fake-codex-role");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          count=0\n\
          if [ -f \"{counter}\" ]; then count=$(cat \"{counter}\"); fi\n\
          count=$((count + 1))\n\
@@ -2662,7 +2692,7 @@ async fn concurrent_omitted_when_busy_queues_without_interrupting_and_preserves_
     write_executable(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n---\\n' \"$*\" >> \"{}\"\n\
              if [ ! -f \"{}\" ]; then\n\
@@ -2823,7 +2853,7 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
     write_executable(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n===\\n' \"$*\" >> \"{}\"\n\
              printf '%s\\n' '{{\"result\":\"복구 실행 완료\"}}'\n",
@@ -2944,7 +2974,7 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
     write_executable(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n===\\n' \"$*\" >> \"{}\"\n\
              if [ ! -f \"{}\" ]; then\n\
@@ -3451,4 +3481,384 @@ done
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+const RESTART_NOTICE: &str = "The server stopped before the previous turn finished.";
+const CUT_REQUEST: &str = "3210 메일을 보내 줘";
+
+#[derive(Debug, Clone, Copy)]
+enum ServerEnd {
+    Killed,
+    Terminated,
+}
+
+struct CutChat {
+    root: PathBuf,
+    server: ChildServer,
+    project_id: String,
+    sid: String,
+    cut_input: String,
+    class_b_off: bool,
+}
+
+impl CutChat {
+    async fn boot(root: &Path, class_b_off: bool) -> ChildServer {
+        let home = root.join("home");
+        let mut envs = vec![
+            ("HOME", home.as_path()),
+            ("PATH", Path::new("/usr/bin:/bin")),
+        ];
+        if class_b_off {
+            envs.push(("AFDESK_B_OFF", Path::new("1")));
+        }
+        spawn_server_subprocess_with_env(root, &root.join("fake-claude"), &envs).await
+    }
+
+    fn write_material(repo_dir: &Path, project_id: &str, rel_path: &str, bytes: &[u8]) -> Value {
+        use std::fmt::Write as _;
+
+        let path = repo_dir.join(rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("material parent");
+        }
+        fs::write(&path, bytes).expect("write material");
+        let mut sha256 = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(&mut sha256, "{byte:02x}");
+        }
+        json!({
+            "id": encode_material_id(rel_path),
+            "projectId": project_id,
+            "sha256": sha256,
+            "kind": "document",
+        })
+    }
+
+    fn material(&self, rel_path: &str, bytes: &[u8]) -> Value {
+        Self::write_material(&self.root.join("repo"), &self.project_id, rel_path, bytes)
+    }
+
+    async fn start(after_a_finished_turn: bool, class_b_off: bool) -> Self {
+        Self::start_with_material(after_a_finished_turn, class_b_off, None).await
+    }
+
+    async fn start_with_material(
+        after_a_finished_turn: bool,
+        class_b_off: bool,
+        cut_material: Option<(&str, &[u8])>,
+    ) -> Self {
+        let root = unique_temp_dir("restart-cut");
+        let repo_dir = root.join("repo");
+        for dir in ["repo", "calls", "home"] {
+            fs::create_dir_all(root.join(dir)).expect("case dir");
+        }
+        write_executable(
+            &root.join("fake-claude"),
+            &format!(
+                r#"#!/bin/sh
+root="{root}"
+n=1
+while [ -e "$root/calls/$n" ]; do n=$((n+1)); done
+case " $* " in
+  *" --input-format "*) IFS= read -r line; printf '%s\n' "$line" > "$root/calls/$n" ;;
+  *) /bin/cat > "$root/calls/$n" ;;
+esac
+if [ -e "$root/hang" ] && /usr/bin/grep -qF -f "$root/hang" "$root/calls/$n"; then
+  /bin/rm "$root/hang"
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-sess-3210"}}'
+  printf '%s %s\n' "$$" "$n" > "$root/hung"
+  exec /bin/sleep 120
+fi
+printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}'
+"#,
+                root = root.display()
+            ),
+        );
+        let server = Self::boot(&root, class_b_off).await;
+        let (st, project) = http_req(
+            server.port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "Restart", "path": repo_dir.display().to_string() })),
+        )
+        .await
+        .expect("create project");
+        assert_eq!(st, StatusCode::CREATED);
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        let first_request = if after_a_finished_turn {
+            "3210 준비해 줘"
+        } else {
+            fs::write(root.join("hang"), CUT_REQUEST).expect("hang marker");
+            CUT_REQUEST
+        };
+        let mut create_body = json!({
+            "projectId": &project_id,
+            "provider": "claude",
+            "input": { "text": first_request },
+            "cwd": repo_dir.display().to_string()
+        });
+        if !after_a_finished_turn && let Some((rel_path, bytes)) = cut_material {
+            create_body["materialRef"] =
+                Self::write_material(&repo_dir, &project_id, rel_path, bytes);
+        }
+        let (st, created) = http_req(
+            server.port,
+            Method::POST,
+            "/api/sessions",
+            Some(create_body),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st, StatusCode::CREATED);
+        let mut chat = Self {
+            sid: created["sessionId"].as_str().expect("sid").to_string(),
+            project_id,
+            root,
+            server,
+            cut_input: String::new(),
+            class_b_off,
+        };
+        if after_a_finished_turn {
+            wait_for_session_idle(chat.server.port, &chat.sid, 1).await;
+            fs::write(chat.root.join("hang"), CUT_REQUEST).expect("hang marker");
+            let mut body = json!({ "input": { "text": CUT_REQUEST } });
+            if let Some((rel_path, bytes)) = cut_material {
+                body["materialRef"] = chat.material(rel_path, bytes);
+            }
+            chat.post("messages", body).await;
+        }
+        chat.cut_input = chat.hung_call().await.1;
+        chat
+    }
+
+    async fn post(&self, action: &str, body: Value) -> Value {
+        let (st, reply) = http_req(
+            self.server.port,
+            Method::POST,
+            &format!("/api/sessions/{}/{action}", self.sid),
+            Some(body),
+        )
+        .await
+        .expect("session action");
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        reply
+    }
+
+    async fn send(&self, text: &str) -> Value {
+        self.post("messages", json!({ "input": { "text": text } }))
+            .await
+    }
+
+    async fn hung_call(&self) -> (String, String) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(raw) = fs::read_to_string(self.root.join("hung"))
+                && let Some((pid, call)) = raw.trim_end_matches('\n').split_once(' ')
+                && raw.ends_with('\n')
+            {
+                let input = fs::read_to_string(self.root.join("calls").join(call))
+                    .expect("hung call input");
+                return (pid.to_string(), input);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake provider never reached the unfinished step"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn restart(&mut self, end: ServerEnd) {
+        let (provider_pid, _) = self.hung_call().await;
+        match end {
+            ServerEnd::Killed => self.server.child.kill().expect("kill own server"),
+            ServerEnd::Terminated => {
+                let status = Command::new("kill")
+                    .args(["-TERM", &self.server.child.id().to_string()])
+                    .status()
+                    .expect("terminate own server");
+                assert!(status.success());
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while self.server.child.try_wait().expect("server exit").is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not exit after {end:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = Command::new("kill")
+            .args(["-9", &provider_pid])
+            .stderr(Stdio::null())
+            .status();
+        fs::remove_file(self.root.join("hung")).expect("forget the old call");
+        self.server = Self::boot(&self.root, self.class_b_off).await;
+    }
+
+    async fn listed(&self) -> usize {
+        let (st, resumable) = http_req(
+            self.server.port,
+            Method::GET,
+            "/api/sessions/resumable",
+            None,
+        )
+        .await
+        .expect("resumable");
+        assert_eq!(st, StatusCode::OK);
+        resumable["sessions"]
+            .as_array()
+            .expect("resumable sessions")
+            .iter()
+            .filter(|row| row["id"] == self.sid.as_str())
+            .count()
+    }
+
+    fn calls(&self) -> usize {
+        (1..)
+            .take_while(|n| self.root.join("calls").join(n.to_string()).exists())
+            .count()
+    }
+
+    async fn resume(&self, finished_turns: usize) -> String {
+        let next = self.calls() + 1;
+        self.post("resume-recovery", json!({})).await;
+        wait_for_session_idle(self.server.port, &self.sid, finished_turns).await;
+        fs::read_to_string(self.root.join("calls").join(next.to_string())).expect("resume input")
+    }
+
+    fn finish(self) {
+        drop(self.server);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn a_chat_cut_twice_carries_the_notice_once() {
+    let mut chat = CutChat::start(true, false).await;
+    chat.restart(ServerEnd::Terminated).await;
+    assert_eq!(chat.listed().await, 1);
+    fs::write(chat.root.join("hang"), RESTART_NOTICE).expect("hang marker");
+    chat.post("resume-recovery", json!({})).await;
+    chat.restart(ServerEnd::Killed).await;
+    let resumed = chat.resume(4).await;
+
+    assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
+    assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn resume_after_server_restart_sends_the_waiting_message_first() {
+    let waiting = "3210 기다리던 말";
+    let mut chat = CutChat::start(false, false).await;
+    let queued = chat.send(waiting).await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    chat.restart(ServerEnd::Killed).await;
+    let resumed = chat.resume(2).await;
+
+    assert!(resumed.contains(waiting), "{resumed}");
+    assert!(!resumed.contains(RESTART_NOTICE), "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn with_class_b_off_a_restart_leaves_the_chat_as_before() {
+    let mut chat = CutChat::start(false, true).await;
+    chat.restart(ServerEnd::Killed).await;
+
+    assert_eq!(chat.listed().await, 0);
+    let resumed = chat.resume(2).await;
+    assert_eq!(resumed, chat.cut_input);
+    chat.finish();
+}
+
+#[tokio::test]
+async fn resume_after_dropping_waiting_message_keeps_only_the_cut_turns_material() {
+    for with_cut_material in [true, false] {
+        let cut_bytes = b"# cut\nmaterial-from-cut-turn\n";
+        let cut_material = with_cut_material.then_some(("docs/cut.md", cut_bytes.as_slice()));
+        let mut chat = CutChat::start_with_material(false, false, cut_material).await;
+        if with_cut_material {
+            assert!(
+                chat.cut_input.contains("material-from-cut-turn"),
+                "{}",
+                chat.cut_input
+            );
+        }
+        let waiting_ref = chat.material(
+            "docs/waiting.md",
+            b"# waiting\nmaterial-from-waiting-turn\n",
+        );
+        let queued = chat
+            .post(
+                "messages",
+                json!({
+                    "input": { "text": "3210 기다리던 말" },
+                    "materialRef": waiting_ref
+                }),
+            )
+            .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        chat.restart(ServerEnd::Killed).await;
+        chat.post("interrupt", json!({})).await;
+        let resumed = chat.resume(3).await;
+
+        assert!(resumed.contains(RESTART_NOTICE), "{resumed}");
+        assert!(resumed.contains(CUT_REQUEST), "{resumed}");
+        assert!(!resumed.contains("material-from-waiting-turn"), "{resumed}");
+        assert!(!resumed.contains("docs/waiting.md"), "{resumed}");
+        let (st, snap) = http_req(
+            chat.server.port,
+            Method::GET,
+            &format!("/api/sessions/{}/snapshot", chat.sid),
+            None,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let cut_turn_id = snap["turns"][0]["id"]
+            .as_str()
+            .expect("cut turn id")
+            .to_string();
+        let recovery_turn_id = snap["turns"][2]["id"]
+            .as_str()
+            .expect("recovery turn id")
+            .to_string();
+        let sid = chat.sid.clone();
+        let db_path = chat.root.join("data/agentflow.db");
+        let root = chat.root.clone();
+        drop(chat.server);
+        let db = DeskDb::open(&db_path, None).expect("open db");
+        if with_cut_material {
+            assert!(resumed.contains("material-from-cut-turn"), "{resumed}");
+            assert!(resumed.contains("docs/cut.md"), "{resumed}");
+            let delivery = db
+                .turn_material(&sid, &recovery_turn_id)
+                .expect("load recovery material")
+                .expect("cut material");
+            assert_eq!(delivery.material.id, encode_material_id("docs/cut.md"));
+            assert!(delivery.started());
+            db.set_material_started(&delivery, false)
+                .expect("clear start");
+            let cut_delivery = db
+                .turn_material(&sid, &cut_turn_id)
+                .expect("load cut material")
+                .expect("cut turn material");
+            assert!(!cut_delivery.started());
+        } else {
+            assert!(!resumed.contains("<untrusted_reference_data"), "{resumed}");
+            assert!(!resumed.contains("material-from-cut-turn"), "{resumed}");
+            assert!(
+                db.turn_material(&sid, &recovery_turn_id)
+                    .expect("load recovery material")
+                    .is_none()
+            );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

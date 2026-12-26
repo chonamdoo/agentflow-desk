@@ -9,7 +9,7 @@ use std::time::Duration;
 use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{
     DbError, KNOWN_PROVIDER_IDS, RateLimitWindowRecord, is_known_provider_id, is_provider_disabled,
-    is_setup_completed, normalize_provider_id, read_disabled_providers, read_settings_json,
+    is_setup_completed, read_disabled_providers, read_settings_json,
 };
 use af_redact::redact_sensitive_text;
 use bytes::Bytes;
@@ -24,6 +24,12 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use url::Url;
 
+use crate::account_selection::{
+    PROBE_CACHE_LOCK, normalize_account_provider_kind, write_private_json_file,
+};
+pub use crate::account_selection::{
+    account_matches_enabled_provider, persist_probe_entry, select_active_account_for_provider,
+};
 use crate::agy_account::{
     AgyDir, is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir,
     valid_isolated_agy_profile,
@@ -32,13 +38,13 @@ use crate::provider_secrets_store::{
     AccountProbeSnapshot, PROBE_CACHE_FILE_NAME, account_vault_secret_key, read_probes_map,
     read_secrets_map_strict,
 };
-pub(crate) use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
-use crate::providers::drivers::isolated_bin_dir_from_env;
+pub use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
+pub use crate::providers::drivers::isolated_bin_dir_from_env;
 use crate::providers::{ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 fn direct_api_account_rejection(
     kind: Option<&Value>,
@@ -50,7 +56,7 @@ fn direct_api_account_rejection(
         return Some(json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the Desk owner can manage direct API provider accounts.",
+            "Only the Nara owner can manage direct API provider accounts.",
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -67,7 +73,7 @@ async fn direct_api_account_capability_rejection(
         return Some(json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the Desk owner can manage direct API provider accounts.",
+            "Only the Nara owner can manage direct API provider accounts.",
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -126,7 +132,7 @@ fn is_direct_api_account(account: &Value) -> bool {
         .is_some_and(|kind| crate::capability::Capability::for_direct_api_runtime(kind).is_some())
 }
 
-mod direct_api;
+pub mod direct_api;
 
 pub async fn handle(
     method: &Method,
@@ -822,7 +828,7 @@ pub async fn handle(
                         return Some(json_error_opts(
                             StatusCode::FORBIDDEN,
                             "owner_required",
-                            "Only the Desk owner can inspect provider account impact.",
+                            "Only the Nara owner can inspect provider account impact.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -1566,7 +1572,10 @@ pub async fn handle(
                                 return Some(json_error_opts(
                                     StatusCode::BAD_REQUEST,
                                     "unknown_provider",
-                                    "Unsupported provider for login command",
+                                    &crate::setup_status::login_command_refusal(
+                                        kind,
+                                        "Unsupported provider for login command",
+                                    ),
                                     ctx.csp_host,
                                     ctx.skip_csp,
                                 ));
@@ -1939,7 +1948,7 @@ pub async fn handle(
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "unknown_tool",
-                "Unknown tool",
+                &crate::setup_status::login_command_refusal(tool, "Unknown tool"),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -2013,13 +2022,28 @@ pub async fn handle(
 
     if path == "/secrets" && *method == Method::GET {
         let map = read_secrets_map(ctx.data_dir);
-        let keys: Vec<Value> = map
+        let secrets: Vec<Value> = map
             .keys()
             .map(|k| json!({ "key": k, "configured": true }))
             .collect();
+        let keys: Vec<Value> = CONTRACT_SECRET_KEYS
+            .iter()
+            .filter(|k| map.get(**k).is_some_and(|v| !v.trim().is_empty()))
+            .map(|k| json!({ "key": k, "set": true }))
+            .collect();
+        let provider_keys: Vec<Value> = map
+            .iter()
+            .filter(|(k, v)| is_provider_secret_key(k.as_str()) && !v.trim().is_empty())
+            .map(|(k, _)| json!({ "key": k, "set": true }))
+            .collect();
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "secrets": keys }),
+            &json!({
+                "secrets": secrets,
+                "backend": "file",
+                "keys": keys,
+                "providerKeys": provider_keys,
+            }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -2097,6 +2121,16 @@ pub async fn handle(
     }
     if path == "/updates/notes" && *method == Method::GET {
         return Some(handle_get_update_notes(ctx));
+    }
+    if path == "/updates/deployment" && *method == Method::GET {
+        return crate::server_deployment::deployment_root().map(|root| {
+            json_response_opts(
+                StatusCode::OK,
+                &crate::server_deployment::read_server_deployment(&root),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        });
     }
 
     None
@@ -2929,14 +2963,13 @@ pub(crate) fn detect_current_host_kind() -> &'static str {
 }
 
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct AccountStatusContext {
     secrets_map: BTreeMap<String, String>,
     direct_ready: HashSet<String>,
     probes_map: BTreeMap<String, AccountProbeSnapshot>,
     windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>>,
-    window_meta: HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
+    pub window_meta: HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
     usage_snapshots: HashMap<String, crate::account_auth_runtime::UsagePolicySnapshot>,
     account_generations: HashMap<String, (String, i64)>,
 }
@@ -3036,29 +3069,6 @@ async fn build_account_status_context(
         window_meta,
         usage_snapshots,
         account_generations,
-    }
-}
-
-pub(crate) fn persist_probe_entry(
-    data_dir: &Path,
-    account_id: &str,
-    snapshot: &AccountProbeSnapshot,
-) {
-    let _guard = PROBE_CACHE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_probes_map(data_dir);
-    if let Some(existing) = map.get(account_id)
-        && let (Some(existing_gen), Some(incoming_gen)) =
-            (existing.auth_generation, snapshot.auth_generation)
-        && incoming_gen < existing_gen
-    {
-        return;
-    }
-    map.insert(account_id.to_string(), snapshot.clone());
-    if let Ok(encoded) = serde_json::to_vec_pretty(&map) {
-        let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
     }
 }
 
@@ -3248,6 +3258,16 @@ async fn probe_subscription_cli_account(
                 .await
                 .snapshot
         }
+        #[cfg(feature = "synthetic-provider")]
+        _ => AccountProbeSnapshot {
+            auth_state: "unknown".to_string(),
+            last_checked_at: now_iso(),
+            quota_status: Some("manual_only".to_string()),
+            verification_state: Some("unverified".to_string()),
+            isolation_status: Some("host_shared".to_string()),
+            identity_source: Some("none".to_string()),
+            ..AccountProbeSnapshot::default()
+        },
     }
 }
 
@@ -4297,7 +4317,7 @@ async fn refresh_account_quota(
     probe_account_quota(provider, id, Some(account), ctx, manual_refresh).await
 }
 
-async fn probe_account_quota(
+pub async fn probe_account_quota(
     provider: SupportedProvider,
     id: &str,
     account: Option<&Value>,
@@ -4497,46 +4517,6 @@ fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvid
         "updatedAt": &now,
         "archivedAt": Value::Null,
     })
-}
-
-fn normalize_account_provider_kind(raw: &str) -> &str {
-    match SupportedProvider::from_id(raw) {
-        Ok(provider) => provider.id(),
-        Err(_) => normalize_provider_id(raw),
-    }
-}
-
-fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
-    account.get("enabled").and_then(Value::as_bool) == Some(true)
-        && account
-            .get("providerKind")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| normalize_account_provider_kind(kind) == norm_provider)
-}
-
-pub(crate) fn select_active_account_for_provider(
-    accounts: &[Value],
-    provider: &str,
-    requested_account_id: Option<&str>,
-) -> Option<Value> {
-    let norm_provider = normalize_account_provider_kind(provider);
-    if let Some(req_id) = requested_account_id {
-        if SupportedProvider::from_id(norm_provider)
-            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
-        {
-            return None;
-        }
-        if let Some(exact) = accounts.iter().find(|a| {
-            a.get("id").and_then(Value::as_str) == Some(req_id)
-                && account_matches_enabled_provider(a, norm_provider)
-        }) {
-            return Some(exact.clone());
-        }
-    }
-    accounts
-        .iter()
-        .find(|a| account_matches_enabled_provider(a, norm_provider))
-        .cloned()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4875,6 +4855,7 @@ fn build_login_command_payload(
 ) -> Option<Value> {
     let provider = SupportedProvider::from_id(provider_kind).ok()?;
     let desc = provider.descriptor();
+    let login_command = desc.setup.sign_in_command()?;
     let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
     argv.push(desc.binary_name);
     argv.extend_from_slice(desc.setup.login_args);
@@ -4896,7 +4877,7 @@ fn build_login_command_payload(
                 let command = format!(
                     "{} {} {} {} {} {}",
                     assignments,
-                    desc.setup.login_command,
+                    login_command,
                     args[0],
                     quote(&args[1]),
                     args[2],
@@ -4918,7 +4899,7 @@ fn build_login_command_payload(
                 resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), None);
             Some(json!({
                 "accountId": account_id,
-                "command": desc.setup.login_command,
+                "command": login_command,
                 "argv": argv,
                 "envKeys": [desc.account_env.profile_dir.env_var_name()],
                 "env": resolved.env,
@@ -4934,7 +4915,7 @@ fn build_login_command_payload(
                 &home_dir,
             )
         }
-        ProfileDirEnv::CodexHome => {
+        _ => {
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
             let mut env_keys = Vec::new();
@@ -4945,16 +4926,16 @@ fn build_login_command_payload(
                 let cmd = if desc.account_env.profile_dir == ProfileDirEnv::CodexHome {
                     crate::providers::codex_auth::format_codex_isolated_login_command(
                         pdir,
-                        desc.setup.login_command,
+                        login_command,
                     )
                 } else {
-                    desc.setup.login_command.to_string()
+                    login_command.to_string()
                 };
                 (s, cmd)
             } else {
                 (
                     resolve_user_home_dir(data_dir).display().to_string(),
-                    desc.setup.login_command.to_string(),
+                    login_command.to_string(),
                 )
             };
             Some(json!({
@@ -4979,7 +4960,7 @@ async fn handle_provider_account_logout(
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the Desk owner can log out provider accounts.",
+            "Only the Nara owner can log out provider accounts.",
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -5089,6 +5070,9 @@ async fn handle_provider_account_logout(
                 continue;
             }
             if s.status.eq_ignore_ascii_case("running") || db.has_active_session_turn(&s.id)? {
+                if db.active_turns_carry_own_login(&s.id)? {
+                    continue;
+                }
                 return Ok(Some("turn_running"));
             }
             account_session_ids.push(s.id.clone());
@@ -5339,6 +5323,29 @@ async fn handle_provider_account_logout(
     )
 }
 
+const CONTRACT_SECRET_KEYS: [&str; 5] = [
+    "elevenlabs.apiKey",
+    "openai.apiKey",
+    "gemini.apiKey",
+    "anthropic.apiKey",
+    "github.token",
+];
+
+fn is_provider_secret_key(key: &str) -> bool {
+    let Some(slug) = key
+        .strip_prefix("provider.")
+        .and_then(|rest| rest.strip_suffix(".apiKey"))
+    else {
+        return false;
+    };
+    let bytes = slug.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
 fn is_valid_secret_key(key: &str) -> bool {
     !key.is_empty()
         && !key.contains('/')
@@ -5399,7 +5406,7 @@ fn persist_secret_entry_with_previous(
         .secrets_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map_strict(ctx.data_dir)?;
+    let mut map = read_secrets_map_strict(ctx.data_dir).map_err(|_| ())?;
     let previous = map.insert(key.to_string(), value.to_string());
     write_secrets_map(ctx.data_dir, &map)?;
     Ok((map, previous))
@@ -5454,7 +5461,7 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
         .secrets_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map_strict(ctx.data_dir)?;
+    let mut map = read_secrets_map_strict(ctx.data_dir).map_err(|_| ())?;
     if map.remove(key).is_none() {
         return Ok(());
     }
@@ -5463,39 +5470,12 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
     let encoded = serde_json::to_vec_pretty(map).map_err(|_| ())?;
-    write_private_json_file(data_dir, "secrets.json", &encoded)
-}
-
-fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8]) -> Result<(), ()> {
-    fs::create_dir_all(data_dir).map_err(|_| ())?;
-    let file = data_dir.join(file_name);
-    let tmp = file.with_extension(format!("{}.tmp", new_uuid()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = opts.open(&tmp)?;
-        f.write_all(encoded)?;
-        f.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        drop(f);
-        fs::rename(&tmp, &file)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err(());
-    }
-    Ok(())
+    write_private_json_file(
+        data_dir,
+        crate::provider_secrets_store::SECRETS_FILE_NAME,
+        &encoded,
+    )
+    .map_err(|_| ())
 }
 
 #[cfg(test)]

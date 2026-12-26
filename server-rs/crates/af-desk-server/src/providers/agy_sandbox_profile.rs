@@ -6,11 +6,18 @@ use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use uuid::Uuid;
 
-pub const AGY_PM_SANDBOX_OPT_IN_ENV: &str = "AFDESK_AGY_PM_SANDBOX";
+pub use crate::agy_sandbox_support::agy_pm_sandbox_support_for_opt_in;
+pub use crate::agy_sandbox_support::{
+    AGY_PM_SANDBOX_OPT_IN_ENV, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason,
+    MACOS_SANDBOX_EXEC_BIN, agy_pm_sandbox_effective_support_with, agy_pm_sandbox_support_for_desk,
+    is_agy_pm_sandbox_opted_in_value, probe_agy_pm_sandbox_support,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::agy_sandbox_support::{
+    agy_pm_sandbox_effective_support, probe_agy_pm_sandbox_support_with,
+};
 
 pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";
-
-pub const MACOS_SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
 pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs, its export in server-rs/crates/af-desk-server/src/providers/mod.rs, its host-context wiring in server-rs/crates/af-desk-server/src/routes_batch3/mod.rs, server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs, server-rs/crates/af-desk-server/src/server.rs, and server-rs/crates/af-desk-server/src/providers/drivers.rs, agy_routing::RoutingMcpServer::port in server-rs/crates/af-desk-server/src/agy_routing.rs, its spawn wrapping in server-rs/crates/af-desk-server/src/agy_acp.rs (restoring the fail-closed CAPABILITY_UNAVAILABLE_CODE reject), its probe in server-rs/crates/af-desk-server/src/capability/misc.rs, server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs, and its CI entry in tools/check-adr-ci.sh and tools/test-check-adr-ci-ssot.sh when upstream agy CLI ships a native read-only permission lock that enforces filesystem and network isolation without an OS Seatbelt wrapper.";
 
@@ -55,8 +62,6 @@ const HOME_SENSITIVE_CREDENTIAL_SUBPATHS: &[&str] = &[
     ".npmrc",
     ".pypirc",
     ".git-credentials",
-    ".codex",
-    ".claude",
     ".claude.json",
     ".gradle/gradle.properties",
     ".android",
@@ -104,6 +109,7 @@ pub struct AgyPmSandboxTurnInputs {
     pub skill_mcp_config_path: Option<PathBuf>,
     pub staged_skills_dir_name: Option<String>,
     pub allowed_loopback_ports: Vec<u16>,
+    pub denied_home_dirs: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,51 +129,6 @@ pub struct AgyPmSandboxSession {
 impl AgyPmSandboxSession {
     pub fn allows_loopback_port(&self, port: u16) -> bool {
         port != 0 && self.allowed_loopback_ports.contains(&port)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgyPmSandboxUnsupportedReason {
-    OptInDisabled,
-    ClassBDisabled,
-    UnsupportedPlatform,
-    SandboxExecMissing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgyPmSandboxSupport {
-    Supported,
-    Unsupported(AgyPmSandboxUnsupportedReason),
-}
-
-impl AgyPmSandboxSupport {
-    pub const fn is_supported(self) -> bool {
-        matches!(self, Self::Supported)
-    }
-
-    pub const fn unsupported_reason(self) -> Option<AgyPmSandboxUnsupportedReason> {
-        match self {
-            Self::Supported => None,
-            Self::Unsupported(reason) => Some(reason),
-        }
-    }
-
-    pub const fn diagnostic_message(self) -> &'static str {
-        match self {
-            Self::Supported => "AGY PM OS sandbox is supported on this host.",
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled) => {
-                "AGY PM OS sandbox requires providers.agyReadOnlySandbox or AFDESK_AGY_PM_SANDBOX=1."
-            }
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled) => {
-                "AGY PM OS sandbox is disabled because Class B workarounds are turned off (AFDESK_B_OFF=1 or AF_B_OFF=1)."
-            }
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::UnsupportedPlatform) => {
-                "AGY PM OS sandbox requires macOS Seatbelt (/usr/bin/sandbox-exec) and is not supported on this platform."
-            }
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing) => {
-                "AGY PM OS sandbox requires an executable /usr/bin/sandbox-exec binary on this host."
-            }
-        }
     }
 }
 
@@ -199,11 +160,11 @@ pub enum AgyPmSandboxError {
         reason: AgyPmSandboxUnsupportedReason,
         message: String,
     },
-    #[error("Invalid AGY PM sandbox path for {field}: {detail}")]
+    #[error("Invalid Antigravity PM sandbox path for {field}: {detail}")]
     InvalidPath { field: &'static str, detail: String },
-    #[error("Nested sandbox-exec wrapping is forbidden for AGY PM sandbox")]
+    #[error("Nested sandbox-exec wrapping is forbidden for Antigravity PM sandbox")]
     NestedSandboxRejected,
-    #[error("AGY PM sandbox {context} failed: {detail}")]
+    #[error("Antigravity PM sandbox {context} failed: {detail}")]
     Io {
         context: &'static str,
         detail: String,
@@ -214,111 +175,6 @@ impl AgyPmSandboxError {
     pub const fn code(&self) -> &'static str {
         AGY_PM_SANDBOX_UNAVAILABLE_CODE
     }
-}
-
-fn is_workaround_disabled_values(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
-    crate::mcp_schema_compat::is_class_b_off_value(afdesk_b_off)
-        || crate::mcp_schema_compat::is_class_b_off_value(af_b_off)
-}
-
-pub fn is_agy_pm_sandbox_opted_in_value(raw: Option<&str>) -> bool {
-    raw.is_some_and(|val| val.trim() == "1")
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-pub fn probe_agy_pm_sandbox_support_with(
-    is_macos: bool,
-    sandbox_exec_path: &Path,
-    afdesk_b_off: Option<&str>,
-    af_b_off: Option<&str>,
-) -> AgyPmSandboxSupport {
-    if is_workaround_disabled_values(afdesk_b_off, af_b_off) {
-        return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled);
-    }
-    if !is_macos {
-        return AgyPmSandboxSupport::Unsupported(
-            AgyPmSandboxUnsupportedReason::UnsupportedPlatform,
-        );
-    }
-    if !is_executable_file(sandbox_exec_path) {
-        return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing);
-    }
-    AgyPmSandboxSupport::Supported
-}
-
-pub fn probe_agy_pm_sandbox_support() -> AgyPmSandboxSupport {
-    probe_agy_pm_sandbox_support_with(
-        cfg!(target_os = "macos"),
-        Path::new(MACOS_SANDBOX_EXEC_BIN),
-        std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV)
-            .ok()
-            .as_deref(),
-        std::env::var("AF_B_OFF").ok().as_deref(),
-    )
-}
-
-pub fn agy_pm_sandbox_effective_support_with(
-    opt_in_env: Option<&str>,
-    host_support: AgyPmSandboxSupport,
-) -> AgyPmSandboxSupport {
-    if !is_agy_pm_sandbox_opted_in_value(opt_in_env) {
-        return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled);
-    }
-    host_support
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn agy_pm_sandbox_effective_support() -> AgyPmSandboxSupport {
-    agy_pm_sandbox_support_for_desk(None)
-}
-
-pub fn agy_pm_sandbox_support_for_desk(data_dir: Option<&Path>) -> AgyPmSandboxSupport {
-    let settings = data_dir.map(af_desk_db::read_settings_json);
-    agy_pm_sandbox_support_for_settings(settings.as_ref())
-}
-
-pub(crate) fn agy_pm_sandbox_support_for_settings(
-    settings: Option<&serde_json::Value>,
-) -> AgyPmSandboxSupport {
-    let opted_in = settings
-        .and_then(|s| s.pointer("/providers/agyReadOnlySandbox"))
-        .and_then(serde_json::Value::as_bool);
-    agy_pm_sandbox_support_for_opt_in(opted_in)
-}
-
-pub(crate) fn agy_pm_sandbox_support_for_opt_in_with(
-    opted_in: Option<bool>,
-    env_raw: Option<&str>,
-) -> AgyPmSandboxSupport {
-    match opted_in {
-        Some(false) => {
-            AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled)
-        }
-        Some(true) => probe_agy_pm_sandbox_support(),
-        None => agy_pm_sandbox_effective_support_with(env_raw, probe_agy_pm_sandbox_support()),
-    }
-}
-
-pub(crate) fn agy_pm_sandbox_support_for_opt_in(opted_in: Option<bool>) -> AgyPmSandboxSupport {
-    let env_raw = std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok();
-    agy_pm_sandbox_support_for_opt_in_with(opted_in, env_raw.as_deref())
 }
 
 pub fn parse_token_file_arg_from<I, S>(args: I) -> Option<PathBuf>
@@ -1269,6 +1125,7 @@ pub fn collect_default_read_policy_for(
     env_entries: &[(String, String)],
     command_agy_home: Option<&Path>,
     force_file_token_storage: bool,
+    denied_home_dirs: &[&str],
 ) -> Result<DefaultAgyReadPolicy, AgyPmSandboxError> {
     let data_dir_env_keys: [&str; 8] = [
         crate::config::DATA_DIR_ENV_VAR,
@@ -1355,7 +1212,10 @@ pub fn collect_default_read_policy_for(
 
     let allow_keychain_auth = !force_file_token_storage;
     for home in &home_dirs {
-        for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS {
+        for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS
+            .iter()
+            .chain(denied_home_dirs)
+        {
             push_denied_path_with_symlink_targets(&mut denied_read_paths, &home.join(subpath))?;
         }
         if !allow_keychain_auth {
@@ -1477,6 +1337,13 @@ fn collect_default_read_policy(
     host: Option<&AgyPmSandboxHostContext>,
     command: &Command,
 ) -> Result<DefaultAgyReadPolicy, AgyPmSandboxError> {
+    let denied_home_dirs = turn_inputs
+        .map(|inputs| inputs.denied_home_dirs.as_slice())
+        .filter(|dirs| !dirs.is_empty())
+        .ok_or_else(|| AgyPmSandboxError::InvalidPath {
+            field: "denied_home_dirs",
+            detail: "settings directories of other providers are required".to_string(),
+        })?;
     let mut env_entries: Vec<(String, String)> = Vec::new();
     let mut command_agy_home: Option<PathBuf> = None;
     let mut force_file_token_storage = false;
@@ -1503,6 +1370,7 @@ fn collect_default_read_policy(
         &env_entries,
         command_agy_home.as_deref(),
         force_file_token_storage,
+        denied_home_dirs,
     )
 }
 
@@ -1818,6 +1686,11 @@ pub fn wrap_tokio_command_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::{SupportedProvider, private_home_dirs_of_other_providers};
+
+    fn other_provider_dirs() -> Vec<&'static str> {
+        private_home_dirs_of_other_providers(SupportedProvider::Agy).collect()
+    }
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1830,34 +1703,31 @@ mod tests {
     }
 
     #[test]
-    fn constants_and_unship_trigger_are_populated() {
-        assert_eq!(AGY_PM_SANDBOX_OPT_IN_ENV, "AFDESK_AGY_PM_SANDBOX");
-        assert_eq!(
-            AGY_PM_SANDBOX_UNAVAILABLE_CODE,
-            "agy_pm_sandbox_unavailable"
-        );
-        for expected in [
-            "agy_sandbox_profile.rs",
-            "providers/mod.rs",
-            "providers/drivers.rs",
-            "agy_acp.rs",
-            "CAPABILITY_UNAVAILABLE_CODE",
-            "capability/misc.rs",
-            "routes_batch3/mod.rs",
-            "server.rs",
-            "agy_pm_sandbox_e2e.rs",
-            "tools/check-adr-ci.sh",
-            "tools/test-check-adr-ci-ssot.sh",
-        ] {
-            assert!(
-                UNSHIP_TRIGGER.contains(expected),
-                "UNSHIP_TRIGGER missing {expected}"
-            );
+    fn default_policy_refuses_a_turn_without_other_provider_dirs() {
+        let temp_root = make_temp_dir("denied-home-dirs");
+        let mut command = Command::new("/bin/sh");
+        command.env("HOME", &temp_root);
+        let missing = AgyPmSandboxTurnInputs::default();
+        for inputs in [None, Some(&missing)] {
+            let err = collect_default_read_policy(&temp_root, inputs, None, &command)
+                .expect_err("missing provider dirs must fail closed");
+            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+            assert!(err.to_string().contains("denied_home_dirs"), "{err}");
         }
+        let given = AgyPmSandboxTurnInputs {
+            denied_home_dirs: other_provider_dirs(),
+            ..Default::default()
+        };
+        assert!(collect_default_read_policy(&temp_root, Some(&given), None, &command).is_ok());
+        let _ = fs::remove_dir_all(&temp_root);
     }
 
     #[test]
     fn probe_and_effective_support_fail_closed_across_all_gates() {
+        assert_eq!(
+            AGY_PM_SANDBOX_UNAVAILABLE_CODE,
+            "agy_pm_sandbox_unavailable"
+        );
         let temp = make_temp_dir("probe");
         let fake_bin = temp.join("sandbox-exec");
         fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").expect("write fake bin");
@@ -2140,6 +2010,7 @@ mod tests {
             skill_mcp_config_path: None,
             staged_skills_dir_name: Some("skills-readonly".to_string()),
             allowed_loopback_ports: vec![45679],
+            denied_home_dirs: other_provider_dirs(),
         };
 
         let host = AgyPmSandboxHostContext {
@@ -2158,6 +2029,7 @@ mod tests {
             &env_entries,
             Some(&active_profile_dir),
             true,
+            &other_provider_dirs(),
         )
         .expect("host-context policy must build cleanly");
 
@@ -2196,6 +2068,19 @@ mod tests {
                 .iter()
                 .any(|p| path_eq_ci(p, &canon_home.join(".claude")))
         );
+        for descriptor in crate::providers::registered_descriptors() {
+            let is_other = descriptor.id != SupportedProvider::Agy.descriptor().id;
+            for dir in descriptor.private_home_dirs() {
+                assert_eq!(
+                    policy
+                        .denied_read_paths
+                        .iter()
+                        .any(|p| path_eq_ci(p, &canon_home.join(dir))),
+                    is_other,
+                    "{dir}"
+                );
+            }
+        }
         assert!(
             policy
                 .denied_read_paths
@@ -2314,6 +2199,7 @@ mod tests {
             &env_entries,
             None,
             false,
+            &other_provider_dirs(),
         )
         .expect("qa_browser cwd builds policy");
         let canon_qa = resolve_default_allowed_read_subpath(&qa_browser).expect("canon qa");
@@ -2339,13 +2225,21 @@ mod tests {
             &env_entries,
             None,
             false,
+            &other_provider_dirs(),
         )
         .expect_err("invalid data_dir must fail closed instead of dropping deny");
         assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
 
-        let no_home_err =
-            collect_default_read_policy_for(&clone_ws, None, Some(&host), &[], None, false)
-                .expect_err("missing HOME must fail closed instead of skipping credential denies");
+        let no_home_err = collect_default_read_policy_for(
+            &clone_ws,
+            None,
+            Some(&host),
+            &[],
+            None,
+            false,
+            &other_provider_dirs(),
+        )
+        .expect_err("missing HOME must fail closed instead of skipping credential denies");
         assert_eq!(no_home_err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
 
         let rel_tok_host = AgyPmSandboxHostContext {
@@ -2362,6 +2256,7 @@ mod tests {
             &env_entries,
             None,
             false,
+            &other_provider_dirs(),
         )
         .expect("relative token_file should resolve against cwd");
         assert!(

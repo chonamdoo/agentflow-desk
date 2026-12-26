@@ -5,19 +5,19 @@ import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
-const liveListeners = vi.hoisted(() => new Set<(event: unknown) => void>());
+const lifecycleListeners = vi.hoisted(() => new Set<(event: unknown) => void>());
 
 vi.mock("@/lib/realtime", async (original) => ({
   ...(await original<typeof import("@/lib/realtime")>()),
-  onLiveEvent: (listener: (event: unknown) => void) => {
-    liveListeners.add(listener);
-    return () => liveListeners.delete(listener);
+  onWorkflowLifecycleEvent: (listener: (event: unknown) => void) => {
+    lifecycleListeners.add(listener);
+    return () => lifecycleListeners.delete(listener);
   },
 }));
 
-const emitLiveEvent = async (event: unknown) => {
+const emitLifecycleEvent = async (event: unknown) => {
   await act(async () => {
-    for (const listener of liveListeners) {
+    for (const listener of lifecycleListeners) {
       listener(event);
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -25,7 +25,7 @@ const emitLiveEvent = async (event: unknown) => {
 };
 
 beforeEach(() => {
-  liveListeners.clear();
+  lifecycleListeners.clear();
   useLocaleStore.getState().setLanguage("ko");
   useConnectionStore.setState({
     socket: "open",
@@ -41,65 +41,6 @@ afterEach(() => {
 });
 
 describe("Workflow delegation progress & verification UI (#2338)", () => {
-  it("hides ai and review steps even when delegation capability is available and blocks running unsupported definitions", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://127.0.0.1:4317");
-      if (url.pathname === "/api/bots/bot-1/workflows") {
-        return Response.json({
-          workflows: [
-            {
-              workflowId: "wf_ai_legacy",
-              botId: "bot-1",
-              version: 1,
-              definitionSha256: "a".repeat(64),
-              name: "Legacy AI Flow",
-              description: "",
-              enabled: true,
-              trigger: { type: "manual" },
-              skillIds: [],
-              definition: {
-                workflowId: "wf_ai_legacy",
-                version: 1,
-                botId: "bot-1",
-                steps: [
-                  {
-                    kind: "ai",
-                    stepName: "ai_1",
-                    goalPrompt: "summarize",
-                    inputStateKeys: [],
-                    outputKey: "out",
-                  },
-                ],
-              },
-              createdAt: 1,
-              updatedAt: 1,
-            },
-          ],
-        });
-      }
-      return Response.json({ workflows: [] });
-    });
-
-    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
-    const runBtn = (await screen.findByTestId("workflow-run-wf_ai_legacy")) as HTMLButtonElement;
-    expect(runBtn.disabled).toBe(true);
-
-    fireEvent.click(screen.getByTestId("workflow-create-btn"));
-    await waitFor(() => {
-      const select = screen.getByTestId("workflow-add-step-kind") as HTMLSelectElement;
-      const values = Array.from(select.options).map((opt) => opt.value);
-      expect(values).toContain("delegate_af");
-      expect(values).not.toContain("ai");
-      expect(values).not.toContain("review");
-    });
-
-    fireEvent.change(screen.getByTestId("workflow-add-step-kind"), {
-      target: { value: "delegate_af" },
-    });
-    fireEvent.click(screen.getByTestId("workflow-add-step-btn"));
-    expect(screen.getByTestId("workflow-delegate-repo-select")).toBeTruthy();
-  });
-
   it("shows non-done progress right after approval, distinguishes verification pending, and transitions to verified SUCCEEDED via SSE", async () => {
     let runSnapshot: Record<string, unknown> = {
       workflowRunId: "wfr_del_1",
@@ -210,15 +151,10 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
       },
       verifiedStepIndexes: [],
     };
-    await emitLiveEvent({
-      type: "bot.workflow_updated",
-      payload: {
-        workflowId: "wf_del",
-        botId: "bot-1",
-        runId: "wfr_del_1",
-        state: "RUNNING",
-        updatedAt: 200,
-      },
+    await emitLifecycleEvent({
+      type: "workflow.run.created",
+      botId: "bot-1",
+      workflowRunId: "wfr_del_1",
     });
     await waitFor(() => {
       const badge = screen.getByTestId("workflow-run-badge-wfr_del_1");
@@ -248,15 +184,10 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
         endedAt: 300,
       },
     ];
-    await emitLiveEvent({
-      type: "bot.workflow_updated",
-      payload: {
-        workflowId: "wf_del",
-        botId: "bot-1",
-        runId: "wfr_del_1",
-        state: "SUCCEEDED",
-        updatedAt: 300,
-      },
+    await emitLifecycleEvent({
+      type: "workflow.run.completed",
+      botId: "bot-1",
+      workflowRunId: "wfr_del_1",
     });
     await waitFor(() => {
       const badge = screen.getByTestId("workflow-run-badge-wfr_del_1");
@@ -366,7 +297,8 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
     });
   });
 
-  it("ignores other bot events, coalesces bursts, and recovers latest state on reconnect", async () => {
+  it("ignores other bot events, coalesces bursts, reloads definitions on workflow.definition.updated and recovers latest state on reconnect", async () => {
+    let defsFetchCount = 0;
     let runsFetchCount = 0;
     let currentStatus = "RUNNING";
     let currentReason: string | undefined;
@@ -374,6 +306,7 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://127.0.0.1:4317");
       if (url.pathname === "/api/bots/bot-1/workflows") {
+        defsFetchCount += 1;
         return Response.json({ workflows: [] });
       }
       if (url.pathname === "/api/bots/workflows") {
@@ -410,56 +343,54 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
     renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
     await screen.findByTestId("workflow-run-badge-wfr_live");
     const baseline = runsFetchCount;
+    const defsBaseline = defsFetchCount;
 
-    await emitLiveEvent({
-      type: "bot.workflow_updated",
-      payload: {
-        workflowId: "wf_other",
-        botId: "bot-2",
-        runId: "wfr_other",
-        state: "RUNNING",
-        updatedAt: 101,
-      },
+    await emitLifecycleEvent({
+      type: "workflow.run.completed",
+      botId: "bot-2",
+      workflowRunId: "wfr_other",
     });
     expect(runsFetchCount).toBe(baseline);
 
+    await emitLifecycleEvent({
+      type: "workflow.definition.updated",
+      botId: "bot-2",
+      workflowId: "wf_other",
+    });
+    expect(defsFetchCount).toBe(defsBaseline);
+
+    await emitLifecycleEvent({
+      type: "workflow.definition.updated",
+      botId: "bot-1",
+      workflowId: "wf_live",
+    });
+    await waitFor(() => expect(defsFetchCount).toBe(defsBaseline + 1));
+    const afterDefReloadRuns = runsFetchCount;
+
     await act(async () => {
-      for (const listener of liveListeners) {
+      for (const listener of lifecycleListeners) {
         listener({
-          type: "bot.workflow_updated",
-          payload: {
-            workflowId: "wf_live",
-            botId: "bot-1",
-            runId: "wfr_live",
-            state: "RUNNING",
-            updatedAt: 102,
-          },
+          type: "workflow.run.completed",
+          botId: "bot-1",
+          workflowRunId: "wfr_live",
         });
         listener({
-          type: "bot.workflow_updated",
-          payload: {
-            workflowId: "wf_live",
-            botId: "bot-1",
-            runId: "wfr_live",
-            state: "RUNNING",
-            updatedAt: 103,
-          },
+          type: "workflow.run.completed",
+          botId: "bot-1",
+          workflowRunId: "wfr_live",
         });
         listener({
-          type: "bot.workflow_updated",
-          payload: {
-            workflowId: "wf_live",
-            botId: "bot-1",
-            runId: "wfr_live",
-            state: "RUNNING",
-            updatedAt: 104,
-          },
+          type: "workflow.run.completed",
+          botId: "bot-1",
+          workflowRunId: "wfr_live",
         });
       }
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(runsFetchCount).toBe(baseline + 1);
+    expect(runsFetchCount).toBe(afterDefReloadRuns + 1);
 
+    const defsBeforeReconnect = defsFetchCount;
+    const runsBeforeReconnect = runsFetchCount;
     currentStatus = "NEEDS_YOU";
     currentReason = "observation_unavailable";
     await act(async () => {
@@ -473,6 +404,7 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
       expect(badge.getAttribute("data-tone")).toBe("needs");
       expect(badge.textContent).toContain("확인 필요");
     });
-    expect(runsFetchCount).toBe(baseline + 2);
+    expect(defsFetchCount).toBeGreaterThan(defsBeforeReconnect);
+    expect(runsFetchCount).toBe(runsBeforeReconnect + 1);
   });
 });

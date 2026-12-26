@@ -1,17 +1,65 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, PauseCircle, Play, RefreshCw, ShieldAlert, WifiOff } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import type { HostMode } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { formatDisconnectClock, probeHostHealth } from "@/lib/host-connection";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 
 const hostStatusQueryKey = ["host", "status"] as const;
+const SOCKET_CLOSED_GRACE_MS = 400;
+let socketClosedGraceSettled = false;
+let socketClosedGraceTimer: ReturnType<typeof setTimeout> | null = null;
+const socketGraceListeners = new Set<() => void>();
+
+function notifySocketGrace() {
+  for (const listener of socketGraceListeners) listener();
+}
+
+function syncSocketGrace(socket: "open" | "connecting" | "closed") {
+  if (socket === "open") {
+    if (socketClosedGraceTimer !== null) {
+      clearTimeout(socketClosedGraceTimer);
+      socketClosedGraceTimer = null;
+    }
+    if (socketClosedGraceSettled) {
+      socketClosedGraceSettled = false;
+      notifySocketGrace();
+    }
+    return;
+  }
+  if (socket !== "closed") return;
+  if (socketClosedGraceSettled || socketClosedGraceTimer !== null) return;
+  socketClosedGraceTimer = setTimeout(() => {
+    socketClosedGraceTimer = null;
+    if (useConnectionStore.getState().socket === "open") return;
+    socketClosedGraceSettled = true;
+    notifySocketGrace();
+  }, SOCKET_CLOSED_GRACE_MS);
+}
+
+function subscribeSocketClosedGrace(listener: () => void) {
+  socketGraceListeners.add(listener);
+  syncSocketGrace(useConnectionStore.getState().socket);
+  const unsubscribeStore = useConnectionStore.subscribe((state) => {
+    syncSocketGrace(state.socket);
+  });
+  return () => {
+    unsubscribeStore();
+    socketGraceListeners.delete(listener);
+    if (socketGraceListeners.size === 0) syncSocketGrace("open");
+  };
+}
+
+function getSocketClosedGraceSnapshot() {
+  return socketClosedGraceSettled;
+}
 
 export interface HostControlLocks {
   readonly hostMode: HostMode;
@@ -38,17 +86,27 @@ export function useHostControlLocks(): HostControlLocks {
 export function HostDisconnectBanner() {
   const client = useClient();
   const queryClient = useQueryClient();
-  const disconnected = useConnectionStore((s) => s.disconnected);
+  const offline = useClientDisconnected();
   const disconnectedAt = useConnectionStore((s) => s.disconnectedAt);
+  const lastHealthyAt = useConnectionStore((s) => s.lastHealthyAt);
   const [checking, setChecking] = useState(false);
+  const [retryFailed, setRetryFailed] = useState(false);
+  const socketClosedSettled = useSyncExternalStore(
+    subscribeSocketClosedGrace,
+    getSocketClosedGraceSnapshot,
+    () => false,
+  );
 
-  if (!disconnected) return null;
+  if (!offline && !socketClosedSettled) return null;
 
-  const stamp = formatDisconnectClock(disconnectedAt ?? Date.now());
+  const stamp = formatDisconnectClock(disconnectedAt ?? lastHealthyAt ?? Date.now());
   const onRetry = async () => {
+    if (checking) return;
     setChecking(true);
+    setRetryFailed(false);
     try {
-      await probeHostHealth(client, queryClient);
+      const ok = await probeHostHealth(client, queryClient);
+      if (!ok) setRetryFailed(true);
     } finally {
       setChecking(false);
     }
@@ -59,24 +117,31 @@ export function HostDisconnectBanner() {
       role="alert"
       data-testid="host-disconnect-banner"
       data-m="off"
-      className="rm-mode animate-rise shrink-0"
+      className="rm-mode animate-rise shrink-0 flex-wrap gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] md:flex-nowrap md:px-[var(--s4u)]"
     >
       <span className="g">
         <WifiOff className="size-4" aria-hidden="true" />
       </span>
       <div className="min-w-0 flex-1">
-        <div className="font-semibold text-[var(--fg)]">연결 끊김 — {stamp} 기준</div>
-        <p className="mt-0.5 text-3xs text-[var(--fg3)]">
-          VM과 돌던 작업은 영향받지 않습니다. 정리는 VM 안의 타이머가 이어 가며, 다시 연결될 때까지
-          상태 변경 버튼이 잠깁니다.
-        </p>
+        <div className="truncate font-semibold text-[var(--fg)]">연결 끊김 — {stamp} 기준</div>
+        {retryFailed ? (
+          <p className="mt-0.5 text-3xs text-[var(--failed)]" data-testid="host-disconnect-error">
+            다시 확인했지만 아직 연결되지 않았어요.
+          </p>
+        ) : (
+          <p className="mt-0.5 hidden text-3xs text-[var(--fg3)] md:block">
+            {offline
+              ? "VM과 돌던 작업은 영향받지 않습니다. 정리는 VM 안의 타이머가 이어 가며, 다시 연결될 때까지 상태 변경 버튼이 잠깁니다."
+              : "VM과 돌던 작업은 영향받지 않습니다. 실시간 연결을 다시 확인하는 중입니다."}
+          </p>
+        )}
       </div>
       <button
         type="button"
         data-testid="host-disconnect-retry"
         disabled={checking}
         onClick={() => void onRetry()}
-        className="btn sm shrink-0"
+        className="btn sm shrink-0 px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
       >
         <RefreshCw className={checking ? "size-3 animate-spin" : "size-3"} aria-hidden="true" />
         <span>다시 확인</span>

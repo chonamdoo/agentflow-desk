@@ -1,0 +1,127 @@
+use std::path::{Path, PathBuf};
+
+use af_desk_db::DbError;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{Response, StatusCode};
+use serde_json::json;
+
+use crate::agent_instructions::session_skill_receipts_path;
+use crate::batch1_context::db_error_response;
+use crate::chat_attachments::session_attachments_dir_if_exists;
+use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
+use crate::orchestration::pm_work_view::{DeleteHold, WorkSnapshot};
+use crate::routes_batch3::Batch3Context;
+use crate::routes_wave0::json_response_opts;
+
+pub fn remove_deleted_session_files(data_dir: &Path, session_id: &str) {
+    if let Some(dir) = session_attachments_dir_if_exists(data_dir, session_id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(session_skill_receipts_path(data_dir, session_id));
+}
+
+pub(super) async fn handle_delete_session(
+    ctx: &Batch3Context<'_>,
+    session_id: String,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let lock = ctx.state.session_lock(&session_id);
+    let _guard = lock.lock().await;
+    let has_live_turn = ctx
+        .state
+        .session
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|turns| turns.contains_key(&session_id));
+    if has_live_turn {
+        return db_error_response(
+            DbError::Conflict {
+                code: "session_busy",
+                message: "답하는 중이에요. 멈춘 뒤 지울 수 있어요".to_string(),
+            },
+            &b1,
+        );
+    }
+    if ctx.realtime.pty_sessions.has_live_terminal(&session_id) {
+        return db_error_response(
+            DbError::Conflict {
+                code: "session_has_open_terminal",
+                message: "이 대화의 터미널이 열려 있어요. 닫은 뒤 지울 수 있어요".to_string(),
+            },
+            &b1,
+        );
+    }
+    let runs = match super::work_tasks::run_facts_for_delete(&session_id, ctx).await {
+        Ok(runs) => runs,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let id = session_id.clone();
+    let deleted = run_db(ctx.db, move |db| {
+        db.delete_session(&id, move |work| {
+            let hold = WorkSnapshot::for_delete(work.tasks, runs, work.estop, work.estop_epoch)
+                .delete_hold(work.own_task.as_deref())?;
+            Some(match hold {
+                DeleteHold::Answer => (
+                    "session_has_open_work",
+                    "끝나지 않은 작업이 있어 지울 수 없어요. 결과를 승인해 끝내면 지울 수 있어요. 지금은 보관할 수 있어요.",
+                ),
+                DeleteHold::Run => (
+                    "session_has_running_work",
+                    "실행 중인 작업이 있어 지울 수 없어요. 작업을 멈추거나 끝낸 뒤 지울 수 있어요.",
+                ),
+            })
+        })
+    })
+    .await;
+    match deleted {
+        Ok(deleted) => {
+            ctx.state.clear_queued_turn_wakes(&session_id);
+            remove_deleted_session_files(ctx.data_dir, &session_id);
+            let mut repo_candidates = Vec::new();
+            if let Some(ref wt) = deleted.worktree_path {
+                repo_candidates.push(PathBuf::from(wt));
+            }
+            if !deleted.cwd.trim().is_empty() {
+                repo_candidates.push(PathBuf::from(&deleted.cwd));
+            }
+            if let Some(ref proj) = deleted.project_path
+                && !proj.trim().is_empty()
+            {
+                repo_candidates.push(PathBuf::from(proj));
+            }
+            let report = crate::git_checkpoint::cleanup_session_checkpoint_refs(
+                &repo_candidates,
+                &deleted.id,
+                &deleted.checkpoint_refs,
+                deleted.has_shared_ref_component,
+            )
+            .await;
+            if report.failed_refs > 0 {
+                eprintln!(
+                    "session delete: failed to clean {} checkpoint ref(s) for {}",
+                    report.failed_refs, deleted.id
+                );
+            }
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "sessionId": deleted.id,
+                    "purgeQueued": true,
+                    "worktree": {
+                        "removed": false,
+                        "reason": deleted.worktree_path.as_ref().map(|_| "kept_on_delete"),
+                        "path": deleted.worktree_path
+                    }
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Err(err) => db_error_response(err, &b1),
+    }
+}

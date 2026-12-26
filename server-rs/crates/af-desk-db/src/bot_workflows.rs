@@ -11,7 +11,7 @@ use crate::af_delegations::{
     af_delegate_payload_sha256, submit_af_delegation_on_conn,
 };
 use crate::bot_policy::{AutonomyLevel, DecisionEffect};
-use crate::migrate::{DbError, DeskDb};
+use crate::migrate::{DbError, DeskDb, ProtectedLoginDirs};
 use crate::read_bots::{
     attach_workflow_delegation_progress_on_conn, get_bot_on_conn, row_to_workflow_run_json,
 };
@@ -119,7 +119,7 @@ pub(crate) fn check_estop(c: &Connection) -> Result<(), DbError> {
     if let Some(reason) = af_protocol::policy::stop_decision(&stop) {
         return Err(DbError::Forbidden {
             code: reason.as_str(),
-            message: "Desk E-STOP active".into(),
+            message: "Nara E-STOP active".into(),
         });
     }
     Ok(())
@@ -1647,17 +1647,22 @@ pub(crate) fn cap_value(value: Value, max_bytes: usize) -> (Value, usize, bool) 
     (env, len, true)
 }
 
+pub(crate) struct FileStepScope {
+    data_dir: PathBuf,
+    protected_login_dirs: ProtectedLoginDirs,
+}
+
 fn exec_file_step(
-    dir: Option<&Path>,
+    scope: Option<&FileStepScope>,
     step: &Value,
     rs: &mut RunState,
 ) -> Result<Value, (String, &'static str)> {
     let home = std::env::var("HOME").ok();
-    exec_file_step_with_home(dir, home.as_deref(), step, rs)
+    exec_file_step_with_home(scope, home.as_deref(), step, rs)
 }
 
 fn exec_file_step_with_home(
-    dir: Option<&Path>,
+    scope: Option<&FileStepScope>,
     home: Option<&str>,
     step: &Value,
     rs: &mut RunState,
@@ -1666,10 +1671,14 @@ fn exec_file_step_with_home(
     if mode == "write" && (rs.taint == 1 || rs.ceil <= 1) {
         return Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"));
     }
-    let root = dir.ok_or_else(|| sf("E_WF_WORKSPACE_UNAVAILABLE"))?;
+    let scope = scope.ok_or_else(|| sf("E_WF_WORKSPACE_UNAVAILABLE"))?;
     let rel =
         valid_rel_path(jstr(step, "relPath"), "relPath").map_err(|_| sf("E_WF_UNSAFE_PATH"))?;
-    let workspace_root: PathBuf = root.join("bots").join(&rs.bot_id).join("workspace");
+    let workspace_root: PathBuf = scope
+        .data_dir
+        .join("bots")
+        .join(&rs.bot_id)
+        .join("workspace");
     let mut target: PathBuf = workspace_root.clone();
     for c in Path::new(&rel).components() {
         match c {
@@ -1682,20 +1691,17 @@ fn exec_file_step_with_home(
     else {
         return Err(sf("E_WF_UNSAFE_PATH"));
     };
+    let login_dirs = (scope.protected_login_dirs)(&scope.data_dir, home);
+    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs) {
+        return Err(sf("E_WF_UNSAFE_PATH"));
+    }
     let Some(resolved_target) = af_protocol::policy::resolve_path_for_policy_strict(&target) else {
         return Err(sf("E_WF_UNSAFE_PATH"));
     };
-    let login_dirs = af_protocol::policy::collect_protected_login_dirs_from_env(
-        Some(root),
-        home,
-        af_protocol::policy::STANDARD_PROVIDER_HOME_ENV_VARS,
-    );
-    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs)
-        || af_protocol::policy::is_protected_write_target(
-            &resolved_target.to_string_lossy(),
-            &login_dirs,
-        )
-        || !resolved_target.starts_with(&resolved_workspace)
+    if af_protocol::policy::is_protected_write_target(
+        &resolved_target.to_string_lossy(),
+        &login_dirs,
+    ) || !resolved_target.starts_with(&resolved_workspace)
     {
         return Err(sf("E_WF_UNSAFE_PATH"));
     }
@@ -1907,7 +1913,7 @@ impl RunState {
 
 pub(crate) fn execute_steps(
     c: &Connection,
-    dir: Option<&Path>,
+    files: Option<&FileStepScope>,
     rid: &str,
     steps: &[Value],
     now: i64,
@@ -2007,7 +2013,7 @@ pub(crate) fn execute_steps(
                 }
                 Err(c) => Err(sf(c)),
             },
-            "file" => exec_file_step(dir, step, &mut rs),
+            "file" => exec_file_step(files, step, &mut rs),
             "connector_read" => Err(sf("E_WF_CONNECTOR_CONTEXT_REQUIRED")),
             "code" if rs.taint == 1 || rs.ceil <= 1 => {
                 Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"))
@@ -2307,6 +2313,13 @@ impl DeskDb {
         )
     }
 
+    pub(crate) fn file_step_scope(&self) -> Option<FileStepScope> {
+        Some(FileStepScope {
+            data_dir: self.data_dir()?.to_path_buf(),
+            protected_login_dirs: self.protected_login_dirs?,
+        })
+    }
+
     pub fn start_bot_workflow_run(
         &self,
         bot_id: &str,
@@ -2369,7 +2382,7 @@ impl DeskDb {
             )?,
             None => format!("wfr_{}", &new_uuid().replace('-', "")[..12]),
         };
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.with_conn(|c| with_write_tx(c, |tx| {
             let now = now_millis();
             check_estop(tx)?;
@@ -2387,7 +2400,7 @@ impl DeskDb {
             let (ver, sha, ish, sc) = (def["version"].as_i64().unwrap_or(1), jstr(&def, "definitionSha256"), sha256_lower_hex(is.as_bytes()), steps.len() as i64);
             let q = "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'PENDING',?6,0,0,0,?7,?8,?9,?10,?11,?12,?12)";
             tx.execute(q, params![rid, wf_id, ver, sha, bid, sc, is, ish, taint, ceil, ep, now])?;
-            let (rj, pending, fail_code) = execute_steps(tx, dir.as_deref(), &rid, &steps, now, allow_delegate_af_handoff)?;
+            let (rj, pending, fail_code) = execute_steps(tx, files.as_ref(), &rid, &steps, now, allow_delegate_af_handoff)?;
             let llm: i64 = tx.query_row("SELECT COALESCE(SUM(llm_calls),0) FROM workflow_step_executions WHERE workflow_run_id=?1", [&rid], |r| r.get(0))?;
             let ev = json!({ "workflowRunId": rid, "botId": bid, "workflowId": wf_id, "status": rj["status"] });
             append_event_on_conn(tx, None, "workflow.run.created", &ev)?;
@@ -2404,12 +2417,12 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.complete_workflow_handoff_with_now(
             run_id,
             handoff_id,
             output,
-            dir.as_deref(),
+            files.as_ref(),
             now_millis,
             false,
         )
@@ -2421,12 +2434,12 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.complete_workflow_handoff_with_now(
             run_id,
             handoff_id,
             output,
-            dir.as_deref(),
+            files.as_ref(),
             now_millis,
             true,
         )
@@ -2437,7 +2450,7 @@ impl DeskDb {
         run_id: &str,
         handoff_id: &str,
         output: &Value,
-        dir: Option<&Path>,
+        files: Option<&FileStepScope>,
         now_fn: F,
         allow_delegate_af_handoff: bool,
     ) -> Result<Value, DbError> {
@@ -2632,7 +2645,7 @@ impl DeskDb {
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
                 if !done {
-                    execute_steps(tx, dir, run_id, &steps, now, allow_delegate_af_handoff)?;
+                    execute_steps(tx, files, run_id, &steps, now, allow_delegate_af_handoff)?;
                 }
             }
             let ev = json!({
@@ -2985,7 +2998,7 @@ impl DeskDb {
         workflow_run_id: &str,
         expected_state_seq: i64,
     ) -> Result<Value, DbError> {
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.with_conn(|c| {
             with_write_tx(c, |tx| {
                 let now = now_millis();
@@ -3067,7 +3080,7 @@ impl DeskDb {
                     ));
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
-                execute_steps(tx, dir.as_deref(), workflow_run_id, &steps, now, true)?;
+                execute_steps(tx, files.as_ref(), workflow_run_id, &steps, now, true)?;
                 Ok(())
             })
         })?;
@@ -3146,6 +3159,56 @@ mod exec_file_step_tests {
         }
     }
 
+    fn descriptor_login_dirs(data_dir: &Path, home: Option<&str>) -> Vec<String> {
+        let mut dirs =
+            af_protocol::policy::collect_protected_login_dirs_with_env(Some(data_dir), home, &[]);
+        dirs.extend(home.map(|home| {
+            af_protocol::policy::resolve_path_for_policy(&Path::new(home).join(".synthetic"))
+        }));
+        dirs
+    }
+
+    #[test]
+    fn file_step_uses_injected_login_dirs_and_fails_closed_without_them() {
+        let root = std::env::temp_dir().join(format!("af-db-login-dirs-{}", new_uuid()));
+        let data_dir = root.join("data");
+        let bot_id = "bot-login-dirs";
+        let workspace = data_dir.join("bots").join(bot_id).join("workspace");
+        let home = workspace.join("home");
+        fs::create_dir_all(&home).expect("home");
+        let scope = FileStepScope {
+            data_dir,
+            protected_login_dirs: descriptor_login_dirs,
+        };
+        let write = |scope: Option<&FileStepScope>, rel: &str| {
+            let step = json!({
+                "mode": "write",
+                "relPath": rel,
+                "contentFromStateKey": "body",
+                "outputKey": "out"
+            });
+            exec_file_step_with_home(scope, home.to_str(), &step, &mut test_run_state(bot_id))
+        };
+
+        let denied = write(Some(&scope), "home/.synthetic/login.json").expect_err("login dir");
+        assert_eq!(denied.0, "E_WF_UNSAFE_PATH");
+        assert!(!home.join(".synthetic").exists());
+
+        write(Some(&scope), "home/.synthetic-notes/login.json").expect("sibling dir");
+        assert!(home.join(".synthetic-notes/login.json").exists());
+
+        let unwired = write(None, "home/notes.txt").expect_err("missing login dirs");
+        assert_eq!(unwired.0, "E_WF_WORKSPACE_UNAVAILABLE");
+        assert!(!home.join("notes.txt").exists());
+
+        let mut db = DeskDb::open(&root.join("scope.db"), None).expect("open db");
+        assert!(db.file_step_scope().is_none());
+        db.set_protected_login_dirs(descriptor_login_dirs);
+        assert!(db.file_step_scope().is_some());
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn exec_file_step_blocks_nested_symlinks_into_git_and_login_dirs() {
         let root = std::env::temp_dir().join(format!("af-db-p8-file-step-{}", new_uuid()));
@@ -3158,6 +3221,10 @@ mod exec_file_step_tests {
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&fake_git).expect("fake git");
         fs::create_dir_all(&fake_claude).expect("fake claude");
+        let scope = FileStepScope {
+            data_dir,
+            protected_login_dirs: descriptor_login_dirs,
+        };
 
         symlink(&fake_git, workspace.join("gl")).expect("symlink gl");
         symlink(&fake_claude, workspace.join("cl")).expect("symlink cl");
@@ -3172,7 +3239,7 @@ mod exec_file_step_tests {
                 "contentFromStateKey": "body",
                 "outputKey": "out"
             });
-            let err = exec_file_step_with_home(Some(&data_dir), fake_home.to_str(), &step, &mut rs)
+            let err = exec_file_step_with_home(Some(&scope), fake_home.to_str(), &step, &mut rs)
                 .expect_err(&format!("expected E_WF_UNSAFE_PATH for {rel}"));
             assert_eq!(err.0, "E_WF_UNSAFE_PATH", "rel={rel}");
         }
@@ -3192,7 +3259,7 @@ mod exec_file_step_tests {
             "outputKey": "out"
         });
         let err_in_ws = exec_file_step_with_home(
-            Some(&data_dir),
+            Some(&scope),
             in_ws_home.to_str(),
             &in_ws_step,
             &mut rs_in_ws,
@@ -3208,7 +3275,7 @@ mod exec_file_step_tests {
             "contentFromStateKey": "body",
             "outputKey": "out"
         });
-        exec_file_step_with_home(Some(&data_dir), fake_home.to_str(), &ok_step, &mut rs)
+        exec_file_step_with_home(Some(&scope), fake_home.to_str(), &ok_step, &mut rs)
             .expect("normal workspace write should succeed");
         assert_eq!(
             fs::read_to_string(workspace.join("notes/ok.txt")).expect("read ok"),
@@ -3226,11 +3293,14 @@ mod handoff_guard_tests {
         let root = std::env::temp_dir().join(format!("af-db-wf-c14-{label}-{}", new_uuid()));
         let data_dir = root.join("data");
         fs::create_dir_all(&data_dir).expect("mkdir data");
-        let db = DeskDb::open(
+        let mut db = DeskDb::open(
             &data_dir.join("agentflow.db"),
             Some(&crate::test_support::migrations_dir()),
         )
         .expect("open db");
+        db.set_protected_login_dirs(|data_dir, home| {
+            af_protocol::policy::collect_protected_login_dirs_with_env(Some(data_dir), home, &[])
+        });
         (root, db)
     }
 
@@ -3273,361 +3343,6 @@ mod handoff_guard_tests {
             }),
         )
         .expect("create workflow");
-    }
-
-    #[test]
-    fn reject_blocks_late_approval_across_reopen_and_supersedes_siblings() {
-        let (root, db) = open_test_db("reject-reopen");
-        let db_path = root.join("data").join("agentflow.db");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("c14-bot")
-            .join("workspace")
-            .join("out.txt");
-        seed_bot_and_workflow(&db, "c14-bot", "c14-wf", "out.txt");
-
-        let started = db
-            .start_bot_workflow_run(
-                "c14-bot",
-                "c14-wf",
-                &json!({
-                    "workflowRunId": "c14-run-reject",
-                    "initialState": { "payload": "SHOULD_NOT_WRITE" }
-                }),
-            )
-            .expect("start run");
-        let hid1 = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid1")
-            .to_string();
-
-        let now = now_millis();
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES ('hoff_sibling','c14-run-reject',2,1,'ask_owner',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
-                params![sha256_lower_hex(b"sib"), now + 60_000, now],
-            )?;
-            Ok(())
-        })
-        .expect("insert sibling handoff");
-
-        let rejected = db
-            .complete_workflow_handoff_and_advance(
-                "c14-run-reject",
-                &hid1,
-                &json!({ "approved": false }),
-            )
-            .expect("reject");
-        assert_eq!(rejected["workflowRun"]["status"], "CANCELLED");
-        assert_eq!(rejected["workflowRun"]["completedSteps"], 0);
-        let seq_after_reject = rejected["workflowRun"]["stateSeq"].as_i64().expect("seq");
-        assert!(!effect_file.exists());
-        let sib_state: String = db
-            .with_conn(|c| {
-                Ok(c.query_row(
-                    "SELECT state FROM workflow_handoffs WHERE handoff_id='hoff_sibling'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .expect("sibling state");
-        assert_eq!(sib_state, "superseded");
-
-        drop(db);
-        let reopened = DeskDb::open(&db_path, Some(&crate::test_support::migrations_dir()))
-            .expect("reopen db");
-        let err = reopened
-            .complete_workflow_handoff_and_advance(
-                "c14-run-reject",
-                &hid1,
-                &json!({ "approved": true }),
-            )
-            .expect_err("late approval after reopen must fail");
-        assert!(
-            matches!(
-                err,
-                DbError::Conflict {
-                    code: "workflow_run_terminal",
-                    ..
-                }
-            ),
-            "unexpected err: {err:?}"
-        );
-        let after = reopened
-            .list_workflow_steps("c14-run-reject")
-            .expect("list steps");
-        assert_eq!(after["workflowRun"]["status"], "CANCELLED");
-        assert_eq!(after["workflowRun"]["stateSeq"], seq_after_reject);
-        assert!(
-            !after["steps"]
-                .as_array()
-                .expect("steps")
-                .iter()
-                .any(|s| s["stepIndex"] == 1 || (s["stepIndex"] == 0 && s["status"] == "succeeded"))
-        );
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn previous_generation_and_stale_step_blocked_only_current_generation_advances() {
-        let (root, db) = open_test_db("gen-guard");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("c14-gen-bot")
-            .join("workspace")
-            .join("gen.txt");
-        seed_bot_and_workflow(&db, "c14-gen-bot", "c14-gen-wf", "gen.txt");
-
-        let started = db
-            .start_bot_workflow_run(
-                "c14-gen-bot",
-                "c14-gen-wf",
-                &json!({
-                    "workflowRunId": "c14-run-gen",
-                    "initialState": { "payload": "CURRENT_GEN_OK" }
-                }),
-            )
-            .expect("start run");
-        let hid_gen1 = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid_gen1")
-            .to_string();
-
-        let now = now_millis();
-        let hid_gen2 = "hoff_gen2".to_string();
-        db.with_conn(|c| {
-            let goal_gen1: String = c.query_row(
-                "SELECT goal_json FROM workflow_handoffs WHERE handoff_id=?1",
-                [&hid_gen1],
-                |r| r.get(0),
-            )?;
-            c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,'c14-run-gen',0,2,'ask_owner',?2,?3,?4,'dispatched',NULL,NULL,?5,?5)",
-                params![hid_gen2, sha256_lower_hex(b"gen2"), goal_gen1, now + 60_000, now],
-            )?;
-            Ok(())
-        })
-        .expect("insert gen2 without superseding gen1");
-
-        let err_old = db
-            .complete_workflow_handoff_and_advance(
-                "c14-run-gen",
-                &hid_gen1,
-                &json!({ "approved": true }),
-            )
-            .expect_err("previous generation must be blocked");
-        assert!(
-            matches!(
-                err_old,
-                DbError::Conflict {
-                    code: "handoff_stale_generation",
-                    ..
-                }
-            ),
-            "unexpected err: {err_old:?}"
-        );
-        assert!(!effect_file.exists());
-
-        let err_mismatch = db
-            .complete_workflow_handoff_and_advance(
-                "c14-run-gen",
-                &hid_gen2,
-                &json!({ "approved": true, "generation": 1 }),
-            )
-            .expect_err("mismatched generation must be blocked");
-        assert!(
-            matches!(
-                err_mismatch,
-                DbError::Conflict {
-                    code: "handoff_stale_generation",
-                    ..
-                }
-            ),
-            "unexpected err: {err_mismatch:?}"
-        );
-        assert!(!effect_file.exists());
-
-        let advanced = db
-            .complete_workflow_handoff_and_advance(
-                "c14-run-gen",
-                &hid_gen2,
-                &json!({ "approved": true, "generation": 2 }),
-            )
-            .expect("current generation must advance");
-        assert_eq!(advanced["workflowRun"]["status"], "WAITING_HANDOFF");
-        assert_eq!(advanced["workflowRun"]["currentStepIndex"], 2);
-        assert_eq!(advanced["workflowRun"]["completedSteps"], 2);
-        assert_eq!(
-            fs::read_to_string(&effect_file).expect("read effect"),
-            "CURRENT_GEN_OK"
-        );
-
-        let err_replay = db
-            .complete_workflow_handoff_and_advance(
-                "c14-run-gen",
-                &hid_gen2,
-                &json!({ "approved": true, "generation": 2 }),
-            )
-            .expect_err("replay of consumed handoff must fail");
-        assert!(
-            matches!(
-                err_replay,
-                DbError::Conflict {
-                    code: "handoff_already_completed",
-                    ..
-                }
-            ),
-            "unexpected err: {err_replay:?}"
-        );
-
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES ('hoff_stale_step','c14-run-gen',0,3,'ask_owner',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
-                params![sha256_lower_hex(b"stale_step"), now + 60_000, now],
-            )?;
-            Ok(())
-        })
-        .expect("insert stale step handoff");
-        let err_step = db
-            .complete_workflow_handoff_and_advance(
-                "c14-run-gen",
-                "hoff_stale_step",
-                &json!({ "approved": true }),
-            )
-            .expect_err("stale step handoff must fail");
-        assert!(
-            matches!(
-                err_step,
-                DbError::Conflict {
-                    code: "handoff_stale_step",
-                    ..
-                }
-            ),
-            "unexpected err: {err_step:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn expired_needs_you_and_revoked_policy_epoch_blocked_with_zero_side_effects() {
-        let (root, db) = open_test_db("revoked-expired");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("c14-sec-bot")
-            .join("workspace")
-            .join("sec.txt");
-        seed_bot_and_workflow(&db, "c14-sec-bot", "c14-sec-wf", "sec.txt");
-
-        let s_exp = db
-            .start_bot_workflow_run(
-                "c14-sec-bot",
-                "c14-sec-wf",
-                &json!({ "workflowRunId": "c14-exp", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start exp");
-        let hid_exp = s_exp["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid_exp")
-            .to_string();
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_handoffs SET deadline_at=1 WHERE handoff_id=?1",
-                [&hid_exp],
-            )?;
-            Ok(())
-        })
-        .expect("expire handoff");
-        let err_exp = db
-            .complete_workflow_handoff_and_advance(
-                "c14-exp",
-                &hid_exp,
-                &json!({ "approved": true }),
-            )
-            .expect_err("expired handoff must fail");
-        assert!(
-            matches!(
-                err_exp,
-                DbError::Conflict {
-                    code: "handoff_expired",
-                    ..
-                }
-            ),
-            "unexpected err: {err_exp:?}"
-        );
-        assert!(!effect_file.exists());
-
-        let s_ny = db
-            .start_bot_workflow_run(
-                "c14-sec-bot",
-                "c14-sec-wf",
-                &json!({ "workflowRunId": "c14-ny", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start ny");
-        let hid_ny = s_ny["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid_ny")
-            .to_string();
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_runs SET status='NEEDS_YOU' WHERE workflow_run_id='c14-ny'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("set NEEDS_YOU");
-        let err_ny = db
-            .complete_workflow_handoff_and_advance("c14-ny", &hid_ny, &json!({ "approved": true }))
-            .expect_err("NEEDS_YOU run must fail");
-        assert!(
-            matches!(
-                err_ny,
-                DbError::Conflict {
-                    code: "workflow_run_not_waiting_handoff",
-                    ..
-                }
-            ),
-            "unexpected err: {err_ny:?}"
-        );
-        assert!(!effect_file.exists());
-
-        let s_ep = db
-            .start_bot_workflow_run(
-                "c14-sec-bot",
-                "c14-sec-wf",
-                &json!({ "workflowRunId": "c14-ep", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start ep");
-        let hid_ep = s_ep["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid_ep")
-            .to_string();
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE bots SET policy_epoch=policy_epoch+1 WHERE bot_id='c14-sec-bot'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("bump policy_epoch");
-        let err_ep = db
-            .complete_workflow_handoff_and_advance("c14-ep", &hid_ep, &json!({ "approved": true }))
-            .expect_err("stale policy_epoch must fail");
-        assert!(
-            matches!(
-                err_ep,
-                DbError::Conflict {
-                    code: "stale_policy_epoch",
-                    ..
-                }
-            ),
-            "unexpected err: {err_ep:?}"
-        );
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3720,129 +3435,6 @@ mod handoff_guard_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn deadline_boundaries_and_paused_bot_toctou_guard_block_with_zero_side_effects() {
-        let (root, db) = open_test_db("deadline-paused");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("c14-bnd-bot")
-            .join("workspace")
-            .join("bnd.txt");
-        seed_bot_and_workflow(&db, "c14-bnd-bot", "c14-bnd-wf", "bnd.txt");
-
-        let s_zero = db
-            .start_bot_workflow_run(
-                "c14-bnd-bot",
-                "c14-bnd-wf",
-                &json!({ "workflowRunId": "c14-dl-zero", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start zero");
-        let hid_zero = s_zero["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid_zero")
-            .to_string();
-        for bad_dl in [0i64, -10i64] {
-            db.with_conn(|c| {
-                c.execute(
-                    "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
-                    params![bad_dl, hid_zero],
-                )?;
-                Ok(())
-            })
-            .expect("set bad deadline");
-            let err = db
-                .complete_workflow_handoff_and_advance(
-                    "c14-dl-zero",
-                    &hid_zero,
-                    &json!({ "approved": true }),
-                )
-                .expect_err("non-positive deadline must expire");
-            assert!(
-                matches!(
-                    err,
-                    DbError::Conflict {
-                        code: "handoff_expired",
-                        ..
-                    }
-                ),
-                "bad_dl={bad_dl} err={err:?}"
-            );
-        }
-        assert!(!effect_file.exists());
-
-        let exact_dl = 5_000_000_000_000i64;
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
-                params![exact_dl, hid_zero],
-            )?;
-            Ok(())
-        })
-        .expect("set exact deadline");
-        let dir = db.data_dir().map(Path::to_path_buf);
-        let err_eq = db
-            .complete_workflow_handoff_with_now(
-                "c14-dl-zero",
-                &hid_zero,
-                &json!({ "approved": true }),
-                dir.as_deref(),
-                || exact_dl,
-                false,
-            )
-            .expect_err("deadline_at == now must expire");
-        assert!(
-            matches!(
-                err_eq,
-                DbError::Conflict {
-                    code: "handoff_expired",
-                    ..
-                }
-            ),
-            "unexpected err: {err_eq:?}"
-        );
-        assert!(!effect_file.exists());
-
-        let s_paused = db
-            .start_bot_workflow_run(
-                "c14-bnd-bot",
-                "c14-bnd-wf",
-                &json!({ "workflowRunId": "c14-paused", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start paused");
-        let hid_paused = s_paused["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid_paused")
-            .to_string();
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE bots SET state='paused' WHERE bot_id='c14-bnd-bot'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("pause bot without epoch bump");
-        let err_paused = db
-            .complete_workflow_handoff_and_advance(
-                "c14-paused",
-                &hid_paused,
-                &json!({ "approved": true }),
-            )
-            .expect_err("paused bot must fail inside write tx");
-        assert!(
-            matches!(
-                err_paused,
-                DbError::Conflict {
-                    code: "scope_paused",
-                    ..
-                }
-            ),
-            "unexpected err: {err_paused:?}"
-        );
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
     fn seed_bot_only(db: &DeskDb, bot_id: &str) {
         db.create_bot(&json!({
             "botId": bot_id,
@@ -3851,258 +3443,6 @@ mod handoff_guard_tests {
             "agentHarness": "claude"
         }))
         .expect("create bot");
-    }
-
-    fn seed_legacy_waiting_delegate_run(
-        db: &DeskDb,
-        bot_id: &str,
-        wf_id: &str,
-        run_id: &str,
-        handoff_id: &str,
-    ) -> (String, String, i64) {
-        let def = db
-            .create_bot_workflow_definition(
-                bot_id,
-                &json!({
-                    "workflowId": wf_id,
-                    "name": "Delegate Flow",
-                    "enabled": true,
-                    "steps": [
-                        {
-                            "stepName": "impl",
-                            "kind": "delegate_af",
-                            "repoId": "repo-1",
-                            "taskSummary": "Fix bug",
-                            "outputKey": "af_out"
-                        }
-                    ]
-                }),
-            )
-            .expect("create delegate def");
-        let ver = def["version"].as_i64().expect("ver");
-        let sha = jstr(&def, "definitionSha256").to_string();
-        let state_str = r#"{"seed":"ok"}"#.to_string();
-        let state_sha = sha256_lower_hex(state_str.as_bytes());
-        let now = now_millis();
-        let goal = serde_json::to_string(&json!({
-            "stepIndex": 0,
-            "stepName": "impl",
-            "kind": "delegate_af",
-            "outputKey": "af_out",
-            "repoId": "repo-1",
-            "taskSummary": "Fix bug",
-            "handedState": { "seed": "ok" }
-        }))
-        .expect("goal json");
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
-                 VALUES (?1,?2,?3,?4,?5,'WAITING_HANDOFF',1,0,0,1,?6,?7,0,3,1,?8,?8)",
-                params![run_id, wf_id, ver, sha, bot_id, state_str, state_sha, now],
-            )?;
-            c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) \
-                 VALUES (?1,?2,0,1,'delegate_af',?3,?4,?5,'dispatched',NULL,NULL,?6,?6)",
-                params![handoff_id, run_id, sha256_lower_hex(b"tok"), goal, now + 60_000, now],
-            )?;
-            Ok(())
-        })
-        .expect("seed legacy waiting delegate run");
-        (state_str, state_sha, now)
-    }
-
-    #[test]
-    fn delegate_af_approval_never_advances_without_link() {
-        let (root, db) = open_test_db("delegate-no-link");
-        seed_bot_only(&db, "b10-bot");
-        let (orig_state, orig_sha, _) =
-            seed_legacy_waiting_delegate_run(&db, "b10-bot", "b10-wf", "b10-run", "b10-hoff");
-
-        let err = db
-            .complete_workflow_handoff_and_advance(
-                "b10-run",
-                "b10-hoff",
-                &json!({ "approved": true }),
-            )
-            .expect_err("unlinked delegate_af approval must fail closed");
-        assert!(
-            matches!(
-                err,
-                DbError::CapabilityUnavailable {
-                    capability: af_protocol::capabilities::CapabilityId::BotsWorkflowHandoffSteps,
-                    reason: af_protocol::capabilities::CapabilityUnavailableReason::Disabled,
-                    ..
-                }
-            ),
-            "unexpected err: {err:?}"
-        );
-
-        let after = db.list_workflow_steps("b10-run").expect("list steps");
-        assert_eq!(after["workflowRun"]["status"], "WAITING_HANDOFF");
-        assert_eq!(after["workflowRun"]["completedSteps"], 0);
-        assert_eq!(after["workflowRun"]["currentStepIndex"], 0);
-        assert_eq!(after["workflowRun"]["stateSeq"], 1);
-        assert_eq!(after["workflowRun"]["stateJson"], orig_state);
-        assert_eq!(after["workflowRun"]["stateSha256"], orig_sha);
-        let h_state: String = db
-            .with_conn(|c| {
-                Ok(c.query_row(
-                    "SELECT state FROM workflow_handoffs WHERE handoff_id='b10-hoff'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .expect("handoff state");
-        assert_eq!(h_state, "dispatched");
-
-        let rejected = db
-            .complete_workflow_handoff_and_advance(
-                "b10-run",
-                "b10-hoff",
-                &json!({ "approved": false }),
-            )
-            .expect("owner reject must still cancel");
-        assert_eq!(rejected["workflowRun"]["status"], "CANCELLED");
-        assert_eq!(rejected["workflowRun"]["completedSteps"], 0);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn delegate_af_preflight_blocks_prior_file_effects() {
-        let (root, db) = open_test_db("delegate-preflight");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("b10-pre-bot")
-            .join("workspace")
-            .join("early.txt");
-        seed_bot_only(&db, "b10-pre-bot");
-        db.create_bot_workflow_definition(
-            "b10-pre-bot",
-            &json!({
-                "workflowId": "b10-pre-wf",
-                "name": "File Then Delegate",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "write-first",
-                        "kind": "file",
-                        "mode": "write",
-                        "relPath": "early.txt",
-                        "contentFromStateKey": "payload",
-                        "outputKey": "wrote"
-                    },
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Ship",
-                        "outputKey": "af_out"
-                    }
-                ]
-            }),
-        )
-        .expect("create workflow");
-
-        let err = db
-            .start_bot_workflow_run(
-                "b10-pre-bot",
-                "b10-pre-wf",
-                &json!({
-                    "workflowRunId": "b10-pre-run",
-                    "taint": 0,
-                    "authorityCeiling": 3,
-                    "initialState": { "payload": "MUST_NOT_EXIST" }
-                }),
-            )
-            .expect_err("authorized delegate_af workflow must be rejected before step 0");
-        assert!(
-            matches!(
-                err,
-                DbError::CapabilityUnavailable {
-                    capability: af_protocol::capabilities::CapabilityId::BotsWorkflowHandoffSteps,
-                    reason: af_protocol::capabilities::CapabilityUnavailableReason::Disabled,
-                    ..
-                }
-            ),
-            "unexpected err: {err:?}"
-        );
-        assert!(!effect_file.exists());
-        assert!(
-            db.list_workflow_runs(Some("b10-pre-bot"))
-                .expect("runs")
-                .is_empty()
-        );
-
-        let tainted = db
-            .start_bot_workflow_run(
-                "b10-pre-bot",
-                "b10-pre-wf",
-                &json!({
-                    "workflowRunId": "b10-pre-tainted",
-                    "taint": 1,
-                    "authorityCeiling": 3,
-                    "initialState": { "payload": "MUST_NOT_EXIST" }
-                }),
-            )
-            .expect("tainted run keeps policy NEEDS_YOU outcome");
-        assert_eq!(tainted["workflowRun"]["status"], "NEEDS_YOU");
-        assert_eq!(tainted["workflowRun"]["authorityCeiling"], 1);
-        assert_eq!(tainted["outcome"]["failureCode"], "E_POLICY_ASK_CEILING");
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn handoff_rejects_definition_version_change() {
-        let (root, db) = open_test_db("def-ver");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("b10-ver-bot")
-            .join("workspace")
-            .join("ver.txt");
-        seed_bot_and_workflow(&db, "b10-ver-bot", "b10-ver-wf", "ver.txt");
-
-        let started = db
-            .start_bot_workflow_run(
-                "b10-ver-bot",
-                "b10-ver-wf",
-                &json!({ "workflowRunId": "b10-ver-run", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start");
-        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid")
-            .to_string();
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_definitions SET version=version+1 WHERE workflow_id='b10-ver-wf'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("bump version only");
-
-        let err = db
-            .complete_workflow_handoff_and_advance(
-                "b10-ver-run",
-                &hid,
-                &json!({ "approved": true }),
-            )
-            .expect_err("version change must block approval");
-        assert!(
-            matches!(
-                err,
-                DbError::Conflict {
-                    code: "handoff_stale_step",
-                    ..
-                }
-            ),
-            "unexpected err: {err:?}"
-        );
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4217,405 +3557,6 @@ mod handoff_guard_tests {
                 }
             ),
             "unexpected err: {err3:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn handoff_rejects_delete_and_identical_recreate() {
-        let (root, db) = open_test_db("def-recreate");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("b10-rec-bot")
-            .join("workspace")
-            .join("rec.txt");
-        seed_bot_and_workflow(&db, "b10-rec-bot", "b10-rec-wf", "rec.txt");
-
-        let started = db
-            .start_bot_workflow_run(
-                "b10-rec-bot",
-                "b10-rec-wf",
-                &json!({ "workflowRunId": "b10-rec-run", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start");
-        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid")
-            .to_string();
-
-        db.delete_bot_workflow_definition("b10-rec-bot", "b10-rec-wf")
-            .expect("delete def");
-        db.create_bot_workflow_definition(
-            "b10-rec-bot",
-            &json!({
-                "workflowId": "b10-rec-wf",
-                "name": "C14 Guard Workflow",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "gate-1",
-                        "kind": "ask_owner",
-                        "question": "Approve gate 1?",
-                        "outputKey": "d1"
-                    },
-                    {
-                        "stepName": "write-effect",
-                        "kind": "file",
-                        "mode": "write",
-                        "relPath": "rec.txt",
-                        "contentFromStateKey": "payload",
-                        "outputKey": "wrote"
-                    },
-                    {
-                        "stepName": "gate-2",
-                        "kind": "ask_owner",
-                        "question": "Approve gate 2?",
-                        "outputKey": "d2"
-                    }
-                ]
-            }),
-        )
-        .expect("recreate identical def");
-
-        let err = db
-            .complete_workflow_handoff_and_advance(
-                "b10-rec-run",
-                &hid,
-                &json!({ "approved": true }),
-            )
-            .expect_err("recreated identical def must not revive invalidated handoff");
-        assert!(
-            matches!(
-                err,
-                DbError::Conflict {
-                    code: "handoff_stale_generation",
-                    ..
-                }
-            ),
-            "unexpected err: {err:?}"
-        );
-        let after = db.list_workflow_steps("b10-rec-run").expect("after");
-        assert_eq!(after["workflowRun"]["status"], "NEEDS_YOU");
-        assert_eq!(after["workflowRun"]["completedSteps"], 0);
-        assert!(!effect_file.exists());
-
-        let started2 = db
-            .start_bot_workflow_run(
-                "b10-rec-bot",
-                "b10-rec-wf",
-                &json!({ "workflowRunId": "b10-rec-run2", "initialState": { "payload": "NO" } }),
-            )
-            .expect("start 2");
-        let hid2 = started2["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid2")
-            .to_string();
-        db.with_conn(|c| {
-            c.execute(
-                "DELETE FROM workflow_definitions WHERE workflow_id='b10-rec-wf'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("raw delete def");
-        let err2 = db
-            .complete_workflow_handoff_and_advance(
-                "b10-rec-run2",
-                &hid2,
-                &json!({ "approved": true }),
-            )
-            .expect_err("missing definition must block completion");
-        assert!(
-            matches!(
-                err2,
-                DbError::Conflict {
-                    code: "handoff_stale_step",
-                    ..
-                }
-            ),
-            "unexpected err: {err2:?}"
-        );
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn single_delegate_steps() -> Value {
-        json!([
-            {
-                "stepName": "impl",
-                "kind": "delegate_af",
-                "repoId": "repo-1",
-                "taskSummary": "Fix bug",
-                "outputKey": "af_out"
-            }
-        ])
-    }
-
-    fn seed_bound_delegation(db: &DeskDb, bot_id: &str, key: &str) -> (String, String) {
-        let run = format!("{key}-run");
-        let hoff = format!("{key}-hoff");
-        let (sha, ..) = seed_waiting_delegate_multi_step_run(
-            db,
-            bot_id,
-            &format!("{key}-wf"),
-            &run,
-            &hoff,
-            single_delegate_steps(),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                &run,
-                &hoff,
-                1,
-                bot_id,
-                &format!("{key}-dr"),
-                &format!("{key}-st"),
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve delegation");
-        let delegation_id = started.delegation.delegation_id;
-        bind_delegation_running(db, &delegation_id, &format!("{key}-af"));
-        (sha, delegation_id)
-    }
-
-    fn mark_observation_lost(db: &DeskDb, delegation_id: &str, af_run_id: &str) {
-        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
-            delegation_id: delegation_id.to_string(),
-            status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
-            af_run_id: Some(af_run_id.to_string()),
-            run_done_event_sha256: None,
-            tamper_verdict_sha256: None,
-            receipt_json: Some(json!({ "reason": "observation_unavailable" })),
-        })
-        .expect("observation lost");
-    }
-
-    fn recreate_identical_delegate_definition(db: &DeskDb, bot_id: &str, wf_id: &str) {
-        db.delete_bot_workflow_definition(bot_id, wf_id)
-            .expect("delete definition");
-        db.create_bot_workflow_definition(
-            bot_id,
-            &json!({
-                "workflowId": wf_id,
-                "name": "Delegate Flow",
-                "enabled": true,
-                "steps": single_delegate_steps(),
-            }),
-        )
-        .expect("recreate identical definition");
-    }
-
-    #[test]
-    fn invalidated_delegation_stays_closed_after_identical_definition_returns() {
-        let (root, db) = open_test_db("d1-invalidated-return");
-        seed_bot_only(&db, "d1-re-bot");
-        for (key, observation_lost, toggle_enabled) in [
-            ("re-run-recreate", false, false),
-            ("re-run-toggle", false, true),
-            ("re-lost-recreate", true, false),
-            ("re-lost-toggle", true, true),
-        ] {
-            let (wf, run) = (format!("{key}-wf"), format!("{key}-run"));
-            let (pinned_sha, delegation_id) = seed_bound_delegation(&db, "d1-re-bot", key);
-            if observation_lost {
-                mark_observation_lost(&db, &delegation_id, &format!("{key}-af"));
-            }
-            if toggle_enabled {
-                for enabled in [false, true] {
-                    let patch = json!({ "enabled": enabled });
-                    db.update_bot_workflow_definition("d1-re-bot", &wf, &patch)
-                        .expect("toggle enabled");
-                }
-            } else {
-                recreate_identical_delegate_definition(&db, "d1-re-bot", &wf);
-            }
-
-            let def = db
-                .get_bot_workflow_definition("d1-re-bot", &wf)
-                .expect("current definition");
-            let before = db.list_workflow_steps(&run).expect("before");
-            let wf_run = &before["workflowRun"];
-            assert_eq!(jstr(&def, "definitionSha256"), pinned_sha, "{key}");
-            assert_eq!(wf_run["definitionVersion"], def["version"], "{key}");
-            assert_eq!(wf_run["status"], "NEEDS_YOU", "{key}");
-            assert_eq!(wf_run["completedSteps"], 0, "{key}");
-
-            let recoverable = db
-                .list_recoverable_workflow_af_delegations()
-                .expect("recoverable");
-            assert!(recoverable.is_empty(), "{key}");
-
-            let record_before = db.get_af_delegation(&delegation_id).expect("record");
-            let evidence = build_valid_evidence(
-                &delegation_id,
-                &format!("{key}-st"),
-                &format!("{key}-af"),
-                "repo-1",
-            );
-            let (record, advance) = db
-                .complete_workflow_af_delegation_verified(&evidence)
-                .expect("late completion ignored");
-            assert_eq!(advance, WorkflowDelegationAdvance::Ignored, "{key}");
-            assert_eq!(record, record_before, "{key}");
-            let seal = db.get_af_run_seal(&delegation_id).expect("read seal");
-            assert!(seal.is_none(), "{key}");
-            let after = db.list_workflow_steps(&run).expect("after");
-            assert_eq!(after, before, "{key}");
-            assert_eq!(after["handoffs"][0]["state"], "superseded", "{key}");
-
-            let cancelled = db.cancel_workflow_run(&run).expect("owner cancel");
-            assert_eq!(cancelled["status"], "CANCELLED", "{key}");
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn intact_needs_you_delegation_completes_after_unrelated_definition_changes() {
-        let (root, db) = open_test_db("d1-intact-needs-you");
-        seed_bot_only(&db, "d1-in-bot");
-        let (_, kept_id) = seed_bound_delegation(&db, "d1-in-bot", "in-kept");
-        let (_, other_id) = seed_bound_delegation(&db, "d1-in-bot", "in-other");
-        mark_observation_lost(&db, &kept_id, "in-kept-af");
-        mark_observation_lost(&db, &other_id, "in-other-af");
-        recreate_identical_delegate_definition(&db, "d1-in-bot", "in-other-wf");
-        let patch = json!({ "enabled": true });
-        db.update_bot_workflow_definition("d1-in-bot", "in-kept-wf", &patch)
-            .expect("unchanged definition update");
-
-        let before = db.list_workflow_steps("in-kept-run").expect("before");
-        assert_eq!(before["workflowRun"]["status"], "NEEDS_YOU");
-        assert_eq!(before["handoffs"][0]["state"], "consumed");
-        let recoverable = db
-            .list_recoverable_workflow_af_delegations()
-            .expect("recoverable");
-        assert_eq!(recoverable.len(), 1);
-        assert_eq!(recoverable[0].delegation_id, kept_id);
-
-        let evidence = build_valid_evidence(&kept_id, "in-kept-st", "in-kept-af", "repo-1");
-        let (record, advance) = db
-            .complete_workflow_af_delegation_verified(&evidence)
-            .expect("intact delegation completes");
-        assert_eq!(record.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
-        assert_eq!(advance, WorkflowDelegationAdvance::Succeeded);
-        let after = db.list_workflow_steps("in-kept-run").expect("after");
-        assert_eq!(after["workflowRun"]["status"], "SUCCEEDED");
-        assert_eq!(after["workflowRun"]["completedSteps"], 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn handoff_rejects_reused_step_name() {
-        let (root, db) = open_test_db("reused-step");
-        seed_bot_only(&db, "b10-step-bot");
-        seed_legacy_waiting_delegate_run(
-            &db,
-            "b10-step-bot",
-            "b10-step-wf",
-            "b10-step-run",
-            "b10-step-hoff",
-        );
-        let new_def = json!({
-            "workflowId": "b10-step-wf",
-            "version": 1,
-            "botId": "b10-step-bot",
-            "name": "Delegate Flow",
-            "description": "",
-            "enabled": true,
-            "trigger": { "type": "manual" },
-            "skillIds": [],
-            "steps": [
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-other",
-                    "taskSummary": "Different task",
-                    "outputKey": "af_out"
-                }
-            ]
-        });
-        let new_ds = serde_json::to_string(&new_def).expect("json");
-        let new_sha = sha256_lower_hex(new_ds.as_bytes());
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_definitions SET definition_sha256=?1,definition_json=?2 WHERE workflow_id='b10-step-wf'",
-                params![new_sha, new_ds],
-            )?;
-            c.execute(
-                "UPDATE workflow_runs SET definition_sha256=?1 WHERE workflow_run_id='b10-step-run'",
-                [&new_sha],
-            )?;
-            Ok(())
-        })
-        .expect("swap step with same name");
-
-        let err = db
-            .complete_workflow_handoff_and_advance(
-                "b10-step-run",
-                "b10-step-hoff",
-                &json!({ "approved": true }),
-            )
-            .expect_err("reused step name with swapped repoId/taskSummary must fail");
-        assert!(
-            matches!(
-                err,
-                DbError::Conflict {
-                    code: "handoff_stale_step",
-                    ..
-                }
-            ),
-            "unexpected err: {err:?}"
-        );
-
-        let replaced_def = json!({
-            "workflowId": "b10-step-wf",
-            "version": 1,
-            "botId": "b10-step-bot",
-            "name": "Delegate Flow",
-            "description": "",
-            "enabled": true,
-            "trigger": { "type": "manual" },
-            "skillIds": [],
-            "steps": [
-                {
-                    "stepName": "impl",
-                    "kind": "ask_owner",
-                    "question": "Replaced kind",
-                    "outputKey": "af_out"
-                }
-            ]
-        });
-        let rep_ds = serde_json::to_string(&replaced_def).expect("json");
-        let rep_sha = sha256_lower_hex(rep_ds.as_bytes());
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_definitions SET definition_sha256=?1,definition_json=?2 WHERE workflow_id='b10-step-wf'",
-                params![rep_sha, rep_ds],
-            )?;
-            c.execute(
-                "UPDATE workflow_runs SET definition_sha256=?1 WHERE workflow_run_id='b10-step-run'",
-                [&rep_sha],
-            )?;
-            Ok(())
-        })
-        .expect("swap step kind with same name");
-        let err_kind = db
-            .complete_workflow_handoff_and_advance(
-                "b10-step-run",
-                "b10-step-hoff",
-                &json!({ "approved": true }),
-            )
-            .expect_err("swapped kind with same stepName must fail");
-        assert!(
-            matches!(
-                err_kind,
-                DbError::Conflict {
-                    code: "handoff_stale_step",
-                    ..
-                }
-            ),
-            "unexpected err: {err_kind:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -4862,1223 +3803,6 @@ mod handoff_guard_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn trusted_bot_run_link_still_finalizes() {
-        let (root, db) = open_test_db("trusted-bot-link");
-        seed_bot_only(&db, "b10-trust-bot");
-        db.create_bot_routine(
-            "b10-trust-bot",
-            &json!({
-                "routineId": "rt-trust",
-                "title": "Trust Routine",
-                "scheduleMode": "daily",
-                "timeOfDay": "09:00",
-                "overlapPolicy": "queue",
-                "workflowId": "wf-trust",
-                "paused": false
-            }),
-        )
-        .expect("create routine");
-        let bot_run = db
-            .create_bot_run(
-                "b10-trust-bot",
-                &json!({ "domain": "custom", "routineId": "b10-trust-bot:rt-trust", "prompt": "go" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create linked bot run");
-        let bot_run_id = bot_run["runId"].as_str().expect("runId").to_string();
-        let trusted_wf_run = bot_run["workflowRunId"]
-            .as_str()
-            .expect("workflowRunId")
-            .to_string();
-
-        let forged_state = serde_json::to_string(&json!({
-            "botRunId": bot_run_id,
-            "workflowId": "wf-other"
-        }))
-        .expect("forged state");
-        let forged_sha = sha256_lower_hex(forged_state.as_bytes());
-        let now = now_millis();
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
-                 VALUES ('b10-trust-forged','wf-other',1,?1,'b10-trust-bot','RUNNING',1,0,0,1,?2,?3,0,3,1,?4,?4)",
-                params![sha256_lower_hex(b"other"), forged_state, forged_sha, now],
-            )?;
-            Ok(())
-        })
-        .expect("insert forged run");
-
-        db.finish_bot_run(&bot_run_id, "DONE", None)
-            .expect("finish linked bot run");
-        let trusted = db
-            .list_workflow_steps(&trusted_wf_run)
-            .expect("trusted wf run");
-        assert_eq!(trusted["workflowRun"]["status"], "SUCCEEDED");
-        assert_eq!(trusted["workflowRun"]["completedSteps"], 1);
-        let forged = db.list_workflow_steps("b10-trust-forged").expect("forged");
-        assert_eq!(forged["workflowRun"]["status"], "RUNNING");
-        assert_eq!(forged["workflowRun"]["completedSteps"], 0);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn decide_rule_cannot_skip_delegate_af() {
-        let (root, db) = open_test_db("skip-delegate");
-        seed_bot_only(&db, "b10-skip-bot");
-        let err = db
-            .create_bot_workflow_definition(
-                "b10-skip-bot",
-                &json!({
-                    "workflowId": "b10-skip-wf",
-                    "name": "Skip Delegate",
-                    "enabled": true,
-                    "steps": [
-                        {
-                            "stepName": "branch",
-                            "kind": "decide_rule",
-                            "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
-                            "thenNextIndex": 2,
-                            "elseNextIndex": 1
-                        },
-                        {
-                            "stepName": "impl",
-                            "kind": "delegate_af",
-                            "repoId": "repo-1",
-                            "taskSummary": "Fix",
-                            "outputKey": "af_out"
-                        },
-                        {
-                            "stepName": "done",
-                            "kind": "ask_owner",
-                            "question": "Done?",
-                            "outputKey": "ok"
-                        }
-                    ]
-                }),
-            )
-            .expect_err("decide_rule jumping over delegate_af must be rejected");
-        assert!(matches!(
-            err,
-            DbError::InvalidInput {
-                code: "invalid_workflow_definition",
-                ..
-            }
-        ));
-
-        let steps = vec![
-            json!({
-                "stepName": "branch",
-                "kind": "decide_rule",
-                "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
-                "thenNextIndex": 2,
-                "elseNextIndex": 1
-            }),
-            json!({
-                "stepName": "impl",
-                "kind": "delegate_af",
-                "repoId": "repo-1",
-                "taskSummary": "Fix",
-                "outputKey": "af_out"
-            }),
-            json!({
-                "stepName": "done",
-                "kind": "ask_owner",
-                "question": "Done?",
-                "outputKey": "ok"
-            }),
-        ];
-        let state_str = r#"{"flag":true}"#;
-        let state_sha = sha256_lower_hex(state_str.as_bytes());
-        let now = now_millis();
-        let (run, _, fail_code) = db
-            .with_conn(|c| {
-                c.execute(
-                    "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
-                     VALUES ('b10-skip-run','b10-skip-legacy',1,?1,'b10-skip-bot','PENDING',3,0,0,0,?2,?3,1,1,1,?4,?4)",
-                    params![sha256_lower_hex(b"legacy"), state_str, state_sha, now],
-                )?;
-                execute_steps(c, None, "b10-skip-run", &steps, now, false)
-            })
-            .expect("execute legacy skip run");
-        assert_eq!(run["status"], "FAILED");
-        assert_eq!(run["completedSteps"], 0);
-        assert_eq!(
-            fail_code.as_deref(),
-            Some("E_WORKFLOW_CANNOT_SKIP_DELEGATE")
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn decide_rule_rejects_missing_or_wrong_typed_jump_indexes() {
-        let (root, db) = open_test_db("decide-index");
-        let (bot, wf) = ("decide-index-bot", "decide-index-wf");
-        seed_bot_only(&db, bot);
-        let valid_steps = json!([
-            {
-                "stepName": "branch",
-                "kind": "decide_rule",
-                "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
-                "thenNextIndex": 2,
-                "elseNextIndex": 1
-            },
-            {
-                "stepName": "confirm",
-                "kind": "ask_owner",
-                "question": "Continue?",
-                "outputKey": "confirmed"
-            },
-            {
-                "stepName": "done",
-                "kind": "ask_owner",
-                "question": "Done?",
-                "outputKey": "ok"
-            }
-        ]);
-        let created = db
-            .create_bot_workflow_definition(
-                bot,
-                &json!({ "workflowId": wf, "name": "Decide Index", "steps": valid_steps }),
-            )
-            .expect("valid decide_rule must be accepted on create");
-        assert_eq!(created["definition"]["steps"], valid_steps);
-
-        let replacements = [
-            None,
-            Some(Value::Null),
-            Some(json!("2")),
-            Some(json!(-1)),
-            Some(json!(1.5)),
-            Some(json!(true)),
-        ];
-        for key in ["thenNextIndex", "elseNextIndex"] {
-            for replacement in &replacements {
-                let mut steps = valid_steps.clone();
-                let branch = steps[0].as_object_mut().expect("branch object");
-                if let Some(value) = replacement {
-                    branch.insert(key.into(), value.clone());
-                } else {
-                    branch.remove(key);
-                }
-                let create = db.create_bot_workflow_definition(
-                    bot,
-                    &json!({ "workflowId": "decide-index-bad", "name": "Bad", "steps": steps }),
-                );
-                let patch = json!({ "steps": steps });
-                let update = db.update_bot_workflow_definition(bot, wf, &patch);
-
-                let mut stored = created["definition"].clone();
-                stored["steps"] = steps;
-                let raw = serde_json::to_string(&stored).expect("definition json");
-                let sha = sha256_lower_hex(raw.as_bytes());
-                db.with_conn(|c| {
-                    c.execute(
-                        "UPDATE workflow_definitions SET definition_sha256=?1,definition_json=?2 WHERE workflow_id=?3",
-                        params![sha, raw, wf],
-                    )?;
-                    Ok(())
-                })
-                .expect("store invalid definition");
-                let preview = db.dry_run_bot_workflow_definition(bot, wf);
-
-                for (path, res) in [
-                    ("create", create),
-                    ("update", update),
-                    ("dry-run preview", preview),
-                ] {
-                    let Err(DbError::InvalidInput { code, message }) = &res else {
-                        panic!("{path} {key} {replacement:?} must be rejected: {res:?}");
-                    };
-                    assert_eq!(
-                        (*code, message.as_str()),
-                        ("invalid_workflow_definition", key),
-                        "{path} {key} {replacement:?}"
-                    );
-                }
-            }
-        }
-        assert!(matches!(
-            db.get_bot_workflow_definition(bot, "decide-index-bad"),
-            Err(DbError::NotFound { .. })
-        ));
-
-        let repaired = db
-            .update_bot_workflow_definition(bot, wf, &json!({ "steps": valid_steps }))
-            .expect("valid decide_rule must be accepted on update");
-        assert_eq!(repaired["definition"]["steps"], valid_steps);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn predicate_authoring_matrix_is_strict() {
-        let ops = [
-            "equals",
-            "not_equals",
-            "gt",
-            "gte",
-            "lt",
-            "lte",
-            "exists",
-            "non_empty",
-        ];
-        let expected_cases: [(&str, Option<Value>); 7] = [
-            ("absent", None),
-            ("null", Some(Value::Null)),
-            ("number", Some(json!(0))),
-            ("string", Some(json!("0"))),
-            ("bool", Some(json!(false))),
-            ("array", Some(json!([]))),
-            ("object", Some(json!({}))),
-        ];
-        let mut valid_count = 0usize;
-        let mut rejected_count = 0usize;
-        for op in ops {
-            for (label, exp) in &expected_cases {
-                let mut pred = json!({ "stateKey": "k", "op": op });
-                if let Some(val) = exp {
-                    pred["expected"] = val.clone();
-                }
-                let expected_ok = match op {
-                    "equals" | "not_equals" => exp.is_some(),
-                    "gt" | "gte" | "lt" | "lte" => *label == "number",
-                    "exists" | "non_empty" => exp.is_none(),
-                    _ => false,
-                };
-                let res = req_pred(Some(&pred));
-                if expected_ok {
-                    assert!(res.is_ok(), "op={op} expected={label} err={res:?}");
-                    valid_count += 1;
-                } else {
-                    assert!(
-                        matches!(
-                            res,
-                            Err(DbError::InvalidInput {
-                                code: "invalid_workflow_definition",
-                                ..
-                            })
-                        ),
-                        "op={op} expected={label} res={res:?}"
-                    );
-                    rejected_count += 1;
-                }
-                pred["expecetd"] = json!(1);
-                let typo_res = req_pred(Some(&pred));
-                assert!(
-                    matches!(
-                        typo_res,
-                        Err(DbError::InvalidInput {
-                            code: "invalid_workflow_definition",
-                            ..
-                        })
-                    ),
-                    "op={op} expected={label} typo must fail: {typo_res:?}"
-                );
-                rejected_count += 1;
-            }
-        }
-        assert_eq!(valid_count, 18);
-        assert_eq!(rejected_count, 94);
-    }
-
-    #[test]
-    fn predicate_rejects_structural_and_unknown_key_errors() {
-        let too_long = "k".repeat(129);
-        let invalid_cases = vec![
-            None,
-            Some(json!(null)),
-            Some(json!("k")),
-            Some(json!([])),
-            Some(json!({ "op": "exists" })),
-            Some(json!({ "stateKey": "", "op": "exists" })),
-            Some(json!({ "stateKey": "   ", "op": "exists" })),
-            Some(json!({ "stateKey": too_long, "op": "exists" })),
-            Some(json!({ "stateKey": 123, "op": "exists" })),
-            Some(json!({ "stateKey": "k" })),
-            Some(json!({ "stateKey": "k", "op": 1 })),
-            Some(json!({ "stateKey": "k", "op": "contains", "expected": "a" })),
-            Some(json!({ "stateKey": "k", "op": "equals", "expecetd": null })),
-            Some(json!({ "stateKey": "k", "op": "equals", "expected": null, "extra": 1 })),
-            Some(json!({ "stateKey": "k", "op": "not_equals", "expected": "x", "expecetd": "x" })),
-        ];
-        for case in invalid_cases {
-            let res = req_pred(case.as_ref());
-            assert!(
-                matches!(
-                    res,
-                    Err(DbError::InvalidInput {
-                        code: "invalid_workflow_definition",
-                        ..
-                    })
-                ),
-                "case={case:?} res={res:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn predicate_equality_distinguishes_missing_and_null() {
-        let empty = Map::new();
-        let mut with_null = Map::new();
-        with_null.insert("k".into(), Value::Null);
-        let mut with_x = Map::new();
-        with_x.insert("k".into(), json!("x"));
-
-        assert_eq!(
-            eval_pred(
-                &with_null,
-                &json!({ "stateKey": "k", "op": "equals", "expected": null })
-            ),
-            Ok(true)
-        );
-        assert_eq!(
-            eval_pred(
-                &with_x,
-                &json!({ "stateKey": "k", "op": "not_equals", "expected": null })
-            ),
-            Ok(true)
-        );
-        assert_eq!(
-            eval_pred(
-                &with_null,
-                &json!({ "stateKey": "k", "op": "not_equals", "expected": null })
-            ),
-            Ok(false)
-        );
-        for op in ["equals", "not_equals"] {
-            for exp in [json!(null), json!("x")] {
-                assert_eq!(
-                    eval_pred(
-                        &empty,
-                        &json!({ "stateKey": "k", "op": op, "expected": exp })
-                    ),
-                    Err(PredicateError::MissingStateKey)
-                );
-            }
-            assert_eq!(
-                eval_pred(&with_x, &json!({ "stateKey": "k", "op": op })),
-                Err(PredicateError::InvalidDefinition)
-            );
-            assert_eq!(
-                eval_pred(&empty, &json!({ "stateKey": "k", "op": op })),
-                Err(PredicateError::InvalidDefinition)
-            );
-        }
-        assert_eq!(
-            eval_pred(
-                &with_x,
-                &json!({ "stateKey": "k", "op": "exists", "expected": null })
-            ),
-            Err(PredicateError::InvalidDefinition)
-        );
-    }
-
-    #[test]
-    fn predicate_equality_preserves_json_values_and_numeric_epsilon() {
-        let distinct = [
-            json!(null),
-            json!(false),
-            json!(0),
-            json!(""),
-            json!([]),
-            json!({}),
-        ];
-        for (i, a) in distinct.iter().enumerate() {
-            for (j, b) in distinct.iter().enumerate() {
-                let mut state = Map::new();
-                state.insert("k".into(), a.clone());
-                assert_eq!(
-                    eval_pred(
-                        &state,
-                        &json!({ "stateKey": "k", "op": "equals", "expected": b })
-                    ),
-                    Ok(i == j),
-                    "a={a:?} b={b:?}"
-                );
-                assert_eq!(
-                    eval_pred(
-                        &state,
-                        &json!({ "stateKey": "k", "op": "not_equals", "expected": b })
-                    ),
-                    Ok(i != j),
-                    "a={a:?} b={b:?}"
-                );
-            }
-        }
-        let mut s_int = Map::new();
-        s_int.insert("k".into(), json!(1));
-        assert_eq!(
-            eval_pred(
-                &s_int,
-                &json!({ "stateKey": "k", "op": "equals", "expected": 1.0 })
-            ),
-            Ok(true)
-        );
-        assert_eq!(
-            eval_pred(
-                &s_int,
-                &json!({ "stateKey": "k", "op": "not_equals", "expected": 1.0 })
-            ),
-            Ok(false)
-        );
-        assert_eq!(
-            eval_pred(
-                &s_int,
-                &json!({ "stateKey": "k", "op": "equals", "expected": 1.0 + f64::EPSILON / 2.0 })
-            ),
-            Ok(true)
-        );
-        assert_eq!(
-            eval_pred(
-                &s_int,
-                &json!({ "stateKey": "k", "op": "equals", "expected": 2 })
-            ),
-            Ok(false)
-        );
-        let mut s_zero = Map::new();
-        s_zero.insert("k".into(), json!(0));
-        assert_eq!(
-            eval_pred(
-                &s_zero,
-                &json!({ "stateKey": "k", "op": "equals", "expected": -0.0 })
-            ),
-            Ok(true)
-        );
-    }
-
-    #[test]
-    fn predicate_numeric_comparisons_require_numbers() {
-        let num_cases = [
-            (-1, [false, false, true, true]),
-            (0, [false, true, false, true]),
-            (1, [true, true, false, false]),
-        ];
-        let ops = ["gt", "gte", "lt", "lte"];
-        for (actual, expected_results) in num_cases {
-            let mut state = Map::new();
-            state.insert("k".into(), json!(actual));
-            for (op, expected) in ops.iter().zip(expected_results) {
-                assert_eq!(
-                    eval_pred(&state, &json!({ "stateKey": "k", "op": op, "expected": 0 })),
-                    Ok(expected),
-                    "op={op} actual={actual}"
-                );
-            }
-        }
-        let empty = Map::new();
-        for op in ops {
-            assert_eq!(
-                eval_pred(&empty, &json!({ "stateKey": "k", "op": op, "expected": 0 })),
-                Err(PredicateError::MissingStateKey)
-            );
-            for bad in [
-                json!(null),
-                json!("0"),
-                json!("1"),
-                json!(false),
-                json!(true),
-                json!([]),
-                json!({}),
-            ] {
-                let mut state = Map::new();
-                state.insert("k".into(), bad.clone());
-                assert_eq!(
-                    eval_pred(&state, &json!({ "stateKey": "k", "op": op, "expected": 0 })),
-                    Err(PredicateError::NonNumericState),
-                    "op={op} bad={bad:?}"
-                );
-                let mut num_state = Map::new();
-                num_state.insert("k".into(), json!(1));
-                assert_eq!(
-                    eval_pred(
-                        &num_state,
-                        &json!({ "stateKey": "k", "op": op, "expected": bad })
-                    ),
-                    Err(PredicateError::InvalidDefinition),
-                    "op={op} bad_expected={bad:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn predicate_unary_operators_preserve_existing_semantics() {
-        let cases: [(Option<Value>, bool, bool); 11] = [
-            (None, false, false),
-            (Some(Value::Null), false, false),
-            (Some(json!(false)), true, false),
-            (Some(json!(true)), true, false),
-            (Some(json!(0)), true, false),
-            (Some(json!("")), true, false),
-            (Some(json!("   ")), true, false),
-            (Some(json!([])), true, false),
-            (Some(json!({})), true, false),
-            (Some(json!("x")), true, true),
-            (Some(json!([0])), true, true),
-        ];
-        for (actual, exp_exists, exp_non_empty) in cases {
-            let mut state = Map::new();
-            if let Some(v) = &actual {
-                state.insert("k".into(), v.clone());
-            }
-            assert_eq!(
-                eval_pred(&state, &json!({ "stateKey": "k", "op": "exists" })),
-                Ok(exp_exists),
-                "exists actual={actual:?}"
-            );
-            assert_eq!(
-                eval_pred(&state, &json!({ "stateKey": "k", "op": "non_empty" })),
-                Ok(exp_non_empty),
-                "non_empty actual={actual:?}"
-            );
-        }
-        let mut obj_state = Map::new();
-        obj_state.insert("k".into(), json!({ "a": 0 }));
-        assert_eq!(
-            eval_pred(&obj_state, &json!({ "stateKey": "k", "op": "non_empty" })),
-            Ok(true)
-        );
-    }
-
-    #[test]
-    fn predicate_runtime_matrix_matches_model() {
-        let actuals: [Option<Value>; 14] = [
-            None,
-            Some(Value::Null),
-            Some(json!(-1)),
-            Some(json!(0)),
-            Some(json!(1)),
-            Some(json!("x")),
-            Some(json!(" ")),
-            Some(json!(false)),
-            Some(json!(true)),
-            Some(json!("")),
-            Some(json!([])),
-            Some(json!({})),
-            Some(json!([0])),
-            Some(json!({ "k": 0 })),
-        ];
-        let eq_expected = [
-            json!(null),
-            json!(0),
-            json!("x"),
-            json!(false),
-            json!([]),
-            json!({}),
-            json!(""),
-            json!(true),
-            json!([0]),
-            json!({ "k": 0 }),
-        ];
-        let mut preds = Vec::new();
-        for op in ["equals", "not_equals"] {
-            for e in &eq_expected {
-                preds.push(json!({ "stateKey": "k", "op": op, "expected": e }));
-            }
-        }
-        for op in ["gt", "gte", "lt", "lte"] {
-            preds.push(json!({ "stateKey": "k", "op": op, "expected": 0 }));
-        }
-        for op in ["exists", "non_empty"] {
-            preds.push(json!({ "stateKey": "k", "op": op }));
-        }
-        let mut total = 0usize;
-        let mut input_errors = 0usize;
-        for pred in &preds {
-            let op = jstr(pred, "op");
-            for actual in &actuals {
-                let mut state = Map::new();
-                if let Some(v) = actual {
-                    state.insert("k".into(), v.clone());
-                }
-                let got = eval_pred(&state, pred);
-                let expected = match op {
-                    "equals" | "not_equals" => match actual {
-                        None => Err(PredicateError::MissingStateKey),
-                        Some(a) => {
-                            let eq = a == &pred["expected"];
-                            Ok(if op == "equals" { eq } else { !eq })
-                        }
-                    },
-                    "gt" | "gte" | "lt" | "lte" => match actual {
-                        None => Err(PredicateError::MissingStateKey),
-                        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
-                            None => Err(PredicateError::NonNumericState),
-                            Some(n) => Ok(match op {
-                                "gt" => n > 0.0,
-                                "gte" => n >= 0.0,
-                                "lt" => n < 0.0,
-                                _ => n <= 0.0,
-                            }),
-                        },
-                    },
-                    "exists" => Ok(actual.as_ref().is_some_and(|v| !v.is_null())),
-                    "non_empty" => Ok(matches!(
-                        actual,
-                        Some(Value::String(s)) if !s.trim().is_empty()
-                    ) || matches!(actual, Some(Value::Array(a)) if !a.is_empty())
-                        || matches!(actual, Some(Value::Object(m)) if !m.is_empty())),
-                    _ => unreachable!(),
-                };
-                assert_eq!(got, expected, "pred={pred:?} actual={actual:?}");
-                total += 1;
-                if got.is_err() {
-                    input_errors += 1;
-                }
-            }
-        }
-        assert_eq!(total * 2, 728);
-        assert_eq!(input_errors * 2, 128);
-    }
-
-    #[test]
-    fn predicate_invalid_check_never_writes_output() {
-        let (root, db) = open_test_db("invalid-check");
-        seed_bot_only(&db, "m15-chk-bot");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("m15-chk-bot")
-            .join("workspace")
-            .join("after-check.txt");
-        db.create_bot_workflow_definition(
-            "m15-chk-bot",
-            &json!({
-                "workflowId": "m15-chk-ne",
-                "name": "Check Missing",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "guard",
-                        "kind": "check",
-                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
-                        "outputKey": "chk_out"
-                    },
-                    {
-                        "stepName": "write",
-                        "kind": "file",
-                        "mode": "write",
-                        "relPath": "after-check.txt",
-                        "contentFromStateKey": "payload",
-                        "outputKey": "wrote"
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-        let res = db
-            .start_bot_workflow_run(
-                "m15-chk-bot",
-                "m15-chk-ne",
-                &json!({
-                    "workflowRunId": "m15-chk-run-missing",
-                    "initialState": { "chk_out": "keep-me", "payload": "NO" }
-                }),
-            )
-            .expect("start run");
-        assert_eq!(res["workflowRun"]["status"], "FAILED");
-        assert_eq!(res["workflowRun"]["completedSteps"], 0);
-        assert_eq!(res["workflowRun"]["currentStepIndex"], 0);
-        assert_eq!(
-            res["outcome"]["failureCode"],
-            "E_WORKFLOW_PREDICATE_STATE_MISSING"
-        );
-        let state: Value =
-            serde_json::from_str(res["workflowRun"]["stateJson"].as_str().expect("stateJson"))
-                .expect("parse state");
-        assert_eq!(state["chk_out"], "keep-me");
-        assert!(!effect_file.exists());
-        let steps = db
-            .list_workflow_steps("m15-chk-run-missing")
-            .expect("steps");
-        assert_eq!(steps["steps"][0]["status"], "failed");
-        assert_eq!(
-            steps["steps"][0]["output"]["errorCode"],
-            "E_WORKFLOW_PREDICATE_STATE_MISSING"
-        );
-        assert_eq!(steps["steps"][0]["output"]["stateKey"], "k");
-        assert_eq!(steps["steps"][0]["output"]["op"], "not_equals");
-        assert!(steps["steps"][0]["output"]["message"].is_string());
-
-        let res_false = db
-            .start_bot_workflow_run(
-                "m15-chk-bot",
-                "m15-chk-ne",
-                &json!({
-                    "workflowRunId": "m15-chk-run-false",
-                    "initialState": { "k": null, "chk_out": "keep-me", "payload": "NO" }
-                }),
-            )
-            .expect("start false run");
-        assert_eq!(res_false["workflowRun"]["status"], "FAILED");
-        assert_eq!(
-            res_false["outcome"]["failureCode"],
-            "E_WORKFLOW_CHECK_FAILED"
-        );
-        let false_state: Value = serde_json::from_str(
-            res_false["workflowRun"]["stateJson"]
-                .as_str()
-                .expect("stateJson"),
-        )
-        .expect("parse state");
-        assert_eq!(false_state["chk_out"], false);
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn predicate_invalid_decide_never_takes_else_and_false_takes_else() {
-        let (root, db) = open_test_db("invalid-decide");
-        seed_bot_only(&db, "m15-dec-bot");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("m15-dec-bot")
-            .join("workspace")
-            .join("else.txt");
-        db.create_bot_workflow_definition(
-            "m15-dec-bot",
-            &json!({
-                "workflowId": "m15-dec-num",
-                "name": "Decide Numeric",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "branch",
-                        "kind": "decide_rule",
-                        "predicate": { "stateKey": "score", "op": "gt", "expected": 0 },
-                        "thenNextIndex": 2,
-                        "elseNextIndex": 1
-                    },
-                    {
-                        "stepName": "write-else",
-                        "kind": "file",
-                        "mode": "write",
-                        "relPath": "else.txt",
-                        "contentFromStateKey": "payload",
-                        "outputKey": "wrote"
-                    },
-                    {
-                        "stepName": "done",
-                        "kind": "ask_owner",
-                        "question": "Done?",
-                        "outputKey": "ans"
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-
-        for (rid, init, expected_code) in [
-            (
-                "m15-dec-missing",
-                json!({ "payload": "NO" }),
-                "E_WORKFLOW_PREDICATE_STATE_MISSING",
-            ),
-            (
-                "m15-dec-string",
-                json!({ "score": "secret-123", "payload": "NO" }),
-                "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
-            ),
-        ] {
-            let started = db
-                .start_bot_workflow_run(
-                    "m15-dec-bot",
-                    "m15-dec-num",
-                    &json!({ "workflowRunId": rid, "initialState": init }),
-                )
-                .expect("start invalid decide");
-            assert_eq!(started["workflowRun"]["status"], "FAILED");
-            assert_eq!(started["workflowRun"]["completedSteps"], 0);
-            assert_eq!(started["workflowRun"]["currentStepIndex"], 0);
-            assert_eq!(started["outcome"]["failureCode"], expected_code);
-            assert!(started["outcome"].get("pendingHandoff").is_none());
-            assert!(!effect_file.exists());
-            let steps = db.list_workflow_steps(rid).expect("steps");
-            assert_eq!(steps["steps"].as_array().expect("arr").len(), 1);
-            assert_eq!(steps["steps"][0]["status"], "failed");
-            assert_eq!(steps["steps"][0]["output"]["errorCode"], expected_code);
-            let out_str = serde_json::to_string(&steps["steps"][0]["output"]).expect("json");
-            assert!(!out_str.contains("secret-123"));
-            let handoff_cnt: i64 = db
-                .with_conn(|c| {
-                    Ok(c.query_row(
-                        "SELECT COUNT(*) FROM workflow_handoffs WHERE workflow_run_id=?1",
-                        [rid],
-                        |r| r.get(0),
-                    )?)
-                })
-                .expect("count handoffs");
-            assert_eq!(handoff_cnt, 0);
-        }
-
-        let false_run = db
-            .start_bot_workflow_run(
-                "m15-dec-bot",
-                "m15-dec-num",
-                &json!({
-                    "workflowRunId": "m15-dec-false",
-                    "initialState": { "score": -1, "payload": "ELSE_WRITTEN" }
-                }),
-            )
-            .expect("start false decide");
-        assert_eq!(false_run["workflowRun"]["status"], "WAITING_HANDOFF");
-        assert_eq!(
-            fs::read_to_string(&effect_file).expect("else file"),
-            "ELSE_WRITTEN"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn legacy_predicate_rejected_before_dry_run_start_patch_and_resume() {
-        let (root, db) = open_test_db("legacy-pred");
-        seed_bot_only(&db, "m15-leg-bot");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("m15-leg-bot")
-            .join("workspace")
-            .join("legacy.txt");
-        db.create_bot_workflow_definition(
-            "m15-leg-bot",
-            &json!({
-                "workflowId": "m15-leg-wf",
-                "name": "Legacy Flow",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "gate",
-                        "kind": "ask_owner",
-                        "question": "Approve?",
-                        "outputKey": "ans"
-                    },
-                    {
-                        "stepName": "branch",
-                        "kind": "decide_rule",
-                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
-                        "thenNextIndex": 3,
-                        "elseNextIndex": 2
-                    },
-                    {
-                        "stepName": "write",
-                        "kind": "file",
-                        "mode": "write",
-                        "relPath": "legacy.txt",
-                        "contentFromStateKey": "payload",
-                        "outputKey": "wrote"
-                    },
-                    {
-                        "stepName": "done",
-                        "kind": "ask_owner",
-                        "question": "Done?",
-                        "outputKey": "done_ans"
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-        let started = db
-            .start_bot_workflow_run(
-                "m15-leg-bot",
-                "m15-leg-wf",
-                &json!({
-                    "workflowRunId": "m15-leg-run",
-                    "initialState": { "k": null, "payload": "NO" }
-                }),
-            )
-            .expect("start wf");
-        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid")
-            .to_string();
-        let seq_before = started["workflowRun"]["stateSeq"].as_i64().expect("seq");
-
-        let mut legacy_def = db
-            .get_bot_workflow_definition("m15-leg-bot", "m15-leg-wf")
-            .expect("get def")["definition"]
-            .clone();
-        legacy_def["steps"][1]["predicate"]
-            .as_object_mut()
-            .expect("pred obj")
-            .remove("expected");
-        let legacy_json = serde_json::to_string(&legacy_def).expect("json");
-        let legacy_sha = sha256_lower_hex(legacy_json.as_bytes());
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_definitions SET definition_sha256=?1,definition_json=?2 WHERE workflow_id='m15-leg-wf'",
-                params![legacy_sha, legacy_json],
-            )?;
-            c.execute(
-                "UPDATE workflow_runs SET definition_sha256=?1 WHERE workflow_run_id='m15-leg-run'",
-                [&legacy_sha],
-            )?;
-            Ok(())
-        })
-        .expect("inject legacy missing expected");
-
-        assert!(matches!(
-            db.get_validated_bot_workflow_definition("m15-leg-bot", "m15-leg-wf"),
-            Err(DbError::InvalidInput {
-                code: "invalid_workflow_definition",
-                ..
-            })
-        ));
-        assert!(matches!(
-            db.dry_run_bot_workflow_definition("m15-leg-bot", "m15-leg-wf"),
-            Err(DbError::InvalidInput {
-                code: "invalid_workflow_definition",
-                ..
-            })
-        ));
-        assert!(matches!(
-            db.start_bot_workflow_run(
-                "m15-leg-bot",
-                "m15-leg-wf",
-                &json!({
-                    "workflowRunId": "m15-leg-new-run",
-                    "initialState": { "k": null, "payload": "NO" }
-                })
-            ),
-            Err(DbError::InvalidInput {
-                code: "invalid_workflow_definition",
-                ..
-            })
-        ));
-        assert!(matches!(
-            db.update_bot_workflow_definition(
-                "m15-leg-bot",
-                "m15-leg-wf",
-                &json!({ "name": "Renamed Only" })
-            ),
-            Err(DbError::InvalidInput {
-                code: "invalid_workflow_definition",
-                ..
-            })
-        ));
-        assert!(matches!(
-            db.complete_workflow_handoff_and_advance(
-                "m15-leg-run",
-                &hid,
-                &json!({ "approved": true })
-            ),
-            Err(DbError::InvalidInput {
-                code: "invalid_workflow_definition",
-                ..
-            })
-        ));
-        let (h_state, r_status, r_seq): (String, String, i64) = db
-            .with_conn(|c| {
-                let hs: String = c.query_row(
-                    "SELECT state FROM workflow_handoffs WHERE handoff_id=?1",
-                    [&hid],
-                    |r| r.get(0),
-                )?;
-                let (rs, sq): (String, i64) = c.query_row(
-                    "SELECT status,state_seq FROM workflow_runs WHERE workflow_run_id='m15-leg-run'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                Ok((hs, rs, sq))
-            })
-            .expect("verify unchanged");
-        assert_eq!(h_state, "dispatched");
-        assert_eq!(r_status, "WAITING_HANDOFF");
-        assert_eq!(r_seq, seq_before);
-        assert!(!effect_file.exists());
-
-        let repaired = db
-            .update_bot_workflow_definition(
-                "m15-leg-bot",
-                "m15-leg-wf",
-                &json!({
-                    "steps": [
-                        {
-                            "stepName": "gate",
-                            "kind": "ask_owner",
-                            "question": "Approve?",
-                            "outputKey": "ans"
-                        },
-                        {
-                            "stepName": "branch",
-                            "kind": "decide_rule",
-                            "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
-                            "thenNextIndex": 3,
-                            "elseNextIndex": 2
-                        },
-                        {
-                            "stepName": "write",
-                            "kind": "file",
-                            "mode": "write",
-                            "relPath": "legacy.txt",
-                            "contentFromStateKey": "payload",
-                            "outputKey": "wrote"
-                        },
-                        {
-                            "stepName": "done",
-                            "kind": "ask_owner",
-                            "question": "Done?",
-                            "outputKey": "done_ans"
-                        }
-                    ]
-                }),
-            )
-            .expect("repair legacy workflow");
-        assert_eq!(repaired["version"], 2);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn predicate_error_after_approval_fails_only_next_step() {
-        let (root, db) = open_test_db("post-approval-pred-err");
-        seed_bot_only(&db, "m15-pa-bot");
-        let effect_file = root
-            .join("data")
-            .join("bots")
-            .join("m15-pa-bot")
-            .join("workspace")
-            .join("pa.txt");
-        db.create_bot_workflow_definition(
-            "m15-pa-bot",
-            &json!({
-                "workflowId": "m15-pa-wf",
-                "name": "Post Approval",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "gate",
-                        "kind": "ask_owner",
-                        "question": "Approve?",
-                        "outputKey": "ans"
-                    },
-                    {
-                        "stepName": "branch",
-                        "kind": "decide_rule",
-                        "predicate": { "stateKey": "missing_key", "op": "not_equals", "expected": null },
-                        "thenNextIndex": 3,
-                        "elseNextIndex": 2
-                    },
-                    {
-                        "stepName": "write",
-                        "kind": "file",
-                        "mode": "write",
-                        "relPath": "pa.txt",
-                        "contentFromStateKey": "payload",
-                        "outputKey": "wrote"
-                    },
-                    {
-                        "stepName": "done",
-                        "kind": "ask_owner",
-                        "question": "Done?",
-                        "outputKey": "done_ans"
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-        let started = db
-            .start_bot_workflow_run(
-                "m15-pa-bot",
-                "m15-pa-wf",
-                &json!({
-                    "workflowRunId": "m15-pa-run",
-                    "initialState": { "payload": "NO" }
-                }),
-            )
-            .expect("start wf");
-        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("hid")
-            .to_string();
-        let res = db
-            .complete_workflow_handoff_and_advance("m15-pa-run", &hid, &json!({ "approved": true }))
-            .expect("resume");
-        assert_eq!(res["workflowRun"]["status"], "FAILED");
-        assert_eq!(res["workflowRun"]["completedSteps"], 1);
-        assert_eq!(res["workflowRun"]["currentStepIndex"], 1);
-        let h_state: String = db
-            .with_conn(|c| {
-                Ok(c.query_row(
-                    "SELECT state FROM workflow_handoffs WHERE handoff_id=?1",
-                    [&hid],
-                    |r| r.get(0),
-                )?)
-            })
-            .expect("handoff state");
-        assert_eq!(h_state, "consumed");
-        let steps = res["steps"].as_array().expect("steps");
-        assert_eq!(steps[0]["status"], "waiting_handoff");
-        assert_eq!(steps[1]["status"], "succeeded");
-        assert_eq!(steps[2]["status"], "failed");
-        assert_eq!(
-            steps[2]["output"]["errorCode"],
-            "E_WORKFLOW_PREDICATE_STATE_MISSING"
-        );
-        assert!(!effect_file.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn corrupt_or_mismatched_definition_rejected_by_strict_loaders() {
-        let (root, db) = open_test_db("corrupt-def");
-        seed_bot_only(&db, "m15-cor-bot");
-        db.create_bot_workflow_definition(
-            "m15-cor-bot",
-            &json!({
-                "workflowId": "m15-cor-wf",
-                "name": "Valid",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "ok",
-                        "kind": "check",
-                        "predicate": { "stateKey": "k", "op": "exists" }
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-        let wrong_sha = sha256_lower_hex(b"wrong");
-        let missing_steps = "{}";
-        let missing_steps_sha = sha256_lower_hex(missing_steps.as_bytes());
-        let bad_steps = r#"{"steps":"not-array"}"#;
-        let bad_steps_sha = sha256_lower_hex(bad_steps.as_bytes());
-        let mut cases = vec![(None, wrong_sha)];
-        cases.push((Some(missing_steps), missing_steps_sha));
-        cases.push((Some(bad_steps), bad_steps_sha));
-        for (raw_opt, sha) in cases {
-            db.with_conn(|c| {
-                if let Some(raw) = raw_opt {
-                    c.execute(
-                        "UPDATE workflow_definitions SET definition_json=?1,definition_sha256=?2 WHERE workflow_id='m15-cor-wf'",
-                        params![raw, sha],
-                    )?;
-                } else {
-                    c.execute(
-                        "UPDATE workflow_definitions SET definition_sha256=?1 WHERE workflow_id='m15-cor-wf'",
-                        [&sha],
-                    )?;
-                }
-                Ok(())
-            })
-            .expect("update def");
-            for res in [
-                db.get_validated_bot_workflow_definition("m15-cor-bot", "m15-cor-wf"),
-                db.dry_run_bot_workflow_definition("m15-cor-bot", "m15-cor-wf"),
-                db.start_bot_workflow_run("m15-cor-bot", "m15-cor-wf", &json!({})),
-            ] {
-                assert!(matches!(
-                    res,
-                    Err(DbError::InvalidInput {
-                        code: "invalid_workflow_definition",
-                        ..
-                    })
-                ));
-            }
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
     fn seed_waiting_delegate_multi_step_run(
         db: &DeskDb,
         bot_id: &str,
@@ -6140,7 +3864,6 @@ mod handoff_guard_tests {
         del_run_id: &str,
         step_id: &str,
         repo_id: &str,
-        task: &str,
     ) -> WorkflowAfDelegationInput {
         WorkflowAfDelegationInput {
             workflow_run_id: wf_run_id.to_string(),
@@ -6154,7 +3877,7 @@ mod handoff_guard_tests {
                 run_id: del_run_id.to_string(),
                 step_id: step_id.to_string(),
                 repo_id: repo_id.to_string(),
-                task: task.to_string(),
+                task: "Fix bug".to_string(),
                 taint: false,
                 af_run_id: None,
                 status: AF_DELEGATION_STATUS_PENDING.to_string(),
@@ -6249,203 +3972,6 @@ mod handoff_guard_tests {
     }
 
     #[test]
-    fn workflow_af_delegations_migration_enforces_constraints() {
-        let (root, db) = open_test_db("d1-migration-chk");
-        seed_bot_only(&db, "d1-mig-bot");
-        let (def_sha, _, _, now) = seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-mig-bot",
-            "d1-mig-wf",
-            "d1-mig-run",
-            "d1-mig-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let del1 = db
-            .create_af_delegation(&CreateAfDelegationInput {
-                delegation_id: Some("d1-mig-del-1".into()),
-                request_id: af_protocol::af_delegation_request_id("r1", "s1"),
-                bot_id: "d1-mig-bot".into(),
-                run_id: "r1".into(),
-                step_id: "s1".into(),
-                repo_id: "repo-1".into(),
-                task: "Fix bug".into(),
-                taint: false,
-                af_run_id: None,
-                status: AF_DELEGATION_STATUS_PENDING.into(),
-                receipt_json: None,
-            })
-            .expect("del1");
-        let del2 = db
-            .create_af_delegation(&CreateAfDelegationInput {
-                delegation_id: Some("d1-mig-del-2".into()),
-                request_id: af_protocol::af_delegation_request_id("r2", "s2"),
-                bot_id: "d1-mig-bot".into(),
-                run_id: "r2".into(),
-                step_id: "s2".into(),
-                repo_id: "repo-1".into(),
-                task: "Fix bug".into(),
-                taint: false,
-                af_run_id: None,
-                status: AF_DELEGATION_STATUS_PENDING.into(),
-                receipt_json: None,
-            })
-            .expect("del2");
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
-                 VALUES ('d1-mig-run',0,1,?1,'d1-mig-hoff',?2,?3,?3)",
-                params![def_sha, del1.delegation_id, now],
-            )?;
-            let dup = c.execute(
-                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
-                 VALUES ('d1-mig-run',0,1,?1,'d1-mig-hoff',?2,?3,?3)",
-                params![def_sha, del2.delegation_id, now],
-            );
-            assert!(dup.is_err());
-            let bad_fk = c.execute(
-                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
-                 VALUES ('d1-mig-run',1,1,?1,'d1-mig-hoff',?2,?3,?3)",
-                params![def_sha, del2.delegation_id, now],
-            );
-            assert!(bad_fk.is_err());
-            let upper_sha = def_sha.to_ascii_uppercase();
-            let bad_sha = c.execute(
-                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
-                 VALUES ('d1-mig-run',0,1,?1,'d1-mig-hoff',?2,?3,?3)",
-                params![upper_sha, del2.delegation_id, now],
-            );
-            assert!(bad_sha.is_err());
-            let fk_rows: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
-            assert_eq!(fk_rows, 0);
-            Ok(())
-        })
-        .expect("check migration constraints");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn delegate_af_approval_links_pending_without_advancing() {
-        let (root, db) = open_test_db("d1-approve-links");
-        seed_bot_only(&db, "d1-app-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-app-bot",
-            "d1-app-wf",
-            "d1-app-run",
-            "d1-app-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let input = make_delegation_input(
-            "d1-app-run",
-            "d1-app-hoff",
-            1,
-            "d1-app-bot",
-            "delrun-app-1",
-            "step-app-1",
-            "repo-1",
-            "Fix bug",
-        );
-        let started = db
-            .approve_workflow_af_delegation(&input)
-            .expect("approve workflow delegation");
-        assert_eq!(started.delegation.status, AF_DELEGATION_STATUS_PENDING);
-        assert_eq!(started.workflow_run["status"], "RUNNING");
-        assert_eq!(started.workflow_run["completedSteps"], 0);
-        assert_eq!(started.workflow_run["currentStepIndex"], 0);
-        assert_eq!(
-            started.workflow_run["delegation"]["delegationStatus"],
-            "PENDING"
-        );
-        assert_eq!(
-            started.workflow_run["delegation"]["verificationPending"],
-            false
-        );
-        assert!(started.workflow_run["delegation"].get("afRunId").is_none());
-        assert_eq!(started.workflow_run["verifiedStepIndexes"], json!([]));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn delegate_af_duplicate_approval_consumes_once() {
-        let (root, db) = open_test_db("d1-dup-approve");
-        seed_bot_only(&db, "d1-dup-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-dup-bot",
-            "d1-dup-wf",
-            "d1-dup-run",
-            "d1-dup-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let input1 = make_delegation_input(
-            "d1-dup-run",
-            "d1-dup-hoff",
-            1,
-            "d1-dup-bot",
-            "delrun-dup-1",
-            "step-dup-1",
-            "repo-1",
-            "Fix bug",
-        );
-        let input2 = make_delegation_input(
-            "d1-dup-run",
-            "d1-dup-hoff",
-            1,
-            "d1-dup-bot",
-            "delrun-dup-2",
-            "step-dup-2",
-            "repo-1",
-            "Fix bug",
-        );
-        db.approve_workflow_af_delegation(&input1)
-            .expect("first approval");
-        let err = db
-            .approve_workflow_af_delegation(&input2)
-            .expect_err("duplicate approval must fail");
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "handoff_already_completed",
-                ..
-            }
-        ));
-        let count: i64 = db
-            .with_conn(|c| {
-                c.query_row("SELECT COUNT(*) FROM workflow_af_delegations", [], |r| {
-                    r.get(0)
-                })
-                .map_err(DbError::from)
-            })
-            .expect("count");
-        assert_eq!(count, 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn delegate_af_link_failure_rolls_back_approval() {
         let (root, db) = open_test_db("d1-rollback-link");
         seed_bot_only(&db, "d1-rb-bot");
@@ -6481,7 +4007,6 @@ mod handoff_guard_tests {
             "delrun-rb-1",
             "step-rb-1",
             "repo-1",
-            "Fix bug",
         );
         assert!(db.approve_workflow_af_delegation(&input).is_err());
         db.with_conn(|c| {
@@ -6504,316 +4029,6 @@ mod handoff_guard_tests {
             Ok(())
         })
         .expect("verify full rollback");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn verified_delegation_advances_exactly_once() {
-        let (root, db) = open_test_db("d1-verify-once");
-        seed_bot_only(&db, "d1-vo-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-vo-bot",
-            "d1-vo-wf",
-            "d1-vo-run",
-            "d1-vo-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let input = make_delegation_input(
-            "d1-vo-run",
-            "d1-vo-hoff",
-            1,
-            "d1-vo-bot",
-            "delrun-vo-1",
-            "step-vo-1",
-            "repo-1",
-            "Fix bug",
-        );
-        let started = db.approve_workflow_af_delegation(&input).expect("approve");
-        let bypass_err = db
-            .complete_af_delegation_verified(&crate::af_delegations::AfDelegationCompletion {
-                delegation_id: started.delegation.delegation_id.clone(),
-                receipt_json: json!({}),
-                seal: build_valid_evidence(
-                    &started.delegation.delegation_id,
-                    "step-vo-1",
-                    "af-vo-1",
-                    "repo-1",
-                )
-                .completion
-                .seal,
-            })
-            .expect_err("legacy completion bypass must be blocked");
-        assert!(matches!(
-            bypass_err,
-            DbError::Conflict {
-                code: "workflow_delegation_requires_evidence",
-                ..
-            }
-        ));
-        bind_delegation_running(&db, &started.delegation.delegation_id, "af-vo-1");
-        let evidence = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-vo-1",
-            "af-vo-1",
-            "repo-1",
-        );
-        let (done, adv1) = db
-            .complete_workflow_af_delegation_verified(&evidence)
-            .expect("verified complete");
-        assert_eq!(done.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
-        assert_eq!(adv1, WorkflowDelegationAdvance::Succeeded);
-        let (_, adv2) = db
-            .complete_workflow_af_delegation_verified(&evidence)
-            .expect("duplicate complete ignored");
-        assert_eq!(adv2, WorkflowDelegationAdvance::Ignored);
-        let detail = db.list_workflow_steps("d1-vo-run").expect("detail");
-        assert_eq!(detail["workflowRun"]["status"], "SUCCEEDED");
-        assert_eq!(detail["workflowRun"]["completedSteps"], 1);
-        assert_eq!(detail["workflowRun"]["verifiedStepIndexes"], json!([0]));
-        assert!(detail["workflowRun"].get("delegation").is_none());
-        let (seals, succ_steps): (i64, i64) = db
-            .with_conn(|c| {
-                Ok((
-                    c.query_row("SELECT COUNT(*) FROM af_run_seals", [], |r| r.get(0))?,
-                    c.query_row(
-                        "SELECT COUNT(*) FROM workflow_step_executions WHERE workflow_run_id='d1-vo-run' AND status='succeeded'",
-                        [],
-                        |r| r.get(0),
-                    )?,
-                ))
-            })
-            .expect("counts");
-        assert_eq!(seals, 1);
-        assert_eq!(succ_steps, 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn verified_intermediate_step_resumes_once() {
-        let (root, db) = open_test_db("d1-mid-resume");
-        seed_bot_only(&db, "d1-mr-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-mr-bot",
-            "d1-mr-wf",
-            "d1-mr-run",
-            "d1-mr-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                },
-                {
-                    "stepName": "verify_out",
-                    "kind": "check",
-                    "predicate": { "stateKey": "af_out", "op": "exists" }
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-mr-run",
-                "d1-mr-hoff",
-                1,
-                "d1-mr-bot",
-                "delrun-mr-1",
-                "step-mr-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        bind_delegation_running(&db, &started.delegation.delegation_id, "af-mr-1");
-        let evidence = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-mr-1",
-            "af-mr-1",
-            "repo-1",
-        );
-        let (_, adv) = db
-            .complete_workflow_af_delegation_verified(&evidence)
-            .expect("complete step 0");
-        let WorkflowDelegationAdvance::Advanced {
-            workflow_run_id,
-            state_seq,
-        } = adv
-        else {
-            panic!("expected Advanced, got {adv:?}");
-        };
-        assert_eq!(workflow_run_id, "d1-mr-run");
-        let pending = db
-            .list_workflows_awaiting_verified_step_resume()
-            .expect("list awaiting resume");
-        assert_eq!(pending, vec![("d1-mr-run".to_string(), state_seq)]);
-        let resumed = db
-            .resume_workflow_after_verified_delegation("d1-mr-run", state_seq)
-            .expect("resume once");
-        assert_eq!(resumed["workflowRun"]["status"], "SUCCEEDED");
-        assert_eq!(resumed["workflowRun"]["completedSteps"], 2);
-        assert_eq!(resumed["workflowRun"]["verifiedStepIndexes"], json!([0]));
-        assert!(
-            db.resume_workflow_after_verified_delegation("d1-mr-run", state_seq)
-                .is_err()
-        );
-        assert!(
-            db.list_workflows_awaiting_verified_step_resume()
-                .expect("empty after resume")
-                .is_empty()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn foreign_run_or_generation_never_advances() {
-        let (root, db) = open_test_db("d1-foreign");
-        seed_bot_only(&db, "d1-fg-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-fg-bot",
-            "d1-fg-wf",
-            "d1-fg-run",
-            "d1-fg-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-fg-run",
-                "d1-fg-hoff",
-                1,
-                "d1-fg-bot",
-                "delrun-fg-1",
-                "step-fg-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        bind_delegation_running(&db, &started.delegation.delegation_id, "af-fg-owned");
-        let foreign_run = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-fg-1",
-            "af-fg-foreign",
-            "repo-1",
-        );
-        let foreign_repo = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-fg-1",
-            "af-fg-owned",
-            "repo-other",
-        );
-        let foreign_step = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-other",
-            "af-fg-owned",
-            "repo-1",
-        );
-        for ev in [foreign_run, foreign_repo, foreign_step] {
-            let (_, adv) = db
-                .complete_workflow_af_delegation_verified(&ev)
-                .expect("foreign ignored");
-            assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
-        }
-        assert_eq!(
-            db.list_workflow_steps("d1-fg-run").expect("still running")["workflowRun"]["status"],
-            "RUNNING"
-        );
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) \
-                 VALUES ('d1-fg-hoff-2','d1-fg-run',0,2,'delegate_af',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
-                params![sha256_lower_hex(b"t2"), now_millis() + 60_000, now_millis()],
-            )?;
-            Ok(())
-        })
-        .expect("insert newer generation");
-        let valid_ev = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-fg-1",
-            "af-fg-owned",
-            "repo-1",
-        );
-        let (_, adv) = db
-            .complete_workflow_af_delegation_verified(&valid_ev)
-            .expect("stale gen ignored");
-        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
-        assert_eq!(
-            db.list_workflow_steps("d1-fg-run").expect("still running")["workflowRun"]["status"],
-            "RUNNING"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_bound_run_id_rejects_completion() {
-        let (root, db) = open_test_db("d1-missing-runid");
-        seed_bot_only(&db, "d1-mr2-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-mr2-bot",
-            "d1-mr2-wf",
-            "d1-mr2-run",
-            "d1-mr2-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-mr2-run",
-                "d1-mr2-hoff",
-                1,
-                "d1-mr2-bot",
-                "delrun-mr2-1",
-                "step-mr2-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        let ev = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-mr2-1",
-            "af-mr2-1",
-            "repo-1",
-        );
-        let err = db
-            .complete_workflow_af_delegation_verified(&ev)
-            .expect_err("unbound af_run_id must be rejected");
-        assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: "af_delegation_run_mismatch",
-                ..
-            }
-        ));
-        assert!(
-            db.get_af_run_seal(&started.delegation.delegation_id)
-                .expect("seal")
-                .is_none()
-        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6846,7 +4061,6 @@ mod handoff_guard_tests {
                 "delrun-bs-1",
                 "step-bs-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-bs-1");
@@ -6870,298 +4084,6 @@ mod handoff_guard_tests {
             db.get_af_run_seal(&started.delegation.delegation_id)
                 .expect("no seal")
                 .is_none()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn tampered_verify_or_verdict_fails_closed() {
-        for case in [
-            "verify_changed",
-            "verdict_false",
-            "verdict_string_true",
-            "verdict_uncanonical",
-            "verdict_unsorted_files",
-            "run_done_missing_id",
-            "run_done_wrong_schema",
-        ] {
-            let (root, db) = open_test_db(&format!("d1-tamper-{case}"));
-            seed_bot_only(&db, "d1-tp-bot");
-            seed_waiting_delegate_multi_step_run(
-                &db,
-                "d1-tp-bot",
-                "d1-tp-wf",
-                "d1-tp-run",
-                "d1-tp-hoff",
-                json!([
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Fix bug",
-                        "outputKey": "af_out"
-                    }
-                ]),
-            );
-            let started = db
-                .approve_workflow_af_delegation(&make_delegation_input(
-                    "d1-tp-run",
-                    "d1-tp-hoff",
-                    1,
-                    "d1-tp-bot",
-                    "delrun-tp-1",
-                    "step-tp-1",
-                    "repo-1",
-                    "Fix bug",
-                ))
-                .expect("approve");
-            bind_delegation_running(&db, &started.delegation.delegation_id, "af-tp-1");
-            let mut ev = build_valid_evidence(
-                &started.delegation.delegation_id,
-                "step-tp-1",
-                "af-tp-1",
-                "repo-1",
-            );
-            match case {
-                "verify_changed" => {
-                    ev.summary_verify_json = r#"[{"name":"test","ok":false}]"#.to_string();
-                }
-                "verdict_false" => {
-                    ev.tamper_verdict_json = ev
-                        .tamper_verdict_json
-                        .replace("\"passed\":true", "\"passed\":false");
-                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
-                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
-                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
-                }
-                "verdict_string_true" => {
-                    ev.tamper_verdict_json = ev
-                        .tamper_verdict_json
-                        .replace("\"passed\":true", "\"passed\":\"true\"");
-                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
-                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
-                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
-                }
-                "verdict_uncanonical" => {
-                    ev.tamper_verdict_json = ev.tamper_verdict_json.replace("true,", "true, ");
-                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
-                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
-                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
-                }
-                "verdict_unsorted_files" => {
-                    ev.tamper_verdict_json = ev
-                        .tamper_verdict_json
-                        .replace(r#"["src/lib.rs"]"#, r#"["src/z.rs","src/a.rs"]"#);
-                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
-                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
-                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
-                }
-                "run_done_missing_id" => {
-                    ev.run_done_line = r#"{"schema":"af-events/1","name":"run.done"}"#.to_string();
-                    let new_sha = sha256_lower_hex(ev.run_done_line.as_bytes());
-                    let head_commit = ev.completion.seal.head_commit_sha.clone();
-                    let comp_sha = sha256_lower_hex(
-                        json!([
-                            "af-tp-1",
-                            head_commit,
-                            new_sha,
-                            ev.completion.seal.scope_exec_output_sha256
-                        ])
-                        .to_string()
-                        .as_bytes(),
-                    );
-                    let art_sha = sha256_lower_hex(
-                        json!([
-                            "step-tp-1",
-                            "af-tp-1",
-                            "repo-1",
-                            head_commit,
-                            new_sha,
-                            ev.completion.seal.tamper_verdict_sha256,
-                            ev.completion.seal.scope_exec_output_sha256,
-                            comp_sha
-                        ])
-                        .to_string()
-                        .as_bytes(),
-                    );
-                    ev.completion.seal.run_done_event_sha256 = new_sha.clone();
-                    ev.completion.seal.composite_artifact_sha256 = comp_sha.clone();
-                    ev.completion.seal.artifact_sha256 = art_sha;
-                    ev.completion.receipt_json["runDoneEventSha256"] = json!(new_sha);
-                    ev.completion.receipt_json["compositeArtifactSha256"] = json!(comp_sha);
-                }
-                "run_done_wrong_schema" => {
-                    ev.run_done_line = r#"{"type":"run.done","run":"af-tp-1"}"#.to_string();
-                    let new_sha = sha256_lower_hex(ev.run_done_line.as_bytes());
-                    let head_commit = ev.completion.seal.head_commit_sha.clone();
-                    let comp_sha = sha256_lower_hex(
-                        json!([
-                            "af-tp-1",
-                            head_commit,
-                            new_sha,
-                            ev.completion.seal.scope_exec_output_sha256
-                        ])
-                        .to_string()
-                        .as_bytes(),
-                    );
-                    let art_sha = sha256_lower_hex(
-                        json!([
-                            "step-tp-1",
-                            "af-tp-1",
-                            "repo-1",
-                            head_commit,
-                            new_sha,
-                            ev.completion.seal.tamper_verdict_sha256,
-                            ev.completion.seal.scope_exec_output_sha256,
-                            comp_sha
-                        ])
-                        .to_string()
-                        .as_bytes(),
-                    );
-                    ev.completion.seal.run_done_event_sha256 = new_sha.clone();
-                    ev.completion.seal.composite_artifact_sha256 = comp_sha.clone();
-                    ev.completion.seal.artifact_sha256 = art_sha;
-                    ev.completion.receipt_json["runDoneEventSha256"] = json!(new_sha);
-                    ev.completion.receipt_json["compositeArtifactSha256"] = json!(comp_sha);
-                }
-                _ => unreachable!(),
-            }
-            let (rec, adv) = db
-                .complete_workflow_af_delegation_verified(&ev)
-                .expect("tampered evidence closes failed");
-            assert_eq!(rec.status, AF_DELEGATION_STATUS_FAILED, "{case}");
-            assert_eq!(adv, WorkflowDelegationAdvance::Failed, "{case}");
-            assert_eq!(
-                db.list_workflow_steps("d1-tp-run").expect("run")["workflowRun"]["status"],
-                "FAILED",
-                "{case}"
-            );
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
-
-    #[test]
-    fn late_done_after_cancel_or_failure_is_ignored() {
-        let (root, db) = open_test_db("d1-late-done");
-        seed_bot_only(&db, "d1-ld-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-ld-bot",
-            "d1-ld-wf",
-            "d1-ld-run",
-            "d1-ld-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-ld-run",
-                "d1-ld-hoff",
-                1,
-                "d1-ld-bot",
-                "delrun-ld-1",
-                "step-ld-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        bind_delegation_running(&db, &started.delegation.delegation_id, "af-ld-1");
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_runs SET status='CANCELLED' WHERE workflow_run_id='d1-ld-run'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("cancel workflow");
-        let ev = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-ld-1",
-            "af-ld-1",
-            "repo-1",
-        );
-        let (_, adv) = db
-            .complete_workflow_af_delegation_verified(&ev)
-            .expect("late done ignored");
-        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
-        let after = db.list_workflow_steps("d1-ld-run").expect("after");
-        assert_eq!(after["workflowRun"]["status"], "CANCELLED");
-        assert_eq!(after["workflowRun"]["completedSteps"], 0);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn definition_change_after_submit_requires_owner() {
-        let (root, db) = open_test_db("d1-def-change");
-        seed_bot_only(&db, "d1-dc-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-dc-bot",
-            "d1-dc-wf",
-            "d1-dc-run",
-            "d1-dc-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-dc-run",
-                "d1-dc-hoff",
-                1,
-                "d1-dc-bot",
-                "delrun-dc-1",
-                "step-dc-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        bind_delegation_running(&db, &started.delegation.delegation_id, "af-dc-1");
-        db.update_bot_workflow_definition(
-            "d1-dc-bot",
-            "d1-dc-wf",
-            &json!({
-                "steps": [
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Different task",
-                        "outputKey": "af_out"
-                    }
-                ]
-            }),
-        )
-        .expect("change definition");
-        let after_change = db.list_workflow_steps("d1-dc-run").expect("needs you");
-        assert_eq!(after_change["workflowRun"]["status"], "NEEDS_YOU");
-        let ev = build_valid_evidence(
-            &started.delegation.delegation_id,
-            "step-dc-1",
-            "af-dc-1",
-            "repo-1",
-        );
-        let (_, adv) = db
-            .complete_workflow_af_delegation_verified(&ev)
-            .expect("late done after def change ignored");
-        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
-        assert_eq!(
-            db.list_workflow_steps("d1-dc-run")
-                .expect("still needs you")["workflowRun"]["status"],
-            "NEEDS_YOU"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -7195,7 +4117,6 @@ mod handoff_guard_tests {
                 "delrun-cs-1",
                 "step-cs-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-cs-1");
@@ -7236,352 +4157,6 @@ mod handoff_guard_tests {
     }
 
     #[test]
-    fn legacy_success_is_never_backfilled() {
-        let (root, db) = open_test_db("d1-legacy-ok");
-        seed_bot_only(&db, "d1-lo-bot");
-        let (def_sha, _, _, now) = seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-lo-bot",
-            "d1-lo-wf",
-            "d1-lo-run",
-            "d1-lo-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let state = r#"{"legacy":true}"#;
-        let state_sha = sha256_lower_hex(state.as_bytes());
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_runs SET status='SUCCEEDED', completed_steps=1, current_step_index=1, state_seq=2, state_json=?1, state_sha256=?2, updated_at=?3 WHERE workflow_run_id='d1-lo-run'",
-                params![state, state_sha, now],
-            )?;
-            Ok(())
-        })
-        .expect("mark legacy succeeded");
-        let list = db.list_workflow_runs(Some("d1-lo-bot")).expect("list");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0]["status"], "SUCCEEDED");
-        assert_eq!(list[0]["definitionSha256"], def_sha);
-        assert!(list[0].get("delegation").is_none());
-        assert!(list[0].get("verifiedStepIndexes").is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn recoverable_links_exclude_terminal_and_stale_runs() {
-        let (root, db) = open_test_db("d1-recoverable");
-        seed_bot_only(&db, "d1-rc-bot");
-        for (wf, run, hoff, del_run, step_id) in [
-            ("rc-wf-1", "rc-run-1", "rc-hoff-1", "rc-dr-1", "rc-st-1"),
-            ("rc-wf-2", "rc-run-2", "rc-hoff-2", "rc-dr-2", "rc-st-2"),
-            ("rc-wf-3", "rc-run-3", "rc-hoff-3", "rc-dr-3", "rc-st-3"),
-        ] {
-            seed_waiting_delegate_multi_step_run(
-                &db,
-                "d1-rc-bot",
-                wf,
-                run,
-                hoff,
-                json!([
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Fix bug",
-                        "outputKey": "af_out"
-                    }
-                ]),
-            );
-            db.approve_workflow_af_delegation(&make_delegation_input(
-                run,
-                hoff,
-                1,
-                "d1-rc-bot",
-                del_run,
-                step_id,
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        }
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_runs SET status='CANCELLED' WHERE workflow_run_id='rc-run-2'",
-                [],
-            )?;
-            c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) \
-                 VALUES ('rc-hoff-3-gen2','rc-run-3',0,2,'delegate_af',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
-                params![sha256_lower_hex(b"g2"), now_millis() + 60_000, now_millis()],
-            )?;
-            Ok(())
-        })
-        .expect("mark terminal and stale");
-        let rec = db
-            .list_recoverable_workflow_af_delegations()
-            .expect("recoverable");
-        assert_eq!(rec.len(), 1);
-        assert_eq!(rec[0].step_id, "rc-st-1");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn read_bots_projection_sanitizes_reason_and_exposes_verification_pending() {
-        let (root, db) = open_test_db("d1-proj");
-        seed_bot_only(&db, "d1-pr-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-pr-bot",
-            "d1-pr-wf",
-            "d1-pr-run",
-            "d1-pr-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-pr-run",
-                "d1-pr-hoff",
-                1,
-                "d1-pr-bot",
-                "delrun-pr-1",
-                "step-pr-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
-            delegation_id: started.delegation.delegation_id.clone(),
-            status: crate::af_delegations::AF_DELEGATION_STATUS_RUNNING.to_string(),
-            af_run_id: Some("af-pr-1".into()),
-            run_done_event_sha256: None,
-            tamper_verdict_sha256: None,
-            receipt_json: Some(json!({
-                "verificationPending": true,
-                "reason": "/secret/path/with spaces"
-            })),
-        })
-        .expect("update receipt");
-        let runs = db.list_workflow_runs(Some("d1-pr-bot")).expect("runs");
-        assert_eq!(runs[0]["delegation"]["verificationPending"], true);
-        assert_eq!(runs[0]["delegation"]["afRunId"], "af-pr-1");
-        assert!(runs[0]["delegation"].get("reason").is_none());
-        assert!(runs[0]["delegation"].get("updatedAt").is_none());
-        let obj = runs[0]["delegation"].as_object().expect("delegation obj");
-        assert!(obj.keys().all(|k| matches!(
-            k.as_str(),
-            "stepIndex"
-                | "generation"
-                | "delegationStatus"
-                | "afRunId"
-                | "verificationPending"
-                | "reason"
-        )));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn failure_and_needs_you_propagate_to_workflow_run() {
-        let (root, db) = open_test_db("d1-propagate");
-        seed_bot_only(&db, "d1-pg-bot");
-        seed_waiting_delegate_multi_step_run(
-            &db,
-            "d1-pg-bot",
-            "d1-pg-wf",
-            "d1-pg-run",
-            "d1-pg-hoff",
-            json!([
-                {
-                    "stepName": "impl",
-                    "kind": "delegate_af",
-                    "repoId": "repo-1",
-                    "taskSummary": "Fix bug",
-                    "outputKey": "af_out"
-                }
-            ]),
-        );
-        let started = db
-            .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-pg-run",
-                "d1-pg-hoff",
-                1,
-                "d1-pg-bot",
-                "delrun-pg-1",
-                "step-pg-1",
-                "repo-1",
-                "Fix bug",
-            ))
-            .expect("approve");
-        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
-            delegation_id: started.delegation.delegation_id.clone(),
-            status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
-            af_run_id: Some("af-pg-1".into()),
-            run_done_event_sha256: None,
-            tamper_verdict_sha256: None,
-            receipt_json: Some(json!({ "reason": "observation_unavailable" })),
-        })
-        .expect("needs you");
-        let mid = db.list_workflow_steps("d1-pg-run").expect("mid");
-        assert_eq!(mid["workflowRun"]["status"], "NEEDS_YOU");
-        assert_eq!(
-            mid["workflowRun"]["delegation"]["reason"],
-            "observation_unavailable"
-        );
-        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
-            delegation_id: started.delegation.delegation_id.clone(),
-            status: AF_DELEGATION_STATUS_FAILED.to_string(),
-            af_run_id: Some("af-pg-1".into()),
-            run_done_event_sha256: None,
-            tamper_verdict_sha256: None,
-            receipt_json: Some(json!({ "reason": "af_start_failed" })),
-        })
-        .expect("failed");
-        let end = db.list_workflow_steps("d1-pg-run").expect("end");
-        assert_eq!(end["workflowRun"]["status"], "FAILED");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn start_bot_workflow_run_with_delegate_af_parks_at_handoff() {
-        let (root, db) = open_test_db("d1-start-opt-in");
-        seed_bot_only(&db, "d1-st-bot");
-        db.create_bot_workflow_definition(
-            "d1-st-bot",
-            &json!({
-                "workflowId": "d1-st-wf",
-                "name": "Delegate Start Flow",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Implement feature",
-                        "outputKey": "af_out"
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-
-        let default_err = db
-            .start_bot_workflow_run(
-                "d1-st-bot",
-                "d1-st-wf",
-                &json!({ "workflowRunId": "d1-st-blocked" }),
-            )
-            .expect_err("default start remains fail-closed");
-        assert!(matches!(
-            default_err,
-            DbError::CapabilityUnavailable {
-                capability: af_protocol::capabilities::CapabilityId::BotsWorkflowHandoffSteps,
-                ..
-            }
-        ));
-
-        let started = db
-            .start_bot_workflow_run_with_delegate_af(
-                "d1-st-bot",
-                "d1-st-wf",
-                &json!({ "workflowRunId": "d1-st-ok" }),
-            )
-            .expect("opt-in start parks at WAITING_HANDOFF");
-        assert_eq!(started["workflowRun"]["status"], "WAITING_HANDOFF");
-        assert_eq!(started["workflowRun"]["completedSteps"], 0);
-        assert_eq!(started["workflowRun"]["currentStepIndex"], 0);
-        assert_eq!(started["outcome"]["pendingHandoff"]["kind"], "delegate_af");
-        assert_eq!(started["outcome"]["pendingHandoff"]["generation"], 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn ask_owner_handoff_with_delegate_af_advances_into_delegate_handoff() {
-        let (root, db) = open_test_db("d1-ask-then-del");
-        seed_bot_only(&db, "d1-ad-bot");
-        db.create_bot_workflow_definition(
-            "d1-ad-bot",
-            &json!({
-                "workflowId": "d1-ad-wf",
-                "name": "Ask Then Delegate",
-                "enabled": true,
-                "steps": [
-                    {
-                        "stepName": "confirm",
-                        "kind": "ask_owner",
-                        "question": "Proceed?",
-                        "outputKey": "ack"
-                    },
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Implement feature",
-                        "outputKey": "af_out"
-                    }
-                ]
-            }),
-        )
-        .expect("create wf");
-        let started = db
-            .start_bot_workflow_run_with_delegate_af(
-                "d1-ad-bot",
-                "d1-ad-wf",
-                &json!({ "workflowRunId": "d1-ad-run" }),
-            )
-            .expect("start ask_owner run");
-        let ask_hid = started["outcome"]["pendingHandoff"]["handoffId"]
-            .as_str()
-            .expect("ask handoff id")
-            .to_string();
-        assert_eq!(started["outcome"]["pendingHandoff"]["kind"], "ask_owner");
-
-        let default_err = db
-            .complete_workflow_handoff_and_advance(
-                "d1-ad-run",
-                &ask_hid,
-                &json!({ "approved": true }),
-            )
-            .expect_err("default handoff advance remains fail-closed");
-        assert!(matches!(
-            default_err,
-            DbError::CapabilityUnavailable {
-                capability: af_protocol::capabilities::CapabilityId::BotsWorkflowHandoffSteps,
-                ..
-            }
-        ));
-
-        let advanced = db
-            .complete_workflow_handoff_and_advance_with_delegate_af(
-                "d1-ad-run",
-                &ask_hid,
-                &json!({ "approved": true }),
-            )
-            .expect("opt-in advance enters delegate_af handoff");
-        assert_eq!(advanced["workflowRun"]["status"], "WAITING_HANDOFF");
-        assert_eq!(advanced["workflowRun"]["completedSteps"], 1);
-        assert_eq!(advanced["workflowRun"]["currentStepIndex"], 1);
-        let handoffs = advanced["handoffs"].as_array().expect("handoffs");
-        assert_eq!(handoffs.len(), 2);
-        assert_eq!(handoffs[1]["kind"], "delegate_af");
-        assert_eq!(handoffs[1]["state"], "dispatched");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn claim_workflow_af_delegation_first_submit_claims_once_and_rejects_stale_or_cancelled() {
         let (root, db) = open_test_db("d1-claim-first");
         seed_bot_only(&db, "d1-cl-bot");
@@ -7614,7 +4189,6 @@ mod handoff_guard_tests {
                 del_run,
                 step_id,
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         }
@@ -7673,15 +4247,312 @@ mod handoff_guard_tests {
     }
 
     #[test]
-    fn workflow_af_delegations_updated_at_advances_on_transitions_and_is_readable() {
-        let (root, db) = open_test_db("d1-updated-at");
-        seed_bot_only(&db, "d1-ua-bot");
+    fn decide_rule_cannot_skip_delegate_af() {
+        let (root, db) = open_test_db("skip-delegate");
+        seed_bot_only(&db, "b10-skip-bot");
+        let err = db
+            .create_bot_workflow_definition(
+                "b10-skip-bot",
+                &json!({
+                    "workflowId": "b10-skip-wf",
+                    "name": "Skip Delegate",
+                    "enabled": true,
+                    "steps": [
+                        {
+                            "stepName": "branch",
+                            "kind": "decide_rule",
+                            "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
+                            "thenNextIndex": 2,
+                            "elseNextIndex": 1
+                        },
+                        {
+                            "stepName": "impl",
+                            "kind": "delegate_af",
+                            "repoId": "repo-1",
+                            "taskSummary": "Fix",
+                            "outputKey": "af_out"
+                        },
+                        {
+                            "stepName": "done",
+                            "kind": "ask_owner",
+                            "question": "Done?",
+                            "outputKey": "ok"
+                        }
+                    ]
+                }),
+            )
+            .expect_err("decide_rule jumping over delegate_af must be rejected");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            }
+        ));
+
+        let steps = vec![
+            json!({
+                "stepName": "branch",
+                "kind": "decide_rule",
+                "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
+                "thenNextIndex": 2,
+                "elseNextIndex": 1
+            }),
+            json!({
+                "stepName": "impl",
+                "kind": "delegate_af",
+                "repoId": "repo-1",
+                "taskSummary": "Fix",
+                "outputKey": "af_out"
+            }),
+            json!({
+                "stepName": "done",
+                "kind": "ask_owner",
+                "question": "Done?",
+                "outputKey": "ok"
+            }),
+        ];
+        let state_str = r#"{"flag":true}"#;
+        let state_sha = sha256_lower_hex(state_str.as_bytes());
+        let now = now_millis();
+        let (run, _, fail_code) = db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
+                     VALUES ('b10-skip-run','b10-skip-legacy',1,?1,'b10-skip-bot','PENDING',3,0,0,0,?2,?3,1,1,1,?4,?4)",
+                    params![sha256_lower_hex(b"legacy"), state_str, state_sha, now],
+                )?;
+                execute_steps(c, None, "b10-skip-run", &steps, now, false)
+            })
+            .expect("execute legacy skip run");
+        assert_eq!(run["status"], "FAILED");
+        assert_eq!(run["completedSteps"], 0);
+        assert_eq!(
+            fail_code.as_deref(),
+            Some("E_WORKFLOW_CANNOT_SKIP_DELEGATE")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_boundaries_and_paused_bot_toctou_guard_block_with_zero_side_effects() {
+        let (root, db) = open_test_db("deadline-paused");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-bnd-bot")
+            .join("workspace")
+            .join("bnd.txt");
+        seed_bot_and_workflow(&db, "c14-bnd-bot", "c14-bnd-wf", "bnd.txt");
+
+        let s_zero = db
+            .start_bot_workflow_run(
+                "c14-bnd-bot",
+                "c14-bnd-wf",
+                &json!({ "workflowRunId": "c14-dl-zero", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start zero");
+        let hid_zero = s_zero["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_zero")
+            .to_string();
+        for bad_dl in [0i64, -10i64] {
+            db.with_conn(|c| {
+                c.execute(
+                    "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
+                    params![bad_dl, hid_zero],
+                )?;
+                Ok(())
+            })
+            .expect("set bad deadline");
+            let err = db
+                .complete_workflow_handoff_and_advance(
+                    "c14-dl-zero",
+                    &hid_zero,
+                    &json!({ "approved": true }),
+                )
+                .expect_err("non-positive deadline must expire");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Conflict {
+                        code: "handoff_expired",
+                        ..
+                    }
+                ),
+                "bad_dl={bad_dl} err={err:?}"
+            );
+        }
+        assert!(!effect_file.exists());
+
+        let exact_dl = 5_000_000_000_000i64;
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
+                params![exact_dl, hid_zero],
+            )?;
+            Ok(())
+        })
+        .expect("set exact deadline");
+        let files = db.file_step_scope();
+        let err_eq = db
+            .complete_workflow_handoff_with_now(
+                "c14-dl-zero",
+                &hid_zero,
+                &json!({ "approved": true }),
+                files.as_ref(),
+                || exact_dl,
+                false,
+            )
+            .expect_err("deadline_at == now must expire");
+        assert!(
+            matches!(
+                err_eq,
+                DbError::Conflict {
+                    code: "handoff_expired",
+                    ..
+                }
+            ),
+            "unexpected err: {err_eq:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let s_paused = db
+            .start_bot_workflow_run(
+                "c14-bnd-bot",
+                "c14-bnd-wf",
+                &json!({ "workflowRunId": "c14-paused", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start paused");
+        let hid_paused = s_paused["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_paused")
+            .to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE bots SET state='paused' WHERE bot_id='c14-bnd-bot'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("pause bot without epoch bump");
+        let err_paused = db
+            .complete_workflow_handoff_and_advance(
+                "c14-paused",
+                &hid_paused,
+                &json!({ "approved": true }),
+            )
+            .expect_err("paused bot must fail inside write tx");
+        assert!(
+            matches!(
+                err_paused,
+                DbError::Conflict {
+                    code: "scope_paused",
+                    ..
+                }
+            ),
+            "unexpected err: {err_paused:?}"
+        );
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_af_preflight_blocks_prior_file_effects() {
+        let (root, db) = open_test_db("delegate-preflight");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("b10-pre-bot")
+            .join("workspace")
+            .join("early.txt");
+        seed_bot_only(&db, "b10-pre-bot");
+        db.create_bot_workflow_definition(
+            "b10-pre-bot",
+            &json!({
+                "workflowId": "b10-pre-wf",
+                "name": "File Then Delegate",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "write-first",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "early.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "impl",
+                        "kind": "delegate_af",
+                        "repoId": "repo-1",
+                        "taskSummary": "Ship",
+                        "outputKey": "af_out"
+                    }
+                ]
+            }),
+        )
+        .expect("create workflow");
+
+        let err = db
+            .start_bot_workflow_run(
+                "b10-pre-bot",
+                "b10-pre-wf",
+                &json!({
+                    "workflowRunId": "b10-pre-run",
+                    "taint": 0,
+                    "authorityCeiling": 3,
+                    "initialState": { "payload": "MUST_NOT_EXIST" }
+                }),
+            )
+            .expect_err("authorized delegate_af workflow must be rejected before step 0");
+        assert!(
+            matches!(
+                err,
+                DbError::CapabilityUnavailable {
+                    capability: af_protocol::capabilities::CapabilityId::BotsWorkflowHandoffSteps,
+                    reason: af_protocol::capabilities::CapabilityUnavailableReason::Disabled,
+                    ..
+                }
+            ),
+            "unexpected err: {err:?}"
+        );
+        assert!(!effect_file.exists());
+        assert!(
+            db.list_workflow_runs(Some("b10-pre-bot"))
+                .expect("runs")
+                .is_empty()
+        );
+
+        let tainted = db
+            .start_bot_workflow_run(
+                "b10-pre-bot",
+                "b10-pre-wf",
+                &json!({
+                    "workflowRunId": "b10-pre-tainted",
+                    "taint": 1,
+                    "authorityCeiling": 3,
+                    "initialState": { "payload": "MUST_NOT_EXIST" }
+                }),
+            )
+            .expect("tainted run keeps policy NEEDS_YOU outcome");
+        assert_eq!(tainted["workflowRun"]["status"], "NEEDS_YOU");
+        assert_eq!(tainted["workflowRun"]["authorityCeiling"], 1);
+        assert_eq!(tainted["outcome"]["failureCode"], "E_POLICY_ASK_CEILING");
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn definition_change_after_submit_requires_owner() {
+        let (root, db) = open_test_db("d1-def-change");
+        seed_bot_only(&db, "d1-dc-bot");
         seed_waiting_delegate_multi_step_run(
             &db,
-            "d1-ua-bot",
-            "d1-ua-wf",
-            "d1-ua-run",
-            "d1-ua-hoff",
+            "d1-dc-bot",
+            "d1-dc-wf",
+            "d1-dc-run",
+            "d1-dc-hoff",
             json!([
                 {
                     "stepName": "impl",
@@ -7694,218 +4565,179 @@ mod handoff_guard_tests {
         );
         let started = db
             .approve_workflow_af_delegation(&make_delegation_input(
-                "d1-ua-run",
-                "d1-ua-hoff",
+                "d1-dc-run",
+                "d1-dc-hoff",
                 1,
-                "d1-ua-bot",
-                "delrun-ua-1",
-                "step-ua-1",
+                "d1-dc-bot",
+                "delrun-dc-1",
+                "step-dc-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_af_delegations SET created_at=100, updated_at=100 WHERE delegation_id=?1",
-                [&started.delegation.delegation_id],
-            )?;
-            Ok(())
-        })
-        .expect("backdate updated_at");
-        let before = db
-            .with_conn(|c| {
-                load_workflow_af_delegation_link_on_conn(c, &started.delegation.delegation_id)
-            })
-            .expect("load link")
-            .expect("link exists");
-        assert_eq!(before.updated_at, 100);
-        db.claim_workflow_af_delegation_first_submit(&started.delegation.delegation_id)
-            .expect("claim updates updated_at");
-        let after = db
-            .with_conn(|c| {
-                load_workflow_af_delegation_link_on_conn(c, &started.delegation.delegation_id)
-            })
-            .expect("load link after")
-            .expect("link exists");
-        assert!(after.updated_at > before.updated_at);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn needs_you_observation_recovery_completes_while_drift_and_corrupt_stay_closed() {
-        let (root, db) = open_test_db("d1-needs-you-recover");
-        seed_bot_only(&db, "d1-ny-bot");
-        for (wf, run, hoff, del_run, step_id) in [
-            (
-                "ny-wf-ok",
-                "ny-run-ok",
-                "ny-hoff-ok",
-                "ny-dr-ok",
-                "ny-st-ok",
-            ),
-            (
-                "ny-wf-corrupt",
-                "ny-run-corrupt",
-                "ny-hoff-corrupt",
-                "ny-dr-corrupt",
-                "ny-st-corrupt",
-            ),
-            (
-                "ny-wf-drift",
-                "ny-run-drift",
-                "ny-hoff-drift",
-                "ny-dr-drift",
-                "ny-st-drift",
-            ),
-        ] {
-            seed_waiting_delegate_multi_step_run(
-                &db,
-                "d1-ny-bot",
-                wf,
-                run,
-                hoff,
-                json!([
-                    {
-                        "stepName": "impl",
-                        "kind": "delegate_af",
-                        "repoId": "repo-1",
-                        "taskSummary": "Fix bug",
-                        "outputKey": "af_out"
-                    }
-                ]),
-            );
-            let started = db
-                .approve_workflow_af_delegation(&make_delegation_input(
-                    run,
-                    hoff,
-                    1,
-                    "d1-ny-bot",
-                    del_run,
-                    step_id,
-                    "repo-1",
-                    "Fix bug",
-                ))
-                .expect("approve");
-            bind_delegation_running(&db, &started.delegation.delegation_id, &format!("af-{run}"));
-            db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
-                delegation_id: started.delegation.delegation_id.clone(),
-                status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
-                af_run_id: Some(format!("af-{run}")),
-                run_done_event_sha256: None,
-                tamper_verdict_sha256: None,
-                receipt_json: Some(json!({ "reason": "observation_unavailable" })),
-            })
-            .expect("transient needs_you");
-        }
-        let rec_all = db
-            .list_recoverable_workflow_af_delegations()
-            .expect("recoverable all");
-        assert_eq!(rec_all.len(), 3);
-
-        let legacy_claim_err = db
-            .begin_af_delegation_start_attempt(&rec_all[0].delegation_id)
-            .expect_err("legacy start claim rejects workflow-linked delegation");
-        assert!(matches!(
-            legacy_claim_err,
-            DbError::Conflict {
-                code: "workflow_delegation_requires_claim",
-                ..
-            }
-        ));
-        assert!(
-            db.list_active_af_delegations_for_resume()
-                .expect("legacy resume list")
-                .is_empty()
-        );
-
-        let ok_del = rec_all
-            .iter()
-            .find(|r| r.step_id == "ny-st-ok")
-            .expect("ok");
-        let corrupt_del = rec_all
-            .iter()
-            .find(|r| r.step_id == "ny-st-corrupt")
-            .expect("corrupt");
-        let drift_del = rec_all
-            .iter()
-            .find(|r| r.step_id == "ny-st-drift")
-            .expect("drift");
-
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE workflow_runs SET state_json='{bad', state_sha256=?1 WHERE workflow_run_id='ny-run-corrupt'",
-                ["0".repeat(64)],
-            )?;
-            Ok(())
-        })
-        .expect("corrupt state");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-dc-1");
         db.update_bot_workflow_definition(
-            "d1-ny-bot",
-            "ny-wf-drift",
+            "d1-dc-bot",
+            "d1-dc-wf",
             &json!({
                 "steps": [
                     {
                         "stepName": "impl",
                         "kind": "delegate_af",
                         "repoId": "repo-1",
-                        "taskSummary": "Changed task",
+                        "taskSummary": "Different task",
                         "outputKey": "af_out"
                     }
                 ]
             }),
         )
-        .expect("drift definition");
-
-        let rec_after = db
-            .list_recoverable_workflow_af_delegations()
-            .expect("recoverable filtered");
-        assert_eq!(rec_after.len(), 1);
-        assert_eq!(rec_after[0].delegation_id, ok_del.delegation_id);
-
-        let (_, corrupt_adv) = db
-            .complete_workflow_af_delegation_verified(&build_valid_evidence(
-                &corrupt_del.delegation_id,
-                "ny-st-corrupt",
-                "af-ny-run-corrupt",
-                "repo-1",
-            ))
-            .expect("corrupt needs_you ignored");
-        assert_eq!(corrupt_adv, WorkflowDelegationAdvance::Ignored);
-        assert!(
-            db.get_af_run_seal(&corrupt_del.delegation_id)
-                .expect("no seal")
-                .is_none()
+        .expect("change definition");
+        let after_change = db.list_workflow_steps("d1-dc-run").expect("needs you");
+        assert_eq!(after_change["workflowRun"]["status"], "NEEDS_YOU");
+        let ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-dc-1",
+            "af-dc-1",
+            "repo-1",
         );
-
-        let (_, drift_adv) = db
-            .complete_workflow_af_delegation_verified(&build_valid_evidence(
-                &drift_del.delegation_id,
-                "ny-st-drift",
-                "af-ny-run-drift",
-                "repo-1",
-            ))
-            .expect("drift needs_you ignored");
-        assert_eq!(drift_adv, WorkflowDelegationAdvance::Ignored);
-        assert!(
-            db.get_af_run_seal(&drift_del.delegation_id)
-                .expect("no seal")
-                .is_none()
-        );
-
-        let (done, ok_adv) = db
-            .complete_workflow_af_delegation_verified(&build_valid_evidence(
-                &ok_del.delegation_id,
-                "ny-st-ok",
-                "af-ny-run-ok",
-                "repo-1",
-            ))
-            .expect("intact observation needs_you completes");
-        assert_eq!(done.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
-        assert_eq!(ok_adv, WorkflowDelegationAdvance::Succeeded);
+        let (_, adv) = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect("late done after def change ignored");
+        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
         assert_eq!(
-            db.list_workflow_steps("ny-run-ok").expect("ok run")["workflowRun"]["status"],
-            "SUCCEEDED"
+            db.list_workflow_steps("d1-dc-run")
+                .expect("still needs you")["workflowRun"]["status"],
+            "NEEDS_YOU"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn single_delegate_steps() -> Value {
+        json!([
+            {
+                "stepName": "impl",
+                "kind": "delegate_af",
+                "repoId": "repo-1",
+                "taskSummary": "Fix bug",
+                "outputKey": "af_out"
+            }
+        ])
+    }
+
+    fn seed_bound_delegation(db: &DeskDb, bot_id: &str, key: &str) -> (String, String) {
+        let run = format!("{key}-run");
+        let hoff = format!("{key}-hoff");
+        let (sha, ..) = seed_waiting_delegate_multi_step_run(
+            db,
+            bot_id,
+            &format!("{key}-wf"),
+            &run,
+            &hoff,
+            single_delegate_steps(),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                &run,
+                &hoff,
+                1,
+                bot_id,
+                &format!("{key}-dr"),
+                &format!("{key}-st"),
+                "repo-1",
+            ))
+            .expect("approve delegation");
+        let delegation_id = started.delegation.delegation_id;
+        bind_delegation_running(db, &delegation_id, &format!("{key}-af"));
+        (sha, delegation_id)
+    }
+
+    fn mark_observation_lost(db: &DeskDb, delegation_id: &str, af_run_id: &str) {
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: delegation_id.to_string(),
+            status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+            af_run_id: Some(af_run_id.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "reason": "observation_unavailable" })),
+        })
+        .expect("observation lost");
+    }
+
+    fn recreate_identical_delegate_definition(db: &DeskDb, bot_id: &str, wf_id: &str) {
+        db.delete_bot_workflow_definition(bot_id, wf_id)
+            .expect("delete definition");
+        db.create_bot_workflow_definition(
+            bot_id,
+            &json!({
+                "workflowId": wf_id,
+                "name": "Delegate Flow",
+                "enabled": true,
+                "steps": single_delegate_steps(),
+            }),
+        )
+        .expect("recreate identical definition");
+    }
+
+    #[test]
+    fn invalidated_delegation_stays_closed_after_identical_definition_returns() {
+        let (root, db) = open_test_db("d1-invalidated-return");
+        seed_bot_only(&db, "d1-re-bot");
+        for (key, observation_lost, toggle_enabled) in [
+            ("re-run-recreate", false, false),
+            ("re-run-toggle", false, true),
+            ("re-lost-recreate", true, false),
+            ("re-lost-toggle", true, true),
+        ] {
+            let (wf, run) = (format!("{key}-wf"), format!("{key}-run"));
+            let (pinned_sha, delegation_id) = seed_bound_delegation(&db, "d1-re-bot", key);
+            if observation_lost {
+                mark_observation_lost(&db, &delegation_id, &format!("{key}-af"));
+            }
+            if toggle_enabled {
+                for enabled in [false, true] {
+                    let patch = json!({ "enabled": enabled });
+                    db.update_bot_workflow_definition("d1-re-bot", &wf, &patch)
+                        .expect("toggle enabled");
+                }
+            } else {
+                recreate_identical_delegate_definition(&db, "d1-re-bot", &wf);
+            }
+
+            let def = db
+                .get_bot_workflow_definition("d1-re-bot", &wf)
+                .expect("current definition");
+            let before = db.list_workflow_steps(&run).expect("before");
+            let wf_run = &before["workflowRun"];
+            assert_eq!(jstr(&def, "definitionSha256"), pinned_sha, "{key}");
+            assert_eq!(wf_run["definitionVersion"], def["version"], "{key}");
+            assert_eq!(wf_run["status"], "NEEDS_YOU", "{key}");
+            assert_eq!(wf_run["completedSteps"], 0, "{key}");
+
+            let recoverable = db
+                .list_recoverable_workflow_af_delegations()
+                .expect("recoverable");
+            assert!(recoverable.is_empty(), "{key}");
+
+            let record_before = db.get_af_delegation(&delegation_id).expect("record");
+            let evidence = build_valid_evidence(
+                &delegation_id,
+                &format!("{key}-st"),
+                &format!("{key}-af"),
+                "repo-1",
+            );
+            let (record, advance) = db
+                .complete_workflow_af_delegation_verified(&evidence)
+                .expect("late completion ignored");
+            assert_eq!(advance, WorkflowDelegationAdvance::Ignored, "{key}");
+            assert_eq!(record, record_before, "{key}");
+            let seal = db.get_af_run_seal(&delegation_id).expect("read seal");
+            assert!(seal.is_none(), "{key}");
+            let after = db.list_workflow_steps(&run).expect("after");
+            assert_eq!(after, before, "{key}");
+            assert_eq!(after["handoffs"][0]["state"], "superseded", "{key}");
+
+            let cancelled = db.cancel_workflow_run(&run).expect("owner cancel");
+            assert_eq!(cancelled["status"], "CANCELLED", "{key}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
+use af_protocol::providers::ProviderId;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http::{Method, StatusCode};
@@ -33,20 +34,28 @@ fn digest(value: &impl Serialize) -> String {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-enum Provider {
-    Claude,
-    Codex,
-    Agy,
-}
+#[serde(try_from = "String", into = "&'static str")]
+struct Provider(ProviderId);
 
 impl Provider {
     fn id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-        }
+        self.0.id()
+    }
+}
+
+impl TryFrom<String> for Provider {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        ProviderId::resolve(&raw)
+            .map(Self)
+            .ok_or_else(|| format!("{raw} is not a registered provider"))
+    }
+}
+
+impl From<Provider> for &'static str {
+    fn from(provider: Provider) -> Self {
+        provider.id()
     }
 }
 
@@ -67,7 +76,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            providers: vec![Provider::Claude, Provider::Codex, Provider::Agy],
+            providers: ProviderId::ALL.iter().copied().map(Provider).collect(),
             on_model: true,
             on_cli: true,
             on_skill: true,
@@ -350,7 +359,7 @@ pub(super) async fn handle(
     method: &Method,
     pid: &str,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "owner_approval_required",
@@ -416,7 +425,7 @@ pub(super) async fn handle(
     }
 }
 
-pub(crate) fn spawn(
+pub fn spawn(
     db: Arc<DeskDb>,
     dir: PathBuf,
     models: Arc<ModelDiscoveryCache>,

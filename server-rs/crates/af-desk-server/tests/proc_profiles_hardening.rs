@@ -337,6 +337,7 @@ async fn estop_epoch_increments_monotonically_within_same_ms_and_interrupts_acti
     let release_file = gate_dir.join("release");
     let cli_body = format!(
         "#!/bin/sh\n\
+afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
 set -eu\n\
 for arg do prompt=$arg; done\n\
 case \"$prompt\" in\n\
@@ -446,7 +447,7 @@ async fn process_group_containment_reaps_orphan_grandchild_on_leader_exit_and_ca
     let exit_gc_pid_file = probe_dir.join("exit-grandchild.pid");
     let cancel_gc_pid_file = probe_dir.join("cancel-grandchild.pid");
     let cli_body = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
 set -eu\n\
 case \"$*\" in\n\
   *\"spawn-pipe-holder\"*)\n\
@@ -548,7 +549,7 @@ esac\n",
 
 #[tokio::test]
 async fn stdout_1mib_and_stderr_64kib_caps_drain_pipes_without_deadlock_over_http() {
-    let cli_body = "#!/bin/sh\n\
+    let cli_body = "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
 set -eu\n\
 case \"$*\" in\n\
   *\"flood-err\"*)\n\
@@ -717,6 +718,7 @@ async fn orchestrator_and_explorer_bot_enforce_readonly_tool_profiles_and_utc_da
     fs::create_dir_all(&log_dir).expect("log dir");
     let cli_body = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 seq_file="{log}/seq"
 count=0
@@ -901,7 +903,7 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     assert!(call1.contains(&today_line));
 
     let call2 = fs::read_to_string(log_dir.join("call-2.argv")).expect("call 2");
-    assert!(call2.contains("ARG:--sandbox\nARG:read-only\n"));
+    assert!(call2.contains("ARG:-c\nARG:sandbox_mode=\"read-only\"\n"));
     assert!(call2.contains(&today_line));
 
     let call3 = fs::read_to_string(log_dir.join("call-3.argv")).expect("call 3");

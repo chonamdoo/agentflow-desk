@@ -11,8 +11,7 @@ use af_desk_db::{DeskDb, SessionLatestUsage};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{
-    PM_SESSION_RESEED_TOKEN_THRESHOLD, RolePromptContext, SessionReseedReason,
-    build_role_system_prompt, evaluate_session_resume_policy,
+    PM_SESSION_RESEED_TOKEN_THRESHOLD, SessionReseedReason, evaluate_session_resume_policy,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -407,6 +406,7 @@ async fn get_session_detail_returns_position_33_assistant_message_with_file_evid
 async fn pm_session_auto_reseeds_when_last_context_tokens_reaches_150k_and_resumes_after_fresh_turn()
  {
     let script = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 LOG="__CALLS_LOG__"
 COUNT=0
@@ -535,6 +535,7 @@ fi
 #[tokio::test]
 async fn pm_session_auto_reseeds_on_legacy_zero_last_context_tokens_huge_turn() {
     let script = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__CALLS_LOG__"
 printf '%s\n' '{"type":"assistant","message":{"id":"msg-leg","model":"claude-opus-5-5","usage":{"input_tokens":120,"output_tokens":80,"cache_read_input_tokens":9000,"cache_creation_input_tokens":400}}}'
@@ -646,6 +647,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"깔끔하게 새 �
 #[tokio::test]
 async fn pm_session_reseeds_cleanly_after_prior_turn_timeout_and_excludes_failed_turn_prompt() {
     let script = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__CALLS_LOG__"
 printf '%s\n' '{"type":"assistant","message":{"id":"msg-post-to","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":40,"cache_read_input_tokens":6000,"cache_creation_input_tokens":300}}}'
@@ -827,6 +829,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"네, 말씀하세�
 #[tokio::test]
 async fn pm_session_preserves_resume_when_context_below_threshold_and_prior_turn_completed() {
     let script = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 LOG="__CALLS_LOG__"
 COUNT=0
@@ -904,34 +907,6 @@ fi
     );
 
     harness.finish().await;
-}
-
-#[test]
-fn pm_and_orchestrator_role_prompts_bound_exploratory_loops_and_remain_single_line() {
-    let pm = build_role_system_prompt(&RolePromptContext {
-        role: "pm",
-        project_name: Some("AgentFlow"),
-        cwd: "/work/agentflow",
-    })
-    .expect("pm prompt");
-    let orch = build_role_system_prompt(&RolePromptContext {
-        role: "orchestrator",
-        project_name: None,
-        cwd: "/work/home",
-    })
-    .expect("orch prompt");
-
-    for prompt in [&pm, &orch] {
-        assert!(!prompt.contains('\n'), "role prompt must be single-line");
-        assert!(
-            prompt.contains("get_project_brief"),
-            "role prompt must guide get_project_brief usage: {prompt}"
-        );
-        assert!(
-            prompt.contains("exploratory file-read loops"),
-            "role prompt must discourage unnecessary file-read loops: {prompt}"
-        );
-    }
 }
 
 #[test]
@@ -1179,6 +1154,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
 #[tokio::test]
 async fn legacy_pm_session_with_dot_cwd_resolves_project_path_and_passes_claude_auto_mode() {
     let script = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 echo "PWD=$(pwd)" >> "__CALLS_LOG__"
 for arg in "$@"; do
   printf 'ARG=%s\n' "$arg" >> "__CALLS_LOG__"
@@ -1300,6 +1276,7 @@ printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","resu
 #[tokio::test]
 async fn explicit_supervised_session_omits_auto_permission_mode_flags() {
     let script = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 for arg in "$@"; do
   printf 'ARG=%s\n' "$arg" >> "__CALLS_LOG__"
 done

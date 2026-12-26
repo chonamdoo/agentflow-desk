@@ -111,7 +111,7 @@ private val UpdateClockIcon: ImageVector by lazy {
 }
 
 private val GooglePlayUpdateSteps = listOf(
-    "Google Play에서 AgentFlow를 여세요.",
+    "Google Play에서 Nara를 여세요.",
     "업데이트를 누르고 설치가 끝나면 앱을 다시 여세요.",
     "버튼이 없다면 이 기기에 아직 배포되지 않았을 수 있어요.",
 )
@@ -455,7 +455,7 @@ fun AppReleaseUpdateCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "AgentFlow · Android",
+                text = "Nara · Android",
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = AgentFlowTypeScale.uiSize,
                     lineHeight = AgentFlowLegacyTypeScale.lh22,
@@ -637,7 +637,7 @@ fun AppReleaseUpdateCard(
 
         if (isAvailable && state.isDeferredForAvailable) {
             Text(
-                text = "이번에 앱을 사용하는 동안 알림을 숨겼어요.",
+                text = "이 버전의 알림을 숨겼어요. 더 새로운 버전이 나오면 다시 알려요.",
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize, lineHeight = AgentFlowLegacyTypeScale.lh22),
                 color = tokens.fg3,
                 modifier = Modifier.testTag("app-update-deferred-copy"),
@@ -737,7 +737,7 @@ private fun ReleaseNotesSection(
 }
 
 @Composable
-private fun ReleaseActionButton(
+internal fun ReleaseActionButton(
     label: String,
     isPrimary: Boolean,
     onClick: () -> Unit,
@@ -900,6 +900,7 @@ fun GooglePlayUpdateGuideSheetContent(
             .fillMaxWidth()
             .testTag("app-update-install-sheet")
             .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(
                 start = AgentFlowSpacing.s5u,
                 end = AgentFlowSpacing.s5u,
@@ -1054,5 +1055,6 @@ fun GooglePlayUpdateGuideSheetContent(
                 color = tokens.actionInk,
             )
         }
+        AppReleaseStoreEntry(channel, modifier = Modifier.padding(top = AgentFlowSpacing.s2u))
     }
 }

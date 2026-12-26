@@ -12,9 +12,12 @@ import type {
   PackInstallPreview,
   ScenarioPackV1,
 } from "@codeden/contracts/bots";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { sendChannelName, sendFailureText } from "@/components/bots/approval-send-preview-card";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
@@ -34,6 +37,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
@@ -56,6 +60,7 @@ import {
   type BotChatMessageRow,
   type BotGenUiBlockRow,
   type BotModelSelection,
+  type BotRoomChange,
   type BotRunSummaryRow,
   type BotsStatusPayload,
   type BotUpload,
@@ -71,14 +76,17 @@ import {
   fetchRoomReplyProgress,
   mapApiBotToRosterItem,
   mergeBotDetailIntoRosterItem,
+  normalizeBotComputerState,
   normalizeBotWriteMode,
   patchBot,
+  patchBotRoom,
   patchBotRoutine,
   postBotMessage,
   postBotRun,
   postControlHandoff,
   postCreateBot,
   postCreateBotRoom,
+  postEndBotRoom,
   postStopBotConversation,
   postStopBotRoom,
   postToggleEstop,
@@ -92,11 +100,18 @@ import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotP
 import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
-import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
+import {
+  onBotChatMessageEvent,
+  onBotEvent,
+  onLiveEvent,
+  onRoomProgressEvent,
+} from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import { subscribeBotConversationAuthAndScope } from "@/stores/bot-conversation-scope";
 import { useBotConversationSendStore } from "@/stores/bot-conversation-send";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftSendError } from "@/stores/bot-drafts";
@@ -110,6 +125,8 @@ import { useConnectionStore } from "@/stores/connection";
 const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
 const MAX_RECENT_BOT_EVENTS = 64;
+const botErrorScope = (botId: string) => `bot:${botId}`;
+const roomErrorScope = (roomId: string) => `room:${roomId}`;
 
 function mapRealtimeBotState(
   state: string,
@@ -183,7 +200,6 @@ export async function dispatchBotMessageOrFallback(
       readonly error: string;
       readonly code?: string;
       readonly statusCode?: number;
-      readonly fromChat: boolean;
     }
 > {
   const chatResult = await postBotMessage(botId, {
@@ -211,7 +227,6 @@ export async function dispatchBotMessageOrFallback(
       statusCode: chatResult.fallbackToRuns
         ? (chatResult.statusCode ?? 501)
         : chatResult.statusCode,
-      fromChat: true,
     };
   }
   const runResult = await postBotRun(botId, {
@@ -223,7 +238,6 @@ export async function dispatchBotMessageOrFallback(
       kind: "error",
       error: runResult.error,
       statusCode: runResult.statusCode,
-      fromChat: false,
     };
   }
   return { kind: "run", result: runResult };
@@ -248,7 +262,8 @@ function ScopedBotsPage({
   initialInstallPreview = null,
   onTicketDispatched,
 }: BotsPageProps) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
+  const queryClient = useQueryClient();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     routeBotId ?? initialBots[0]?.botId ?? "",
@@ -264,16 +279,16 @@ function ScopedBotsPage({
   const [afProjects, setAfProjects] = useState<WorkspaceLinkItem[]>(initialAfProjects);
   const [packs, setPacks] = useState<ScenarioPackV1[]>(initialPacks);
   const initialSelectedBotId = routeBotId ?? initialBots[0]?.botId ?? "";
-  const [scopedLibrary, setScopedLibrary] = useState<{
-    readonly botId: string;
-    readonly entries: readonly BotLibraryEntry[];
-  } | null>(() =>
+  const [scopedLibraryByBotId, setScopedLibraryByBotId] = useState<
+    Record<string, readonly BotLibraryEntry[]>
+  >(() =>
     initialSelectedBotId && initialLibrary.length > 0
       ? {
-          botId: initialSelectedBotId,
-          entries: initialLibrary.filter((entry) => entry.botId === initialSelectedBotId),
+          [initialSelectedBotId]: initialLibrary.filter(
+            (entry) => entry.botId === initialSelectedBotId,
+          ),
         }
-      : null,
+      : {},
   );
   const [unscopedLibrary, setUnscopedLibrary] =
     useState<readonly BotLibraryEntry[]>(initialLibrary);
@@ -285,14 +300,44 @@ function ScopedBotsPage({
   const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
-  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [dispatchErrorByScope, setDispatchErrorByScope] = useState<Record<string, string>>({});
+  const [globalDispatchError, setGlobalDispatchError] = useState<string | null>(null);
+  const setDispatchError = useCallback((message: string | null, scope: string | null = null) => {
+    if (scope === null) {
+      setGlobalDispatchError(message);
+      return;
+    }
+    setDispatchErrorByScope((prev) => {
+      if (message === null) {
+        if (!(scope in prev)) return prev;
+        const next = { ...prev };
+        delete next[scope];
+        return next;
+      }
+      return { ...prev, [scope]: message };
+    });
+  }, []);
   const dispatchErrorRef = useRef<HTMLDivElement | null>(null);
   const [dispatchErrorOverflow, setDispatchErrorOverflow] = useState(false);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const [wasViewOnly, setWasViewOnly] = useState(viewOnly);
   if (wasViewOnly !== viewOnly) {
     setWasViewOnly(viewOnly);
-    if (!viewOnly && isViewOnlyReason(dispatchError)) setDispatchError(null);
+    if (!viewOnly) {
+      if (isViewOnlyReason(globalDispatchError)) setGlobalDispatchError(null);
+      setDispatchErrorByScope((prev) => {
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const [key, msg] of Object.entries(prev)) {
+          if (isViewOnlyReason(msg)) {
+            changed = true;
+          } else {
+            next[key] = msg;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
   }
   const [dispatchErrorOpen, setDispatchErrorOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
@@ -344,6 +389,9 @@ function ScopedBotsPage({
   const prevSocketStateRef = useRef(socketState);
 
   const loadRoomDetailRef = useRef<(roomId: string, signal?: AbortSignal) => Promise<void>>(
+    async () => undefined,
+  );
+  const loadBotScopeRef = useRef<(botId: string, signal?: AbortSignal) => Promise<void>>(
     async () => undefined,
   );
 
@@ -514,13 +562,21 @@ function ScopedBotsPage({
   selectedRoomIdRef.current = selectedRoomId;
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
+  const settlingSendsRef = useRef(new Set<string>());
+  const [settlingApprovalIds, setSettlingApprovalIds] = useState<string[]>([]);
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
-  const displayedDispatchError = dispatchError ?? activeBotSendError;
+  const activeErrorScope = selectedRoomId
+    ? roomErrorScope(selectedRoomId)
+    : effectiveSelectedBotId
+      ? botErrorScope(effectiveSelectedBotId)
+      : null;
+  const scopedDispatchError = activeErrorScope
+    ? (dispatchErrorByScope[activeErrorScope] ?? null)
+    : null;
+  const displayedDispatchError = scopedDispatchError ?? globalDispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
-    ? scopedLibrary?.botId === effectiveSelectedBotId
-      ? scopedLibrary.entries
-      : []
+    ? (scopedLibraryByBotId[effectiveSelectedBotId] ?? [])
     : unscopedLibrary;
   const {
     bundle: activeBundle,
@@ -584,8 +640,41 @@ function ScopedBotsPage({
 
   useEffect(() => {
     mountedRef.current = true;
+    let reloadAfterPurge = false;
+    const reloadPurgedBot = () => {
+      const conn = useConnectionStore.getState();
+      const currentBotId = effectiveSelectedBotIdRef.current;
+      if (
+        !reloadAfterPurge ||
+        !mountedRef.current ||
+        !currentBotId ||
+        conn.auth !== "ok" ||
+        conn.disconnected ||
+        conn.checkingDrafts
+      ) {
+        return;
+      }
+      reloadAfterPurge = false;
+      void loadBotScopeRef.current(currentBotId);
+    };
+    const unsubscribeScope = subscribeBotConversationAuthAndScope({
+      purgeAll: () => {
+        botScopeSeqRef.current += 1;
+        botTranscriptsRef.current = {};
+        setBotTranscriptsByBotId({});
+        setScopedLibraryByBotId({});
+        setBotRunsByBotId({});
+        setGenUiBlocksByBotId({});
+        setStreamingMessageByBotId({});
+        reloadAfterPurge = true;
+        queueMicrotask(reloadPurgedBot);
+      },
+    });
+    const unsubscribeReload = useConnectionStore.subscribe(() => queueMicrotask(reloadPurgedBot));
     return () => {
       mountedRef.current = false;
+      unsubscribeScope();
+      unsubscribeReload();
       releaseRoomCreate.current?.();
       releaseRoomCreate.current = null;
       hydrationAbortRef.current?.abort();
@@ -642,10 +731,13 @@ function ScopedBotsPage({
                     originTemplateId:
                       nextItem.originTemplateId ?? existing.originTemplateId ?? null,
                     isPrimary: nextItem.isPrimary,
+                    roomEligible: nextItem.roomEligible,
                     status: nextItem.status,
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
                     effectiveWriteScope: nextItem.effectiveWriteScope,
+                    answer: nextItem.answer,
+                    modelLabel: nextItem.answer ? nextItem.modelLabel : existing.modelLabel,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -743,9 +835,7 @@ function ScopedBotsPage({
       const [scoped, runs, messagesRes, genUiBlocks] = await Promise.all([
         fetchBotScopedData(botId, signal),
         fetchBotRuns(botId, signal),
-        fetchBotMessages(botId, signal, {
-          ...(messagesReq.conversationId ? { conversationId: messagesReq.conversationId } : {}),
-        }),
+        fetchBotMessages(botId, signal),
         fetchBotGenUiBlocks(botId, signal),
       ]);
       if (
@@ -772,24 +862,42 @@ function ScopedBotsPage({
         });
       }
       if (scoped.library !== null) {
-        setScopedLibrary({
-          botId,
-          entries: scoped.library.filter((entry) => entry.botId === botId),
-        });
-      } else {
-        setScopedLibrary((prev) => (prev?.botId === botId ? prev : null));
+        const entries = scoped.library.filter((entry) => entry.botId === botId);
+        setScopedLibraryByBotId((prev) => ({ ...prev, [botId]: entries }));
       }
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
       }
       if (messagesRes !== null) {
         const latest = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
-        const result = applyLatestBotMessagesPage(latest, messagesReq, messagesRes);
+        const respConversationId = messagesRes.conversationId?.trim() || null;
+        const canSwitchConversation =
+          latest.botId === messagesReq.botId &&
+          latest.olderLoadGeneration === messagesReq.generation &&
+          latest.conversationId === messagesReq.conversationId &&
+          latest.conversationId !== null &&
+          respConversationId !== null &&
+          respConversationId !== latest.conversationId;
+        const targetState = canSwitchConversation
+          ? switchBotTranscript(latest, botId, respConversationId)
+          : latest;
+        const targetReq: BotLatestMessagesRequest = canSwitchConversation
+          ? {
+              botId,
+              conversationId: respConversationId,
+              generation: targetState.olderLoadGeneration,
+            }
+          : messagesReq;
+        const result = applyLatestBotMessagesPage(targetState, targetReq, messagesRes);
         if (result.applied) {
           commitTranscript(botId, result.state);
           setStreamingMessageByBotId((prev) => {
             const stream = prev[botId] ?? null;
-            if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
+            if (
+              !stream ||
+              (stream.conversationId === result.state.conversationId &&
+                !shouldReleaseBotStream(stream, result.state.rows, null))
+            ) {
               return prev;
             }
             return { ...prev, [botId]: null };
@@ -802,6 +910,7 @@ function ScopedBotsPage({
     },
     [commitTranscript],
   );
+  loadBotScopeRef.current = loadBotScope;
 
   const handleLoadOlderMessages = useCallback(async () => {
     const botId = effectiveSelectedBotIdRef.current;
@@ -965,7 +1074,10 @@ function ScopedBotsPage({
                 ? {
                     ...item,
                     status: mapRealtimeBotState(event.payload.state, item.status),
-                    computerState: event.payload.computerState ?? item.computerState,
+                    computerState:
+                      event.payload.computerState != null
+                        ? normalizeBotComputerState(event.payload.computerState)
+                        : item.computerState,
                     currentRunId:
                       event.payload.runId !== undefined ? event.payload.runId : item.currentRunId,
                   }
@@ -974,6 +1086,12 @@ function ScopedBotsPage({
           );
           break;
         case "bot.approval_resolved":
+          settlingSendsRef.current.delete(event.payload.approvalId);
+          setSettlingApprovalIds((prev) =>
+            prev.includes(event.payload.approvalId)
+              ? prev.filter((id) => id !== event.payload.approvalId)
+              : prev,
+          );
           setNeedsYouCards((prev) =>
             prev.filter((card) => card.approvalId !== event.payload.approvalId),
           );
@@ -982,12 +1100,15 @@ function ScopedBotsPage({
         case "bot.memory.forgotten":
         case "bot.memory.expired": {
           const { botId } = event.payload;
-          if (event.type !== "bot.memory.changed") {
-            const removed = new Set(
-              event.type === "bot.memory.forgotten"
-                ? [event.payload.noteId]
-                : event.payload.expiredNoteIds,
-            );
+          const removed = new Set(
+            event.type === "bot.memory.forgotten"
+              ? [event.payload.noteId]
+              : event.type === "bot.memory.expired"
+                ? event.payload.expiredNoteIds
+                : [],
+          );
+          void syncRemoteBotMemory(queryClient, botId, removed);
+          if (removed.size > 0) {
             setBots((prev) =>
               prev.map((item) =>
                 item.botId === botId
@@ -1097,18 +1218,31 @@ function ScopedBotsPage({
           });
           break;
         }
+        case "bot.dashboard.previewed":
+        case "bot.dashboard.confirmed":
+        case "bot.dashboard.deleted":
+        case "bot.dashboard.restored":
+        case "bot.dashboard.revoked":
+        case "bot.skill.pinned":
+        case "bot.skill.unpinned":
+        case "bot.skill.installed":
+        case "bot.skill.activated":
+          return;
         case "bot.approval_created":
         case "bot.deliverable_sealed":
-        case "bot.workflow_updated":
         case "bot.browser.step":
         case "bot.browser.screenshot":
         case "bot.browser.wall":
+        case "bot.routine.created":
+        case "bot.routine.updated":
+        case "bot.routine.deleted":
+        case "bot.routine.wake_claimed":
           break;
       }
 
       scheduleLiveRefresh();
     },
-    [commitTranscript, loadBotScope, pageChanged, scheduleLiveRefresh],
+    [commitTranscript, loadBotScope, pageChanged, queryClient, scheduleLiveRefresh],
   );
 
   const handleBotChatMessageEvent = useCallback(
@@ -1139,16 +1273,37 @@ function ScopedBotsPage({
   useEffect(() => {
     const offBot = onBotEvent(handleLiveBotEvent);
     const offBotChatMessage = onBotChatMessageEvent(handleBotChatMessageEvent);
+    const offRoomProgress = onRoomProgressEvent((event) => {
+      if (event.payload.roomId === selectedRoomIdRef.current && !event.payload.heartbeat) {
+        void loadRoomDetail(event.payload.roomId);
+      }
+    });
     const offLive = onLiveEvent((env) => {
       if (
         env.type === "room.updated" ||
         env.type === "room.completed" ||
-        env.type === "room.chain_completed"
+        env.type === "room.chain_completed" ||
+        env.type === "room.message" ||
+        env.type === "room.halted" ||
+        env.type === "room.halted_budget" ||
+        env.type === "room.halted_loop"
       ) {
-        if (env.payload.roomId === selectedRoomIdRef.current) {
-          if (env.type !== "room.updated")
-            checkReplyChain.current = { roomId: env.payload.roomId, chainId: env.payload.chainId };
-          void loadRoomDetail(env.payload.roomId);
+        if (
+          env.payload.roomId === selectedRoomIdRef.current &&
+          env.type !== "room.updated" &&
+          env.type !== "room.message"
+        ) {
+          checkReplyChain.current = {
+            roomId: env.payload.roomId,
+            chainId: "chainId" in env.payload ? env.payload.chainId : undefined,
+          };
+        }
+        scheduleLiveRefresh();
+        return;
+      }
+      if (env.type === "schedule.updated") {
+        if (env.payload.botId || env.payload.routineId || env.payload.estop != null) {
+          scheduleLiveRefresh();
         }
         return;
       }
@@ -1178,6 +1333,7 @@ function ScopedBotsPage({
     return () => {
       offBot();
       offBotChatMessage();
+      offRoomProgress();
       offLive();
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
@@ -1230,18 +1386,19 @@ function ScopedBotsPage({
     prevSelectedBotIdRef.current = effectiveSelectedBotId;
     if (prevBotId && prevBotId !== effectiveSelectedBotId) {
       botScopeSeqRef.current += 1;
-      setScopedLibrary(null);
       closePage();
+      setLiveComputerFrame(null);
+      setLiveComputerConnected(false);
+      setDispatchErrorOpen(false);
       const leaving = botTranscriptsRef.current[prevBotId];
       if (leaving) {
-        commitTranscript(prevBotId, switchBotTranscript(leaving, prevBotId, null));
+        commitTranscript(prevBotId, resetBotTranscriptOnReconnect(leaving));
       }
       if (effectiveSelectedBotId) {
         const entering = botTranscriptsRef.current[effectiveSelectedBotId];
-        commitTranscript(
-          effectiveSelectedBotId,
-          switchBotTranscript(entering, effectiveSelectedBotId, null),
-        );
+        if (entering) {
+          commitTranscript(effectiveSelectedBotId, resetBotTranscriptOnReconnect(entering));
+        }
       }
     }
     if (!effectiveSelectedBotId) return;
@@ -1252,28 +1409,57 @@ function ScopedBotsPage({
 
   const handleDispatchTicket = useCallback(
     (ticket: CardTicketDispatch) => {
-      setDispatchError(null);
       const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
+      const preview = sourceCard?.sendPreview;
+      const tracksFlight = Boolean(preview || sourceCard?.skillScript);
+      if (tracksFlight && settlingSendsRef.current.has(ticket.approvalId)) return;
+      if (tracksFlight) {
+        settlingSendsRef.current.add(ticket.approvalId);
+        setSettlingApprovalIds((prev) =>
+          prev.includes(ticket.approvalId) ? prev : [...prev, ticket.approvalId],
+        );
+      }
+      setDispatchError(null, activeErrorScope);
       void dispatchCardTicket(ticket, sourceCard).then((result) => {
         if (result.ok) {
+          if (sourceCard?.skillScript) {
+            settlingSendsRef.current.delete(ticket.approvalId);
+            setSettlingApprovalIds((prev) => prev.filter((id) => id !== ticket.approvalId));
+            setNeedsYouCards((prev) =>
+              prev.filter((card) => card.approvalId !== ticket.approvalId),
+            );
+          }
+          if (preview && ticket.action === "approve") {
+            toast.success(
+              t("bots.send.sent", {
+                channel: sendChannelName(preview),
+                target: preview.recipientsOrTarget.join(", "),
+              }),
+            );
+          }
           setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
           onTicketDispatched?.(ticket);
+          void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
           triggerRefresh();
           return;
         }
-        setDispatchError(result.error);
+        settlingSendsRef.current.delete(ticket.approvalId);
+        setSettlingApprovalIds((prev) => prev.filter((id) => id !== ticket.approvalId));
+        setDispatchError(sendFailureText(t, preview, result), activeErrorScope);
+        void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [onTicketDispatched, triggerRefresh],
+    [activeErrorScope, onTicketDispatched, queryClient, setDispatchError, t, triggerRefresh],
   );
 
   const handleTakeControl = useCallback(
     (botId: string) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void postControlHandoff("take_control").then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1283,15 +1469,16 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleHandBackControl = useCallback(
     (botId: string) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void postControlHandoff("hand_back").then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1301,33 +1488,35 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleAutonomyChange = useCallback(
     (botId: string, level: 0 | 1 | 2 | 3) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, autonomyLevel: level } : b)));
       void patchBot(botId, { autonomyLevel: level }).then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           triggerRefresh();
         }
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleWriteModeChange = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       const seq = (writeModeSeqRef.current.get(botId) ?? 0) + 1;
       writeModeSeqRef.current.set(botId, seq);
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, writeMode } : b)));
       void patchBot(botId, { writeMode }).then((result) => {
         if (!mountedRef.current || writeModeSeqRef.current.get(botId) !== seq) return;
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           triggerRefresh();
           return;
         }
@@ -1346,15 +1535,16 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleToggleBotState = useCallback(
     (botId: string, nextState: "active" | "paused") => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void patchBot(botId, { state: nextState }).then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1365,7 +1555,7 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
@@ -1376,6 +1566,7 @@ function ScopedBotsPage({
       const trimmedBotId = botId.trim();
       const trimmedConversationId = conversationId.trim();
       if (!trimmedBotId || !trimmedConversationId) return false;
+      const scope = botErrorScope(trimmedBotId);
       const isSameScope = () => {
         if (
           selectedRoomIdRef.current !== null ||
@@ -1388,7 +1579,7 @@ function ScopedBotsPage({
         return !currentConversationId || currentConversationId === trimmedConversationId;
       };
       if (mountedRef.current && isSameScope()) {
-        setDispatchError(null);
+        setDispatchError(null, scope);
       }
       const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
       if (authEpoch !== getComposerDraftAuthEpoch()) return false;
@@ -1398,7 +1589,7 @@ function ScopedBotsPage({
           return false;
         }
         if (mountedRef.current && isSameScope()) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
         }
         return false;
       }
@@ -1407,63 +1598,97 @@ function ScopedBotsPage({
       }
       return true;
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
-  const handleStopRoom = useCallback(
-    (roomId: string, turnSeq?: number) => {
-      setDispatchError(null);
-      void postStopBotRoom(roomId, turnSeq).then((result) => {
-        if (!mountedRef.current) return;
-        if (!result.ok) {
-          setDispatchError(result.error);
-          return;
-        }
-        const stoppedRoom = result.room;
-        if (stoppedRoom) {
-          const epoch = ++roomSyncEpochRef.current;
-          setRoomDetailsById((prev) => {
-            const existing = prev[roomId]?.detail;
-            return {
-              ...prev,
-              [roomId]: {
-                detail: existing
-                  ? {
-                      ...existing,
-                      ...stoppedRoom,
-                      replyProgress: undefined,
-                      members: stoppedRoom.members ?? existing.members,
-                      messages: stoppedRoom.messages ?? existing.messages,
-                      ownerCards: stoppedRoom.ownerCards ?? existing.ownerCards,
-                      workspacePath: stoppedRoom.workspacePath ?? existing.workspacePath,
-                      workspaceLabel: stoppedRoom.workspaceLabel ?? existing.workspaceLabel,
-                    }
-                  : stoppedRoom,
-                epoch,
-              },
-            };
-          });
-        }
-        void loadRoomDetail(roomId);
-        triggerRefresh();
-      });
+  const showWrittenRoom = useCallback(
+    (roomId: string, written: BotRoomSummary | null) => {
+      if (written) {
+        const epoch = ++roomSyncEpochRef.current;
+        setRoomDetailsById((prev) => {
+          const existing = prev[roomId]?.detail;
+          return {
+            ...prev,
+            [roomId]: {
+              detail: existing
+                ? {
+                    ...existing,
+                    ...written,
+                    replyProgress:
+                      written.state === "TURN_ACTIVE" ? existing.replyProgress : undefined,
+                    members: written.members ?? existing.members,
+                    messages: written.messages ?? existing.messages,
+                    ownerCards: written.ownerCards ?? existing.ownerCards,
+                    workspacePath: written.workspacePath ?? existing.workspacePath,
+                    workspaceLabel: written.workspaceLabel ?? existing.workspaceLabel,
+                  }
+                : written,
+              epoch,
+            },
+          };
+        });
+      }
+      void loadRoomDetail(roomId);
+      triggerRefresh();
     },
     [loadRoomDetail, triggerRefresh],
   );
 
+  const handleStopRoom = useCallback(
+    (roomId: string, turnSeq?: number) => {
+      const scope = roomErrorScope(roomId);
+      setDispatchError(null, scope);
+      void postStopBotRoom(roomId, turnSeq).then((result) => {
+        if (!mountedRef.current) return;
+        if (!result.ok) {
+          setDispatchError(result.error, scope);
+          return;
+        }
+        showWrittenRoom(roomId, result.room);
+      });
+    },
+    [setDispatchError, showWrittenRoom],
+  );
+
+  const handleChangeRoom = useCallback(
+    async (roomId: string, change: BotRoomChange) => {
+      const result = await patchBotRoom(roomId, change);
+      if (mountedRef.current) showWrittenRoom(roomId, result.ok ? result.room : null);
+      return result;
+    },
+    [showWrittenRoom],
+  );
+
+  const handleEndRoom = useCallback(
+    async (roomId: string) => {
+      const result = await postEndBotRoom(roomId);
+      if (!result.ok || !mountedRef.current) return result;
+      setRooms((prev) => prev.filter((room) => room.roomId !== roomId));
+      if (selectedRoomIdRef.current === roomId) {
+        selectedRoomIdRef.current = null;
+        setSelectedRoomId(null);
+        void routerRef.current?.navigate({ to: "/bots", replace: true });
+      }
+      triggerRefresh();
+      return result;
+    },
+    [triggerRefresh],
+  );
+
   const handleDeleteBot = useCallback(
     (botId: string) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void deleteBot(botId).then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) => prev.filter((b) => b.botId !== botId));
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const genUiSubmitsRef = useRef(new Set<string>());
@@ -1471,13 +1696,14 @@ function ScopedBotsPage({
     async (botId: string, blockId: string, values: Record<string, string>) => {
       const submitKey = `${botId}:${blockId}`;
       if (genUiSubmitsRef.current.has(submitKey)) return;
+      const scope = botErrorScope(botId);
       genUiSubmitsRef.current.add(submitKey);
-      setDispatchError(null);
+      setDispatchError(null, scope);
       const result = await submitBotGenUiForm(botId, blockId, values);
       genUiSubmitsRef.current.delete(submitKey);
       if (!mountedRef.current) return;
       if (!result.ok) {
-        setDispatchError(result.error);
+        setDispatchError(result.error, scope);
         return;
       }
       setGenUiBlocksByBotId((prev) => ({
@@ -1486,7 +1712,7 @@ function ScopedBotsPage({
       }));
       triggerRefresh();
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const setBotRunBusy = useCallback((botId: string, busy: boolean) => {
@@ -1514,6 +1740,7 @@ function ScopedBotsPage({
         return false;
       setBotRunBusy(botId, true);
       setDispatchError(null);
+      setDispatchError(null, botErrorScope(botId));
       const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
         upload?.clientMessageId ??
@@ -1594,16 +1821,17 @@ function ScopedBotsPage({
         }
       }
     },
-    [commitTranscript, setBotRunBusy, triggerRefresh],
+    [commitTranscript, setBotRunBusy, setDispatchError, triggerRefresh],
   );
 
   const handleToggleRoutine = useCallback(
     (botId: string, routineId: string, paused: boolean) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void patchBotRoutine(botId, routineId, paused).then((result) => {
         if (!mountedRef.current) return;
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1615,8 +1843,7 @@ function ScopedBotsPage({
                     rt.routineId === routineId
                       ? {
                           ...rt,
-                          precheckStatus: result.paused ? "paused" : "ok",
-                          lastTickResult: result.state,
+                          paused: result.paused,
                         }
                       : rt,
                   ),
@@ -1627,31 +1854,49 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleSubscribeComputerFrames = useCallback(
     (botId: string) => {
       return subscribeBotComputerStream({
         botId,
-        onConnected: setLiveComputerConnected,
+        onConnected: (connected) => {
+          if (effectiveSelectedBotIdRef.current === botId) {
+            setLiveComputerConnected(connected);
+          }
+        },
         onStatus: (evt) => {
+          const nextComputerState = normalizeBotComputerState(evt.computerState, evt.takeoverState);
+          const redacted =
+            nextComputerState === "human_control" || evt.takeoverState === "user_takeover";
           setBots((prev) =>
             prev.map((b) =>
-              b.botId === evt.botId ? { ...b, computerState: evt.computerState } : b,
+              b.botId === evt.botId ? { ...b, computerState: nextComputerState } : b,
             ),
+          );
+          if (effectiveSelectedBotIdRef.current !== evt.botId) return;
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  arbiterOwner: evt.arbiterOwner ?? prev.arbiterOwner ?? null,
+                  takeoverState: evt.takeoverState ?? prev.takeoverState ?? null,
+                }
+              : prev,
           );
           setLiveComputerFrame((prev) => ({
             botId: evt.botId,
-            timestamp: evt.at,
+            timestamp: evt.at ?? Date.now(),
             seq: prev?.seq,
-            url: prev?.url ?? null,
-            previewUrl: prev?.botId === evt.botId ? prev.previewUrl : null,
-            redacted: evt.computerState === "human_control",
+            url: redacted ? null : (prev?.url ?? null),
+            previewUrl: !redacted && prev?.botId === evt.botId ? prev.previewUrl : null,
+            redacted,
             arbiterOwner: evt.arbiterOwner,
           }));
         },
         onFrame: (frame, blob) => {
+          if (effectiveSelectedBotIdRef.current !== frame.botId) return;
           let previewUrl: string | null = null;
           if (blob) {
             previewUrl = frameBlobLru.put(`${frame.botId}:${frame.seq ?? frame.timestamp}`, blob);
@@ -1736,7 +1981,7 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [status?.estop, triggerRefresh],
+    [setDispatchError, status?.estop, triggerRefresh],
   );
 
   const handleCreateBot = useCallback(
@@ -1753,7 +1998,7 @@ function ScopedBotsPage({
         hydrationAbortRef.current?.abort();
         const createdItem = mapApiBotToRosterItem(result.bot);
         botScopeSeqRef.current += 1;
-        setScopedLibrary(null);
+        setScopedLibraryByBotId({});
         closePage();
         setBots((prev) => [...prev, createdItem]);
         setSelectedBotId(createdItem.botId);
@@ -1767,21 +2012,24 @@ function ScopedBotsPage({
     [closePage, triggerRefresh],
   );
 
-  const handlePreviewPack = useCallback((pack: ScenarioPackV1) => {
-    setDispatchError(null);
-    setInstallingPackId(pack.packId);
-    void previewPackInstall(pack).then((result) => {
-      setInstallingPackId(null);
-      if (!result.ok) {
-        setDispatchError(result.error);
-        return;
-      }
-      setPendingPackFiles(result.files);
-      setPendingPackPolicyEpoch(result.policyEpoch);
-      setPendingPreviewPack(pack);
-      setInstallPreview(result.preview);
-    });
-  }, []);
+  const handlePreviewPack = useCallback(
+    (pack: ScenarioPackV1) => {
+      setDispatchError(null);
+      setInstallingPackId(pack.packId);
+      void previewPackInstall(pack).then((result) => {
+        setInstallingPackId(null);
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setPendingPackFiles(result.files);
+        setPendingPackPolicyEpoch(result.policyEpoch);
+        setPendingPreviewPack(pack);
+        setInstallPreview(result.preview);
+      });
+    },
+    [setDispatchError],
+  );
 
   const handleConfirmPackInstall = useCallback(
     (intentId: string) => {
@@ -1812,7 +2060,7 @@ function ScopedBotsPage({
         if (result.botId) {
           if (result.botId !== effectiveSelectedBotIdRef.current) {
             botScopeSeqRef.current += 1;
-            setScopedLibrary(null);
+            setScopedLibraryByBotId({});
             closePage();
           }
           setSelectedBotId(result.botId);
@@ -1828,6 +2076,7 @@ function ScopedBotsPage({
       installPreview,
       pendingPackFiles,
       pendingPackPolicyEpoch,
+      setDispatchError,
       status?.estopEpoch,
       status?.policyEpoch,
       triggerRefresh,
@@ -2146,7 +2395,6 @@ function ScopedBotsPage({
             onSelectBot={(id) => {
               if (id !== effectiveSelectedBotIdRef.current) {
                 botScopeSeqRef.current += 1;
-                setScopedLibrary(null);
                 closePage();
               }
               effectiveSelectedBotIdRef.current = id;
@@ -2156,6 +2404,8 @@ function ScopedBotsPage({
             selectedRoomId={selectedRoomId}
             onSelectRoom={handleSelectRoom}
             onStopRoom={handleStopRoom}
+            onChangeRoom={handleChangeRoom}
+            onEndRoom={handleEndRoom}
             onRefreshRoom={(roomId) => {
               void loadRoomDetail(roomId);
             }}
@@ -2166,6 +2416,7 @@ function ScopedBotsPage({
               setCreateModalOpen(true);
             }}
             onDispatchTicket={handleDispatchTicket}
+            settlingApprovalIds={settlingApprovalIds}
             onTakeControl={handleTakeControl}
             onHandBackControl={handleHandBackControl}
             onAutonomyChange={handleAutonomyChange}
@@ -2230,6 +2481,7 @@ function ScopedBotsPage({
                 .catch((err) => {
                   setDispatchError(
                     err instanceof Error ? err.message : "첫 대화 예약 추가에 실패했습니다.",
+                    botErrorScope(botId),
                   );
                 });
             }}
@@ -2258,7 +2510,6 @@ function ScopedBotsPage({
           onSelectExistingBot={(botId) => {
             if (botId !== effectiveSelectedBotIdRef.current) {
               botScopeSeqRef.current += 1;
-              setScopedLibrary(null);
               closePage();
             }
             setSelectedBotId(botId);
@@ -2284,7 +2535,7 @@ function ScopedBotsPage({
             if (botId) {
               if (botId !== effectiveSelectedBotIdRef.current) {
                 botScopeSeqRef.current += 1;
-                setScopedLibrary(null);
+                setScopedLibraryByBotId({});
                 closePage();
               }
               setSelectedBotId(botId);
@@ -2295,7 +2546,11 @@ function ScopedBotsPage({
         />
 
         {libraryEntries.length > 0 ? (
-          <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
+          <BotLibraryPanel
+            key={effectiveSelectedBotId || "all"}
+            entries={libraryEntries}
+            onSelectEntry={handleSelectLibraryEntry}
+          />
         ) : null}
 
         {!activeBundle && (pageBlocked || pageError || pageLoading) ? (

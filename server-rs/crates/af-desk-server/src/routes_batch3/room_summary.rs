@@ -7,12 +7,13 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, cancel_active_room_run, has_blocking_active_room_run,
     spawn_room_run,
 };
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bots_platform::room_runner_runtime;
 use crate::routes_wave0::json_response_opts;
@@ -22,44 +23,9 @@ const SUMMARY_LINE_MAX_CHARS: usize = 220;
 const PRIOR_SUMMARY_MAX_BYTES: usize = 4_096;
 const SUMMARY_HEADING: &str = "## 이전 체인 컨텍스트 요약";
 
-const DIRECTION_SECTION: &str = "\n\n### 새 체인 방향\n\n";
+pub use crate::chain_summary::DIRECTION_SECTION;
+pub use crate::chain_summary::bound_chain_summary;
 const PRIOR_HEADING: &str = "### 직전 요약\n\n";
-
-fn fit_summary_section(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    const GAP: &str = "...[truncated]...";
-    if limit <= GAP.len() {
-        return GAP[..limit].to_owned();
-    }
-    let available = limit - GAP.len();
-    let head = &text[..text.floor_char_boundary(available / 4)];
-    let tail = &text[text.ceil_char_boundary(text.len() - (available - head.len()))..];
-    let tail = match tail.find('\n') {
-        Some(ix) if tail[ix..].starts_with("\n- **") => &tail[ix..],
-        _ => tail,
-    };
-    format!("{head}{GAP}{tail}")
-}
-
-pub(crate) fn bound_chain_summary(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let Some(offset) = text.rfind(DIRECTION_SECTION) else {
-        return fit_summary_section(text, limit);
-    };
-    let (history, direction) = text.split_at(offset);
-    let reserve = history
-        .len()
-        .min(af_desk_db::history_paging::CHAIN_SUMMARY_MAX_BYTES)
-        .min(limit / 2);
-    let direction = fit_summary_section(direction, limit - reserve);
-    let mut bounded = fit_summary_section(history, limit - direction.len());
-    bounded.push_str(&direction);
-    bounded
-}
 
 fn clip_summary_line(raw: &str, max_chars: usize) -> String {
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -324,7 +290,7 @@ async fn handle_summarize_new_chain(
         }
     }
 
-    if !stop_active && has_blocking_active_room_run(ctx.db, ctx.state, room_id).await {
+    if !stop_active && has_blocking_active_room_run(ctx.db, &ctx.state.bot, room_id).await {
         return ctx.err(
             StatusCode::CONFLICT,
             "room_turn_running",
@@ -332,7 +298,7 @@ async fn handle_summarize_new_chain(
         );
     }
     if stop_active {
-        cancel_active_room_run(ctx.state, room_id);
+        cancel_active_room_run(&ctx.state.bot, room_id);
     }
 
     let rid = room_id.to_string();
@@ -453,10 +419,15 @@ async fn handle_room_queue(
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
                 return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
             }
-            let body = match ctx.parse_json() {
+            let mut body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if let Err(resp) =
+                super::bots_platform::accept_room_material(ctx, room_id, &mut body).await
+            {
+                return Some(*resp);
+            }
             if [body.get("attachments"), body.pointer("/input/attachments")]
                 .into_iter()
                 .flatten()

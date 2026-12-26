@@ -90,7 +90,25 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
-const designFiles = ['design/ui/agentflow/index.html']
+const designFiles = [
+  'docs/design/nara/index.html',
+  'docs/design/nara/ui.css',
+  'docs/design/nara/data.js',
+  'docs/design/nara/parts.js',
+  'docs/design/nara/examples.js',
+  'docs/design/nara/states.js',
+  'docs/design/nara/kit.js',
+  'docs/design/nara/live.js',
+  'docs/design/nara/host.js',
+  'docs/design/nara/screens.js',
+  'docs/design/nara/screens-2.js',
+  'docs/design/nara/screens-3.js',
+  'docs/design/nara/screens-4.js',
+  'docs/design/nara/situations.js',
+  'docs/design/nara/scenarios.js',
+  'docs/design/nara/phone-lock.js',
+  'docs/design/nara/app.js'
+]
 const pmComposerReviewTests = [
   'app/apps/web/test/home-project-request.test.tsx',
   'app/apps/web/test/role-chat.test.tsx',

@@ -21,16 +21,20 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::providers::SupportedProvider;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::http_primitives::RouteRequest;
+use crate::http_primitives::db_error_response_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
+pub use crate::turn_control_wire::{
+    CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
+    LiveToolApprovalInput, ToolApprovalVerdict, build_claude_control_response,
+    parse_claude_can_use_tool_request,
+};
 
 pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 120_000;
 pub const MIN_TOOL_APPROVAL_TTL_MS: u64 = 100;
 pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 600_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
-pub const CLAUDE_ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 
 const MAX_USER_QUESTIONS: usize = 16;
 const MAX_USER_QUESTION_OPTIONS: usize = 24;
@@ -41,22 +45,6 @@ const MAX_USER_QUESTION_OPTION_LABEL_LEN: usize = 256;
 const MAX_USER_QUESTION_OPTION_DESC_LEN: usize = 1_024;
 const MAX_USER_QUESTION_TITLE_CHARS: usize = 120;
 const MAX_USER_QUESTION_BODY_CHARS: usize = 512;
-
-pub const CLAUDE_SUPERVISED_ASK_TOOLS: &[&str] = &[
-    "Bash",
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
-    "WebFetch",
-    "WebSearch",
-    "Read",
-    "Glob",
-    "Grep",
-    "Task",
-    "Agent",
-    "mcp__*",
-];
 
 const HARD_DENY_SENSITIVE_PATTERNS: &[&str] = &[
     "/.ssh/",
@@ -134,21 +122,6 @@ const CRITICAL_COMMAND_PATTERNS: &[&str] = &[
     "shutdown",
     "reboot",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolApprovalVerdict {
-    Allow,
-    Deny { message: String },
-    DeniedByUser { message: String },
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeCanUseToolRequest {
-    pub request_id: String,
-    pub tool_name: String,
-    pub tool_input: Value,
-}
 
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -347,13 +320,6 @@ pub async fn resolve_public_project_id(
     .flatten()
 }
 
-pub struct LiveToolApprovalInput<'a> {
-    pub request_id: &'a str,
-    pub tool_name: &'a str,
-    pub acp_kind: Option<&'a str>,
-    pub tool_input: &'a Value,
-}
-
 impl TurnToolApprovalContext {
     pub async fn request_approval(
         &self,
@@ -525,15 +491,14 @@ impl TurnToolApprovalContext {
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> (Value, ToolApprovalVerdict) {
-        if !matches!(
-            SupportedProvider::from_id(&self.provider),
-            Ok(SupportedProvider::Claude)
-        ) {
+        if !crate::providers::feature_flags::asks_interactive_questions(&self.provider) {
             return (
                 json!({}),
                 ToolApprovalVerdict::Deny {
-                    message: "Interactive user questions are only supported for Claude sessions"
-                        .to_string(),
+                    message: format!(
+                        "{} sessions cannot ask the user an interactive question",
+                        self.provider
+                    ),
                 },
             );
         }
@@ -592,6 +557,8 @@ impl TurnToolApprovalContext {
                 title: &title_c,
                 body: &body_c,
                 questions: &questions_c,
+                provider_asks_questions:
+                    crate::providers::feature_flags::asks_interactive_questions,
             })
         })
         .await
@@ -912,6 +879,13 @@ fn contains_sensitive_pattern(raw: &str) -> bool {
     HARD_DENY_SENSITIVE_PATTERNS
         .iter()
         .any(|pat| lower.contains(pat))
+        || crate::providers::registered_descriptors().any(|descriptor| {
+            let login_files = descriptor.login_store.map_or(&[][..], |spec| spec.files);
+            descriptor
+                .credential_files()
+                .chain(login_files.iter().map(|file| (*file).to_string()))
+                .any(|file| lower.contains(&file.to_ascii_lowercase()))
+        })
 }
 
 fn path_has_parent_traversal(raw: &str) -> bool {
@@ -1168,67 +1142,6 @@ pub fn classify_tool_risk(
             _ => ToolApprovalRiskLevel::High,
         },
     }
-}
-
-pub fn parse_claude_can_use_tool_request(val: &Value) -> Option<ClaudeCanUseToolRequest> {
-    if val.get("type").and_then(Value::as_str) != Some("control_request") {
-        return None;
-    }
-    let request_id = val
-        .get("request_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let request = val.get("request")?;
-    if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
-        return None;
-    }
-    let tool_name = request
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let tool_input = request.get("input").cloned().unwrap_or_else(|| json!({}));
-    Some(ClaudeCanUseToolRequest {
-        request_id,
-        tool_name,
-        tool_input,
-    })
-}
-
-pub fn build_claude_control_response(
-    request_id: &str,
-    tool_input: &Value,
-    verdict: &ToolApprovalVerdict,
-) -> String {
-    let inner = match verdict {
-        ToolApprovalVerdict::Allow => json!({
-            "behavior": "allow",
-            "updatedInput": tool_input,
-        }),
-        ToolApprovalVerdict::Deny { message } | ToolApprovalVerdict::DeniedByUser { message } => {
-            json!({
-                "behavior": "deny",
-                "message": message,
-            })
-        }
-        ToolApprovalVerdict::Cancelled => json!({
-            "behavior": "deny",
-            "message": "Turn cancelled",
-            "interrupt": true,
-        }),
-    };
-    json!({
-        "type": "control_response",
-        "response": {
-            "subtype": "success",
-            "request_id": request_id,
-            "response": inner,
-        }
-    })
-    .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1599,17 +1512,25 @@ fn list_approvals(
     broker: &ToolApprovalBroker,
     session: Option<&str>,
     status: Option<&str>,
+    allowed: Option<&[String]>,
 ) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
-    Ok(broker.listed(db.list_session_tool_approvals(session, status, &Utc::now().to_rfc3339())?))
+    Ok(broker.listed(db.list_session_tool_approvals_in_projects(
+        session,
+        status,
+        allowed,
+        &Utc::now().to_rfc3339(),
+    )?))
 }
 
 pub async fn handle_route(
     method: &Method,
     trimmed: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    broker: &Arc<ToolApprovalBroker>,
+    read_scope: &(dyn Fn() -> crate::recall_scope::RecallProjectScope + Sync),
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     if *method == Method::GET && trimmed == "/tool-approvals" {
+        let scope = read_scope();
         let q = parse_query_map(ctx.raw_query);
         let session_filter = q
             .get("sessionId")
@@ -1624,13 +1545,14 @@ pub async fn handle_route(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
-        let broker = Arc::clone(&ctx.state.tool_approvals);
+        let broker = Arc::clone(broker);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
                 d,
                 &broker,
                 session_filter.as_deref(),
                 status_filter.as_deref(),
+                scope.allowed_in(d)?.as_deref(),
             )
         })
         .await;
@@ -1641,7 +1563,7 @@ pub async fn handle_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
         });
     }
 
@@ -1657,7 +1579,7 @@ pub async fn handle_route(
                 "Invalid approval id",
             ));
         }
-        return Some(handle_decision(None, &approval_id, ctx).await);
+        return Some(handle_decision(None, &approval_id, ctx, broker).await);
     }
 
     if let Some(rest) = trimmed.strip_prefix("/sessions/") {
@@ -1680,9 +1602,15 @@ pub async fn handle_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let broker = Arc::clone(&ctx.state.tool_approvals);
+            let broker = Arc::clone(broker);
             let res = run_db(ctx.db, move |d| {
-                list_approvals(d, &broker, Some(&session_id), status_filter.as_deref())
+                list_approvals(
+                    d,
+                    &broker,
+                    Some(&session_id),
+                    status_filter.as_deref(),
+                    None,
+                )
             })
             .await;
             return Some(match res {
@@ -1692,7 +1620,7 @@ pub async fn handle_route(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
             });
         }
         if *method == Method::POST
@@ -1710,7 +1638,7 @@ pub async fn handle_route(
                     "Invalid session or approval id",
                 ));
             }
-            return Some(handle_decision(Some(&session_id), &approval_id, ctx).await);
+            return Some(handle_decision(Some(&session_id), &approval_id, ctx, broker).await);
         }
     }
 
@@ -1720,9 +1648,9 @@ pub async fn handle_route(
 async fn handle_decision(
     expected_session_id: Option<&str>,
     approval_id: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    broker: &Arc<ToolApprovalBroker>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     if !is_desktop_owner_actor(ctx.actor) && !is_mobile_standard_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
@@ -1776,7 +1704,7 @@ async fn handle_decision(
                 &format!("Tool approval {approval_id} not found"),
             );
         }
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
     };
     if let Some(sid) = expected_session_id
         && existing.session_id != sid
@@ -1802,12 +1730,12 @@ async fn handle_decision(
             if af_bound && host_mode == crate::config::HostMode::Normal {
                 return Ok(Ok(()));
             }
-            Ok(crate::policy_shadow::enforce_stop_policy(
+            Ok(crate::stop_guard::enforce_stop_policy(
                 d, host_mode, false, false,
             ))
         })
         .await;
-        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        if let Err(stop_err) = crate::stop_guard::enforce_stop_run_db_result(stop_check) {
             return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
         }
     }
@@ -1820,7 +1748,9 @@ async fn handle_decision(
         ctx.actor.to_string(),
         Utc::now().to_rfc3339(),
     );
+    let sid_prior = existing.session_id.clone();
     let decided = match run_db(ctx.db, move |d| {
+        d.reject_if_prior_pm_work_attempt_session(&sid_prior)?;
         let updated = d.decide_session_tool_approval(&DecideSessionToolApprovalInput {
             approval_id: &aid_u,
             expected_session_id: sid_u.as_deref(),
@@ -1841,13 +1771,11 @@ async fn handle_decision(
     .await
     {
         Ok(updated) => updated,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
     };
 
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-    ctx.state
-        .tool_approvals
-        .notify_decided(&decided.approval_id);
+    broker.notify_decided(&decided.approval_id);
     json_response_opts(
         StatusCode::OK,
         &json!({ "approval": decided }),
@@ -1859,6 +1787,35 @@ async fn handle_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_deny_blocks_every_provider_credential_file_only() {
+        let mut denied = 0;
+        for descriptor in crate::providers::registered_descriptors() {
+            for file in descriptor.credential_files() {
+                for input in [
+                    json!({"file_path": format!("/home/dev/{file}")}),
+                    json!({"command": format!("cat ~/{file}")}),
+                ] {
+                    assert!(
+                        check_tool_hard_deny("Bash", &input, None).is_some(),
+                        "{input}"
+                    );
+                }
+                denied += 1;
+            }
+            for dir in descriptor.settings_dirs() {
+                let input = json!({"command": format!("ls ~/{dir}/skills")});
+                assert!(
+                    check_tool_hard_deny("Bash", &input, None).is_none(),
+                    "{input}"
+                );
+            }
+        }
+        assert_ne!(denied, 0);
+        let isolated = json!({"command": "cat /data/agy-gated/account-1/review/oauth_creds.json"});
+        assert!(check_tool_hard_deny("Bash", &isolated, None).is_some());
+    }
 
     #[test]
     fn hard_deny_blocks_sensitive_paths_and_traversal_before_ask() {
@@ -2186,7 +2143,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied()
+    {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),

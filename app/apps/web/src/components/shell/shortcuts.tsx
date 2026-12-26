@@ -20,6 +20,7 @@ import {
   SHORTCUTS,
   type ShortcutId,
 } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { useComposerStore } from "@/stores/composer";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
@@ -36,13 +37,13 @@ const tabs: Record<string, RightTab> = {
 /** Bind app-wide shortcuts. Composer-only shortcuts are handled in the composer. */
 export function useGlobalShortcuts() {
   const navigate = useNavigate();
+  const togglePanel = useToggleRightPanel();
   useEffect(() => {
     const handlers: Partial<Record<ShortcutId, () => void>> = {
       palette: () => useUiStore.getState().setPaletteOpen(!useUiStore.getState().paletteOpen),
       help: () => useUiStore.getState().setShortcutsOpen(true),
       theme: () => useThemeStore.getState().toggle(),
       settings: () => void navigate({ to: "/settings/$section", params: { section: "general" } }),
-      orchestrator: () => void navigate({ to: "/" }),
       inbox: () => void navigate({ to: "/inbox" }),
       filterSidebar: () => {
         const layout = useLayoutStore.getState();
@@ -56,7 +57,7 @@ export function useGlobalShortcuts() {
         });
       },
       sidebar: () => useLayoutStore.getState().toggleSidebar(),
-      rightPanel: () => useLayoutStore.getState().toggleRight(),
+      rightPanel: () => togglePanel(),
       focusComposer: () => useComposerStore.getState().focus(),
     };
     for (const [id, tab] of Object.entries(tabs)) {
@@ -77,7 +78,7 @@ export function useGlobalShortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate]);
+  }, [navigate, togglePanel]);
 }
 
 /** A grouped list of shortcuts, used by the dialog and Settings. */
@@ -135,7 +136,7 @@ export function ShortcutsDialog() {
             className="absolute top-2 right-2 size-11 min-h-11 min-w-11"
           >
             <X className="size-4" />
-            <span className="sr-only">Close</span>
+            <span className="sr-only">{t("common.close")}</span>
           </Button>
         </DialogClose>
         <ShortcutList />

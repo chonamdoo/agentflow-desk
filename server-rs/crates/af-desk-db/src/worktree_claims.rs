@@ -30,6 +30,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
      WHERE worktree_retire_state = 'pending' \
        AND (worktree_origin <> 'desk_created' \
          OR archived_at IS NULL \
+         OR deleted_at IS NOT NULL \
          OR worktree_removed_at IS NOT NULL \
          OR project_id IS NULL \
          OR TRIM(COALESCE(project_id, '')) = '' \
@@ -39,6 +40,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
 const SWEEP_PENDING_PROBE_SQL: &str = "SELECT 1 FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
      LIMIT 1";
@@ -47,6 +49,7 @@ const SWEEP_ADMIT_SQL: &str = "UPDATE sessions AS s \
      WHERE worktree_retire_state = 'idle' \
        AND worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND project_id IS NOT NULL \
        AND TRIM(COALESCE(project_id, '')) <> '' \
@@ -64,6 +67,7 @@ const SWEEP_PENDING_PAGE_SQL: &str = "SELECT id, project_id, worktree_path, upda
      FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
        AND project_id IS NOT NULL \
@@ -172,6 +176,29 @@ struct ClaimedSessionRow {
     pr: Option<String>,
 }
 
+type PendingRetirementRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+    bool,
+);
+
+type RetirementCandidateRow = (
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    bool,
+);
+
 struct ClaimedPath {
     token: u64,
     stored: String,
@@ -196,6 +223,13 @@ pub struct WorktreeRetirementClaim {
     pub verified_fingerprint: String,
     pub recorded_identity: Option<String>,
     pub peer_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreePublication {
+    pub branches: Vec<String>,
+    pub base_branch: Option<String>,
+    pub pull_requests: Vec<(String, u64)>,
 }
 
 impl WorktreeRetirementClaim {
@@ -395,6 +429,18 @@ fn ensure_ttl_eligible(
     Ok(())
 }
 
+type ClaimedSessionColumns = (
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
 fn claimed_session_row_on_conn(
     conn: &Connection,
     claim: &WorktreeRetirementClaim,
@@ -408,17 +454,7 @@ fn claimed_session_row_on_conn(
             "Worktree retirement claim is no longer active",
         ));
     }
-    let row: Option<(
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        bool,
-        bool,
-        Option<String>,
-        String,
-        Option<String>,
-    )> = conn
+    let row: Option<ClaimedSessionColumns> = conn
         .query_row(
             "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
              worktree_removed_at IS NOT NULL, archived_at IS NOT NULL, af_run, updated_at, pr \
@@ -585,16 +621,26 @@ pub(crate) fn ensure_session_worktree_available_on_conn(
     ensure_paths_not_retiring(&paths)
 }
 
+pub(crate) struct SessionWorktreeBinding<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) project_id: Option<&'a str>,
+    pub(crate) requested_worktree: Option<&'a str>,
+    pub(crate) path: &'a str,
+}
+
 pub(crate) fn record_worktree_identity_on_conn(
     conn: &Connection,
-    session_id: &str,
-    project_id: Option<&str>,
-    requested_worktree: Option<&str>,
-    path: &str,
+    binding: &SessionWorktreeBinding<'_>,
     forked_from: Option<&str>,
     now: &str,
     created: Option<&CreatedWorktree>,
 ) -> Result<(WorktreeOrigin, Option<String>), DbError> {
+    let &SessionWorktreeBinding {
+        session_id,
+        project_id,
+        requested_worktree,
+        path,
+    } = binding;
     if let Some(proof) = created {
         if session_id.starts_with(AF_SESSION_ID_PREFIX) {
             return Err(conflict(
@@ -605,13 +651,13 @@ pub(crate) fn record_worktree_identity_on_conn(
         let Some(req_wt) = requested_worktree else {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree proof requires an explicit worktreePath",
+                "Nara-created worktree proof requires an explicit worktreePath",
             ));
         };
         let Some(key) = normalize_worktree_path_key(path) else {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree path is empty",
+                "Nara-created worktree path is empty",
             ));
         };
         if proof.session_id != session_id
@@ -622,7 +668,7 @@ pub(crate) fn record_worktree_identity_on_conn(
         {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree proof does not match the session binding",
+                "Nara-created worktree proof does not match the session binding",
             ));
         }
         let proj_path: Option<String> = conn
@@ -635,31 +681,31 @@ pub(crate) fn record_worktree_identity_on_conn(
         let Some(proj_path) = proj_path else {
             return Err(conflict(
                 "worktree_unapproved_repository",
-                "Desk-created worktree project does not exist or is archived",
+                "Nara-created worktree project does not exist or is archived",
             ));
         };
         if worktree_paths_match(&proj_path, &key) || covers_path(&key, &proj_path) {
             return Err(conflict(
                 "worktree_unapproved_repository",
-                "Desk-created worktree cannot match or contain the project repository root",
+                "Nara-created worktree cannot match or contain the project repository root",
             ));
         }
         if is_shared_worktree_on_conn(conn, session_id, &key)? {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree path is already referenced by another session",
+                "Nara-created worktree path is already referenced by another session",
             ));
         }
         let meta = fs::symlink_metadata(&key).map_err(|_| {
             conflict(
                 "worktree_identity_mismatch",
-                "Desk-created worktree path could not be verified",
+                "Nara-created worktree path could not be verified",
             )
         })?;
         if !meta.is_dir() {
             return Err(conflict(
                 "worktree_identity_mismatch",
-                "Desk-created worktree path is not a directory",
+                "Nara-created worktree path is not a directory",
             ));
         }
         let identity = worktree_fingerprint(Path::new(&key), &meta).ok_or_else(|| {
@@ -671,13 +717,13 @@ pub(crate) fn record_worktree_identity_on_conn(
         if !is_registered_fingerprint(&identity) {
             return Err(conflict(
                 "worktree_unapproved_repository",
-                "Desk-created worktree is not a registered linked git worktree",
+                "Nara-created worktree is not a registered linked git worktree",
             ));
         }
         if identity != proof.fingerprint {
             return Err(conflict(
                 "worktree_identity_mismatch",
-                "Desk-created worktree fingerprint does not match creation proof",
+                "Nara-created worktree fingerprint does not match creation proof",
             ));
         }
         conn.execute(
@@ -834,6 +880,42 @@ fn inspect_identity_replacement(path: &str, recorded: &str) -> Option<bool> {
 }
 
 impl DeskDb {
+    pub fn has_open_session_in_run_workspace(
+        &self,
+        run: &str,
+        folder: &str,
+    ) -> Result<bool, DbError> {
+        let name = format!("int-{run}");
+        let folder = Path::new(folder);
+        let real_folder = resolve_existing_prefix_canonical(folder);
+        let named = |path: &Path| {
+            path.components()
+                .any(|part| part.as_os_str() == name.as_str())
+                || path.starts_with(folder)
+                || real_folder
+                    .as_deref()
+                    .is_some_and(|folder| path.starts_with(folder))
+        };
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT worktree_path, worktree_removed_at IS NOT NULL, cwd FROM sessions \
+                 WHERE archived_at IS NULL OR {OPEN_TURN_SQL}"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for path in paths_in_use(row.get(0)?, row.get(1)?, row.get(2)?) {
+                    let path = Path::new(path.trim());
+                    if named(path)
+                        || resolve_existing_prefix_canonical(path).is_some_and(|real| named(&real))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn ensure_session_worktree_available(&self, session_id: &str) -> Result<(), DbError> {
         self.with_conn(|conn| ensure_session_worktree_available_on_conn(conn, session_id))
     }
@@ -937,14 +1019,7 @@ impl DeskDb {
             });
         }
         self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                bool,
-                bool,
-            )> = tx
+            let row: Option<PendingRetirementRow> = tx
                 .query_row(
                     "SELECT project_id, worktree_path, af_run, worktree_origin, \
                      archived_at IS NOT NULL, worktree_removed_at IS NOT NULL \
@@ -1021,19 +1096,7 @@ impl DeskDb {
             canonical,
         };
         let mut claim = self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                bool,
-                bool,
-                String,
-                Option<String>,
-                String,
-                Option<String>,
-                bool,
-            )> = tx
+            let row: Option<RetirementCandidateRow> = tx
                 .query_row(
                     &format!(
                         "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
@@ -1252,6 +1315,41 @@ impl DeskDb {
         })?;
         claim.peer_ids = self.find_sessions_referencing_worktree(session_id, worktree_path)?;
         Ok(claim)
+    }
+
+    pub fn worktree_publication(
+        &self,
+        claim: &WorktreeRetirementClaim,
+    ) -> Result<WorktreePublication, DbError> {
+        self.with_conn(|conn| {
+            let mut branch_of = conn.prepare("SELECT branch FROM sessions WHERE id = ?1")?;
+            let mut pulls_of = conn.prepare(
+                "SELECT repository, pr_number FROM session_pr_links WHERE session_id = ?1",
+            )?;
+            let mut publication = WorktreePublication {
+                base_branch: conn
+                    .query_row(
+                        "SELECT base_branch FROM sessions WHERE id = ?1",
+                        [&claim.session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                ..WorktreePublication::default()
+            };
+            for id in std::iter::once(&claim.session_id).chain(&claim.peer_ids) {
+                let branch: Option<Option<String>> =
+                    branch_of.query_row([id], |row| row.get(0)).optional()?;
+                publication.branches.extend(branch.flatten());
+                let pulls = pulls_of.query_map([id], |row| {
+                    Ok((row.get(0)?, u64::from(row.get::<_, u32>(1)?)))
+                })?;
+                for pull in pulls {
+                    publication.pull_requests.push(pull?);
+                }
+            }
+            Ok(publication)
+        })
     }
 
     pub fn claim_worktree_retirement(
@@ -1646,17 +1744,14 @@ mod tests {
         fn insert_legacy_session(
             &self,
             id: &str,
-            project_id: Option<&str>,
             worktree_path: Option<&str>,
-            origin: &str,
-            retire_state: &str,
+            (origin, retire_state): (&str, &str),
             archived: bool,
             updated_at: &str,
             pr: Option<&str>,
         ) {
-            if let Some(pid) = project_id {
-                self.ensure_project(pid);
-            }
+            let project_id = "proj-a";
+            self.ensure_project(project_id);
             let archived_at = archived.then_some(updated_at);
             let status = if archived { "archived" } else { "idle" };
             let cwd = worktree_path.unwrap_or("/tmp");
@@ -1772,6 +1867,59 @@ mod tests {
         assert!(unarchived.0.worktree_removed_at.is_none());
         turn().expect("turn after release");
         assert!(fixture.claim_inactive(&owner).is_none());
+    }
+
+    #[test]
+    fn worktree_claim_keeps_a_waiting_message_from_being_sent_now() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        let elsewhere = fixture.root.join("elsewhere").display().to_string();
+        let chat = fixture.try_session(&elsewhere, None).expect("chat");
+        let add = |text: &str| {
+            fixture
+                .db
+                .append_session_turn_message(
+                    &chat,
+                    "messages",
+                    &json!({ "text": text }),
+                    TurnOrigin::Owner,
+                )
+                .expect("append")
+        };
+        let running = add("one");
+        let waiting = add("two");
+        assert_eq!(waiting["status"], "queued");
+        let turn = |sent: &Value| sent["turnId"].as_str().expect("turn").to_string();
+        let send_now = || {
+            fixture
+                .db
+                .put_queued_owner_turn_first(&chat, &turn(&waiting))
+        };
+        let status = |sent: &Value| {
+            fixture
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT status FROM turns WHERE id = ?1",
+                        [turn(sent)],
+                        |row| row.get::<_, String>(0),
+                    )?)
+                })
+                .expect("turn status")
+        };
+
+        fixture.archive(&owner);
+        let claim = fixture.claim(&owner).expect("claim");
+        fixture.set_worktree_path(&chat, &fixture.path());
+        let before = status(&running);
+        assert!(is_retiring(send_now()));
+        assert_eq!(status(&running), before);
+        assert_eq!(status(&waiting), "queued");
+
+        drop(claim);
+        assert!(send_now().is_ok());
+        assert_eq!(status(&running), "interrupted");
+        assert_eq!(status(&waiting), "queued");
     }
 
     #[test]
@@ -2584,30 +2732,24 @@ mod tests {
         for i in 0..200 {
             fixture.insert_legacy_session(
                 &format!("ext-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/ext-{i}")),
-                "external",
-                "idle",
+                ("external", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
             );
             fixture.insert_legacy_session(
                 &format!("unk-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/unk-{i}")),
-                "unknown",
-                "idle",
+                ("unknown", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
             );
             fixture.insert_legacy_session(
                 &format!("live-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/live-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 false,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -2615,30 +2757,24 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "miss-001",
-            Some("proj-a"),
             Some("/tmp/miss-1"),
-            "desk_created",
-            "missing",
+            ("desk_created", "missing"),
             true,
             "2026-01-01T00:00:00Z",
             None,
         );
         fixture.insert_legacy_session(
             "repl-001",
-            Some("proj-a"),
             Some("/tmp/repl-1"),
-            "desk_created",
-            "replaced",
+            ("desk_created", "replaced"),
             true,
             "2026-01-01T00:00:00Z",
             None,
         );
         fixture.insert_legacy_session(
             "target-ok",
-            Some("proj-a"),
             Some("/tmp/target-ok"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             None,
@@ -2658,10 +2794,8 @@ mod tests {
         for i in 0..205 {
             fixture.insert_legacy_session(
                 &format!("pr-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/pr-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 Some(r#"{"state":"open"}"#),
@@ -2669,10 +2803,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "eligible-after-pr",
-            Some("proj-a"),
             Some("/tmp/eligible"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             Some(r#"{"state":"merged"}"#),
@@ -2844,20 +2976,16 @@ mod tests {
         for i in 0..201 {
             fixture.insert_legacy_session(
                 &format!("open-pr-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/open-pr-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 Some(r#"{"state":"open"}"#),
             );
             fixture.insert_legacy_session(
                 &format!("refused-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/refused-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -2865,10 +2993,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "target-after-all",
-            Some("proj-a"),
             Some("/tmp/target-after-all"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-01T00:00:00Z",
             None,
@@ -3134,10 +3260,8 @@ mod tests {
         for id in ["drop-proj", "drop-wt", "set-af"] {
             fixture.insert_legacy_session(
                 id,
-                Some("proj-a"),
                 Some(&format!("/tmp/{id}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -3145,10 +3269,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "eligible-next",
-            Some("proj-a"),
             Some("/tmp/eligible-next"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             None,
@@ -3343,10 +3465,8 @@ mod tests {
         let id = "missing-no-fp";
         fixture.insert_legacy_session(
             id,
-            Some("proj-a"),
             Some(&fixture.root.join("gone").display().to_string()),
-            "external",
-            "idle",
+            ("external", "idle"),
             true,
             "2026-01-01T00:00:00Z",
             None,
@@ -3658,18 +3778,5 @@ mod tests {
             .expect("finish succeeds despite benign idle->pending flip");
         assert!(finished.worktree_removed_at.is_some());
         assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
-    }
-
-    #[test]
-    fn expected_worktree_fingerprint_matches_contract_sha256() {
-        let computed = expected_worktree_fingerprint("s1", "p1", "/tmp/wt/", "v2|1:2|3|4:5:6:/a")
-            .expect("computed");
-        let expected_bytes =
-            serde_json::to_vec(&json!(["s1", "p1", "/tmp/wt", "v2|1:2|3|4:5:6:/a"])).unwrap();
-        let expected_hex: String = Sha256::digest(expected_bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(computed, expected_hex);
     }
 }

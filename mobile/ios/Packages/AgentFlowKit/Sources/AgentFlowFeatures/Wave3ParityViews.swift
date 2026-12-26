@@ -81,10 +81,10 @@ struct ChannelPairingsSectionView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
                 KindTag(status.localizedLabelKo)
             }
-            Text("\(row.provider) · 권한 \(row.scopes.joined(separator: ", "))")
+            Text("\(UserFacingCopy.channelName(row.provider)) · 권한 \(row.scopes.map(UserFacingCopy.channelScopeLabelKo).joined(separator: ", "))")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-            Text("만료: \(row.expiresAt)")
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(row.expiresAt))")
                 .font(AgentFlowFont.monoSmall)
                 .foregroundStyle(palette.fg3)
         }
@@ -102,10 +102,10 @@ struct ChannelPairingsSectionView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
                 KindTag(status.localizedLabelKo)
             }
-            Text("\(row.provider) · 요청 권한 \(row.requestedScopes.joined(separator: ", "))")
+            Text("\(UserFacingCopy.channelName(row.provider)) · 요청 권한 \(row.requestedScopes.map(UserFacingCopy.channelScopeLabelKo).joined(separator: ", "))")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-            Text("만료: \(row.expiresAt)")
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(row.expiresAt))")
                 .font(AgentFlowFont.monoSmall)
                 .foregroundStyle(palette.fg3)
         }
@@ -372,6 +372,9 @@ struct HostSetupStatusSectionView: View {
                 Button(isLoading ? "확인 중..." : "다시 점검") {
                     Task { await load(refresh: true, expectedScope: scope) }
                 }
+                .font(AgentFlowFont.ui.weight(.medium))
+                .frame(minHeight: AgentFlowLayout.controlMinHeight)
+                .contentShape(Rectangle())
                 .disabled(isLoading || connection.state.workspace == nil)
                 .accessibilityIdentifier("setup-status-refresh")
             }
@@ -384,7 +387,7 @@ struct HostSetupStatusSectionView: View {
                 KeyValueCard(rows: [
                     ("전체 준비", status.isVerifiedReady ? "준비 완료" : "조치 필요"),
                     ("설정 완료", status.setupCompleted ? "예" : "아니오"),
-                    ("점검 시각", status.checkedAt)
+                    ("점검 시각", UserFacingCopy.formatIsoDateTimeKo(status.checkedAt))
                 ])
                 ForEach(status.checks) { check in
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
@@ -464,7 +467,7 @@ struct SettingsSignOutGate: View {
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
-            .confirmationDialog("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
+            .alert("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut) {
                 Button("로그아웃", role: .destructive) {
                     guard !connection.state.isSigningOut else { return }
                     connection.send(.signOutThisDevice)
@@ -518,7 +521,7 @@ struct HarnessProgressSectionView: View {
                                 Spacer(minLength: AgentFlowSpace.u2)
                                 KindTag(run.source.localizedLabelKo)
                             }
-                            Text("\(run.provider) · \(run.state) · \(run.connected ? "연결됨" : "비연결")")
+                            Text("\(ComposerModelFormatters.providerDisplayName(run.provider)) · \(UserFacingCopy.runStateLabelKo(run.state)) · \(run.connected ? "연결됨" : "비연결")")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                             if let model = run.model, !model.isEmpty {
@@ -527,7 +530,7 @@ struct HarnessProgressSectionView: View {
                                     .foregroundStyle(palette.fg3)
                             }
                             if let observed = run.lastObservedAt {
-                                Text("최근 관측: \(observed.formatted(date: .abbreviated, time: .shortened))")
+                                Text("최근 관측: \(UserFacingCopy.formatDateTimeKo(observed, dateStyle: .abbreviated))")
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
                             }

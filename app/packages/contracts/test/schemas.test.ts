@@ -19,9 +19,12 @@ import {
   InboxItem,
   InboxItemKind,
   InboxSettlement,
+  InstallSource,
   Item,
   inboxAttempts,
   isAgentEnvelope,
+  isKnownInboxItemKind,
+  LIMIT_RESUME_REASONS,
   Project,
   ProviderStatus,
   Role,
@@ -62,6 +65,12 @@ it("round-trips standalone project cloning without a project ID", () => {
   expect(roundTrip(CloneProjectResponse, response)).toEqual(response);
 });
 
+describe("InstallSource", () => {
+  it("knows the desktop install source", () => {
+    expect(InstallSource.parse("desktop")).toBe("desktop");
+  });
+});
+
 describe("agent events", () => {
   it("round-trips one of every event type", () => {
     for (const event of sampleAgentEvents) roundTrip(AgentEvent, event);
@@ -75,6 +84,35 @@ describe("agent events", () => {
     expect(ErrorInfo.safeParse({ message: "x", retryAt: "tomorrow" }).success).toBe(false);
     const kinds = ["transient", "usage_limit", "context_full", "auth", "setup", "fatal"] as const;
     for (const kind of kinds) roundTrip(ErrorInfo, { message: "x", kind });
+    expect(ErrorInfo.parse({ message: "x", resetsAt: null })).toEqual({
+      message: "x",
+      resetsAt: null,
+    });
+    expect(ErrorInfo.parse({ message: "x", resetsAt: ts }).resetsAt).toBe(ts);
+    expect(ErrorInfo.safeParse({ message: "x", resetsAt: "tomorrow" }).success).toBe(false);
+    expect(Session.parse({ ...sampleSession, limitResume: null }).limitResume).toBeNull();
+    const scheduled = { state: "scheduled", failedTurnId: "t1", resumeAt: ts, reason: null };
+    expect(Session.parse({ ...sampleSession, limitResume: scheduled }).limitResume).toEqual(
+      scheduled,
+    );
+    for (const reason of [...LIMIT_RESUME_REASONS, "future_reason"]) {
+      const notScheduled = { state: "not_scheduled", failedTurnId: "t1", resumeAt: null, reason };
+      expect(Session.parse({ ...sampleSession, limitResume: notScheduled }).limitResume).toEqual(
+        notScheduled,
+      );
+    }
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        limitResume: { state: "scheduled", failedTurnId: "t1", resumeAt: null, reason: null },
+      }).success,
+    ).toBe(false);
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        limitResume: { state: "unknown", failedTurnId: "t1", resumeAt: null, reason: null },
+      }).success,
+    ).toBe(false);
   });
 
   it("narrows tool calls by toolKind", () => {
@@ -432,7 +470,8 @@ describe("entities", () => {
   it("reads inbox items stored without a notify category as needs_you", () => {
     const { notify: _, ...stored } = sampleInboxItem;
     expect(InboxItem.parse(stored).notify).toBe("needs_you");
-    expect(InboxItem.safeParse({ ...sampleInboxItem, notify: "noise" }).success).toBe(false);
+    expect(InboxItem.parse({ ...sampleInboxItem, notify: "noise" }).notify).toBe("needs_you");
+    expect(InboxItem.safeParse({ ...sampleInboxItem, notify: 5 }).success).toBe(false);
   });
 
   it("counts a failed run's attempts, reading items stored without them as 1 (#275)", () => {
@@ -507,6 +546,10 @@ describe("settings", () => {
     expect(s.autonomy.default).toBe("supervised");
     expect(s.voice.readAloud.enabled).toBe(false);
     expect(s.imageGeneration.engine).toBe("auto");
+    expect(s.imageGeneration.quality).toBe("low");
+    expect(Settings.parse({ imageGeneration: { quality: "auto" } }).imageGeneration.quality).toBe(
+      "auto",
+    );
     expect(s.utilityModel.jobs.followups).toBe(true);
     expect(s.providers.agent.provider).toBe("auto");
     roundTrip(Settings, s);
@@ -517,6 +560,15 @@ describe("settings", () => {
     expect(s.voice.readAloud.enabled).toBe(true);
     expect(s.voice.readAloud.engine).toBe("browser");
     expect(s.voice.dictation.engine).toBe("browser");
+  });
+
+  it("loads settings files that still carry removed settings", () => {
+    const parsed = Settings.parse({
+      factory: { enabled: true, lessonsAutoInject: true },
+      af: { attach: { maxFastExits: 7 } },
+    });
+    expect(parsed.factory).toEqual({ enabled: true, killSwitch: false });
+    expect(parsed.af.attach.maxFastExits).toBe(7);
   });
 });
 
@@ -750,7 +802,7 @@ describe("af attach contracts", () => {
     ).toBe(false);
   });
 
-  it("accepts attach_stalled and rejects unknown inbox kinds", () => {
+  it("accepts attach_stalled and reads an item of an unknown kind without naming it known", () => {
     expect(InboxItemKind.parse("attach_stalled")).toBe("attach_stalled");
     expect(InboxItemKind.safeParse("attach_paused").success).toBe(false);
     const stalled = {
@@ -766,7 +818,10 @@ describe("af attach contracts", () => {
       items: [stalled],
       afInboxVersion: { serverId: "server-1", revision: 3 },
     });
-    expect(InboxItem.safeParse({ ...stalled, kind: "attach_paused" }).success).toBe(false);
+    const paused = InboxItem.parse({ ...stalled, kind: "attach_paused" });
+    expect(paused.kind).toBe("attach_paused");
+    expect(isKnownInboxItemKind(paused.kind)).toBe(false);
+    expect(InboxItem.safeParse({ ...stalled, kind: 5 }).success).toBe(false);
   });
 });
 

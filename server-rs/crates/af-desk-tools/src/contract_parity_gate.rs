@@ -358,6 +358,8 @@ fn collect_hand_contract_drifts(
         ("feature-discovery.ts", "LspInstallMode"),
         ("feature-discovery.ts", "LspUnavailableCode"),
         ("host-mode.ts", "HostMode"),
+        ("host-mode.ts", "HostPressureKind"),
+        ("host-mode.ts", "HostServerSource"),
         ("settings.ts", "ImageEngineSetting"),
         ("settings.ts", "ReadAloudContent"),
         ("settings.ts", "ResponseStylePreset"),
@@ -376,6 +378,9 @@ fn collect_hand_contract_drifts(
         ("host-mode.ts", "HostStatusResponse"),
         ("host-mode.ts", "HostResumeResponse"),
         ("host-mode.ts", "HostModeChangedPayload"),
+        ("host-mode.ts", "HostResourcesSnapshot"),
+        ("host-mode.ts", "HostLocalServer"),
+        ("host-mode.ts", "HostResourcesChangedPayload"),
         ("settings.ts", "AfAttachBackoffSettings"),
         ("settings.ts", "AfProgressSettings"),
     ] {

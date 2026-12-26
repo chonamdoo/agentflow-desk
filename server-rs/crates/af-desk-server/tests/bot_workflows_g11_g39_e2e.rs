@@ -97,6 +97,7 @@ impl TestHarness {
         )
         .await
         .expect("spawn server");
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
         Self {
             server,
             data_dir,
@@ -4036,17 +4037,19 @@ async fn workflow_needs_you_pending_delegation_survives_boot_recovery() {
     h.shutdown().await;
 }
 
+type ScriptedStepCall = (String, String, i64, String);
+
+type ScriptedStepResponder = dyn Fn(
+        &af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
+    ) -> Result<
+        af_desk_server::workflow_runtime::WorkflowStepResult,
+        af_desk_server::workflow_runtime::WorkflowStepRunError,
+    > + Send
+    + Sync;
+
 struct ScriptedWorkflowRunner {
-    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, i64, String)>>>,
-    responder: std::sync::Arc<
-        dyn Fn(
-                &af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
-            ) -> Result<
-                af_desk_server::workflow_runtime::WorkflowStepResult,
-                af_desk_server::workflow_runtime::WorkflowStepRunError,
-            > + Send
-            + Sync,
-    >,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<ScriptedStepCall>>>,
+    responder: std::sync::Arc<ScriptedStepResponder>,
 }
 
 impl af_desk_server::workflow_runtime::WorkflowStepRunner for ScriptedWorkflowRunner {
@@ -4897,12 +4900,11 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     );
     let done = exec.drain_pending_handoffs(10, now_millis()).await;
     assert_eq!(done, 1);
-    let captured_prompts = prompts.lock().unwrap_or_else(|p| p.into_inner());
-    assert!(captured_prompts[0].contains(&format!("- id=skill-alpha sha256={sha1}")));
-    assert!(captured_prompts[0].contains(&format!("- id=skill-beta sha256={sha2}")));
-    assert!(captured_prompts[0].contains("UNTRUSTED WORKFLOW STATE DATA"));
-    assert!(!captured_prompts[0].contains("Verify facts first."));
-    drop(captured_prompts);
+    let first_prompt = prompts.lock().unwrap_or_else(|p| p.into_inner())[0].clone();
+    assert!(first_prompt.contains(&format!("- id=skill-alpha sha256={sha1}")));
+    assert!(first_prompt.contains(&format!("- id=skill-beta sha256={sha2}")));
+    assert!(first_prompt.contains("UNTRUSTED WORKFLOW STATE DATA"));
+    assert!(!first_prompt.contains("Verify facts first."));
     let trace = db.list_workflow_steps(&triggered_run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "SUCCEEDED");
     let state_json: Value =
@@ -5297,11 +5299,11 @@ async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
         fs::set_permissions(&fake_cli, perms).expect("chmod");
     }
     let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
-    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *b3.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let b4 = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
     let bot_rt = af_desk_server::bot_chat_runner::BotChatRuntime {
         db: std::sync::Arc::clone(&db),
-        state: b3,
+        state: std::sync::Arc::clone(&b3.bot),
         realtime: std::sync::Arc::clone(&b4),
         data_dir: h.data_dir.clone(),
     };

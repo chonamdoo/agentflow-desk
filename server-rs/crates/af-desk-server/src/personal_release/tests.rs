@@ -1,6 +1,9 @@
+use super::test_support::synthetic_manifest;
 use super::*;
 use af_desk_db::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
+use af_desk_db::rusqlite::hooks::{AuthContext, Authorization};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub(crate) fn synthetic_manifest_with(
     deployment: &str,
@@ -28,29 +31,6 @@ pub(crate) fn synthetic_manifest_with(
             "apps": {"web": app, "mac": app, "android": app, "ios": app},
             "resolvedStops": resolved_stops,
             "resolvedRecoveries": resolved_recoveries,
-        },
-    })
-}
-
-pub(crate) fn synthetic_manifest(deployment: &str) -> Value {
-    let app = json!({
-        "version": "1.2.3",
-        "commit": "a".repeat(40),
-        "contractRevision": CONTRACT_REVISION,
-        "result": "passed",
-        "evidenceSha256": "b".repeat(64),
-    });
-    json!({
-        "schema": MANIFEST_SCHEMA,
-        "release": {
-            "deploymentId": deployment,
-            "deploymentRevision": 1,
-            "implementation": {
-                "issue1748": "c".repeat(40),
-                "issue1749": "d".repeat(40),
-                "issue1750": "e".repeat(40),
-            },
-            "apps": {"web": app, "mac": app, "android": app, "ios": app},
         },
     })
 }
@@ -496,29 +476,25 @@ fn poisoned_latch_still_saves_the_stop_and_cleans_up() {
 
 #[test]
 fn check_never_reports_open_after_a_concurrent_close() {
-    for _ in 0..20 {
+    for read in [ReleaseGate::check_live, ReleaseGate::verify_live] {
         let db = test_db();
-        let gate = gate("deploy-a");
+        let gate = Arc::new(gate("deploy-a"));
         gate.check(&db).unwrap();
-        let (held, locked) = std::sync::mpsc::channel();
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        std::thread::scope(|scope| {
-            let blocked = &db;
-            scope.spawn(move || {
-                blocked
-                    .with_conn(|_| {
-                        held.send(()).unwrap();
-                        wait.recv().unwrap();
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-            locked.recv().unwrap();
-            let checking = scope.spawn(|| gate.check(&db));
-            gate.trip(None);
-            release.send(()).unwrap();
-            assert!(checking.join().unwrap().is_err());
-        });
+        let closing = Arc::clone(&gate);
+        db.with_conn(|conn| {
+            conn.authorizer(Some(move |_: AuthContext<'_>| {
+                closing.trip(None);
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(read(&gate, &db).is_err());
+        db.with_conn(|conn| {
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+            Ok(())
+        })
+        .unwrap();
         gate.settle(&db);
         assert!(!gate.is_open());
     }

@@ -82,7 +82,7 @@ function RunRows({ rows }: { rows: AfRunUsageRow[] }) {
             <TableCell>
               <span
                 className={cn(
-                  "chip px-2 py-px text-3xs font-medium",
+                  "chip px-2 py-0 text-3xs font-medium",
                   row.completed ? "text-[var(--done)]" : "text-fg3",
                 )}
               >
@@ -138,7 +138,7 @@ function TaskRows({ rows }: { rows: AfTaskUsageRow[] }) {
             <TableCell>
               <span
                 className={cn(
-                  "chip px-2 py-px text-3xs font-medium",
+                  "chip px-2 py-0 text-3xs font-medium",
                   row.completed ? "text-[var(--done)]" : "text-fg3",
                 )}
               >
@@ -173,6 +173,7 @@ export function AfRunBreakdownCard({
   isError?: boolean;
   errorMessage?: string;
 }) {
+  useI18n();
   const summary = breakdown?.afRunSummary;
   const runs = breakdown?.afRuns ?? [];
   const tasks = breakdown?.afTasks ?? [];

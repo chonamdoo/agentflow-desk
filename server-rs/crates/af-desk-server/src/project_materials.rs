@@ -1,15 +1,14 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::material_refs::MaterialRef;
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
-    STANDARD_PROVIDER_HOME_ENV_VARS, collect_protected_login_dirs_from_env, fold_path_case,
-    is_forbidden_config_filename, is_protected_write_target, normalize_slash_path,
-    path_equals_or_under_folded,
+    fold_path_case, is_protected_write_target, normalize_slash_path, path_equals_or_under_folded,
+    resolve_path_for_policy_strict, usual_path_spelling,
 };
 use af_skill_bundle::SkillBundleError;
 use af_skill_bundle::fs_no_follow::{
@@ -25,9 +24,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::chat_attachments::MAX_SINGLE_ATTACHMENT_BYTES;
+use crate::features::read_api::registry::Registry;
+use crate::http_primitives::{
+    SCOPE_MOBILE_READONLY, SCOPE_QA_NODE, db_error_response_opts, run_db,
+};
+use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+mod turn_input;
+
+pub use turn_input::VerifiedMaterial;
+pub use turn_input::{
+    TurnMaterial, TurnRecipient, prepend_turn_references, prompt_with_material, recheck_material,
+    withdraw_unused_start,
+};
 
 pub const DEFAULT_MATERIALS_LIMIT: usize = 20;
 pub const MAX_MATERIALS_LIMIT: usize = 50;
@@ -223,10 +234,14 @@ pub struct MaterialDetailResponse {
     pub content: Option<String>,
 }
 
+pub trait MaterialGuardHost: crate::mobile_project_guard::DeviceTokens {
+    fn is_material_ref_guard_test_disabled(&self) -> bool;
+}
+
 #[derive(Clone, Copy)]
 pub struct MaterialGuardContext<'a> {
     pub db: &'a Arc<DeskDb>,
-    pub b2: &'a Batch2State,
+    pub b2: &'a dyn MaterialGuardHost,
     pub data_dir: &'a Path,
     pub actor: &'a str,
     pub bearer_token: Option<&'a str>,
@@ -302,25 +317,27 @@ struct ReadMaterialSnapshot {
     truncated: bool,
     preview_available: bool,
     content: Option<String>,
+    binary: Option<Vec<u8>>,
 }
 
 struct ProtectedScope {
     data_dir_folded: String,
-    protected_login_dirs: Vec<String>,
+    login_guard: LoginGuard,
     protected_dir_ids: BTreeSet<DirIdentity>,
 }
 
 impl ProtectedScope {
     fn for_data_dir(data_dir: &Path) -> Self {
-        let resolved_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let home = std::env::var("HOME").ok();
+        Self::for_data_dir_and_home(data_dir, home.as_deref())
+    }
+
+    fn for_data_dir_and_home(data_dir: &Path, home: Option<&str>) -> Self {
+        let resolved_data =
+            resolve_path_for_policy_strict(data_dir).unwrap_or_else(|| data_dir.to_path_buf());
         let data_dir_folded =
             fold_path_case(&normalize_slash_path(&resolved_data.to_string_lossy()));
-        let home = std::env::var("HOME").ok();
-        let protected_login_dirs = collect_protected_login_dirs_from_env(
-            Some(&resolved_data),
-            home.as_deref(),
-            STANDARD_PROVIDER_HOME_ENV_VARS,
-        );
+        let login_guard = LoginGuard::for_home(&resolved_data, home);
         let mut protected_dir_ids = BTreeSet::new();
         for candidate in [
             data_dir.to_path_buf(),
@@ -332,25 +349,29 @@ impl ProtectedScope {
                 protected_dir_ids.insert(id);
             }
         }
-        for dir in &protected_login_dirs {
+        for dir in &login_guard.resolved_dirs {
             if let Some(id) = dir_identity_for_existing_path(Path::new(dir)) {
                 protected_dir_ids.insert(id);
             }
         }
         Self {
             data_dir_folded,
-            protected_login_dirs,
+            login_guard,
             protected_dir_ids,
         }
     }
 
     fn is_abs_target_protected(&self, canon_target: &Path) -> bool {
-        let target_norm = normalize_slash_path(&canon_target.to_string_lossy());
+        let Some(usual_target) = usual_path_spelling(canon_target) else {
+            return true;
+        };
+        let target_norm = normalize_slash_path(&usual_target.to_string_lossy());
         let target_folded = fold_path_case(&target_norm);
         if path_equals_or_under_folded(&target_folded, &self.data_dir_folded) {
             return true;
         }
-        is_protected_write_target(&target_norm, &self.protected_login_dirs)
+        self.login_guard.blocks_by_name(canon_target)
+            || is_protected_write_target(&target_norm, &self.login_guard.resolved_dirs)
     }
 
     fn is_dir_identity_protected(&self, id: DirIdentity) -> bool {
@@ -364,7 +385,18 @@ fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp
 }
 
-fn bad_request(message: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+pub struct MaterialRouteContext<'a> {
+    pub db: &'a Arc<DeskDb>,
+    pub actor: &'a str,
+    pub bearer_token: Option<&'a str>,
+    pub data_dir: &'a Path,
+    pub mobile_tokens: &'a dyn crate::mobile_project_guard::DeviceTokens,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub raw_query: Option<&'a str>,
+}
+
+fn bad_request(message: &str, ctx: &MaterialRouteContext<'_>) -> Response<Full<Bytes>> {
     json_error_opts(
         StatusCode::BAD_REQUEST,
         "invalid_request",
@@ -536,6 +568,9 @@ fn pin_project_root(
     project_root: &Path,
     scope: &ProtectedScope,
 ) -> Result<(PinnedDirHandle, PathBuf), MaterialFsError> {
+    if scope.login_guard.blocks_by_name(project_root) {
+        return Err(MaterialFsError::PermissionDenied);
+    }
     let (handle, canon_root) =
         PinnedDirHandle::open_trusted_root_with_visitor(project_root, |_ancestor_path, dir_id| {
             if scope.is_dir_identity_protected(dir_id) {
@@ -706,6 +741,20 @@ fn read_safe_material_from_pinned_root_with_hook<F>(
     canon_root: &Path,
     scope: &ProtectedScope,
     rel_posix: &str,
+    on_step: F,
+) -> Result<ReadMaterialSnapshot, MaterialFsError>
+where
+    F: FnMut(&str),
+{
+    read_pinned_material(root_handle, canon_root, scope, rel_posix, 0, on_step)
+}
+
+fn read_pinned_material<F>(
+    root_handle: &PinnedDirHandle,
+    canon_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+    keep_binary_bytes: usize,
     mut on_step: F,
 ) -> Result<ReadMaterialSnapshot, MaterialFsError>
 where
@@ -752,6 +801,7 @@ where
 
     let mut hasher = Sha256::new();
     let mut preview_buf = Vec::with_capacity(MAX_PREVIEW_BYTES.min(size_bytes as usize));
+    let mut kept = Vec::new();
     let mut chunk = [0u8; 16_384];
     let mut total_read: u64 = 0;
     loop {
@@ -770,6 +820,9 @@ where
             let take = (MAX_PREVIEW_BYTES - preview_buf.len()).min(n);
             preview_buf.extend_from_slice(&chunk[..take]);
         }
+        if total_read <= keep_binary_bytes as u64 {
+            kept.extend_from_slice(&chunk[..n]);
+        }
     }
 
     let sha256 = format_sha256_lower_hex(&hasher.finalize());
@@ -781,6 +834,8 @@ where
         .map(|t| sanitize_plain_text(t, MAX_EXCERPT_CHARS))
         .unwrap_or_default();
     let preview_available = preview_text.is_some();
+    let binary = (!preview_available && total_read > 0 && total_read <= keep_binary_bytes as u64)
+        .then_some(kept);
     let truncated = match preview_text.as_ref() {
         Some(text) => total_read > text.len() as u64,
         None => total_read > MAX_PREVIEW_BYTES as u64,
@@ -798,6 +853,7 @@ where
         truncated,
         preview_available,
         content: preview_text,
+        binary,
     })
 }
 
@@ -806,15 +862,25 @@ fn read_safe_material_file(
     scope: &ProtectedScope,
     rel_posix: &str,
 ) -> Result<ReadMaterialSnapshot, MaterialFsError> {
+    read_safe_material_keeping_binary(project_root, scope, rel_posix, 0)
+}
+
+fn read_safe_material_keeping_binary(
+    project_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+    keep_binary_bytes: usize,
+) -> Result<ReadMaterialSnapshot, MaterialFsError> {
     if validate_rel_posix_path(rel_posix).is_none() || is_forbidden_material_rel_path(rel_posix) {
         return Err(MaterialFsError::PermissionDenied);
     }
     let (root_handle, canon_root) = pin_project_root(project_root, scope)?;
-    read_safe_material_from_pinned_root_with_hook(
+    read_pinned_material(
         &root_handle,
         &canon_root,
         scope,
         rel_posix,
+        keep_binary_bytes,
         |_| {},
     )
 }
@@ -978,10 +1044,10 @@ fn list_project_materials_on_disk(
 
 fn decode_project_id(
     raw: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
+        .map_err(|_| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
     let trimmed = decoded.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
@@ -997,7 +1063,7 @@ fn decode_project_id(
 
 fn match_materials_route(
     trimmed: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Option<Result<MaterialsRoute, Box<Response<Full<Bytes>>>>> {
     let rest = trimmed.strip_prefix("/projects/")?;
     let (raw_pid, tail) = rest.split_once('/')?;
@@ -1009,7 +1075,7 @@ fn match_materials_route(
     if let Some(raw_material_id) = tail.strip_prefix("materials/") {
         return Some(decode_project_id(raw_pid, ctx).map(|project_id| {
             let material_id = crate::auth::decode_uri_component_strict(raw_material_id.as_bytes())
-                .unwrap_or_else(|()| raw_material_id.to_string());
+                .unwrap_or_else(|_| raw_material_id.to_string());
             MaterialsRoute::Detail {
                 project_id,
                 material_id,
@@ -1028,7 +1094,7 @@ fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
 
 fn parse_limit_param(
     raw_query: Option<&str>,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<usize, Box<Response<Full<Bytes>>>> {
     let Some(raw) = query_param(raw_query, "limit") else {
         return Ok(DEFAULT_MATERIALS_LIMIT);
@@ -1056,7 +1122,7 @@ fn parse_limit_param(
 fn parse_bool_param(
     raw_query: Option<&str>,
     key: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<bool, Box<Response<Full<Bytes>>>> {
     let Some(raw) = query_param(raw_query, key) else {
         return Ok(false);
@@ -1074,10 +1140,10 @@ fn parse_bool_param(
 fn enforce_project_materials_access(
     project_id: &str,
     for_send: bool,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
     if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
+        let Some(verified) = ctx.mobile_tokens.verify_cds_token(bearer) else {
             return Err(Box::new(json_error_opts(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1095,19 +1161,21 @@ fn enforce_project_materials_access(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == project_id)
-        {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "project_forbidden",
-                "This session is not permitted to access this project.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
+        if !verified.allowed_project_ids.is_empty() {
+            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ));
+            let aliases =
+                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+            if !scope.allows(Some(project_id), &aliases) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "project_forbidden",
+                    "This session is not permitted to access this project.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
         }
         if for_send && verified.scope == SCOPE_MOBILE_READONLY {
             return Err(Box::new(json_error_opts(
@@ -1134,7 +1202,7 @@ fn enforce_project_materials_access(
 pub async fn handle(
     method: &Method,
     trimmed: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &MaterialRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let matched = match_materials_route(trimmed, ctx)?;
     if !matches!(*method, Method::GET | Method::HEAD) {
@@ -1150,7 +1218,6 @@ pub async fn handle(
         Ok(route) => route,
         Err(resp) => return Some(*resp),
     };
-    let b1 = ctx.as_batch1();
 
     match route {
         MaterialsRoute::List { project_id } => {
@@ -1176,7 +1243,7 @@ pub async fn handle(
             .await
             {
                 Ok(p) => p,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(db_error_response_opts(err, ctx.csp_host, ctx.skip_csp)),
             };
             let project_root = PathBuf::from(&project.path);
             let data_dir = ctx.data_dir.to_path_buf();
@@ -1245,7 +1312,7 @@ pub async fn handle(
             .await
             {
                 Ok(p) => p,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(db_error_response_opts(err, ctx.csp_host, ctx.skip_csp)),
             };
             let Some(rel_posix) = decode_material_id(&material_id) else {
                 return Some(json_error_opts(
@@ -1491,10 +1558,21 @@ fn verify_recipient_match_on_db(
             msg.to_string(),
         )
     };
+    let aliases = Registry::aliases(db).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            err.to_string(),
+        )
+    })?;
+    let material_project_id = aliases.stored_id(material_project_id);
+    let is_other_project = |id: &str| aliases.stored_id(id) != material_project_id;
     match target {
         MaterialSendTarget::SessionCreate { target_project_id } => {
-            if target_project_id.map(str::trim).filter(|s| !s.is_empty())
-                != Some(material_project_id)
+            if target_project_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(is_other_project)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the target session project.",
@@ -1507,7 +1585,7 @@ fn verify_recipient_match_on_db(
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
-                && bp != material_project_id
+                && is_other_project(bp)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the request projectId.",
@@ -1521,7 +1599,12 @@ fn verify_recipient_match_on_db(
                     other.to_string(),
                 ),
             })?;
-            if session.project_id.as_deref().map(str::trim) != Some(material_project_id) {
+            if session
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(is_other_project)
+            {
                 return Err(mismatch(
                     "materialRef.projectId does not match the existing session's bound project.",
                 ));
@@ -1533,7 +1616,7 @@ fn verify_recipient_match_on_db(
             project_name,
         } => {
             if let Some(tpid) = target_project_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if tpid != material_project_id {
+                if is_other_project(tpid) {
                     return Err(mismatch(
                         "materialRef.projectId does not match targetProjectId.",
                     ));
@@ -1549,7 +1632,7 @@ fn verify_recipient_match_on_db(
                     )
                 })?;
                 if let [only] = matches.as_slice()
-                    && only.id == material_project_id
+                    && !is_other_project(&only.id)
                 {
                     return Ok(());
                 }
@@ -1563,7 +1646,7 @@ fn verify_recipient_match_on_db(
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
-                && bp != material_project_id
+                && is_other_project(bp)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the request projectId.",
@@ -1588,7 +1671,7 @@ fn verify_recipient_match_on_db(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && bot_pid != material_project_id
+                && is_other_project(bot_pid)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the target bot's bound project.",
@@ -1604,7 +1687,7 @@ fn verify_recipient_match_on_db(
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
-                && bp != material_project_id
+                && is_other_project(bp)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the request projectId.",
@@ -1648,7 +1731,7 @@ fn verify_recipient_match_on_db(
                     ));
                 };
                 if let Some(bpid) = bound_pid
-                    && bpid != material_project_id
+                    && is_other_project(bpid)
                 {
                     return Err(mismatch(
                         "materialRef.projectId does not match the targeted room bot's project.",
@@ -1679,16 +1762,16 @@ fn verify_recipient_match_on_db(
             if let Some(coord_id) = snap.coordinator_bot_id.as_deref()
                 && let Some((_, Some(coord_pid))) =
                     active_members.iter().find(|(id, _)| id == coord_id)
-                && coord_pid != material_project_id
+                && is_other_project(coord_pid)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the room coordinator bot's project.",
                 ));
             }
-            if active_members.iter().any(|(_, pid)| {
-                pid.as_deref()
-                    .is_some_and(|bpid| bpid != material_project_id)
-            }) {
+            if active_members
+                .iter()
+                .any(|(_, pid)| pid.as_deref().is_some_and(is_other_project))
+            {
                 return Err(mismatch(
                     "materialRef.projectId conflicts with a targeted active room bot's bound project.",
                 ));
@@ -1702,16 +1785,29 @@ pub async fn verify_material_ref_for_send(
     ctx: &MaterialGuardContext<'_>,
     body: &Value,
     target: MaterialSendTarget<'_>,
-) -> Result<(), Box<Response<Full<Bytes>>>> {
+) -> Result<Option<VerifiedMaterial>, Box<Response<Full<Bytes>>>> {
     if body.get("materialRef").is_none_or(Value::is_null) {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(resp) = material_ref_guard_capability_rejection(ctx) {
         return Err(Box::new(resp));
     }
     let Some(material_ref) = parse_material_ref(body, ctx)? else {
-        return Ok(());
+        return Ok(None);
     };
+    let aliases = match run_db(ctx.db, Registry::aliases).await {
+        Ok(aliases) => aliases,
+        Err(err) => {
+            return Err(Box::new(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                &err.to_string(),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+    };
+    let stored_project_id = aliases.stored_id(&material_ref.project_id).to_string();
 
     if ctx.actor == SCOPE_MOBILE_READONLY {
         return Err(Box::new(json_error_opts(
@@ -1750,12 +1846,10 @@ pub async fn verify_material_ref_for_send(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == &material_ref.project_id)
-        {
+        let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+            verified.allowed_project_ids,
+        ));
+        if !scope.allows(Some(&stored_project_id), &aliases) {
             return Err(Box::new(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "project_forbidden",
@@ -1785,7 +1879,7 @@ pub async fn verify_material_ref_for_send(
         )));
     }
 
-    let pid_lookup = material_ref.project_id.clone();
+    let pid_lookup = stored_project_id.clone();
     let project_path = match run_db(ctx.db, move |db| {
         let project = db.get_project(&pid_lookup)?;
         if project.archived_at.is_some() {
@@ -1820,7 +1914,12 @@ pub async fn verify_material_ref_for_send(
     let rel_for_fs = rel_posix.clone();
     let read_res = tokio::task::spawn_blocking(move || {
         let scope = ProtectedScope::for_data_dir(&data_dir);
-        read_safe_material_file(&project_path, &scope, &rel_for_fs)
+        read_safe_material_keeping_binary(
+            &project_path,
+            &scope,
+            &rel_for_fs,
+            MAX_SINGLE_ATTACHMENT_BYTES,
+        )
     })
     .await;
 
@@ -1865,7 +1964,7 @@ pub async fn verify_material_ref_for_send(
         )));
     }
 
-    let mat_pid = material_ref.project_id.clone();
+    let mat_pid = stored_project_id.clone();
     let owned_target = OwnedSendTarget::from_ref(target);
     let recipient_res = run_db(ctx.db, move |db| {
         Ok(verify_recipient_match_on_db(
@@ -1908,7 +2007,15 @@ pub async fn verify_material_ref_for_send(
         )));
     }
 
-    Ok(())
+    Ok(Some(VerifiedMaterial::new(
+        MaterialRef {
+            id: material_ref.id,
+            project_id: stored_project_id,
+            sha256: material_ref.sha256,
+            kind: material_ref.kind,
+        },
+        &live,
+    )))
 }
 
 enum OwnedSendTarget {
@@ -2288,6 +2395,141 @@ mod tests {
             Some(MaterialFsError::PermissionDenied)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_scope_blocks_every_registered_provider_settings_dir_under_home() {
+        for name in crate::providers::registered_descriptors()
+            .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
+        {
+            assert!(super::is_forbidden_material_rel_path(name), "{name}");
+            assert!(!super::is_forbidden_material_rel_path(&format!(
+                "docs/{name}.md"
+            )));
+        }
+        let root = std::env::temp_dir().join(format!(
+            "af-material-provider-scope-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let home_path = root.join("home");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+        let settings_dir = home_path.join(".synthetic");
+        let store_dir = home_path.join(".synthetic-store");
+        let linked_store_dir = root.join("linked-store");
+        for dir in [
+            &settings_dir,
+            &store_dir,
+            &linked_store_dir,
+            &home_path.join(".config"),
+        ] {
+            fs::create_dir_all(dir).expect("create home dir");
+        }
+        std::os::unix::fs::symlink(&linked_store_dir, home_path.join(".config/synthetic"))
+            .expect("link store dir");
+        let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home_path.to_str());
+        let login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
+            &data_dir,
+            home_path.to_str(),
+        );
+        let resolved_home = fs::canonicalize(&home_path).expect("canonicalize home");
+        for descriptor in crate::providers::registered_descriptors() {
+            for dir in descriptor.private_home_dirs() {
+                let resolved_root =
+                    super::normalize_slash_path(&resolved_home.join(dir).to_string_lossy());
+                let login = login_dirs
+                    .iter()
+                    .find(|login| {
+                        **login == resolved_root || login.starts_with(&format!("{resolved_root}/"))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} missing protected login dir under {resolved_root}: {login_dirs:?}",
+                            descriptor.id
+                        )
+                    });
+                let sample = std::path::PathBuf::from(login).join("token.json");
+                assert!(
+                    scope.is_abs_target_protected(&sample),
+                    "{} should be protected: {}",
+                    descriptor.id,
+                    sample.display()
+                );
+                let sibling =
+                    std::path::PathBuf::from(format!("{resolved_root}-notes")).join("readme.md");
+                assert!(
+                    !scope.is_abs_target_protected(&sibling),
+                    "{} sibling should stay allowed: {}",
+                    descriptor.id,
+                    sibling.display()
+                );
+            }
+        }
+        let known = |dir: &std::path::Path| {
+            super::dir_identity_for_existing_path(dir)
+                .is_some_and(|id| scope.is_dir_identity_protected(id))
+        };
+        assert!(known(&settings_dir));
+        assert!(!known(&store_dir));
+        for rejected in [
+            store_dir.clone(),
+            store_dir.join("missing"),
+            linked_store_dir,
+        ] {
+            assert_eq!(
+                pin_project_root(&rejected, &scope).err(),
+                Some(MaterialFsError::PermissionDenied),
+                "{}",
+                rejected.display()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            fs::create_dir_all(resolved_home.join("notes")).expect("create notes dir");
+            let resolved_data = fs::canonicalize(&data_dir).expect("canonicalize data_dir");
+            let spelled_data = format!("/System/Volumes/Data{}", resolved_data.display());
+            let spelled_scope = ProtectedScope::for_data_dir_and_home(
+                std::path::Path::new(&spelled_data),
+                home_path.to_str(),
+            );
+            for data_scope in [&scope, &spelled_scope] {
+                for target in [
+                    resolved_data.join("a.md"),
+                    format!("{spelled_data}/a.md").into(),
+                ] {
+                    assert!(
+                        data_scope.is_abs_target_protected(&target),
+                        "{}",
+                        target.display()
+                    );
+                }
+            }
+            for (dir, protected) in [
+                (".synthetic", true),
+                (".synthetic-store", true),
+                ("notes", false),
+            ] {
+                let usual = resolved_home.join(dir);
+                let on_data_volume =
+                    std::path::PathBuf::from(format!("/System/Volumes/Data{}", usual.display()));
+                assert_eq!(
+                    pin_project_root(&on_data_volume, &scope).err(),
+                    protected.then_some(MaterialFsError::PermissionDenied),
+                    "{dir}"
+                );
+                for prefix in ["/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+                    let target =
+                        std::path::PathBuf::from(format!("{prefix}{}/a.md", usual.display()));
+                    assert_eq!(
+                        scope.is_abs_target_protected(&target),
+                        protected,
+                        "{}",
+                        target.display()
+                    );
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

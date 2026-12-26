@@ -86,15 +86,16 @@ export function ComposerBox({
   onKeyDown,
   onCaret,
   onOpenSuggestions,
+  onPrefetchSuggestions,
   textareaRef,
   focusOnMount,
   newConversation = false,
   combobox,
   menu,
-  aboveBox,
   pinnedBanner,
   hasOverflow = false,
   contextSession,
+  toolItems,
   options,
   actions,
   footer,
@@ -110,15 +111,16 @@ export function ComposerBox({
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   onCaret?: (caret: number) => void;
   onOpenSuggestions?: () => void;
+  onPrefetchSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   focusOnMount?: boolean;
   newConversation?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   hasOverflow?: boolean;
   contextSession?: Session;
+  toolItems?: ReactNode;
   options?: ReactNode;
   actions?: ReactNode;
   footer?: ReactNode;
@@ -137,6 +139,7 @@ export function ComposerBox({
   );
   const storageWarning = useComposerStore((s) => s.storageWarning);
   const locked = useConnectionStore(draftsLocked);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const epoch = useComposerDraftAuthEpoch();
   const { setText, addAttachments, removeAttachment, clearPendingFocus } =
     useComposerStore.getState();
@@ -186,6 +189,7 @@ export function ComposerBox({
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
   const initialFocusDoneRef = useRef(false);
+  const autoFocusingRef = useRef(false);
   const composingRef = useRef(false);
   const bindTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
@@ -217,7 +221,12 @@ export function ComposerBox({
         return;
       }
       initialFocusDoneRef.current = true;
-      node.focus({ preventScroll: true });
+      autoFocusingRef.current = true;
+      try {
+        node.focus({ preventScroll: true });
+      } finally {
+        autoFocusingRef.current = false;
+      }
     },
     [draftKey, focusOnMount, locked, newConversation, ref],
   );
@@ -276,7 +285,7 @@ export function ComposerBox({
     }
     if (!shouldFocus) return;
     const field = ref.current;
-    if (!isSafelyFocusable(field) || hasOpenModalDialog()) return;
+    if (!isSafelyFocusable(field) || hasOpenModalDialog(field)) return;
     field.focus();
     const end = field.value.length;
     field.setSelectionRange(end, end);
@@ -323,7 +332,6 @@ export function ComposerBox({
     <div className="message-dock voice-composer">
       <div className="relative">
         {!activeVoice && menu}
-        {aboveBox ? <div className="message-above">{aboveBox}</div> : null}
         {pinnedBanner ? (
           <div
             data-testid="composer-pinned-banner"
@@ -373,11 +381,20 @@ export function ComposerBox({
             ref={bindTextareaRef}
             value={draft.text}
             rows={1}
+            onPointerDown={() => {
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
+            }}
+            onClick={() => {
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
+            }}
             onFocus={() => {
               if (newConversation && isCoarsePointer()) {
                 forgetComposerFocus(draftKey);
               } else {
                 rememberComposerFocus(draftKey);
+              }
+              if (!autoFocusingRef.current && !locked && !viewOnly) {
+                onPrefetchSuggestions?.();
               }
             }}
             onBlur={() => forgetComposerFocus(draftKey)}
@@ -451,6 +468,7 @@ export function ComposerBox({
                 source={{ session: contextSession }}
                 recording={activeVoice}
                 onAttach={() => fileInput.current?.click()}
+                items={toolItems}
                 overflow={
                   hasOverflow && narrow
                     ? {
@@ -463,6 +481,7 @@ export function ComposerBox({
             ) : (
               <ComposerToolsMenu
                 onAttach={() => fileInput.current?.click()}
+                items={toolItems}
                 overflow={
                   !activeVoice && hasOverflow && narrow
                     ? {

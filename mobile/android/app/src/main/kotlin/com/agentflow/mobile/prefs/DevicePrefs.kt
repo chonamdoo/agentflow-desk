@@ -64,6 +64,13 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         mutable.value = mutable.value.copy(displayMode = mode)
     }
 
+    fun hiddenUpdateVersion(): String? =
+        runCatching { prefs.getString("app_update_hidden_version", null) }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    fun setHiddenUpdateVersion(version: String?) {
+        prefs.edit().putString("app_update_hidden_version", version).apply()
+    }
+
     fun pinnedSessions(hostId: String): Set<String> = prefs.getStringSet("pinned_sessions:$hostId", emptySet()).orEmpty()
 
     fun setPinnedSessions(hostId: String, ids: Set<String>) {
@@ -74,6 +81,17 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
 
     fun setNotifiedApprovalIds(ids: Set<String>) {
         prefs.edit().putStringSet("notified_approvals", ids).apply()
+    }
+
+    fun lastConversation(hostId: String): Pair<String, String>? {
+        val raw = prefs.getString("last_conversation:$hostId", null) ?: return null
+        val sep = raw.indexOf('\t')
+        if (sep <= 0 || sep >= raw.lastIndex) return null
+        return raw.substring(0, sep) to raw.substring(sep + 1)
+    }
+
+    fun setLastConversation(hostId: String, projectId: String, sessionId: String) {
+        prefs.edit().putString("last_conversation:$hostId", "$projectId\t$sessionId").apply()
     }
 
     private fun update(key: String, value: Boolean, transform: (DevicePrefsState) -> DevicePrefsState) {

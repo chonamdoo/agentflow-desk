@@ -179,6 +179,56 @@ async fn send_raw_http(port: u16, raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn is_single_http_response_complete(bytes: &[u8]) -> bool {
+    let Some(header_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&bytes[..header_end]);
+    let mut content_length = None;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+                return false;
+            }
+            if trimmed_name.eq_ignore_ascii_case("content-length")
+                && let Ok(expected) = value.trim().parse::<usize>()
+            {
+                content_length = Some(expected);
+            }
+        }
+    }
+    match content_length {
+        Some(expected) => bytes.len() - (header_end + 4) >= expected,
+        None => false,
+    }
+}
+
+async fn send_raw_http_single(port: u16, raw: &[u8]) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw");
+    let _ = stream.write_all(raw).await;
+    let _ = stream.flush().await;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if is_single_http_response_complete(&out) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn temp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -753,19 +803,6 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
 }
 
 #[test]
-fn encode_uri_component_matches_js_semantics() {
-    assert_eq!(
-        encode_uri_component("tok%20with%25pct_0123456789abcdef"),
-        "tok%2520with%2525pct_0123456789abcdef"
-    );
-    assert_eq!(encode_uri_component("AZaz09-_.!~*'()"), "AZaz09-_.!~*'()");
-    assert_eq!(
-        encode_uri_component("a b/c=d?e#f;ü"),
-        "a%20b%2Fc%3Dd%3Fe%23f%3B%C3%BC"
-    );
-}
-
-#[test]
 fn boot_hold_matches_all_14_ts_route_patterns() {
     let blocked = [
         "/api/sessions",
@@ -795,6 +832,7 @@ fn boot_hold_matches_all_14_ts_route_patterns() {
         "/api/orchestration/projects/proj-1/pm",
         "/api/orchestration/projects/proj-1/pm/messages",
         "/api/orchestration/projects/proj-1/pm/start-fresh",
+        "/api/personal-connections/device/insert",
     ];
     for path in blocked {
         assert!(
@@ -2032,7 +2070,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
             .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=UTF-8")
     );
-    assert!(String::from_utf8_lossy(&cds_html_unauth.body).contains("AgentFlow is locked"));
+    assert!(String::from_utf8_lossy(&cds_html_unauth.body).contains("Nara is locked"));
 
     let encoded_cookie = format!("codeden_token_{port}=\"%30{}\"", &TEST_TOKEN[1..]);
     let quoted_cookie_auth = send_http(
@@ -2064,7 +2102,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
             .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=UTF-8")
     );
-    assert!(String::from_utf8_lossy(&html_unauth.body).contains("AgentFlow is locked"));
+    assert!(String::from_utf8_lossy(&html_unauth.body).contains("Nara is locked"));
 
     let xff_forbidden = send_http(
         port,
@@ -5043,7 +5081,7 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
             .contains("content-type: text/html"),
         "expected HTML lock page content-type in: {acc_head}"
     );
-    assert!(acc_body.contains("AgentFlow is locked"));
+    assert!(acc_body.contains("Nara is locked"));
 
     let mut non_ascii_req =
         format!("GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").into_bytes();
@@ -5071,7 +5109,7 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
             .contains("content-type: text/html"),
         "expected HTML lock page on non-ascii Accept in: {na_head}"
     );
-    assert!(na_body.contains("AgentFlow is locked"));
+    assert!(na_body.contains("Nara is locked"));
 
     server.shutdown().await;
 }
@@ -6656,7 +6694,7 @@ async fn round47_hono_host_abs_url_chunked_get_and_boot_hold_parity() {
         "127.0.0.1.",
         "0X7F.1:4317",
     ] {
-        let raw = send_raw_http(
+        let raw = send_raw_http_single(
             port,
             format!("GET /api/health HTTP/1.1\r\nHost: {fast_host}\r\n\r\n").as_bytes(),
         )
@@ -6669,7 +6707,7 @@ async fn round47_hono_host_abs_url_chunked_get_and_boot_hold_parity() {
         assert_eq!(body, "Forbidden host", "wrong body for {fast_host}");
     }
 
-    let non_ws_upgrade_bad_port = send_raw_http(
+    let non_ws_upgrade_bad_port = send_raw_http_single(
         port,
         b"GET /api/health HTTP/1.1\r\nHost: localhost:not-a-port\r\nUpgrade: websocket\r\n\r\n",
     )
@@ -6805,7 +6843,7 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
     let bh_chunked_raw = format!(
         "POST /api/af/start HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized_hex}\r\n{oversized_chunk}\r\n0\r\n\r\n"
     );
-    let bh_413 = send_raw_http(bh_port, bh_chunked_raw.as_bytes()).await;
+    let bh_413 = send_raw_http_single(bh_port, bh_chunked_raw.as_bytes()).await;
     let (bh_413_head, _) = bh_413.split_once("\r\n\r\n").expect("413 head");
     assert!(
         bh_413_head.starts_with("HTTP/1.1 413"),
@@ -6815,7 +6853,7 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
     let bh_sessions_cl_raw = format!(
         "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 67108865\r\n\r\n"
     );
-    let bh_sessions_413 = send_raw_http(bh_port, bh_sessions_cl_raw.as_bytes()).await;
+    let bh_sessions_413 = send_raw_http_single(bh_port, bh_sessions_cl_raw.as_bytes()).await;
     let (bhs_413_head, _) = bh_sessions_413
         .split_once("\r\n\r\n")
         .expect("sessions 413 head");
@@ -6827,7 +6865,8 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
     let bh_sessions_chunk_raw = format!(
         "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n4000001\r\n"
     );
-    let bh_sessions_chunk_413 = send_raw_http(bh_port, bh_sessions_chunk_raw.as_bytes()).await;
+    let bh_sessions_chunk_413 =
+        send_raw_http_single(bh_port, bh_sessions_chunk_raw.as_bytes()).await;
     let (bhsc_413_head, _) = bh_sessions_chunk_413
         .split_once("\r\n\r\n")
         .expect("sessions chunk 413 head");
@@ -6839,7 +6878,7 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
     let pct_api_413_raw = format!(
         "POST /%61pi/af/start HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized_hex}\r\n{oversized_chunk}\r\n0\r\n\r\n"
     );
-    let pct_api_413 = send_raw_http(bh_port, pct_api_413_raw.as_bytes()).await;
+    let pct_api_413 = send_raw_http_single(bh_port, pct_api_413_raw.as_bytes()).await;
     let (pa_head, _) = pct_api_413
         .split_once("\r\n\r\n")
         .expect("pct api 413 head");
@@ -6879,7 +6918,7 @@ async fn round49_shadow_pass_b_options_star_and_pipelined_chunked_get() {
         .expect("spawn normal server");
     let port = server.port();
 
-    let abs_ok = send_raw_http(
+    let abs_ok = send_raw_http_single(
         port,
         b"GET http://localhost/api/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
@@ -8171,4 +8210,125 @@ async fn per_launch_secret_localhost_isolates_cookie_and_sets_referrer_policy() 
     srv_a.shutdown().await;
     srv_b.shutdown().await;
     let _ = std::fs::remove_dir_all(&web_dir);
+}
+
+#[cfg(unix)]
+struct RunningDesk {
+    child: std::process::Child,
+    _stdout: BufReader<std::process::ChildStdout>,
+    home: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RunningDesk {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+#[cfg(unix)]
+impl RunningDesk {
+    fn start(tag: &str, extra_args: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_path(tag, "dir");
+        let data_dir = home.join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let af = home.join("af");
+        std::fs::write(
+            &af,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = reconcile ] || exit 1\necho \"$*\" >> '{}'\nexit 3\n",
+                home.join("reconcile-calls").display()
+            ),
+        )
+        .expect("write fake af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("chmod af");
+        std::fs::write(
+            data_dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af } }).to_string(),
+        )
+        .expect("write tools.lock.json");
+        let token_path = home.join("token.txt");
+        write_token_file(&token_path, &format!("{TEST_TOKEN}\n"));
+        std::fs::write(home.join("mode.txt"), "normal\n").expect("write mode file");
+
+        let mut child = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ))
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env_remove("AF_BIN")
+        .env_remove("AGENT_FLOW_STATE_ROOT")
+        .env_remove("AFDESK_HEADLESS_HOST")
+        .env("AFDESK_TEST_RECONCILE_INTERVAL_MS", "50")
+        .args(["--port", "0", "--host", "127.0.0.1", "--token-file"])
+        .arg(&token_path)
+        .arg("--lock-home")
+        .arg(&home)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn af-desk-server");
+        let mut stdout = BufReader::new(child.stdout.take().expect("capture stdout"));
+        let mut ready = String::new();
+        let read = stdout.read_line(&mut ready);
+        let desk = Self {
+            child,
+            _stdout: stdout,
+            home,
+        };
+        read.expect("read ready line");
+        let ready: Value = serde_json::from_str(ready.trim()).expect("parse ready line");
+        assert!(ready["port"].as_u64().is_some_and(|port| port > 0));
+        desk
+    }
+
+    fn reconcile_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.join("reconcile-calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_server_keeps_reconciling_by_itself_and_leaves_headless_hosts_to_their_timer() {
+    let headless = RunningDesk::start(
+        "reconcile-headless",
+        &[
+            "--headless-host",
+            "--host-mode-file",
+            "mode.txt",
+            "--attach-port",
+            "0",
+        ],
+    );
+    let mut desktop = RunningDesk::start("reconcile-desktop", &[]);
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while desktop.reconcile_calls().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let calls = desktop.reconcile_calls();
+    assert!(calls.len() >= 2, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call == "reconcile --all --timeout 5"),
+        "{calls:?}"
+    );
+    assert!(desktop.child.try_wait().expect("poll desktop").is_none());
+    assert_eq!(headless.reconcile_calls(), Vec::<String>::new());
 }

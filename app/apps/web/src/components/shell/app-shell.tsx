@@ -1,9 +1,9 @@
-import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
+import { NARA_DOCK_WIDTH, NaraSheetGuardProvider, useNaraSheetGuard } from "@/components/nara";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dialog";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
@@ -14,13 +14,24 @@ import { BrandLogo } from "@/components/ui/brand-logo";
 import { Button } from "@/components/ui/button";
 import { DecisionMetricsProvider } from "@/components/ui/decision-metrics-summary";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
+import {
+  RightPanel,
+  SessionPipStrip,
+  SessionRightStack,
+  useRightPanelAutoOpen,
+} from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
+import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { cn } from "@/lib/utils";
+import {
+  focusParentAfterSheet,
+  keepOpenOnToast,
+  rememberSheetOpener,
+  useToggleRightPanel,
+} from "@/lib/side-chat";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
   RIGHT,
@@ -29,27 +40,27 @@ import {
   useLayoutStore,
 } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
-import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
+import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
-import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
-import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
+import { ProjectTitleMenu } from "./project-title-menu";
 import { ResizeHandle } from "./resize-handle";
 import { useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
+import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
 
-function useFirstRunRedirect(data: Snapshot | undefined) {
+function useFirstRunRedirect() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const pending = data ? !isSetupCompleted(data.settings) : false;
+  const pending = useSnapshotData((s) => !isSetupCompleted(s.settings), false);
   useEffect(() => {
-    if (pending && pathname === "/") void navigate({ to: "/setup" });
+    if (pending && (pathname === "/" || pathname === "/home")) void navigate({ to: "/setup" });
   }, [pending, pathname, navigate]);
 }
 
@@ -79,12 +90,10 @@ function InitialConnection() {
 }
 
 export function AppShell() {
-  const { data, isLoading, failureCount, errorUpdatedAt } = useSnapshot();
+  const { isLoading, failureCount, errorUpdatedAt } = useSnapshot();
   const offline = useClientDisconnected();
-  const remoteDisconnect = useRemoteDisconnect();
-  useFirstRunRedirect(data);
-  const waiting =
-    isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline && !remoteDisconnect;
+  useFirstRunRedirect();
+  const waiting = isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline;
   const [entered, setEntered] = useState(!waiting);
   if (!waiting && !entered) setEntered(true);
   return (
@@ -94,7 +103,9 @@ export function AppShell() {
         <InitialConnection />
       ) : (
         <DecisionMetricsProvider>
-          <Workspace remoteDisconnect={remoteDisconnect} />
+          <NaraSheetGuardProvider>
+            <Workspace />
+          </NaraSheetGuardProvider>
         </DecisionMetricsProvider>
       )}
     </>
@@ -106,7 +117,7 @@ export function AppShell() {
  * (§13). On phones and portrait tablets the sidebar is a drawer and the right panel a
  * full-screen sheet; touch tablets in landscape keep the icon rail and an overlay panel.
  */
-function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDisconnect | null }) {
+function Workspace() {
   const layout = useLayoutStore();
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
@@ -119,15 +130,52 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
   const sessionId =
     params.sessionId ??
-    (pathname === "/" ? orchestrator?.id : pmProjectId ? pmSession?.id : undefined);
+    (pathname === "/home" ? orchestrator?.id : pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
-  const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
+  const togglePanel = useToggleRightPanel();
+  const tab = useRouterState({
+    select: (s) => {
+      const search = s.location.search as { tab?: string; archived?: boolean };
+      return search.tab ?? (search.archived ? "work" : undefined);
+    },
+  });
+  const projectChatId =
+    (tab ?? "chat") === "chat" && pathname.replace(/\/$/, "") === `/projects/${params.projectId}`
+      ? params.projectId
+      : undefined;
+  const projectChat = useRoleSession("pm", projectChatId ?? null);
+  const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const hasSideChat = Boolean(
+    sideChatParentId && layout.sideChat?.parentSessionId === sideChatParentId,
+  );
+  const routeProject = useProject(params.projectId);
+  const routeSession = params.sessionId ? currentSession : undefined;
   useEffect(() => {
-    layout.setActiveRightSessionId(sessionId ?? null);
-  }, [sessionId, layout.setActiveRightSessionId]);
+    layout.setActiveRightSessionId(sideChatParentId ?? null);
+    layout.setShellSessionId(sideChatParentId ?? null);
+    layout.rememberConversation((last) =>
+      visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
+    );
+  }, [
+    sideChatParentId,
+    pathname,
+    tab,
+    routeProject,
+    routeSession,
+    layout.setActiveRightSessionId,
+    layout.setShellSessionId,
+    layout.rememberConversation,
+  ]);
+  const releaseShell = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      return () => layout.setShellSessionId(null);
+    },
+    [layout.setShellSessionId],
+  );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
@@ -142,26 +190,46 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     sheetPanels: viewport.sheetPanels,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
-  const isDisconnected = Boolean(remoteDisconnect);
+  const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
+  const panel =
+    sideChatParentId && (hasWorkbench || hasSideChat || hasChild) ? sideChatParentId : null;
+  const sideChatFallback =
+    panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
+  const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
+  const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
+    setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
+  }, []);
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
+  const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
+  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
+  const dockWide =
+    inlineDockOpen &&
+    rightPanelLayout.mode === "inline" &&
+    rightPanelLayout.width >= NARA_DOCK_WIDTH.wideMin;
+  const handleToggleDockWide =
+    rightPanelLayout.mode === "inline" && rightPanelLayout.maxWidth >= NARA_DOCK_WIDTH.wideMin
+      ? () => {
+          const next = dockWide ? NARA_DOCK_WIDTH.default : NARA_DOCK_WIDTH.wide;
+          layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth));
+        }
+      : undefined;
+  const rightSheetGuard = useNaraSheetGuard(
+    Boolean(panel && useSheetPanel && layout.rightSheetOpen),
+    "shell-right-sheet",
+  );
 
   return (
     <div
+      ref={releaseShell}
       data-e810-shell="true"
       data-shell-chrome={effectiveBottomChrome}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
-        <div
-          key="shell-sidebar"
-          inert={isDisconnected || undefined}
-          aria-disabled={isDisconnected || undefined}
-          className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
-        >
+        <div key="shell-sidebar" className="flex shrink-0">
           {collapsed ? (
             <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
           ) : (
@@ -186,24 +254,15 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
       <div className="flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
-          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
-          <RemoteDisconnectBanner disconnect={remoteDisconnect} />
-          <div
-            inert={isDisconnected || undefined}
-            aria-disabled={isDisconnected || undefined}
-            data-testid={isDisconnected ? "remote-disconnected-surface" : undefined}
-            className={cn(
-              "flex min-h-0 flex-1 flex-col",
-              isDisconnected && "pointer-events-none opacity-60",
-            )}
-          >
+          <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
               <div className="pm-start-bar">
                 {shellChrome.isPhone ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
                     <MobileNavButton />
-                    <span className="truncate font-semibold">{pmProject.name}</span>
+                    <ProjectTitleMenu project={pmProject} />
                   </div>
                 ) : (
                   <AmbientTopBar key="shell-top-bar" />
@@ -219,18 +278,34 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
                   </Link>
                 </Button>
               </div>
-            ) : shellChrome.isPhone || isSettingsRoute ? null : (
+            ) : shellChrome.isPhone || isSettingsRoute || hasUnifiedThreadHeader ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
             <HostDisconnectBanner />
             <HostModeBanner />
-            <FirstRunAfBanner />
             <UpdateBanner />
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
-            <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <Outlet />
+            <div
+              key="shell-outlet"
+              data-nara-stack-host={
+                panel && !inlineDockOpen && !viewport.phone ? "true" : undefined
+              }
+              className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <div
+                data-nara-content-slot="true"
+                className="flex min-h-0 flex-1 flex-col overflow-hidden"
+              >
+                <UnifiedHeaderProvider onCountChange={handleUnifiedHeaderCount}>
+                  <Outlet />
+                </UnifiedHeaderProvider>
+              </div>
+              {panel && !inlineDockOpen && !viewport.phone ? (
+                <SessionRightStack sessionId={panel} showOverview={viewportWidth >= 1181} />
+              ) : null}
             </div>
+            {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject ? null : (
                 <AmbientStatusFooter
@@ -250,26 +325,23 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
 
         {panel && useSheetPanel && (
           <Sheet
-            open={layout.rightSheetOpen}
-            onOpenChange={(open) => layout.toggleRight(open, panel)}
+            open={layout.rightSheetOpen && !rightSheetGuard.blocked}
+            onOpenChange={(open) => togglePanel(open, panel)}
           >
             <SheetContent
+              ref={rightSheetGuard.bindRef}
               side="right"
               showCloseButton={false}
+              onOpenAutoFocus={rememberSheetOpener}
+              onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
+              onInteractOutside={keepOpenOnToast}
             >
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
-              <div
-                inert={isDisconnected || undefined}
-                aria-disabled={isDisconnected || undefined}
-                className={cn(
-                  "flex min-h-0 flex-1 flex-col",
-                  isDisconnected && "pointer-events-none opacity-60",
-                )}
-              >
-                <RightPanel sessionId={panel} width="100%" />
+              <div className="flex min-h-0 flex-1 flex-col">
+                <RightPanel sessionId={panel} width="100%" fill />
               </div>
             </SheetContent>
           </Sheet>
@@ -285,9 +357,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
               className="-mr-[var(--shell-stroke)]"
             />
             <div
-              inert={isDisconnected || undefined}
-              aria-disabled={isDisconnected || undefined}
-              className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+              className="flex shrink-0"
               style={
                 layout.rightWidth === null
                   ? {
@@ -298,17 +368,25 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
                   : { width: rightPanelLayout.width }
               }
             >
-              <RightPanel sessionId={panel} width={rightPanelLayout.width} />
+              <RightPanel
+                sessionId={panel}
+                width={rightPanelLayout.width}
+                wide={dockWide}
+                fill
+                canPinPip
+                onToggleWide={handleToggleDockWide}
+              />
             </div>
           </>
         )}
       </div>
-      {!isDisconnected && (viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
-      {!isDisconnected && <CommandPalette />}
-      {!isDisconnected && <AddProjectDialog />}
-      {!isDisconnected && <HandoffDialog />}
-      {!isDisconnected && <ReviewDialog />}
-      {!isDisconnected && <WorktreeRemovalDialog />}
+      {(viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
+      <CommandPalette />
+      <AddProjectDialog />
+      <HandoffDialog />
+      <ReviewDialog />
+      <WorktreeRemovalDialog />
+      <StopAllDialog />
       <ShortcutsDialog />
       <SetupFixDialogHost />
     </div>

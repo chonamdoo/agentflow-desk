@@ -88,7 +88,7 @@ Every pull request carries its test results, and screenshots when UI files chang
 
 - **The independent reviewer** is a separate agent session, on a different provider from the builder when one is available (see [Reviewers and providers](#reviewers-and-providers)). It checks the pull request against the issue, the spec and the vision. A docs change that touches only documentation (prose and images) skips it; one that also touches config, manifests, lock files, workflows, tests or code does not.
 - **The merge checks** run beside it: protected areas, size, CI, review, tests, test results, security and screenshots. CI on the pull request is the authority for the full test suite.
-- **Revise rounds.** A review that asks for changes, or a failed check, sends the work back to the same builder to fix in the same branch: up to **2 revise rounds**. After that the item stops (see [When things go wrong](#when-things-go-wrong)).
+- **No revise rounds.** The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes. When CI or a merge check fails, the item stops and waits for you (see [When things go wrong](#when-things-go-wrong)).
 - **Lessons.** With its verdict, a reviewer can record up to three general rules for the repository (a convention, a recurring mistake, a test to run or avoid). New builders and reviewers get the 20 most recent in their briefs, so a finding that keeps coming back stops costing a revise round. The panel lists them under **Lessons**, where **Forget** removes one for good. Only reviews of trusted work that nobody outside the trusted set commented on teach the factory, each new lesson is listed in the daily digest and waits a day before it goes into briefs, and **Learn from reviews** in the settings turns it off (see [Lessons](archive-upstream/software-factory.md#lessons-the-factory-learns-from-its-reviews)).
 - **An approval covers one head commit.** The reviewer approves the commit it was asked to review, and only that commit merges on the approval. If new commits land on the pull request after it (from the builder, a conflict resolution or anyone else), the review check goes back to waiting and the reviewer reviews only what changed since the approved commit. The item says why: "New commits since the approval (abc1234 → def5678): re-review running". Merging the default branch in, or a rebase that brings only its commits in, leaves the pull request's own changes as they were, so the approval stands.
 - **Blocking findings and follow-ups.** A security concern the reviewer lists **blocks** the merge, so an approval can't list one: the reviewer asks for changes, or, when it can wait, makes it a **follow-up**. Follow-ups (up to 5 per review, each a title with an optional severity and area) never hold up the merge and never send the work back to the builder. Once the pull request merges:
@@ -177,7 +177,7 @@ Within each, what waited longest goes first. **Reviews, fixes and rebases come b
 
 **The build queue's order:** a fix for a failing check on the default branch (and a revert) first, then the issues you and trusted authors filed, then the issues the scout filed. Within each, by priority, then oldest first. An item whose issue names files that an open factory pull request changes waits behind items that don't.
 
-**PRs open at most** (the open pull request, or work-in-progress, limit: by default the same as Agents at once). With this many factory pull requests open, no new build starts and the scout files nothing; free agents go to reviews, fixes and rebases until one merges or closes. Builds that haven't opened their pull request yet count too. A fix for the default branch still starts. Pull requests of failed or escalated work, which wait for you, don't count.
+**PRs open at most** (the open pull request, or work-in-progress, limit: 2 by default). With this many factory pull requests open, no new build starts and the scout files nothing; free agents go to reviews, fixes and rebases until one merges or closes. Only work being verified or ready to merge counts. A build that is still running counts toward **Agents at once** instead. A fix for the default branch waits like any other build. Pull requests of failed or escalated work, which wait for you, don't count.
 
 **Auto-merges per day** (5) also limits builds: with auto-merge on, today's merges plus trusted work being built or verified stay under it.
 
@@ -211,17 +211,16 @@ With no provider available at all, the review waits, and the item says until whe
 
 ## When things go wrong
 
-### Revise rounds and stopped work
+### Stopped work
 
-- **After 2 revise rounds** the item stops with its pull request still open, and counts toward the [pause](#what-the-header-says).
-- **Too large** is different: a revise round can't shrink work without cutting scope, so it skips revise rounds and doesn't count toward the pause. The project manager (PM) splits it into smaller issues, or allows it when it can't be split.
-- **A reviewer whose checkout can't run the tests** says so instead of blaming the code. It gets the CI result and reviews again; if it happens a second time, a fresh reviewer takes over in a clean worktree.
+- **When CI or a merge check fails,** the item stops and waits for you. Its pull request stays open. The factory doesn't send a pull request back to its builder to revise it.
+- **Red CI** counts toward the [pause](#what-the-header-says). A failed merge check doesn't.
+- **Too large, an incomplete diff or a comment policy violation:** new commits on the pull request start the merge checks again by themselves.
 
-### Automatic re-review and Retry
+### Retry
 
-A stopped item's pull request often moves on: its builder resolves a conflict or fixes a last finding. When it has **new commits since its last review and green CI**, the factory sends it back to a fresh review by itself, up to **3 times per item** (never while paused). Approved, it merges as usual.
+New commits don't restart the checks after red CI or a protected area. While its pull request is open, **Retry** sends it back to a fresh review.
 
-- **Retry** on a stopped item with an open pull request sends that pull request back to a fresh review with fresh revise rounds.
 - **Rebuild** starts over from the first step; the old pull request is closed once the new one is open. Without an open pull request, Retry rebuilds.
 - **Dismiss** marks failed work without a pull request as rejected.
 
@@ -258,7 +257,7 @@ The **Needs you** lane in the Factory view, and the header's **need you** count,
 
 Your **inbox** also gets: specs to approve, pull requests ready for you, escalations, a paused loop (except for the budget), a regression (and a revert that can't merge), and work that's **stuck**: still conflicting after its one rebuild, refused by GitHub three times, waiting on CI that can never run (GitHub Actions off, or no workflow), or at its **per-item spend cap**.
 
-**The factory handles by itself:** merge conflicts and rebases, pull requests behind the default branch, infrastructure failures, re-reviews after new commits, CI that never started, issues closed on GitHub, and changes that are too large (the PM's call).
+**The factory handles by itself:** merge conflicts and rebases, pull requests behind the default branch, infrastructure failures, re-reviews after new commits, CI that never started, and issues closed on GitHub.
 
 ## The two modes, side by side
 
@@ -271,7 +270,7 @@ Your **inbox** also gets: specs to approve, pull requests ready for you, escalat
 
 ### Software factory
 
-You stay in the loop: work comes from issues you (and the people you trust) file, and with auto-merge off you merge every pull request. The PM hears about work that's ready, escalated or stuck. It retries stopped work, splits a change that's too large or allows it, and asks you when it's unsure. It lets in an untrusted author's issue only when you ask it to.
+You stay in the loop: work comes from issues you (and the people you trust) file, and with auto-merge off you merge every pull request. The PM hears about work that's ready, escalated or stuck. It retries stopped work and asks you when it's unsure. A change that's too large stops and waits for you. It lets in an untrusted author's issue only when you ask it to.
 
 ### Dark factory
 
@@ -314,7 +313,7 @@ The limits that shape the loop:
 | Daily budget (USD and/or tokens) | Required. The loop pauses until the next day when it's spent |
 | Per-item cap (USD and/or tokens) | Off. An item that spends it stops and waits for you |
 | Agents at once | 2 |
-| PRs open at most | Same as Agents at once |
+| PRs open at most | 2 |
 | Auto-merges per day | 5 |
 | Pause after failures | 3 in a row |
 | Revise rounds | 2 |

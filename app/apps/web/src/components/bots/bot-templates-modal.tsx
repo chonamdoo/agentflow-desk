@@ -518,10 +518,10 @@ export function BotTemplatesModal({
                         {myBot.routines.map((rt) => (
                           <ToneBadge
                             key={rt.routineId}
-                            tone={rt.precheckStatus === "paused" ? "idle" : "done"}
-                            glyph={rt.precheckStatus === "paused" ? "paused" : "done"}
+                            tone={rt.paused ? "idle" : "done"}
+                            glyph={rt.paused ? "paused" : "done"}
                           >
-                            {rt.name} · {rt.precheckStatus === "paused" ? "꺼짐" : "켜짐"}
+                            {rt.name} · {rt.paused ? "꺼짐" : "켜짐"}
                           </ToneBadge>
                         ))}
                       </div>
@@ -574,7 +574,7 @@ export function BotTemplatesModal({
                             {activeTemplate.titleKo}
                           </h3>
                           <p className="mt-0.5 text-[11px] text-muted-foreground">
-                            {categoryLabel} · AgentFlow 제공
+                            {categoryLabel} · Nara 제공
                           </p>
                           <p className="mt-1.5 text-[11.5px] text-muted-foreground">
                             {activeTemplate.summaryKo}

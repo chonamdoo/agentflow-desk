@@ -3,11 +3,11 @@ use super::*;
 fn fixture() -> State {
     let mut s = State::default();
     s.config.enabled = true;
-    s.config.providers = vec![Provider::Claude];
+    s.config.providers = vec![Provider(ProviderId::Claude)];
     s.signals.skill = digest(&"v1");
     s.signals
         .models
-        .insert(Provider::Claude, vec!["test-1".into()]);
+        .insert(Provider(ProviderId::Claude), vec!["test-1".into()]);
     s
 }
 
@@ -150,7 +150,9 @@ fn approval_binds_project_revision_budget_and_environment() {
     s.refresh(now + chrono::Duration::days(32));
     s.apply("p", Action::Approve {}, now).unwrap();
     let mut changed = s.signals.clone();
-    changed.cli.insert(Provider::Claude, "v2".into());
+    changed
+        .cli
+        .insert(Provider(ProviderId::Claude), "v2".into());
     s.observe(changed);
     assert!(s.plan.is_none());
     assert_eq!(result(&s)["decision"], "unmeasured");
@@ -186,7 +188,8 @@ fn scheduler_coalesces_signals_and_fails_closed_on_corruption() {
     evaluation_store::tick(&dir, &db, Signals::default());
     assert_eq!(read().unwrap()["used"], 1);
     let mut next = Signals::default();
-    next.models.insert(Provider::Claude, vec!["new".into()]);
+    next.models
+        .insert(Provider(ProviderId::Claude), vec!["new".into()]);
     evaluation_store::tick(&dir, &db, next.clone());
     evaluation_store::tick(&dir, &db, next.clone());
     let state = read().unwrap();
@@ -198,7 +201,8 @@ fn scheduler_coalesces_signals_and_fails_closed_on_corruption() {
         af_desk_db::UsageInitiatorKind::Unknown,
     )
     .unwrap();
-    next.cli.insert(Provider::Claude, "changed".into());
+    next.cli
+        .insert(Provider(ProviderId::Claude), "changed".into());
     evaluation_store::tick(&dir, &db, next.clone());
     assert_eq!(read().unwrap()["pending"], true);
     assert_eq!(read().unwrap()["used"], 2);
@@ -253,14 +257,14 @@ fn failure_requires_two_consecutive_failed_turns_from_the_same_provider() {
         )
         .unwrap();
     };
-    let observe = || evaluation_store::repeated(&db, &pid, Provider::Claude).unwrap();
+    let observe = || evaluation_store::repeated(&db, &pid, Provider(ProviderId::Claude)).unwrap();
     fail();
     assert_eq!(observe(), None);
     fail();
     let key = observe().unwrap();
     assert_eq!(observe(), Some(key));
     assert_eq!(
-        evaluation_store::repeated(&db, &pid, Provider::Agy).unwrap(),
+        evaluation_store::repeated(&db, &pid, Provider(ProviderId::Agy)).unwrap(),
         None
     );
     db.append_session_turn_message(&sid, "messages", &json!({"text":"retry"}), TurnOrigin::Host)
@@ -397,4 +401,78 @@ fn reject_unpaired_mcp_metadata_and_unknown_status() {
     assert!(serde_json::from_value::<Vec<Row>>(unknown.clone()).is_err());
     unknown[1]["mcp"] = Value::Null;
     assert!(serde_json::from_value::<Vec<Row>>(unknown).is_err());
+}
+
+#[test]
+fn evaluation_targets_are_the_registered_providers_and_their_aliases() {
+    let targets = Config::default().providers;
+    assert_eq!(targets.len(), ProviderId::ALL.len());
+    for provider in ProviderId::ALL {
+        let parsed: Provider = serde_json::from_value(serde_json::json!(provider.id())).unwrap();
+        assert_eq!(parsed, Provider(*provider));
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::json!(provider.id())
+        );
+        for alias in provider.registration().aliases {
+            let aliased: Provider = serde_json::from_value(serde_json::json!(alias)).unwrap();
+            assert_eq!(aliased, parsed, "{alias}");
+        }
+    }
+    assert!(serde_json::from_value::<Provider>(serde_json::json!("newcli")).is_err());
+}
+
+#[test]
+fn every_registered_provider_scores_and_rejects_mismatched_provider_rows() {
+    for provider in ProviderId::ALL {
+        let mut s = State::default();
+        s.config.enabled = true;
+        s.config.providers = vec![Provider(*provider)];
+        s.signals.skill = digest(&"v1");
+        s.signals
+            .models
+            .insert(Provider(*provider), vec!["test-1".into()]);
+        let make_rows = |provider_id: &str, i: usize| {
+            let mut list = vec![];
+            for t in ["simple", "complex"] {
+                for a in ["pre", "post"] {
+                    list.push(json!({
+                        "provider": provider_id,
+                        "model": "test-1",
+                        "task": t,
+                        "arm": a,
+                        "passed": true,
+                        "tokens": if a == "pre" { 50 } else { 100 },
+                        "elapsedMs": 200,
+                        "runId": format!("trial-{i}-{t}-{a}"),
+                        "delivered": true,
+                        "completed": true,
+                        "inputHash": format!("{:x}{}", i % 16, &digest(&(i, t))[1..]),
+                        "graderHash": digest(&t),
+                        "evidenceHash": digest(&(i, t, a)),
+                    }));
+                }
+            }
+            json!(list)
+        };
+        let b = batch(&s, make_rows(provider.id(), 0));
+        assert!(b.valid(&s.config, &[]), "{}", provider.id());
+        s.batches.push(b);
+        let scored = result(&s);
+        assert_eq!(scored["decision"], "insufficient", "{}", provider.id());
+        assert_eq!(scored["pairs"], 2, "{}", provider.id());
+        let other = ProviderId::ALL
+            .iter()
+            .find(|other| **other != *provider)
+            .copied();
+        if let Some(other_id) = other {
+            let mismatched = batch(&s, make_rows(other_id.id(), 1));
+            assert!(!mismatched.valid(&s.config, &[]), "{}", provider.id());
+        }
+        assert!(
+            serde_json::from_value::<Vec<Row>>(make_rows("newcli", 2)).is_err(),
+            "{}",
+            provider.id()
+        );
+    }
 }

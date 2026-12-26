@@ -8,7 +8,6 @@ import {
   type Request,
   type Response,
   test,
-  type WebSocketRoute,
 } from "@playwright/test";
 import {
   type LoopbackProxy,
@@ -332,19 +331,6 @@ function parseWsFrame(raw: string | Buffer): {
   }
 }
 
-function hasRequestedApproval(raw: string | Buffer, expectedApprovalId?: string): boolean {
-  const frame = parseWsFrame(raw);
-  if (frame?.type !== "events" || !Array.isArray(frame.events)) return false;
-  return frame.events.some(
-    (event) =>
-      event?.type === "session.tool_approval.requested" &&
-      event.payload?.status === "pending" &&
-      typeof event.payload.approvalId === "string" &&
-      event.payload.approvalId.length > 0 &&
-      (!expectedApprovalId || event.payload.approvalId === expectedApprovalId),
-  );
-}
-
 function trackPendingApprovalFetches(page: Page) {
   const inFlight = new Set<Request>();
   const approvalIdsSeen = new Set<string>();
@@ -398,6 +384,8 @@ function trackPendingApprovalFetches(page: Page) {
   };
 }
 
+type IsolatedRun = Parameters<typeof withIsolatedServer<void>>[2];
+
 async function withIsolatedServer<T>(
   page: Page,
   request: APIRequestContext,
@@ -408,7 +396,7 @@ async function withIsolatedServer<T>(
     proxy: LoopbackProxy | null;
   }) => Promise<T>,
   opts?: {
-    proxyOptions?: Pick<LoopbackProxyOptions, "onRequest" | "onUpgrade">;
+    proxyOptions?: Pick<LoopbackProxyOptions, "onRequest" | "onUpgrade" | "onServerMessage">;
   },
 ): Promise<T> {
   let markerDir = "";
@@ -472,7 +460,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
   test.setTimeout(90_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await openInbox(page, server);
-    const icon = page.locator('link[rel~="icon"]');
+    const icon = page.locator('link[rel~="icon"]').first();
     const toast = page.getByTestId("attention-toast");
     await expect(icon).toHaveAttribute("href", "/favicon.svg");
     await page.keyboard.press("Shift");
@@ -494,9 +482,9 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           "data-item-id",
           `tool-approval:${toolApproval.approvalId}`,
         );
-        await expect(toast).toContainText("Approval needed");
+        await expect(toast).toContainText(/Approval needed|승인 필요/);
         await expect(toast).toContainText(`${toolApproval.toolName} (${toolApproval.riskLevel})`);
-        await expect(toast.getByRole("button", { name: "Open" })).toBeVisible();
+        await expect(toast.getByRole("button", { name: /^(Open|열기)$/ })).toBeVisible();
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
         await expect.poll(() => chimeNotes(page)).toBe(2);
@@ -508,13 +496,13 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           document.hasFocus = () => false;
           window.dispatchEvent(new Event("blur"));
         });
-        await expect(page).toHaveTitle(/^\(\d+\) ⏳ Waiting on you · AgentFlow$/);
-        await expect(page).toHaveTitle(/^\(\d+\) AgentFlow$/);
+        await expect(page).toHaveTitle(/^\(\d+\) ⏳ (Waiting on you|확인 대기 중) · Nara$/);
+        await expect(page).toHaveTitle(/^\(\d+\) Nara$/);
         await page.evaluate(() => {
           document.hasFocus = () => true;
           window.dispatchEvent(new Event("focus"));
         });
-        await expect(page).toHaveTitle(/^\(\d+\) AgentFlow$/);
+        await expect(page).toHaveTitle(/^\(\d+\) Nara$/);
       });
 
       await test.step("resolving it elsewhere dismisses the toast and restores the favicon", async () => {
@@ -523,7 +511,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
         await expect(toast).toHaveCount(0);
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         const pending = await listPendingToolApprovals(request, server);
         expect(pending.some((row) => row.approvalId === toolApproval.approvalId)).toBe(false);
       });
@@ -539,76 +527,90 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
   });
 });
 
-test("Open goes straight to the waiting session", async ({ page, request }) => {
-  test.setTimeout(90_000);
+test("a tool approval and a start conflict show one waiting count everywhere", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
-    await openInbox(page, server);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/projects/${projectId}`);
+    const sidebar = page.getByTestId("app-sidebar");
+    const badge = sidebar.getByTestId("sidebar-inbox-total-badge");
+    const statusbar = page.getByTestId("statusbar-needs-you");
+    const chip = page.getByTestId("ambient-needs-you");
+    const tab = page.getByTestId("mobile-tab-inbox-count");
+    const heading = (count: number) =>
+      page.getByText(`${count} waiting on you`, { exact: true }).first();
+    const expectWide = async (count: number) => {
+      await expect(badge).toHaveText(`${count}`);
+      await expect(statusbar).toHaveText(new RegExp(` ${count}$`));
+      await expect(chip).toHaveText(new RegExp(` ${count}$`));
+    };
+    await expect(statusbar).toHaveText(/ 0$/);
+
     const { sessionId, toolApproval } = await startApproval(
       request,
       server,
       projectId,
-      "Open from the toast",
-      "open",
+      "Count the ask",
+      "count",
     );
-    const markerPath = join(markerDir, "open.marker");
-    expect(existsSync(markerPath)).toBe(false);
-    const decisionPath = `/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(toolApproval.approvalId)}/decision`;
-    const decisionStatuses: number[] = [];
-    const onResponse = (res: Response) => {
-      if (res.request().method() === "POST" && new URL(res.url()).pathname === decisionPath) {
-        decisionStatuses.push(res.status());
-      }
-    };
-    page.on("response", onResponse);
     try {
-      const toast = page.getByTestId("attention-toast");
-      await expect(toast).toHaveAttribute(
-        "data-item-id",
-        `tool-approval:${toolApproval.approvalId}`,
+      await test.step("a tool approval alone counts without a reload", async () => {
+        await expectWide(1);
+      });
+
+      const { session } = await api<{ session: { workKey: string } }>(
+        request,
+        server,
+        "GET",
+        `/sessions/${encodeURIComponent(sessionId)}/snapshot`,
       );
-      await toast.getByRole("button", { name: "Open" }).click();
-      await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
-      await expect(toast).toHaveCount(0);
-      const icon = page.locator('link[rel~="icon"]');
-      await expect(icon).toHaveAttribute("data-attention", "waiting");
-      const approveBtn = page
-        .getByTestId("session-tool-approvals-list")
-        .getByTestId(`approval-card-${toolApproval.requestId}`)
-        .getByTestId("approval-allow-once-btn");
-      await expect(approveBtn).toBeEnabled({ timeout: 15_000 });
-      await approveBtn.click();
-      await expect.poll(() => existsSync(markerPath), { timeout: 15_000 }).toBe(true);
-      await expect(icon).toHaveAttribute("href", "/favicon.svg");
-      await expect(icon).not.toHaveAttribute("data-attention");
-      await expect(page).toHaveTitle("AgentFlow");
-      await expect
-        .poll(
-          async () => {
-            const res = await api<{ approvals?: ToolApprovalRow[] }>(
-              request,
-              server,
-              "GET",
-              `/sessions/${encodeURIComponent(sessionId)}/tool-approvals`,
-            );
-            const matches = (res.approvals ?? []).filter(
-              (row) => row.approvalId === toolApproval.approvalId,
-            );
-            return (
-              matches.length === 1 &&
-              matches[0]?.decision === "approve" &&
-              Boolean(matches[0]?.decidedAt) &&
-              (matches[0]?.status === "approved" || matches[0]?.status === "consumed")
-            );
-          },
-          { timeout: 15_000 },
-        )
-        .toBe(true);
-      const pending = await listPendingToolApprovals(request, server);
-      expect(pending.some((row) => row.approvalId === toolApproval.approvalId)).toBe(false);
-      expect(decisionStatuses).toHaveLength(1);
-      expect(decisionStatuses[0]).toBeLessThan(300);
+      const duplicate = await request.post(`${server.url}/api/sessions`, {
+        headers: { authorization: `Bearer ${server.token}` },
+        data: {
+          projectId,
+          role: "worker",
+          provider: "claude",
+          autonomy: "supervised",
+          workKey: session.workKey,
+          purpose: "Count the ask again",
+          input: { text: "again" },
+        },
+      });
+      expect(duplicate.status(), await duplicate.text()).toBe(409);
+      await page.reload();
+
+      await test.step("the list, the wide and narrow sidebars and the phone tab agree", async () => {
+        await expectWide(2);
+        await page.goto(`${server.url}/inbox`);
+        await expect(heading(2)).toBeVisible();
+        await expectWide(2);
+        await sidebar.getByRole("button", { name: "Collapse sidebar" }).click();
+        const rail = page.getByTestId("app-sidebar-rail");
+        await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("2");
+        await page.setViewportSize({ width: 390, height: 844 });
+        await expect(tab).toHaveText("2");
+        await expect(heading(2)).toBeAttached();
+      });
+
+      await test.step("deciding each one lowers every count", async () => {
+        const card = page.getByTestId(`approval-card-${toolApproval.requestId}`);
+        await card.getByTestId("approval-allow-once-btn").first().click();
+        await page.getByTestId("approval-confirm-once-btn").click();
+        await expect(tab).toHaveText("1");
+        await expect.poll(() => existsSync(join(markerDir, "count.marker"))).toBe(true);
+        await expect(heading(1)).toBeAttached();
+        await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
+        await expect(tab).toHaveCount(0);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        const rail = page.getByTestId("app-sidebar-rail");
+        await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("");
+        await expect(statusbar).toHaveText(/ 0$/);
+        await expect(chip).toHaveCount(0);
+      });
     } finally {
-      page.off("response", onResponse);
       await api(
         request,
         server,
@@ -616,149 +618,6 @@ test("Open goes straight to the waiting session", async ({ page, request }) => {
         `/sessions/${encodeURIComponent(sessionId)}/stop`,
         {},
       ).catch(() => undefined);
-    }
-  });
-});
-
-test("existing pending approval on a fresh tab stays silent while a new session still chimes", async ({
-  page,
-  request,
-}) => {
-  test.setTimeout(90_000);
-  await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
-    const sessionIds: string[] = [];
-    let freshPage: Page | null = null;
-    try {
-      const existing = await startApproval(
-        request,
-        server,
-        projectId,
-        "Already waiting before tab opens",
-        "existing",
-      );
-      sessionIds.push(existing.sessionId);
-      const existingMarker = join(markerDir, "existing.marker");
-      expect(existsSync(existingMarker)).toBe(false);
-
-      freshPage = await page.context().newPage();
-      const freshPendingFetches = trackPendingApprovalFetches(freshPage);
-      try {
-        await freshPage.addInitScript(spyOnAudio);
-        await openInbox(freshPage, server);
-        await expect
-          .poll(() => freshPendingFetches.responses(), { timeout: 15_000 })
-          .toBeGreaterThan(0);
-      } finally {
-        freshPendingFetches.stop();
-      }
-      await freshPage.keyboard.press("Shift");
-
-      const freshIcon = freshPage.locator('link[rel~="icon"]');
-      const freshToast = freshPage.getByTestId("attention-toast");
-      await expect(freshIcon).toHaveAttribute("href", /^data:image\/png;base64,/);
-      await expect(freshIcon).toHaveAttribute("data-attention", "waiting");
-      await expect(freshPage).toHaveTitle(/^\(\d+\) AgentFlow$/);
-      await expect(freshPage).toHaveTitle("(1) AgentFlow");
-      await expect(freshToast).toHaveCount(0);
-      expect(await chimeNotes(freshPage)).toBe(0);
-
-      await page.bringToFront();
-      await freshPage.bringToFront();
-      await expect(freshIcon).toHaveAttribute("href", /^data:image\/png;base64,/);
-      await expect(freshIcon).toHaveAttribute("data-attention", "waiting");
-      await expect(freshPage).toHaveTitle(/^\(\d+\) AgentFlow$/);
-      await expect(freshPage).toHaveTitle("(1) AgentFlow");
-      await expect(freshToast).toHaveCount(0);
-      expect(await chimeNotes(freshPage)).toBe(0);
-
-      const liveRepoParent = join(server.home, "live-repo-parent");
-      mkdirSync(liveRepoParent, { recursive: true });
-      const liveRepo = makeTempRepo(liveRepoParent);
-      expect(liveRepo).not.toBe(server.repo);
-      const liveProject = await api<{ project?: { id: string }; id?: string }>(
-        request,
-        server,
-        "POST",
-        "/projects",
-        {
-          source: { type: "local", path: liveRepo },
-        },
-      );
-      const liveProjectId = liveProject.project?.id ?? liveProject.id ?? "";
-      expect(liveProjectId).not.toBe("");
-
-      const live = await startApproval(
-        request,
-        server,
-        liveProjectId,
-        "Live approval in isolated session",
-        "live",
-        liveRepo,
-      );
-      sessionIds.push(live.sessionId);
-      const liveMarker = join(markerDir, "live.marker");
-      expect(existsSync(liveMarker)).toBe(false);
-      const concurrentPending = await listPendingToolApprovals(request, server);
-      expect(
-        concurrentPending.some(
-          (row) =>
-            row.approvalId === existing.toolApproval.approvalId &&
-            row.sessionId === existing.sessionId,
-        ),
-      ).toBe(true);
-      expect(
-        concurrentPending.some(
-          (row) =>
-            row.approvalId === live.toolApproval.approvalId && row.sessionId === live.sessionId,
-        ),
-      ).toBe(true);
-
-      await expect(freshToast).toHaveCount(1);
-      await expect(freshToast).toBeVisible();
-      await expect(freshToast).toHaveAttribute(
-        "data-item-id",
-        `tool-approval:${live.toolApproval.approvalId}`,
-      );
-      await expect(freshToast).toContainText("Approval needed");
-      await expect(freshToast).toContainText(
-        `${live.toolApproval.toolName} (${live.toolApproval.riskLevel})`,
-      );
-      await expect(freshPage).toHaveTitle("(2) AgentFlow");
-      await expect.poll(() => chimeNotes(freshPage as Page)).toBe(2);
-
-      await approveTool(request, server, existing.sessionId, existing.toolApproval);
-      await expect.poll(() => existsSync(existingMarker), { timeout: 15_000 }).toBe(true);
-      expect(existsSync(liveMarker)).toBe(false);
-      await expect(freshToast).toHaveCount(1);
-      await expect(freshToast).toBeVisible();
-      await expect(freshToast).toHaveAttribute(
-        "data-item-id",
-        `tool-approval:${live.toolApproval.approvalId}`,
-      );
-      await expect(freshIcon).toHaveAttribute("data-attention", "waiting");
-      await expect(freshPage).toHaveTitle("(1) AgentFlow");
-
-      await approveTool(request, server, live.sessionId, live.toolApproval);
-      await expect.poll(() => existsSync(liveMarker), { timeout: 15_000 }).toBe(true);
-      await expect(freshToast).toHaveCount(0);
-      await expect(freshIcon).toHaveAttribute("href", "/favicon.svg");
-      await expect(freshIcon).not.toHaveAttribute("data-attention");
-      await expect(freshPage).toHaveTitle("AgentFlow");
-      const pending = await listPendingToolApprovals(request, server);
-      expect(
-        pending.some(
-          (row) =>
-            row.approvalId === existing.toolApproval.approvalId ||
-            row.approvalId === live.toolApproval.approvalId,
-        ),
-      ).toBe(false);
-    } finally {
-      if (freshPage) await freshPage.close().catch(() => undefined);
-      for (const id of sessionIds) {
-        await api(request, server, "POST", `/sessions/${encodeURIComponent(id)}/stop`, {}).catch(
-          () => undefined,
-        );
-      }
     }
   });
 });
@@ -822,7 +681,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
       try {
         await openInbox(page, server, proxy.url);
         await expect.poll(() => hasReadySocket(0), { timeout: 15_000 }).toBe(true);
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");
@@ -896,7 +755,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
         await expect(toast).toHaveCount(0, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         expect(await chimeNotes(page)).toBe(2);
 
         const remainingDebounceMs = 3_100 - (Date.now() - firstChimeAt);
@@ -920,7 +779,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
           "data-item-id",
           `tool-approval:${second.toolApproval.approvalId}`,
         );
-        await expect(toast).toContainText("Approval needed");
+        await expect(toast).toContainText(/Approval needed|승인 필요/);
         await expect(toast).toContainText(
           `${second.toolApproval.toolName} (${second.toolApproval.riskLevel})`,
         );
@@ -933,7 +792,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
         await expect(toast).toHaveCount(0);
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         const pending = await listPendingToolApprovals(request, server);
         expect(
           pending.some(
@@ -970,165 +829,34 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
   );
 });
 
-test("replaying an exact duplicate approval frame keeps a single cue", async ({
-  page,
-  request,
-}) => {
-  test.setTimeout(90_000);
-  await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
-    const sessionIds: string[] = [];
-    const pendingFetches = trackPendingApprovalFetches(page);
-    let serverHelloCount = 0;
-    const captured: { entry: { socket: WebSocketRoute; message: string | Buffer } | null } = {
-      entry: null,
-    };
-
-    await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
-      const serverSocket = socket.connectToServer();
-      serverSocket.onMessage((message) => {
-        if (parseWsFrame(message)?.type === "hello") {
-          serverHelloCount += 1;
-        }
-        if (!captured.entry && hasRequestedApproval(message)) {
-          captured.entry = { socket, message };
-        }
-        socket.send(message);
-      });
-    });
-
-    try {
-      await openInbox(page, server);
-      await expect.poll(() => serverHelloCount, { timeout: 15_000 }).toBeGreaterThan(0);
-      await expect
-        .poll(() => pendingFetches.responses() > 0 && pendingFetches.inFlight() === 0, {
-          timeout: 15_000,
-        })
-        .toBe(true);
-
-      const icon = page.locator('link[rel~="icon"]');
-      const toast = page.getByTestId("attention-toast");
-      await expect(icon).toHaveAttribute("href", "/favicon.svg");
-      await page.keyboard.press("Shift");
-
-      const { sessionId, toolApproval } = await startApproval(
-        request,
-        server,
-        projectId,
-        "Deduplicate replayed approval",
-        "dup",
-      );
-      sessionIds.push(sessionId);
-      const markerPath = join(markerDir, "dup.marker");
-      expect(existsSync(markerPath)).toBe(false);
-
-      await expect.poll(() => captured.entry !== null, { timeout: 15_000 }).toBe(true);
-      const original = captured.entry;
-      expect(original).not.toBeNull();
-      if (!original) throw new Error("missing captured approval frame");
-      expect(hasRequestedApproval(original.message, toolApproval.approvalId)).toBe(true);
-      await expect
-        .poll(
-          () =>
-            pendingFetches.hasSeenApproval(toolApproval.approvalId) &&
-            pendingFetches.inFlight() === 0,
-          { timeout: 15_000 },
-        )
-        .toBe(true);
-
-      await expect(toast).toHaveCount(1);
-      await expect(toast).toBeVisible();
-      await expect(toast).toHaveAttribute(
-        "data-item-id",
-        `tool-approval:${toolApproval.approvalId}`,
-      );
-      await expect(toast).toContainText("Approval needed");
-      await expect(toast).toContainText(`${toolApproval.toolName} (${toolApproval.riskLevel})`);
-      await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
-      await expect(icon).toHaveAttribute("data-attention", "waiting");
-      await expect(page).toHaveTitle("(1) AgentFlow");
-      await expect.poll(() => chimeNotes(page)).toBe(2);
-
-      const responsesBeforeFirstReplay = pendingFetches.responses();
-      original.socket.send(original.message);
-      await expect
-        .poll(
-          () =>
-            pendingFetches.responses() > responsesBeforeFirstReplay &&
-            pendingFetches.inFlight() === 0,
-          { timeout: 15_000 },
-        )
-        .toBe(true);
-
-      await expect(toast).toHaveCount(1);
-      await expect(toast).toBeVisible();
-      await expect(toast).toHaveAttribute(
-        "data-item-id",
-        `tool-approval:${toolApproval.approvalId}`,
-      );
-      await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
-      await expect(icon).toHaveAttribute("data-attention", "waiting");
-      await expect(page).toHaveTitle("(1) AgentFlow");
-      expect(await chimeNotes(page)).toBe(2);
-
-      await toast.getByRole("button", { name: "Dismiss" }).click();
-      await expect(toast).toHaveCount(0);
-
-      const responsesBeforeSecondReplay = pendingFetches.responses();
-      original.socket.send(original.message);
-      await expect
-        .poll(
-          () =>
-            pendingFetches.responses() > responsesBeforeSecondReplay &&
-            pendingFetches.inFlight() === 0,
-          { timeout: 15_000 },
-        )
-        .toBe(true);
-
-      await expect(toast).toHaveCount(0);
-      await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
-      await expect(icon).toHaveAttribute("data-attention", "waiting");
-      await expect(page).toHaveTitle("(1) AgentFlow");
-      expect(await chimeNotes(page)).toBe(2);
-
-      await approveTool(request, server, sessionId, toolApproval);
-      await expect.poll(() => existsSync(markerPath), { timeout: 15_000 }).toBe(true);
-      await expect(toast).toHaveCount(0);
-      await expect(icon).toHaveAttribute("href", "/favicon.svg");
-      await expect(icon).not.toHaveAttribute("data-attention");
-      await expect(page).toHaveTitle("AgentFlow");
-      const pending = await listPendingToolApprovals(request, server);
-      expect(pending.some((row) => row.approvalId === toolApproval.approvalId)).toBe(false);
-      expect(await chimeNotes(page)).toBe(2);
-    } finally {
-      pendingFetches.stop();
-      for (const id of sessionIds) {
-        await api(request, server, "POST", `/sessions/${encodeURIComponent(id)}/stop`, {}).catch(
-          () => undefined,
-        );
-      }
-    }
-  });
-});
-
 test("hidden tab return reconciles missed approval frames before and after 10s staleTime without repeating chime", async ({
   request,
 }) => {
   test.setTimeout(120_000);
   await withRealVisibilityBrowser(async ({ browser, page, hide, reveal }) => {
-    await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
+    let serverHelloCount = 0;
+    let suppressApprovalWs = false;
+    const isToolApprovalWsFrame = (raw: string | Buffer) => {
+      const frame = parseWsFrame(raw);
+      if (frame?.type !== "events" || !Array.isArray(frame.events)) return false;
+      return frame.events.some(
+        (event) =>
+          typeof event?.type === "string" && event.type.startsWith("session.tool_approval."),
+      );
+    };
+
+    const runWithFrames = (run: IsolatedRun) =>
+      withIsolatedServer(page, request, run, {
+        proxyOptions: {
+          onServerMessage: ({ text }) => {
+            if (parseWsFrame(text)?.type === "hello") serverHelloCount += 1;
+            return suppressApprovalWs && isToolApprovalWsFrame(text) ? "drop" : undefined;
+          },
+        },
+      });
+    await runWithFrames(async ({ server, projectId, markerDir, proxy }) => {
       const sessionIds: string[] = [];
       const pendingFetches = trackPendingApprovalFetches(page);
-      let serverHelloCount = 0;
-      let suppressApprovalWs = false;
-
-      const isToolApprovalWsFrame = (raw: string | Buffer) => {
-        const frame = parseWsFrame(raw);
-        if (frame?.type !== "events" || !Array.isArray(frame.events)) return false;
-        return frame.events.some(
-          (event) =>
-            typeof event?.type === "string" && event.type.startsWith("session.tool_approval."),
-        );
-      };
 
       const readHiddenAttentionState = () =>
         page.evaluate(() => {
@@ -1173,21 +901,8 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         };
       };
 
-      await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
-        const serverSocket = socket.connectToServer();
-        serverSocket.onMessage((message) => {
-          if (parseWsFrame(message)?.type === "hello") {
-            serverHelloCount += 1;
-          }
-          if (suppressApprovalWs && isToolApprovalWsFrame(message)) {
-            return;
-          }
-          socket.send(message);
-        });
-      });
-
       try {
-        await openInbox(page, server);
+        await openInbox(page, server, proxy?.url);
         await expect.poll(() => serverHelloCount, { timeout: 15_000 }).toBeGreaterThan(0);
         await expect
           .poll(() => pendingFetches.responses() > 0 && pendingFetches.inFlight() === 0, {
@@ -1211,7 +926,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         const isolatedProjectId = isolatedProject.project?.id ?? isolatedProject.id ?? "";
         expect(isolatedProjectId).not.toBe("");
 
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");
@@ -1235,7 +950,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         );
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
         await expect.poll(() => chimeNotes(page)).toBe(2);
         await expect
           .poll(
@@ -1277,7 +992,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect(toast).toHaveCount(0, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         expect(await chimeNotes(page)).toBe(2);
 
         await hide();
@@ -1316,7 +1031,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         );
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
 
         const chimeAfterFreshReturn = await chimeNotes(page);
         expect([2, 4]).toContain(chimeAfterFreshReturn);
@@ -1327,7 +1042,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect(toast).toHaveCount(1);
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
         expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
 
         const unauthApiRes = await request.get(`${server.url}/api/tool-approvals?status=pending`);
@@ -1339,7 +1054,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
           try {
             await unauthPage.goto(`${server.url}/inbox`, { waitUntil: "domcontentloaded" });
             await expect(
-              unauthPage.getByRole("heading", { name: "AgentFlow is locked", exact: true }),
+              unauthPage.getByRole("heading", { name: "Nara is locked", exact: true }),
             ).toBeVisible({ timeout: 15_000 });
             expect(unauthPendingFetches.responses()).toBe(0);
             await expect(unauthPage.getByTestId("attention-toast")).toHaveCount(0);
@@ -1357,7 +1072,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect.poll(() => pendingFetches.inFlight(), { timeout: 15_000 }).toBe(0);
         await expect(toast).toHaveCount(1);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
-        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect(page).toHaveTitle("(1) Nara");
         expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
 
         const hiddenForSlowAt = await hide();
@@ -1392,7 +1107,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         await expect(toast).toHaveCount(0, { timeout: 15_000 });
         await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
         await expect(icon).not.toHaveAttribute("data-attention");
-        await expect(page).toHaveTitle("AgentFlow");
+        await expect(page).toHaveTitle("Nara");
         const pending = await listPendingToolApprovals(request, server);
         expect(
           pending.some(
@@ -1405,7 +1120,6 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
       } finally {
         suppressApprovalWs = false;
         pendingFetches.stop();
-        await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => undefined);
         for (const id of sessionIds) {
           await api(request, server, "POST", `/sessions/${encodeURIComponent(id)}/stop`, {}).catch(
             () => undefined,

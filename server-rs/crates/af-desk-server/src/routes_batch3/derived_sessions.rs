@@ -1,15 +1,14 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::DbError;
-use af_desk_db::derived_sessions::CheckpointRecord;
 use af_desk_db::models::{SessionRecord, TurnRecord};
 use af_desk_db::worktree_claims::{CreatedWorktree, is_registered_fingerprint};
-use af_desk_db::write::{new_uuid, now_iso};
+use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DeskDb, is_provider_disabled, read_disabled_providers};
 use af_redact::{SecretVerdict, inspect_text_for_persistence, redact_sensitive_text_untruncated};
@@ -20,17 +19,19 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::features::af_cli::access;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
 };
+use crate::features::read_api::registry::Registry;
+pub use crate::git_checkpoint::{TempIndexDir, run_isolated_git_env, snapshot_tree};
+use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::studios_workbench_factory::{
     is_safe_git_ref, is_safe_repo_rel_path, run_with_workspace_write_lease,
 };
@@ -40,7 +41,11 @@ use crate::session_runner::{SpawnTurnParams, is_everyday_session_record};
 use crate::workspace_isolation::sibling_workspace_root;
 use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
 
-const CHECKPOINT_ROOT: &str = "refs/codeden/checkpoints";
+pub use crate::git_checkpoint::git_top_level;
+pub use crate::git_checkpoint::{checkpoint_ref, ref_component};
+pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
+pub(crate) use crate::turn_git_checkpoint::is_af_run_session;
+
 const TITLE_MAX: usize = 200;
 const BRIEF_MAX: usize = 16_000;
 const HANDOFF_NOTE_MAX: usize = 4_000;
@@ -55,7 +60,7 @@ enum DerivedKind {
 }
 
 impl DerivedKind {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Handoff => "handoff",
             Self::Review => "review",
@@ -86,137 +91,6 @@ impl RouteErr {
     }
 }
 
-struct TempIndexDir(PathBuf);
-
-impl TempIndexDir {
-    fn create(tag: &str) -> Result<Self, String> {
-        let short: String = ref_component(tag).chars().take(24).collect();
-        let path = std::env::temp_dir().join(format!("codeden-idx-{short}-{}", new_uuid()));
-        fs::create_dir_all(&path).map_err(|e| format!("Failed to create temp index dir: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
-        }
-        Ok(Self(path))
-    }
-
-    fn index_file(&self) -> PathBuf {
-        self.0.join("index")
-    }
-}
-
-impl Drop for TempIndexDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-pub fn ref_component(session_id: &str) -> String {
-    let cleaned: String = session_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "_".to_string()
-    } else {
-        cleaned
-    }
-}
-
-pub fn checkpoint_ref(session_id: &str, index: i64) -> String {
-    format!("{CHECKPOINT_ROOT}/{}/{index}", ref_component(session_id))
-}
-
-pub(crate) fn is_af_run_session(session: &SessionRecord) -> bool {
-    session.is_af_bound()
-}
-
-fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
-    crate::publish_credential::strip_publish_credential_env(cmd);
-    cmd.current_dir(workdir)
-        .stdin(Stdio::null())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-}
-
-pub(crate) async fn run_isolated_git(
-    workdir: &Path,
-    args: &[&str],
-) -> Result<std::process::Output, String> {
-    let mut cmd = crate::git_env::git_tokio_command();
-    configure_isolated_git_cmd(&mut cmd, workdir);
-    cmd.args(args)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to spawn git: {e}"))
-}
-
-async fn run_isolated_git_env(
-    workdir: &Path,
-    args: &[&str],
-    envs: &[(&str, &str)],
-    stdin_bytes: Option<&[u8]>,
-) -> Result<std::process::Output, String> {
-    let mut cmd = crate::git_env::git_tokio_command();
-    configure_isolated_git_cmd(&mut cmd, workdir);
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.args(args);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn git: {e}"))?;
-    if let Some(input) = stdin_bytes
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(input)
-            .await
-            .map_err(|e| format!("Failed to write git stdin: {e}"))?;
-        drop(stdin);
-    }
-    child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("Failed to wait for git: {e}"))
-}
-
-pub(crate) async fn git_top_level(workdir: &Path) -> Result<PathBuf, String> {
-    let out = run_isolated_git(workdir, &["rev-parse", "--show-toplevel"]).await?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return Err("Not a git repository".to_string());
-    }
-    Ok(PathBuf::from(raw))
-}
-
-pub(crate) async fn git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
-    let target = format!("{rev}^{{commit}}");
-    let out = run_isolated_git(workdir, &["rev-parse", "--verify", "--quiet", &target])
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!sha.is_empty()).then_some(sha)
-}
-
 async fn git_current_branch_or_head(workdir: &Path) -> Option<String> {
     let out = run_isolated_git(workdir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .await
@@ -228,151 +102,6 @@ async fn git_current_branch_or_head(workdir: &Path) -> Option<String> {
         }
     }
     git_resolve_commit(workdir, "HEAD").await
-}
-
-async fn snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
-    let tmp = TempIndexDir::create(session_id)?;
-    let idx = tmp.index_file();
-    let idx_s = idx.to_string_lossy().into_owned();
-    let tmp_s = tmp.0.to_string_lossy().into_owned();
-    let envs = [
-        ("GIT_INDEX_FILE", idx_s.as_str()),
-        ("TMPDIR", tmp_s.as_str()),
-    ];
-    let add = run_isolated_git_env(top, &["add", "-A", "--", "."], &envs, None).await?;
-    if !add.status.success() {
-        return Err(format!(
-            "git add failed: {}",
-            String::from_utf8_lossy(&add.stderr).trim()
-        ));
-    }
-    let write = run_isolated_git_env(top, &["write-tree"], &envs, None).await?;
-    if !write.status.success() {
-        return Err(format!(
-            "git write-tree failed: {}",
-            String::from_utf8_lossy(&write.stderr).trim()
-        ));
-    }
-    let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
-    if tree.is_empty() {
-        return Err("git write-tree returned empty tree sha".to_string());
-    }
-    Ok(tree)
-}
-
-pub(crate) async fn capture_git_checkpoint_for_turn(
-    db: &Arc<DeskDb>,
-    realtime: &Arc<crate::event_hub::Batch4State>,
-    session: &SessionRecord,
-    workdir: &Path,
-    turn_id: Option<&str>,
-) -> Option<CheckpointRecord> {
-    if is_everyday_session_record(session)
-        || is_af_run_session(session)
-        || !session.role.eq_ignore_ascii_case("agent")
-    {
-        return None;
-    }
-    let top = git_top_level(workdir).await.ok()?;
-    let sid = session.id.clone();
-    let db_idx = Arc::clone(db);
-    let index = tokio::task::spawn_blocking(move || db_idx.next_checkpoint_index(&sid))
-        .await
-        .ok()?
-        .ok()?;
-    let tree = snapshot_tree(&top, &session.id).await.ok()?;
-    let parent = if index > 0 {
-        git_resolve_commit(&top, &checkpoint_ref(&session.id, index - 1)).await
-    } else {
-        None
-    }
-    .or(git_resolve_commit(&top, "HEAD").await);
-
-    let mut msg = format!("AgentFlow checkpoint {index}\n\nSession: {}\n", session.id);
-    if let Some(tid) = turn_id {
-        msg.push_str(&format!("Turn: {tid}\n"));
-    }
-    let mut args = vec!["commit-tree", tree.as_str()];
-    if let Some(ref p) = parent {
-        args.extend(["-p", p.as_str()]);
-    }
-    args.extend(["-F", "-"]);
-    let envs = [
-        ("GIT_AUTHOR_NAME", "AgentFlow"),
-        ("GIT_AUTHOR_EMAIL", "codeden@localhost"),
-        ("GIT_COMMITTER_NAME", "AgentFlow"),
-        ("GIT_COMMITTER_EMAIL", "codeden@localhost"),
-    ];
-    let commit_out = run_isolated_git_env(&top, &args, &envs, Some(msg.as_bytes()))
-        .await
-        .ok()?;
-    if !commit_out.status.success() {
-        return None;
-    }
-    let commit_sha = String::from_utf8_lossy(&commit_out.stdout)
-        .trim()
-        .to_string();
-    if commit_sha.is_empty() {
-        return None;
-    }
-    let ref_name = checkpoint_ref(&session.id, index);
-    let up = run_isolated_git(
-        &top,
-        &[
-            "update-ref",
-            "-m",
-            "codeden checkpoint",
-            &ref_name,
-            &commit_sha,
-        ],
-    )
-    .await
-    .ok()?;
-    if !up.status.success() {
-        return None;
-    }
-    let created_at = now_iso();
-    let sid_i = session.id.clone();
-    let ref_i = ref_name.clone();
-    let sha_i = commit_sha.clone();
-    let tid_i = turn_id.map(ToString::to_string);
-    let db_i = Arc::clone(db);
-    let rec = tokio::task::spawn_blocking(move || {
-        db_i.insert_session_checkpoint(&sid_i, index, &ref_i, &sha_i, tid_i.as_deref(), &created_at)
-    })
-    .await
-    .ok()?
-    .ok()?
-    .0;
-    sync_db_events_and_notify(db, realtime).await;
-    Some(rec)
-}
-
-pub(crate) async fn ensure_baseline_git_checkpoint(
-    db: &Arc<DeskDb>,
-    realtime: &Arc<crate::event_hub::Batch4State>,
-    session: &SessionRecord,
-    workdir: &Path,
-) {
-    if is_everyday_session_record(session)
-        || is_af_run_session(session)
-        || !session.role.eq_ignore_ascii_case("agent")
-    {
-        return;
-    }
-    let sid = session.id.clone();
-    let db_c = Arc::clone(db);
-    let has_any = tokio::task::spawn_blocking(move || {
-        db_c.list_session_checkpoints(&sid)
-            .map(|list| !list.is_empty())
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or(true);
-    if !has_any {
-        let _ = capture_git_checkpoint_for_turn(db, realtime, session, workdir, None).await;
-    }
 }
 
 fn parse_z_name_status(stdout: &[u8]) -> (Vec<String>, Vec<String>) {
@@ -397,6 +126,92 @@ fn parse_z_name_status(stdout: &[u8]) -> (Vec<String>, Vec<String>) {
     (restored, deleted)
 }
 
+async fn git_stdout(
+    top: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let out = run_isolated_git_env(top, args, envs, stdin).await?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn can_bring_back(top: &Path, origin: &str, renamed: &str) -> bool {
+    let moved = fs::symlink_metadata(top.join(renamed)).ok();
+    Path::new(origin)
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty())
+        .enumerate()
+        .all(|(depth, path)| match fs::symlink_metadata(top.join(path)) {
+            Ok(found) => {
+                (depth > 0 && found.is_dir())
+                    || moved
+                        .as_ref()
+                        .is_some_and(|m| (m.dev(), m.ino()) == (found.dev(), found.ino()))
+            }
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        })
+}
+
+async fn rename_origins(
+    top: &Path,
+    current: &str,
+    commit: &str,
+    paths: &[String],
+) -> Result<Vec<String>, String> {
+    let asked: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| {
+            Path::new(p)
+                .components()
+                .filter(|c| *c != Component::CurDir)
+                .collect()
+        })
+        .collect();
+    let renames = git_stdout(
+        top,
+        &[],
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            "--no-rename-empty",
+            "--diff-filter=R",
+            current,
+            commit,
+        ],
+        None,
+    )
+    .await?;
+    let mut origins = Vec::new();
+    let mut fields = renames.split(|b| *b == 0);
+    while let (Some(_), Some(renamed), Some(origin)) = (fields.next(), fields.next(), fields.next())
+    {
+        let renamed = String::from_utf8_lossy(renamed);
+        let origin = String::from_utf8_lossy(origin);
+        if asked
+            .iter()
+            .any(|a| Path::new(renamed.as_ref()).starts_with(a))
+            && is_safe_repo_rel_path(&origin)
+            && can_bring_back(top, &origin, &renamed)
+        {
+            origins.push(origin.into_owned());
+        }
+    }
+    Ok(origins)
+}
+
 async fn restore_commit_into_workdir(
     top: &Path,
     session_id: &str,
@@ -404,6 +219,10 @@ async fn restore_commit_into_workdir(
     paths: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let current = snapshot_tree(top, session_id).await?;
+    let mut targets = paths.to_vec();
+    if !paths.is_empty() {
+        targets.extend(rename_origins(top, &current, commit, paths).await?);
+    }
     let mut diff_args = vec![
         "-c",
         "core.quotepath=false",
@@ -414,9 +233,9 @@ async fn restore_commit_into_workdir(
         current.as_str(),
         commit,
     ];
-    if !paths.is_empty() {
+    if !targets.is_empty() {
         diff_args.push("--");
-        diff_args.extend(paths.iter().map(String::as_str));
+        diff_args.extend(targets.iter().map(String::as_str));
     }
     let diff_out =
         run_isolated_git_env(top, &diff_args, &[("GIT_LITERAL_PATHSPECS", "1")], None).await?;
@@ -604,7 +423,7 @@ struct ReviewBrief {
 }
 
 impl ReviewBrief {
-    fn instructions(&self, base: &str, head: &str, token: &str) -> String {
+    pub fn instructions(&self, base: &str, head: &str, token: &str) -> String {
         let cap = af_protocol::MAX_REVIEW_ROUNDS;
         let mut lines = vec![
             format!("Round {} of {cap}", self.round),
@@ -690,11 +509,11 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
     let mut head_lines = vec![
         match kind {
             DerivedKind::Handoff => format!(
-                "You are taking over a coding task from another AgentFlow session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
+                "You are taking over a coding task from another Nara session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
                 one_line(title)
             ),
             DerivedKind::Review => format!(
-                "You are reviewing changes from another AgentFlow session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
+                "You are reviewing changes from another Nara session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
                 one_line(title)
             ),
         },
@@ -992,6 +811,7 @@ async fn run_handoff_or_review(
     let _session_guard = ctx.state.session_lock(sid).lock_owned().await;
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()
@@ -1200,7 +1020,7 @@ async fn run_handoff_or_review(
     let resolved_model_pre = resolved_model.clone();
     let started_by_pre = derived_started_by.clone();
     let source_workdir_pre = source_workdir.to_string_lossy().into_owned();
-    let provider_update_pre = std::sync::Arc::clone(&ctx.state.provider_update);
+    let provider_update_pre = std::sync::Arc::clone(&ctx.state.env.provider_update);
     let prechecked_autonomy = run_db(ctx.db, move |db| {
         let requested_autonomy =
             resolve_derived_requested_autonomy_on_db(db, &data_dir_pre, &source_pre, kind);
@@ -1234,7 +1054,7 @@ async fn run_handoff_or_review(
         ) {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                message: crate::providers::agy_read_only_unavailable_message(),
             });
         }
         let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
@@ -1435,7 +1255,7 @@ async fn run_handoff_or_review(
             );
             let exec = crate::utility_model::make_utility_executor(
                 Arc::clone(ctx.db),
-                Arc::clone(ctx.state),
+                Arc::clone(&ctx.state.session),
                 ctx.data_dir.to_path_buf(),
             );
             crate::utility_model::resolve_handoff_summary_with_executor(
@@ -1498,8 +1318,9 @@ async fn run_handoff_or_review(
     let base_branch_for_db = base_branch.clone();
     let source_branch_for_sync = should_sync_source_branch.then(|| source_branch.clone());
     let data_dir_derived = ctx.data_dir.to_path_buf();
+    let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
     let source_id_for_cap = source.id.clone();
-    let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
+    let provider_update_derived = std::sync::Arc::clone(&ctx.state.env.provider_update);
     let commit_result = run_db(ctx.db, move |db| {
         let latest_source = db.get_session(&source_id_for_cap)?;
         if is_session_archived(&latest_source) {
@@ -1557,7 +1378,7 @@ async fn run_handoff_or_review(
         ) {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                message: crate::providers::agy_read_only_unavailable_message(),
             });
         }
         let derived_attended = derived_autonomy.attended;
@@ -1575,7 +1396,11 @@ async fn run_handoff_or_review(
                 project_paused: false,
                 requested_provider: &req_provider,
                 requested_model: req_model.as_deref(),
-                requested_account: req_account.as_deref(),
+                requested_account: crate::policy_shadow::precheck_account(
+                    db,
+                    &req_provider,
+                    req_account.as_deref(),
+                ),
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_targets,
@@ -1634,6 +1459,12 @@ async fn run_handoff_or_review(
                 derived_initiator,
             )?
         };
+        let created = crate::completion_checks::show_approved_commands_on_db(
+            db,
+            checks_enabled,
+            &data_dir_derived,
+            created,
+        );
         let turn_info = db.append_session_turn_message(
             &created.id,
             "messages",
@@ -1668,7 +1499,7 @@ async fn run_handoff_or_review(
         crate::session_runner::spawn_session_turn_with_provenance(
             SpawnTurnParams {
                 db: Arc::clone(ctx.db),
-                state: Arc::clone(ctx.state),
+                state: Arc::clone(&ctx.state.session),
                 realtime: Arc::clone(ctx.realtime),
                 data_dir: ctx.data_dir.to_path_buf(),
                 session: created.clone(),
@@ -1958,6 +1789,40 @@ fn build_promote_project_payload(
     })
 }
 
+async fn phone_project_folder(
+    ctx: &Batch3Context<'_>,
+    path: &str,
+) -> Result<Option<String>, RouteErr> {
+    let Ok(scope) = ctx.as_batch1().recall_scope else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    run_db(ctx.db, move |db| {
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        let Ok(folder) = fs::canonicalize(&path) else {
+            return Ok(None);
+        };
+        let aliases = Registry::aliases(db)?;
+        let holders = db
+            .list_projects(false)?
+            .into_iter()
+            .filter(|project| fs::canonicalize(&project.path).is_ok_and(|held| held == folder))
+            .collect::<Vec<_>>();
+        let all_allowed = holders
+            .iter()
+            .all(|project| scope.allows(Some(&project.id), &aliases));
+        Ok(holders
+            .into_iter()
+            .next()
+            .filter(|_| all_allowed)
+            .map(|project| project.path))
+    })
+    .await
+    .map_err(|e| RouteErr::db(e, ctx))
+}
+
 async fn run_promote(
     ctx: &Batch3Context<'_>,
     sid: &str,
@@ -1976,7 +1841,7 @@ async fn run_promote(
             "target must be note, prd, or project",
         ));
     }
-    let req_path = parse_optional_str(&body, "path", None, false)?;
+    let mut req_path = parse_optional_str(&body, "path", None, false)?;
     if !matches!(ctx.ingress_mode, IngressMode::Local) && target == "project" && req_path.is_some()
     {
         return Err(RouteErr::json(
@@ -1984,6 +1849,15 @@ async fn run_promote(
             "mobile_scope_denied",
             "Registering a new host project path is restricted to the local machine.",
         ));
+    }
+    if target == "project"
+        && let Some(path) = req_path.as_deref()
+        && let Some(refusal) = access::refuse_new_project(&ctx.as_batch2().as_af()).await
+    {
+        let Some(registered) = phone_project_folder(ctx, path).await? else {
+            return Err(RouteErr::Raw(Box::new(refusal)));
+        };
+        req_path = Some(registered);
     }
     let explicit_filename = parse_optional_str(&body, "filename", Some(160), false)?;
     let explicit_title = parse_optional_str(&body, "title", Some(TITLE_MAX), false)?;
@@ -2241,14 +2115,8 @@ async fn run_get_checkpoints(
 }
 
 fn restore_is_read_only(db: &DeskDb, data_dir: &Path, session: &SessionRecord) -> bool {
-    matches!(
-        session
-            .forked_from
-            .as_ref()
-            .and_then(|source| source.get("kind"))
-            .and_then(Value::as_str),
-        Some("review" | "side_chat")
-    ) || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
+    af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
+        || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
         || crate::policy_shadow::evaluate_session_autonomy_on_db(
             db,
             &af_desk_db::read_settings_json(data_dir),
@@ -2325,6 +2193,7 @@ async fn run_restore(
     let _session_guard = lock.lock().await;
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()

@@ -1,9 +1,15 @@
 use super::identifier;
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::run_db;
 use crate::{
     auth::IngressMode,
+    bot_chat_runner::{
+        BotChatRuntime, device_answer_rejection, prepare_device_answer_turn, spawn_bot_chat_turn,
+    },
     capability::{Capability, Reason, unavailable_response_with_message},
-    routes_batch1::{db_error_response, run_db},
-    routes_batch2::SCOPE_MOBILE_STANDARD,
+    event_hub::sync_db_events_and_notify,
+    http_primitives::SCOPE_MOBILE_STANDARD,
+    providers::capability_error_response,
     routes_batch3::{Batch3Context, connectors_runtime::with_no_store},
     routes_wave0::json_response_opts,
 };
@@ -11,13 +17,14 @@ use af_desk_db::{
     DbError,
     personal_connections::device::{
         DeviceQueryPermit, QUERY_KIND_CALENDAR_BUSY, QUERY_KIND_CONTACT_SELECTED,
+        device_insert_message_id,
     },
 };
 use af_protocol::feature_discovery::{
     DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
 };
 use bytes::Bytes;
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Offset, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -35,13 +42,16 @@ pub(crate) const PERMISSION: &str = "/api/personal-connections/device-permission
 pub(crate) const PRESENCE: &str = "/api/personal-connections/device-presence";
 pub(crate) const QUERY: &str = "/api/personal-connections/device/query";
 pub(crate) const DISCOVERY: &str = "/api/personal-connections/device/discovery";
-pub(crate) const PENDING: &str = "/api/personal-connections/device/pending";
+pub const PENDING: &str = "/api/personal-connections/device/pending";
 pub(crate) const RESPOND: &str = "/api/personal-connections/device/respond";
+pub(crate) const INSERT: &str = "/api/personal-connections/device/insert";
 
 const MAX_BODY: usize = 16 * 1024;
 const MAX_PENDING: usize = 128;
 const MAX_TOMBSTONES: usize = 1024;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(600);
+const MAX_ANSWERED: usize = 1024;
+const ANSWERED_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MIN_TIMEOUT_MS: u64 = 50;
 const MAX_TIMEOUT_MS: u64 = 30_000;
@@ -59,7 +69,7 @@ pub enum QueryKind {
 }
 
 impl QueryKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::CalendarBusy => QUERY_KIND_CALENDAR_BUSY,
             Self::ContactSelected => QUERY_KIND_CONTACT_SELECTED,
@@ -84,7 +94,7 @@ enum ContactField {
 }
 
 impl ContactField {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::DisplayName => "displayName",
             Self::Phone => "phone",
@@ -188,6 +198,18 @@ struct RespondInput {
     payload: Option<Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InsertInput {
+    request_id: String,
+    device_id: String,
+    bot_id: String,
+    conversation_id: String,
+    query_kind: QueryKind,
+    permission_version: i64,
+    payload: Value,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BusyInterval {
@@ -238,8 +260,17 @@ struct PendingEntry {
     tx: oneshot::Sender<DeviceQueryOutcome>,
 }
 
+#[derive(Clone)]
+struct AnsweredEntry {
+    permit: DeviceQueryPermit,
+    scope: ValidatedScope,
+    inserted: bool,
+    until: Instant,
+}
+
 #[derive(Default)]
 struct Inner {
+    answered: HashMap<String, AnsweredEntry>,
     presence: HashMap<String, DevicePresence>,
     pending: HashMap<String, PendingEntry>,
     tombstones: HashMap<String, (TombstoneKind, Instant)>,
@@ -257,6 +288,7 @@ impl Inner {
             self.fail_device_offline(&dev_id, now);
         }
         self.tombstones.retain(|_, (_, until)| *until > now);
+        self.answered.retain(|_, entry| entry.until > now);
         let expired: Vec<String> = self
             .pending
             .iter()
@@ -282,6 +314,19 @@ impl Inner {
                 let _ = entry.tx.send(DeviceQueryOutcome::Offline);
             }
         }
+    }
+
+    fn record_answered(&mut self, request_id: &str, entry: AnsweredEntry) {
+        if self.answered.len() >= MAX_ANSWERED
+            && let Some(oldest) = self
+                .answered
+                .iter()
+                .min_by_key(|(_, entry)| entry.until)
+                .map(|(id, _)| id.clone())
+        {
+            self.answered.remove(&oldest);
+        }
+        self.answered.insert(request_id.to_owned(), entry);
     }
 
     fn record_tombstone(&mut self, id: String, kind: TombstoneKind, now: Instant) {
@@ -335,7 +380,7 @@ struct CleanupGuard<'a> {
 }
 
 impl<'a> CleanupGuard<'a> {
-    fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
+    pub fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
         Self {
             service,
             request_id,
@@ -343,7 +388,7 @@ impl<'a> CleanupGuard<'a> {
         }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -471,7 +516,10 @@ impl DeviceQueryService {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.prune(now);
-        if inner.pending.contains_key(&request_id) || inner.tombstones.contains_key(&request_id) {
+        if inner.pending.contains_key(&request_id)
+            || inner.tombstones.contains_key(&request_id)
+            || inner.answered.contains_key(&request_id)
+        {
             return Err(EnqueueError::DuplicateRequest);
         }
         let Some(presence) = inner.presence.get(&permit.device_id) else {
@@ -637,11 +685,37 @@ impl DeviceQueryService {
         let _ = entry.tx.send(outcome);
         Ok(())
     }
+
+    fn record_delivered(&self, request_id: &str, permit: DeviceQueryPermit, scope: ValidatedScope) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        let entry = AnsweredEntry {
+            permit,
+            scope,
+            inserted: false,
+            until: now + ANSWERED_TTL,
+        };
+        inner.record_answered(request_id, entry);
+    }
+
+    fn answered(&self, request_id: &str) -> Option<AnsweredEntry> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(Instant::now());
+        inner.answered.get(request_id).cloned()
+    }
+
+    fn mark_inserted(&self, request_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.answered.get_mut(request_id) {
+            entry.inserted = true;
+        }
+    }
 }
 
 pub(crate) fn matches(method: &Method, path: &str) -> bool {
     (*method == Method::PUT && matches!(path, PERMISSION | PRESENCE))
-        || (*method == Method::POST && matches!(path, QUERY | RESPOND | DISCOVERY))
+        || (*method == Method::POST && matches!(path, QUERY | RESPOND | INSERT | DISCOVERY))
         || (matches!(*method, Method::GET | Method::HEAD) && path == PENDING)
 }
 
@@ -660,6 +734,7 @@ pub(crate) async fn try_handle(
         (&Method::POST, DISCOVERY) => handle_discovery(ctx).await,
         (&Method::GET | &Method::HEAD, PENDING) => handle_pending(ctx).await,
         (&Method::POST, RESPOND) => handle_respond(ctx).await,
+        (&Method::POST, INSERT) => handle_insert(ctx).await,
         _ => return None,
     };
     Some(with_no_store(response))
@@ -789,6 +864,95 @@ fn validate_payload(scope: &ValidatedScope, raw: Value) -> Result<Value, Respond
                 sanitized.insert(k, v);
             }
             Ok(json!({ "contact": sanitized }))
+        }
+    }
+}
+
+const INSERT_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
+
+fn clock_changes(start: &DateTime<Tz>, end: &DateTime<Tz>) -> bool {
+    start.offset().fix() != end.offset().fix()
+}
+
+fn time_range(start: DateTime<Tz>, end: DateTime<Tz>, with_offset: bool) -> String {
+    let end_format = if start.date_naive() == end.date_naive() {
+        "%H:%M"
+    } else {
+        INSERT_TIME_FORMAT
+    };
+    let offset = |at: &DateTime<Tz>| {
+        if with_offset {
+            format!(" (UTC{})", at.format("%:z"))
+        } else {
+            String::new()
+        }
+    };
+    format!(
+        "{}{} ~ {}{}",
+        start.format(INSERT_TIME_FORMAT),
+        offset(&start),
+        end.format(end_format),
+        offset(&end)
+    )
+}
+
+fn inserted_text(scope: &ValidatedScope, mut raw: Value) -> Result<String, RespondError> {
+    match scope {
+        ValidatedScope::CalendarBusy {
+            time_zone,
+            start,
+            end,
+        } => {
+            let shown_zone = raw.as_object_mut().and_then(|p| p.remove("timeZone"));
+            if shown_zone.as_ref().and_then(Value::as_str) != Some(time_zone.as_str()) {
+                return Err(RespondError::InvalidPayload);
+            }
+            let zone = time_zone
+                .parse::<Tz>()
+                .map_err(|_| RespondError::InvalidPayload)?;
+            let shown = validate_payload(scope, raw)?;
+            let busy: Vec<BusyInterval> = serde_json::from_value(shown["busy"].clone())
+                .map_err(|_| RespondError::InvalidPayload)?;
+            let (start, end) = (start.with_timezone(&zone), end.with_timezone(&zone));
+            let with_offset = clock_changes(&start, &end);
+            let asked = time_range(start, end, with_offset);
+            let head = format!(
+                "휴대폰에서 받은 일정이에요.\n- 물어본 시간: {asked}\n- 시간대: {time_zone}\n\n"
+            );
+            if busy.is_empty() {
+                return Ok(format!("{head}바쁜 시간이 없어요."));
+            }
+            let lines: Vec<String> = busy
+                .iter()
+                .map(|slot| {
+                    let range = time_range(
+                        slot.start.with_timezone(&zone),
+                        slot.end.with_timezone(&zone),
+                        with_offset,
+                    );
+                    format!("- {range}")
+                })
+                .collect();
+            Ok(format!("{head}바쁜 시간:\n{}", lines.join("\n")))
+        }
+        ValidatedScope::ContactSelected { .. } => {
+            let shown = validate_payload(scope, raw)?;
+            let lines: Vec<String> = [
+                (ContactField::DisplayName, "이름"),
+                (ContactField::Phone, "전화번호"),
+                (ContactField::Email, "이메일"),
+                (ContactField::Organization, "소속"),
+            ]
+            .iter()
+            .filter_map(|(field, label)| {
+                let value = shown["contact"][field.as_str()].as_str()?;
+                Some(format!("- {label}: {value}"))
+            })
+            .collect();
+            Ok(format!(
+                "휴대폰에서 받은 연락처예요.\n\n{}",
+                lines.join("\n")
+            ))
         }
     }
 }
@@ -1276,7 +1440,7 @@ async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         input.request_id.clone(),
         permit.clone(),
         input.query_kind,
-        scope,
+        scope.clone(),
         Duration::from_millis(timeout_ms),
     ) {
         Ok(pair) => pair,
@@ -1442,6 +1606,9 @@ async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                     meta(),
                 );
             }
+            ctx.b2
+                .personal_device_queries
+                .record_delivered(&input.request_id, permit, scope);
             let response = json_response_opts(
                 StatusCode::OK,
                 &json!({
@@ -1648,6 +1815,180 @@ async fn handle_respond(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
+fn insert_not_allowed() -> DbError {
+    DbError::Forbidden {
+        code: "personal_device_query_denied",
+        message: "Personal device query not allowed".into(),
+    }
+}
+
+fn current_insert_permit(
+    db: &af_desk_db::DeskDb,
+    still_standard: bool,
+    input: &InsertInput,
+    expected: Option<&DeviceQueryPermit>,
+) -> Result<DeviceQueryPermit, DbError> {
+    if !still_standard {
+        return Err(insert_not_allowed());
+    }
+    let (owner, _) = db
+        .personal_install_owner(false)?
+        .ok_or_else(insert_not_allowed)?;
+    db.verify_personal_device_permit(
+        &owner,
+        &input.device_id,
+        &input.bot_id,
+        &input.conversation_id,
+        input.query_kind.as_str(),
+        expected,
+    )
+    .map_err(|err| match err {
+        DbError::Forbidden { .. }
+        | DbError::NotFound {
+            code: "bot_not_found",
+            ..
+        } => insert_not_allowed(),
+        other => other,
+    })
+}
+
+async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if !is_local_owner(ctx) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        );
+    }
+    let input = (ctx.raw_query.is_none() && ctx.body.len() <= MAX_BODY)
+        .then(|| serde_json::from_slice::<InsertInput>(ctx.body).ok())
+        .flatten()
+        .filter(|input| {
+            input.permission_version > 0
+                && [
+                    &input.request_id,
+                    &input.device_id,
+                    &input.bot_id,
+                    &input.conversation_id,
+                ]
+                .iter()
+                .all(|id| identifier(id))
+        });
+    let Some(input) = input else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device insert request",
+        );
+    };
+    let input = std::sync::Arc::new(input);
+    let standard_device = |b2: &crate::batch2_state::Batch2State, device_id: &str| {
+        b2.verified_mobile_session_by_id(device_id)
+            .is_some_and(|s| s.scope == SCOPE_MOBILE_STANDARD)
+    };
+    let duplicate = || {
+        ctx.err(
+            StatusCode::CONFLICT,
+            "duplicate_request",
+            "This answer was already inserted",
+        )
+    };
+    let still_standard = standard_device(ctx.b2, &input.device_id);
+    let checked = std::sync::Arc::clone(&input);
+    let (permit, stored) = match run_db(ctx.db, move |db| {
+        let permit = current_insert_permit(db, still_standard, &checked, None)?;
+        let stored = db.device_answer_inserted(&checked.bot_id, &checked.request_id)?;
+        Ok((permit, stored))
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    if stored {
+        return duplicate();
+    }
+    let answered = ctx.b2.personal_device_queries.answered(&input.request_id);
+    if answered.as_ref().is_some_and(|entry| {
+        entry.permit.device_id != permit.device_id
+            || entry.permit.bot_id != permit.bot_id
+            || entry.permit.conversation_id != permit.conversation_id
+            || entry.permit.query_kind != permit.query_kind
+    }) {
+        return db_error_response(insert_not_allowed(), &ctx.as_batch1());
+    }
+    if answered.as_ref().is_some_and(|entry| entry.inserted) {
+        return duplicate();
+    }
+    let Some(answered) = answered.filter(|entry| {
+        entry.permit == permit && permit.permission_version == input.permission_version
+    }) else {
+        return respond_error_response(ctx, RespondError::PermissionChanged);
+    };
+    let text = match inserted_text(&answered.scope, input.payload.clone()) {
+        Ok(text) => text,
+        Err(err) => return respond_error_response(ctx, err),
+    };
+    let direct_api = std::sync::Arc::clone(&ctx.state.bot.direct_api);
+    let data_dir = ctx.data_dir.to_path_buf();
+    let checked = std::sync::Arc::clone(&input);
+    match run_db(ctx.db, move |db| {
+        let snapshot =
+            direct_api.probe_snapshot(Some(db), Some(&data_dir), Some(direct_api.keystore()));
+        let probe = crate::capability::ProbeCtx::default().with_direct_api(snapshot);
+        device_answer_rejection(db, &checked.bot_id, &probe)
+    })
+    .await
+    {
+        Ok(None) => {}
+        Ok(Some(err)) => {
+            return capability_error_response(Some(ctx.data_dir), &err, ctx.csp_host, ctx.skip_csp);
+        }
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    }
+    let b2 = std::sync::Arc::clone(ctx.b2);
+    let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let inserting = std::sync::Arc::clone(&input);
+    let prepared = run_db(ctx.db, move |db| {
+        b2.with_remote_access_lock(|| {
+            let still_standard = standard_device(&b2, &inserting.device_id);
+            current_insert_permit(db, still_standard, &inserting, Some(&answered.permit))?;
+            prepare_device_answer_turn(
+                db,
+                &inserting.bot_id,
+                &json!({
+                    "conversationId": inserting.conversation_id,
+                    "content": text,
+                    "clientMessageId": device_insert_message_id(&inserting.request_id),
+                }),
+                actor_grant,
+            )
+        })
+    })
+    .await;
+    let (payload, turn) = match prepared {
+        Ok(prepared) => prepared,
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    ctx.b2
+        .personal_device_queries
+        .mark_inserted(&input.request_id);
+    let Some(turn) = turn else {
+        return duplicate();
+    };
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    spawn_bot_chat_turn(
+        BotChatRuntime {
+            db: ctx.db.clone(),
+            state: ctx.state.bot.clone(),
+            realtime: ctx.realtime.clone(),
+            data_dir: ctx.data_dir.to_path_buf(),
+        },
+        turn,
+    );
+    json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
 fn respond_error_response(ctx: &Batch3Context<'_>, err: RespondError) -> Response<Full<Bytes>> {
     match err {
         RespondError::DuplicateResponse => ctx.err(
@@ -1686,6 +2027,91 @@ fn respond_error_response(ctx: &Batch3Context<'_>, err: RespondError) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_never_reached_the_owner_cannot_be_inserted() {
+        let service = DeviceQueryService::default();
+        service.set_presence(
+            "phone",
+            true,
+            BTreeSet::from([QueryKind::CalendarBusy]),
+            Duration::from_secs(60),
+        );
+        let permit = DeviceQueryPermit {
+            owner: "owner".into(),
+            binding: "binding".into(),
+            device_id: "phone".into(),
+            bot_id: "bot".into(),
+            conversation_id: "conversation".into(),
+            query_kind: QUERY_KIND_CALENDAR_BUSY.into(),
+            permission_version: 1,
+            stop_epoch: 0,
+        };
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("time");
+        let scope = ValidatedScope::CalendarBusy {
+            time_zone: "Asia/Seoul".into(),
+            start: at("2026-12-20T00:00:00+09:00"),
+            end: at("2026-12-22T00:00:00+09:00"),
+        };
+        let (rx, _) = service
+            .enqueue(
+                "request".into(),
+                permit.clone(),
+                QueryKind::CalendarBusy,
+                scope.clone(),
+                Duration::from_secs(30),
+            )
+            .unwrap_or_else(|_| panic!("enqueue"));
+        drop(rx);
+        let outcome = DeviceQueryOutcome::Accepted(json!({ "busy": [] }));
+        service
+            .complete_response("request", "phone", 1, outcome)
+            .unwrap_or_else(|_| panic!("respond"));
+        assert!(service.answered("request").is_none());
+        service.record_delivered("request", permit.clone(), scope.clone());
+        assert!(service.answered("request").is_some());
+        service.inner.lock().expect("inner").tombstones.clear();
+        let again = service.enqueue(
+            "request".into(),
+            permit,
+            QueryKind::CalendarBusy,
+            scope,
+            Duration::from_secs(30),
+        );
+        assert!(matches!(again, Err(EnqueueError::DuplicateRequest)));
+    }
+
+    #[test]
+    fn inserted_times_show_the_offset_only_when_the_clock_changes() {
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("time");
+        let scope = |start: &str, end: &str| ValidatedScope::CalendarBusy {
+            time_zone: "America/New_York".into(),
+            start: at(start),
+            end: at(end),
+        };
+        let busy = |start: &str, end: &str| {
+            json!({
+                "timeZone": "America/New_York",
+                "busy": [{ "start": start, "end": end }],
+            })
+        };
+        let changing = inserted_text(
+            &scope("2026-11-01T00:00:00-04:00", "2026-11-03T00:00:00-05:00"),
+            busy("2026-11-01T05:30:00Z", "2026-11-01T06:10:00Z"),
+        )
+        .unwrap_or_else(|_| panic!("clock change"));
+        assert!(
+            changing.contains("- 2026-11-01 01:30 (UTC-04:00) ~ 01:10 (UTC-05:00)"),
+            "{changing}"
+        );
+        let steady = inserted_text(
+            &scope("2026-12-01T00:00:00-05:00", "2026-12-03T00:00:00-05:00"),
+            busy("2026-12-01T15:00:00Z", "2026-12-01T16:00:00Z"),
+        )
+        .unwrap_or_else(|_| panic!("steady clock"));
+        assert!(steady.contains("- 2026-12-01 10:00 ~ 11:00"), "{steady}");
+        assert!(!steady.contains("(UTC"), "{steady}");
+    }
 
     #[test]
     fn recheck_discovery_permits_returns_permission_changed_on_races() {

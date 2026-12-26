@@ -1,7 +1,13 @@
-import type { Session, SessionCompactionPolicy, UpdateSessionRequest } from "@codeden/contracts";
+import type {
+  Session,
+  SessionCompactionPolicy,
+  SessionIdleCompaction,
+  UpdateSessionRequest,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { FoldVertical } from "lucide-react";
-import { useId, useState } from "react";
+import { Link } from "@tanstack/react-router";
+import { ChevronDown, FoldVertical } from "lucide-react";
+import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { Button, Input } from "@/components/ui/design-system";
 import {
@@ -20,22 +26,38 @@ import {
   useLiveSessionUsage,
 } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
-import { useCompactSession } from "@/lib/compact-session";
+import {
+  COMPACTION_SETTINGS_ANCHOR,
+  COMPACTION_THRESHOLD_MAX,
+  COMPACTION_THRESHOLD_MIN,
+  formatCompactionThresholdError,
+  parseCompactionPercent,
+  useCompactSession,
+} from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { ComposerToolsMenu, type ComposerToolsOverflow } from "./composer-frame";
 
 function CompactNow({ session }: { session: Session }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [open, setOpen] = useState(false);
   const reasonId = useId();
   const action = useCompactSession(session);
   if (!action.supported) return null;
-  const info = isKo
-    ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
-    : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
+  const info =
+    session.status === "running"
+      ? isKo
+        ? "실행 중인 답변을 멈추고 문맥을 압축해요. 대기 중인 메시지는 지우지 않고 압축이 끝나면 차례로 보내요."
+        : "Stop the running turn and compact the conversation. Waiting messages stay queued and go out in order after compaction."
+      : session.status === "queued"
+        ? isKo
+          ? "대기 중인 메시지는 지우지 않고 그대로 둬요. 압축을 마쳐도 바로 보내지 않아요."
+          : "Compact the conversation while keeping waiting messages as they are. Compaction does not send them."
+        : isKo
+          ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
+          : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -46,6 +68,7 @@ function CompactNow({ session }: { session: Session }) {
           aria-describedby={action.blocked ? reasonId : undefined}
           title={action.blocked ?? info}
           data-testid="compact-now"
+          className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         >
           <FoldVertical />{" "}
           {action.pending
@@ -53,7 +76,7 @@ function CompactNow({ session }: { session: Session }) {
               ? "압축 요청 중…"
               : "Requesting…"
             : isKo
-              ? "문맥 압축"
+              ? "지금 압축"
               : "Compact now"}
         </Button>
       </DialogTrigger>
@@ -72,7 +95,7 @@ function CompactNow({ session }: { session: Session }) {
         {action.blocked && <p role="status">{action.blocked}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-            {isKo ? "취소" : "Cancel"}
+            {t("ambient.cancel")}
           </Button>
           <Button
             type="button"
@@ -104,11 +127,11 @@ function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolea
     case "desk_bot_window": {
       const keep = compaction.recentMessagesWindow ?? 20;
       return isKo
-        ? `Desk 직접 요약 (최근 ${keep}개 유지)`
-        : `Desk direct summary (last ${keep} messages)`;
+        ? `Nara 직접 요약 (최근 ${keep}개 유지)`
+        : `Nara direct summary (last ${keep} messages)`;
     }
     case "desk_bot_threshold":
-      return isKo ? "Desk 봇 문맥 임계값" : "Desk bot context threshold";
+      return isKo ? "Nara 봇 문맥 임계값" : "Nara bot context threshold";
   }
 }
 
@@ -124,20 +147,12 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     const partialSuffix =
       compaction.countStatus === "partial" ? (isKo ? " · 이전 미기록" : " · prior unrecorded") : "";
     return isKo
-      ? `압축 횟수 · Desk ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
-      : `Compactions · Desk ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
+      ? `압축 횟수 · Nara ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
+      : `Compactions · Nara ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
   }
   return isKo
     ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
     : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`;
-}
-
-function parseCompactionThresholdPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
-  return value;
 }
 
 function SessionCompactionControls({
@@ -169,12 +184,18 @@ function SessionCompactionControls({
     },
     onError: (err) => {
       toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
-        description: err instanceof Error ? err.message : String(err),
+        description:
+          formatCompactionThresholdError(err, lang) ??
+          (err instanceof Error ? err.message : String(err)),
       });
     },
   });
 
-  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const parsedPct = parseCompactionPercent(
+    draftPct,
+    COMPACTION_THRESHOLD_MIN,
+    COMPACTION_THRESHOLD_MAX,
+  );
   const validPct = parsedPct !== null;
   const hasSessionOverride =
     compaction.source === "session_override" || compaction.source === "session_provider_delegation";
@@ -186,15 +207,15 @@ function SessionCompactionControls({
     >
       <Input
         type="number"
-        min={1}
-        max={100}
+        min={COMPACTION_THRESHOLD_MIN}
+        max={COMPACTION_THRESHOLD_MAX}
         step={1}
         aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
         data-testid="compaction-threshold-input"
         value={draftPct}
         onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
         disabled={updatePolicy.isPending}
-        className="h-7 w-16 px-(--s2u) py-0 text-2xs tabular-nums md:text-2xs"
+        className="h-7 w-16 px-(--s2u) py-0 text-2xs tabular-nums md:text-2xs pointer-coarse:min-h-[var(--sz-control-lg)]"
       />
       <Button
         type="button"
@@ -202,6 +223,7 @@ function SessionCompactionControls({
         variant="outline"
         data-testid="compaction-apply-custom"
         disabled={!validPct || updatePolicy.isPending}
+        className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         onClick={() => {
           if (parsedPct === null) return;
           updatePolicy.mutate({
@@ -218,6 +240,7 @@ function SessionCompactionControls({
         variant="ghost"
         data-testid="compaction-delegate-provider"
         disabled={updatePolicy.isPending || compaction.source === "session_provider_delegation"}
+        className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         onClick={() => updatePolicy.mutate({ autoCompactMode: "provider" })}
       >
         {isKo ? "프로바이더 위임" : "Provider"}
@@ -228,6 +251,7 @@ function SessionCompactionControls({
         variant="ghost"
         data-testid="compaction-release-override"
         disabled={updatePolicy.isPending || !hasSessionOverride}
+        className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         onClick={() => updatePolicy.mutate({ autoCompactMode: "inherit" })}
       >
         {isKo ? "해제" : "Release"}
@@ -348,6 +372,7 @@ export function ComposerContextToolsButton({
   disabled,
   overflow,
   recording = false,
+  items,
   "data-testid": testId,
 }: {
   source: ContextSource;
@@ -355,6 +380,7 @@ export function ComposerContextToolsButton({
   disabled?: boolean;
   overflow?: ComposerToolsOverflow;
   recording?: boolean;
+  items?: ReactNode;
   "data-testid"?: string;
 }) {
   const { lang } = useI18n();
@@ -369,6 +395,7 @@ export function ComposerContextToolsButton({
       disabled={disabled}
       onAttach={onAttach}
       overflow={overflow}
+      items={items}
       context={
         hasContext
           ? {
@@ -383,7 +410,7 @@ export function ComposerContextToolsButton({
                 />
               ),
               content: <ContextPanel usage={usage} />,
-              onOpen: !usage.session ? () => void usage.refetch() : undefined,
+              onOpen: () => void usage.refetch(),
             }
           : undefined
       }
@@ -394,6 +421,16 @@ export function ComposerContextToolsButton({
 export function ContextWindow({ session }: { session: Session }) {
   const usage = useContextReading({ session });
   return <ContextPanel usage={usage} />;
+}
+
+function idleCompactionText(idle: SessionIdleCompaction, isKo: boolean): string {
+  const base = isKo
+    ? `쉬는 대화 미리 압축 · ${idle.minUsedPercent}% 이상 · ${idle.idleCompactCount}회`
+    : `Compact idle conversations early · from ${idle.minUsedPercent}% · ${idle.idleCompactCount} times`;
+  if (idle.wouldTrigger !== true) return base;
+  return isKo
+    ? `${base} · 다음 메시지를 보낼 때 먼저 압축`
+    : `${base} · compacts before your next message`;
 }
 
 function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
@@ -475,6 +512,17 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
           <SessionTotalTokensText sessionId={sessionId} conversationId={conversationId} />
         </div>
       )}
+      {session && (
+        <Link
+          to="/settings/$section"
+          params={{ section: "general" }}
+          hash={COMPACTION_SETTINGS_ANCHOR}
+          data-testid="open-compaction-settings"
+          className="inline-flex items-center text-2xs text-primary hover:underline pointer-coarse:min-h-[var(--sz-control-lg)]"
+        >
+          {isKo ? "압축 설정 열기" : "Open compaction settings"}
+        </Link>
+      )}
       {compaction && (session || compaction.owner === "desk") && (
         <div className="space-y-(--s1u) pt-(--s0_5u)">
           {thresholdPercent !== null ? (
@@ -515,8 +563,28 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
           >
             {compactionCountsText(compaction, isKo)}
           </div>
+          {compaction.idle && (
+            <div
+              data-testid="context-compaction-idle"
+              className="text-3xs text-muted-foreground/80 tabular-nums"
+            >
+              {idleCompactionText(compaction.idle, isKo)}
+            </div>
+          )}
           {session && !session.archivedAt && (
-            <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
+            <details key={session.id} className="group pt-(--s0_5u)">
+              <summary
+                data-testid="session-compaction-toggle"
+                className="nara-focus-inset inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-[var(--fg3)] outline-none hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
+              >
+                <ChevronDown
+                  aria-hidden="true"
+                  className="size-[var(--sz-icon-sm)] shrink-0 transition-transform group-open:rotate-180"
+                />
+                {isKo ? "이 대화만 다르게" : "This conversation only"}
+              </summary>
+              <SessionCompactionControls session={session} compaction={compaction} />
+            </details>
           )}
         </div>
       )}

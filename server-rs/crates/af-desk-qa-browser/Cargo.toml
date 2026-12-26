@@ -1,0 +1,28 @@
+[package]
+name = "af-desk-qa-browser"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "af_desk_qa_browser"
+path = "../af-desk-server/src/qa_browser/mod.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+af-desk-core = { path = "../af-desk-core" }
+af-journey-runner = { path = "../af-journey-runner" }
+af-redact = { path = "../af-redact" }
+futures-util = { version = "0.3", features = ["sink", "std"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.26"
+url = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

@@ -10,13 +10,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
 import { ageShort } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useSnapshotData } from "@/lib/queries";
+import { useProjectArchived } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -26,7 +26,7 @@ const LONG_WAIT_MS = 10 * 60_000;
 function attachmentName(attachment: Attachment): string {
   if (attachment.type === "file") return attachment.name ?? attachment.path;
   if (attachment.source.type === "path") return attachment.name ?? attachment.source.path;
-  return attachment.name ?? "image";
+  return attachment.name ?? translateCurrent("thread.queue.image");
 }
 
 /** An image opens in the viewer (`image` is its place in the gallery); a file shows its name. */
@@ -39,12 +39,13 @@ function Thumbnail({
   image: number;
   src: string | undefined;
 }) {
+  const { t } = useI18n();
   if (image >= 0 && src) {
     return (
       <ImageThumbnail index={image} className="rounded-md">
         <img
           src={src}
-          alt={attachment.name ?? "Attached image"}
+          alt={attachment.name ?? t("thread.queue.attachedImage")}
           className="block size-8 rounded-md border border-border object-cover"
         />
       </ImageThumbnail>
@@ -63,20 +64,23 @@ function QueuedRow({
   session,
   message,
   index,
-  canSteer,
+  running,
+  canSendNow,
 }: {
   session: Session;
   message: QueuedMessage;
   index: number;
-  canSteer: boolean;
+  running: boolean;
+  canSendNow: boolean;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
   const actionInFlightRef = useRef(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: queueKey(session.id) });
   const onError = (e: Error) => {
-    toast.error(e.message || "Couldn't change the queued message");
+    toast.error(e.message || t("thread.queue.changeFailed"));
     void refresh();
   };
   const edit = useMutation({
@@ -122,7 +126,7 @@ function QueuedRow({
       return client.queue.sendNow(session.id, message.id);
     },
     onSuccess: () => {
-      toast("Sent to the running turn");
+      toast(t("thread.queue.sentNow"));
       void refresh();
     },
     onError,
@@ -173,7 +177,7 @@ function QueuedRow({
     <li
       className="group flex items-start gap-2.5 px-3 py-2"
       data-testid="queued-message"
-      aria-label={`${queuePosition(index)} queued message`}
+      aria-label={t("thread.queue.rowLabel", { pos: queuePosition(index) })}
     >
       <span className="mt-0.5 w-9 shrink-0 text-3xs font-medium text-muted-foreground uppercase">
         {queuePosition(index)}
@@ -190,7 +194,7 @@ function QueuedRow({
           <div className="space-y-1.5">
             <Textarea
               autoFocus
-              aria-label="Edit queued message"
+              aria-label={t("thread.queue.editLabel")}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -204,10 +208,10 @@ function QueuedRow({
             />
             <div className="flex gap-1.5">
               <Button size="xs" onClick={save} disabled={busy}>
-                Save
+                {t("common.save")}
               </Button>
               <Button size="xs" variant="ghost" onClick={() => setDraft(null)}>
-                Cancel
+                {t("ambient.cancel")}
               </Button>
             </div>
           </div>
@@ -238,12 +242,12 @@ function QueuedRow({
       </div>
       {draft === null && (
         <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          {canSteer && (
+          {canSendNow && (
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label="Send now"
-              title="Send now, into the running turn"
+              aria-label={t("thread.queue.sendNow")}
+              title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
               disabled={busy}
               onClick={handleSendNow}
             >
@@ -254,8 +258,8 @@ function QueuedRow({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label="Edit"
-              title="Edit"
+              aria-label={t("common.edit")}
+              title={t("common.edit")}
               disabled={busy}
               onClick={() => setDraft(message.input.text)}
             >
@@ -265,8 +269,8 @@ function QueuedRow({
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Delete"
-            title="Delete"
+            aria-label={t("common.delete")}
+            title={t("common.delete")}
             disabled={busy}
             onClick={handleRemove}
           >
@@ -281,13 +285,15 @@ function QueuedRow({
 function QueuedMessagesTray({
   session,
   messages,
-  canSteer,
+  running,
+  canSendNow,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
-  canSteer: boolean;
+  running: boolean;
+  canSendNow: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const now = useNow();
   const next = messages[0]?.createdAt;
   const waited = next ? now - Date.parse(next) : 0;
@@ -296,19 +302,17 @@ function QueuedMessagesTray({
     .map((m) => m.input.text.trim())
     .filter(Boolean)
     .join(" · ");
-  const waitText = next
-    ? lang === "ko"
-      ? `다음 대기 ${ageShort(next, now)}`
-      : `next waiting ${ageShort(next, now)}`
+  const hint = canSendNow
+    ? t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")
     : "";
+  const note = preview || hint;
+  const waitText = next ? t("thread.queue.nextWaiting", { ago: ageShort(next, lang, now) }) : "";
   const waitTitle = next
-    ? lang === "ko"
-      ? `다음 메시지가 대기열에 들어간 시각: ${new Date(next).toLocaleString()}`
-      : `The next message was queued ${new Date(next).toLocaleString()}`
+    ? t("thread.queue.nextWaitTitle", { time: new Date(next).toLocaleString() })
     : "";
   return (
     <section
-      aria-label={lang === "ko" ? "대기 중인 메시지" : "Queued messages"}
+      aria-label={t("thread.queue.label")}
       data-testid="queued-messages"
       className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
     >
@@ -316,11 +320,9 @@ function QueuedMessagesTray({
         <div className="flex items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/55 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
           <ListOrdered className="size-3 shrink-0" />
           <span className="shrink-0 font-medium text-[var(--fg,var(--foreground))]">
-            {messages.length} queued
+            {t("thread.queue.count", { count: messages.length })}
           </span>
-          <span className="min-w-0 flex-1 truncate">
-            {preview ? `· ${preview}` : "· sent one at a time when the current turn ends"}
-          </span>
+          <span className="min-w-0 flex-1 truncate">{note && `· ${note}`}</span>
           {next && waited >= 60_000 && (
             <span
               className={cn(
@@ -335,7 +337,14 @@ function QueuedMessagesTray({
         </div>
         <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
           {messages.map((m, i) => (
-            <QueuedRow key={m.id} session={session} message={m} index={i} canSteer={canSteer} />
+            <QueuedRow
+              key={m.id}
+              session={session}
+              message={m}
+              index={i}
+              running={running}
+              canSendNow={canSendNow}
+            />
           ))}
         </ul>
       </div>
@@ -345,11 +354,15 @@ function QueuedMessagesTray({
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const { data: messages = [] } = useQueuedMessages(session.id);
-  const providerCanSteer = useSnapshotData(
-    (s) => s.runner.providers.find((p) => p.id === session.provider)?.capabilities.steer ?? false,
-    false,
-  );
-  const canSteer = running && providerCanSteer;
+  const projectArchived = useProjectArchived(session.projectId);
+  const readOnly = projectArchived || Boolean(session.archivedAt);
   if (messages.length === 0) return null;
-  return <QueuedMessagesTray session={session} messages={messages} canSteer={canSteer} />;
+  return (
+    <QueuedMessagesTray
+      session={session}
+      messages={messages}
+      running={running}
+      canSendNow={running || !readOnly}
+    />
+  );
 }

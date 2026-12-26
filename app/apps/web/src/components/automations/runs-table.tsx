@@ -51,6 +51,7 @@ function RunDetailLine({ run, name }: { run: AutomationRun; name: string }) {
 }
 
 function RunActionCell({ run, onCancel }: { run: AutomationRun; onCancel: () => void }) {
+  const { t } = useI18n();
   if (run.status === "queued") {
     return (
       <Button
@@ -59,7 +60,7 @@ function RunActionCell({ run, onCancel }: { run: AutomationRun; onCancel: () => 
         className="t-3xs text-[var(--ember)] hover:text-[var(--ember)]"
         onClick={onCancel}
       >
-        <X /> Cancel
+        <X /> {t("ambient.cancel")}
       </Button>
     );
   }
@@ -89,11 +90,11 @@ function RunTableRow({
   projectId: string;
   onCancel: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const status = RUN_STATUS[run.status];
   const took =
     run.finishedAt && run.status !== "skipped"
-      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt))
+      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt), lang)
       : null;
   return (
     <tr
@@ -131,7 +132,7 @@ function RunTableRow({
       </td>
       <td className="whitespace-nowrap">{TRIGGERED_BY[run.triggeredBy]}</td>
       <td className="whitespace-nowrap tabular-nums" title={run.startedAt}>
-        {ago(run.startedAt)}
+        {ago(run.startedAt, lang)}
       </td>
       <td className="num">{took ?? "—"}</td>
       <td className="text-right whitespace-nowrap">
@@ -150,11 +151,11 @@ function CompactRunRow({
   name: string;
   onCancel: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const status = RUN_STATUS[run.status];
   const took =
     run.finishedAt && run.status !== "skipped"
-      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt))
+      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt), lang)
       : null;
   return (
     <div
@@ -182,7 +183,7 @@ function CompactRunRow({
       <span className="min-w-0">
         <RunDetailLine run={run} name={name} />
         <span className="mt-0.5 block t-3xs ink4">
-          {TRIGGERED_BY[run.triggeredBy]} · {ago(run.startedAt)}
+          {TRIGGERED_BY[run.triggeredBy]} · {ago(run.startedAt, lang)}
           {took && ` · ${took}`}
         </span>
       </span>

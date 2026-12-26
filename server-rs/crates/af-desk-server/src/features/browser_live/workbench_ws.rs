@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use uuid::Uuid;
 
-use crate::routes_batch1::{parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 
 use super::cdp::ScreencastFrame;
 use super::{LiveBrowserManager, WorkbenchBroadcast, WorkbenchSessionSlot, is_safe_browser_id};
@@ -64,6 +64,7 @@ impl Drop for ViewerRegistrationGuard {
 pub async fn serve_workbench_browser_ws(
     upgraded: Upgraded,
     owner: bool,
+    project_scope: crate::approved_recall::RecallProjectScope,
     db: Arc<DeskDb>,
     manager: Option<Arc<LiveBrowserManager>>,
     raw_query: Option<String>,
@@ -96,10 +97,15 @@ pub async fn serve_workbench_browser_ws(
         return;
     };
     let sid_check = session_id.clone();
-    if run_db(&db, move |d| d.get_session(&sid_check))
-        .await
-        .is_err()
-    {
+    let scope_check = project_scope.clone();
+    let allowed = run_db(&db, move |d| {
+        d.get_session(&sid_check)?;
+        let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+        crate::mobile_project_scope::session_in_scope(d, &aliases, &scope_check, &sid_check)
+    })
+    .await
+    .unwrap_or(false);
+    if !allowed {
         let _ = send_error(&mut ws, "session_not_found", "Session not found").await;
         let _ = ws.close(None).await;
         return;

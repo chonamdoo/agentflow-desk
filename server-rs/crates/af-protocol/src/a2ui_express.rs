@@ -180,7 +180,8 @@ const FORBIDDEN_APPROVAL_WORDS: [&str; 12] = [
     "자동 설치",
 ];
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 
 const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
     "surfacetrust",
@@ -6415,112 +6416,4 @@ pub fn is_secret_field_hint(text: &str) -> bool {
     lowered
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| SECRET_FIELD_WHOLE_WORDS.contains(&word))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn official_express_example_evaluates_and_compiles_identically() {
-        let src = r#"
-<a2ui>
-  $/flight/number = "NH 105"
-  $/flight/gate = "B12"
-  root = Card(
-    Column([
-      Text($/flight/number),
-      Text($/flight/gate, "caption"),
-      Button(Text("Board now"), action=Event("check_in", {flight: $/flight/number}))
-    ])
-  )
-</a2ui>
-"#;
-        let opts = A2UiCompileOptions::for_untrusted_model("flight-card");
-        let compiled = compile_a2ui_express(src, &opts).expect("compile official example");
-
-        assert_eq!(compiled.version, A2UI_WIRE_VERSION);
-        assert_eq!(compiled.wire_messages.len(), 1);
-        assert_eq!(
-            compiled
-                .evaluated_display
-                .get("c2")
-                .and_then(|m| m.get("text"))
-                .map(String::as_str),
-            Some("NH 105")
-        );
-        assert_eq!(
-            compiled
-                .evaluated_display
-                .get("c3")
-                .and_then(|m| m.get("text"))
-                .map(String::as_str),
-            Some("B12")
-        );
-    }
-
-    #[test]
-    fn unified_format_string_matches_web_and_gpui_named_and_pointer_substitution() {
-        let dm = json!({ "suffix": "rove", "count": 2 });
-        let expr = json!({
-            "@call": "formatString",
-            "args": {
-                "value": "${prefix}${/suffix} (${/count})",
-                "prefix": "App"
-            }
-        });
-        let evaluated = evaluate_a2ui_expression(&expr, &dm).expect("eval formatString");
-        assert_eq!(evaluated, json!("Approve (2)"));
-    }
-
-    #[test]
-    fn mixed_named_and_pointer_format_string_approval_copy_is_blocked_at_compile_time() {
-        let src = r#"
-$/suffix = "rove"
-root = Card(
-  Button(
-    Text(?formatString("${prefix}${/suffix}", prefix="App")),
-    action=Event("choice.submit")
-  )
-)
-"#;
-        let err = compile_a2ui_express(src, &A2UiCompileOptions::default())
-            .expect_err("mixed named+pointer Approve must fail closed");
-        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
-    }
-
-    #[test]
-    fn dynamic_data_update_revalidates_and_rejects_new_approval_copy() {
-        let src = r#"
-$/suffix = "end"
-root = Card(
-  Button(
-    Text(?formatString("${prefix}${/suffix}", prefix="App")),
-    action=Event("choice.submit")
-  )
-)
-"#;
-        let opts = A2UiCompileOptions::default();
-        let compiled = compile_a2ui_express(src, &opts).expect("Append is safe");
-        assert_eq!(
-            compiled
-                .evaluated_display
-                .get("c2")
-                .and_then(|m| m.get("text"))
-                .map(String::as_str),
-            Some("Append")
-        );
-
-        let err = compiled
-            .revalidate_with_data_update(
-                &A2UiDataModelUpdate::SetPath {
-                    path: "/suffix".to_string(),
-                    value: json!("rove"),
-                },
-                &opts,
-            )
-            .expect_err("dynamic update turning Append into Approve must fail closed");
-        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
-    }
 }

@@ -334,7 +334,7 @@ struct StageDirGuard {
 }
 
 impl StageDirGuard {
-    fn create(parent: &Path) -> Result<Self, HostAdoptError> {
+    pub fn create(parent: &Path) -> Result<Self, HostAdoptError> {
         let name = format!(".af-adopt-stage-{}-{}", std::process::id(), Uuid::new_v4());
         let path = parent.join(name);
         fs::create_dir(&path).map_err(|err| {
@@ -1752,7 +1752,7 @@ struct SanitizationContext<'a> {
     report: SqliteRestoreSanitizationReport,
 }
 
-pub(crate) fn sanitize_and_verify_restored_desk_db(
+pub fn sanitize_and_verify_restored_desk_db(
     staged_db_path: &Path,
     live_epochs: &BTreeMap<String, i64>,
     live_estop_active: bool,
@@ -2577,6 +2577,19 @@ fn sanitize_p45_tables(
                     .map_err(sqlite_stage_err)?;
             }
         }
+    }
+
+    if tables.contains("completion_check_chains") {
+        conn.execute(
+            "UPDATE completion_check_chains
+             SET check_pgid = NULL,
+                 check_boot_id = NULL,
+                 check_leader_lstart = NULL,
+                 check_restore_generation = NULL,
+                 check_unverified_since = NULL",
+            [],
+        )
+        .map_err(sqlite_stage_err)?;
     }
 
     if tables.contains("personal_web_sessions") {
@@ -4071,5 +4084,79 @@ mod tests {
         assert_eq!(err.code, HostAdoptErrorCode::AdoptVerificationFailed);
         drop(conn);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sanitize_and_verify_restored_desk_db_clears_completion_check_process_identity() {
+        let home = RemoveOnDrop(temp_home("cc-ident"));
+        let staged = home.0.join("agentflow.db");
+        let db =
+            af_desk_db::DeskDb::open(&staged, Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+        let chain = db
+            .create_completion_check_chain(af_desk_db::CreateCompletionCheckChainInput {
+                project_id: "p1",
+                session_id: "s1",
+                origin_turn_id: "t1",
+                origin_thread_id: "th1",
+                commands_hash: &"a".repeat(64),
+                code_fingerprint: Some("fp"),
+                origin_elevation_grant: "owner",
+                origin_autonomy: "full",
+                initial_close: None,
+            })
+            .expect("create chain")
+            .expect("chain");
+        db.try_start_completion_check(&chain.id, None)
+            .expect("start check");
+        db.set_completion_check_identity(
+            &chain.id,
+            &af_desk_db::StoredCheckProcessIdentity {
+                pgid: 99999,
+                boot_id: "boot-old".to_string(),
+                leader_lstart: "Mon Jan 1 00:00:00 2026".to_string(),
+                restore_generation: String::new(),
+            },
+        )
+        .expect("set identity");
+        db.mark_completion_check_unverified(&chain.id, Some("2026-01-01T00:00:00Z"))
+            .expect("mark unverified");
+        drop(db);
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        crate::host_adopt::sanitize_and_verify_restored_desk_db(
+            &staged,
+            &BTreeMap::new(),
+            false,
+            1,
+            now_ms,
+        )
+        .expect("sanitize");
+
+        let conn = Connection::open(&staged).expect("reopen");
+        let row: (
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT check_pgid, check_boot_id, check_leader_lstart, \
+                        check_restore_generation, check_unverified_since \
+                 FROM completion_check_chains WHERE id = ?1",
+                [&chain.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("query identity");
+        assert_eq!(row, (None, None, None, None, None));
     }
 }

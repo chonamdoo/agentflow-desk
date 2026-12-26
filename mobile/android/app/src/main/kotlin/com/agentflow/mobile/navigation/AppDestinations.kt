@@ -119,13 +119,6 @@ sealed interface AppDestination : NavKey {
     @Immutable
     @Serializable
     data object HostModeDetail : AppDestination
-
-    @Immutable
-    @Serializable
-    data class StopHandoff(
-        val runId: String,
-        val exitCode: Int? = null,
-    ) : AppDestination
 }
 
 @Serializable
@@ -144,7 +137,7 @@ enum class TopLevelTab(
     val destination: AppDestination,
     val labelKo: String,
 ) {
-    HOME(AppDestination.Home, "홈"),
+    HOME(AppDestination.Home, "대화"),
     APPROVALS(AppDestination.Approvals, "확인"),
     PROJECTS(AppDestination.Projects(), "프로젝트"),
 }

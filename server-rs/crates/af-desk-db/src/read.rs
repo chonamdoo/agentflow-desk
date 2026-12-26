@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use af_protocol::providers::{
+    PRICE_CATALOGS, ProviderId, provider_display_name, usage_token_overlap,
+};
 use af_redact::redact_sensitive_text_untruncated;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
 };
 use serde_json::{Value, json};
 
+use crate::budget_periods::BudgetPeriods;
 use crate::migrate::{DbError, DeskDb};
 #[cfg(any(test, feature = "test-support"))]
 use crate::models::EventRecord;
@@ -17,12 +21,13 @@ use crate::models::{
     AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
-    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    SessionDetail, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
+    TokenCountsSummary, TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
+use crate::role_sessions::open_role_sessions_newest_first;
 use crate::settings::{
     DefaultProviderKind, normalize_provider_id, parse_session_auto_compact_override,
     read_global_auto_compact_threshold_percent, read_settings_json, read_usage_settings_json,
@@ -44,7 +49,7 @@ const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'wor
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
-pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM (SELECT rowid, * FROM sessions WHERE deleted_at IS NULL) AS sessions";
 
 pub struct SnapshotQuery<'a> {
     pub turns: usize,
@@ -78,7 +83,7 @@ fn parse_started_by(raw: String) -> Value {
     crate::write_sessions::normalize_started_by_value(&parsed)
 }
 
-fn parse_forked_from(raw: Option<String>) -> Option<Value> {
+pub(crate) fn parse_forked_from(raw: Option<String>) -> Option<Value> {
     let raw = raw?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -213,7 +218,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         effort: row.get(13)?,
         autonomy: row.get(14)?,
         plan_mode: row.get::<_, i64>(15)? != 0,
-        checks: parse_json_opt(row.get(16)?),
+        checks: crate::completion_checks::read_session_checks(row.get(16)?),
         status: row.get(17)?,
         cwd: row.get(18)?,
         worktree_path: row.get(19)?,
@@ -268,6 +273,7 @@ pub(crate) fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
         error: parse_json_opt(row.get(6)?),
         fork_point: row.get(7)?,
         kind: row.get(8)?,
+        stop_reason: row.get(9)?,
     })
 }
 
@@ -376,6 +382,15 @@ pub(crate) fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
 
 pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut InboxItemRecord) {
     if item.kind != "question" || item.status != "open" || item.id.starts_with("af:") {
+        return;
+    }
+    if item.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+        item.questions = crate::pm_swarm::work::work_request_questions_on_conn(conn, &item.id)
+            .ok()
+            .flatten()
+            .and_then(|questions| {
+                crate::bot_approvals::canonicalize_hydrated_questions(&questions, None)
+            });
         return;
     }
     let (Some(sid), Some(item_id), Some(req_id)) = (
@@ -577,21 +592,43 @@ impl DeskDb {
         self.with_conn(|conn| get_session_on_conn(conn, id))
     }
 
+    pub fn get_session_for_permission_cap(&self, id: &str) -> Result<SessionRecord, DbError> {
+        let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+        let sql = format!("{any_session} WHERE id = ?1 LIMIT 1");
+        self.with_conn(|conn| Ok(conn.query_row(&sql, [id], row_to_session)?))
+    }
+
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
+        self.snapshot_sessions_in_projects(None)
+    }
+
+    pub fn snapshot_sessions_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         self.with_conn(|conn| {
             let since = (Utc::now() - Duration::days(SNAPSHOT_ARCHIVED_DAYS)).to_rfc3339();
+            let in_projects = in_allowed_projects("project_id", 3);
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE archived_at IS NULL
+                 WHERE {in_projects} AND (archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
-                      WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
+                      WHERE archived_at IS NOT NULL AND deleted_at IS NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
+                        AND {in_projects}
                       ORDER BY archived_at DESC LIMIT ?2
-                    )
+                    ))
                  ORDER BY created_at ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
+            let rows = stmt.query_map(
+                params![
+                    since,
+                    SNAPSHOT_ARCHIVED_MAX,
+                    allowed_projects_param(allowed_project_ids)
+                ],
+                row_to_session,
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 let session = row?;
@@ -607,7 +644,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
                  GROUP BY project_id"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -663,7 +700,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -692,14 +729,26 @@ impl DeskDb {
         })
     }
 
-    pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
+    pub fn list_resumable_sessions(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+        include_restart_cut: bool,
+    ) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
+            let in_projects = in_allowed_projects("project_id", 1);
+            let restart_cut = if include_restart_cut {
+                crate::restart_cut::CUT_BY_RESTART_SQL
+            } else {
+                "0"
+            };
             let sql = format!(
-                "SELECT id, project_id, title, role, status, provider, account_id, updated_at
+                "SELECT id, project_id, title, role, status, provider, account_id, updated_at,
+                        {restart_cut} AS cut_by_restart
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
                    AND {CANONICAL_WIRE_ROLE_SQL}
+                   AND {in_projects}
                    AND (
                        status IN ('interrupted', 'stalled')
                        OR (
@@ -710,13 +759,19 @@ impl DeskDb {
                                  AND turns.status IN ('running', 'starting', 'queued')
                            )
                        )
+                       OR cut_by_restart
                    )
                  ORDER BY updated_at DESC, created_at DESC
                  LIMIT 200"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], |r| {
-                let status: String = r.get(4)?;
+            let rows = stmt.query_map([allowed_projects_param(allowed_project_ids)], |r| {
+                let cut_by_restart: bool = r.get(8)?;
+                let status: String = if cut_by_restart {
+                    "interrupted".to_string()
+                } else {
+                    r.get(4)?
+                };
                 let reason = if status == "interrupted" {
                     "interrupted".to_string()
                 } else {
@@ -747,26 +802,13 @@ impl DeskDb {
 
     pub fn role_session_refs(&self) -> Result<(Option<String>, BTreeMap<String, String>), DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, role, project_id FROM sessions
-                 WHERE role IN ('orchestrator', 'pm') AND archived_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
             let mut orchestrator = None;
             let mut pms = BTreeMap::new();
-            for row in rows {
-                let (id, role, project_id) = row?;
-                if role == "orchestrator" {
-                    orchestrator = Some(id);
-                } else if let Some(pid) = project_id {
-                    pms.insert(pid, id);
+            for session in open_role_sessions_newest_first(conn)? {
+                if session.role == "orchestrator" {
+                    orchestrator.get_or_insert(session.id);
+                } else if let Some(project_id) = session.project_id {
+                    pms.entry(project_id).or_insert(session.id);
                 }
             }
             Ok((orchestrator, pms))
@@ -778,6 +820,21 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         self.with_conn(|conn| crate::write_sessions::load_queued_messages_on_conn(conn, session_id))
+    }
+
+    pub fn count_waiting_tasks(&self) -> Result<u32, DbError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns t
+                 JOIN sessions s ON s.id = t.session_id
+                 WHERE t.status = 'queued'
+                   AND s.archived_at IS NULL
+                   AND s.deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+        })
     }
 
     pub fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {
@@ -795,7 +852,7 @@ impl DeskDb {
     ) -> Result<Option<Value>, DbError> {
         self.with_conn(|conn| {
             let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND s.deleted_at IS NULL AND
                      (?2 IS NULL OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.id = ?2)))",
                 params![session_id, turn_id],
                 |row| row.get(0),
@@ -863,6 +920,23 @@ impl DeskDb {
 
     pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
         self.with_conn(|conn| list_items_on_conn(conn, session_id))
+    }
+
+    pub fn session_detail(&self, session_id: &str) -> Result<SessionDetail, DbError> {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            Ok(SessionDetail {
+                session,
+                threads: list_threads_on_conn(&read, session_id)?,
+                turns: list_turns_on_conn(&read, session_id)?,
+                items: list_items_on_conn(&read, session_id)?,
+                queued_messages: crate::write_sessions::load_queued_messages_on_conn(
+                    &read, session_id,
+                )?,
+            })
+        })
     }
 
     pub fn session_snapshot(
@@ -1071,7 +1145,7 @@ impl DeskDb {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
-        self.list_inbox_for_session(status, project_id, None, limit)
+        self.list_inbox_for_session(status, project_id, None, None, limit)
     }
 
     pub fn list_inbox_for_session(
@@ -1079,6 +1153,7 @@ impl DeskDb {
         status: Option<&str>,
         project_id: Option<&str>,
         session_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit);
@@ -1096,6 +1171,10 @@ impl DeskDb {
             if let Some(sid) = session_id {
                 args.push(SqlValue::Text(sid.to_string()));
                 clauses.push(format!("session_id = ?{}", args.len()));
+            }
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(inbox_in_allowed_projects(args.len()));
             }
             let where_sql = if clauses.is_empty() {
                 String::new()
@@ -1121,14 +1200,24 @@ impl DeskDb {
     }
 
     pub fn inbox_counts(&self) -> Result<InboxCounts, DbError> {
+        self.inbox_counts_in_projects(None)
+    }
+
+    pub fn inbox_counts_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<InboxCounts, DbError> {
         self.with_conn(|conn| {
             let (open, needs_you, total): (i64, i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
-                    COUNT(*)
-                 FROM inbox_items",
-                [],
+                &format!(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
+                        COUNT(*)
+                     FROM inbox_items WHERE {}",
+                    inbox_in_allowed_projects(1)
+                ),
+                [allowed_projects_param(allowed_project_ids)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             Ok(InboxCounts {
@@ -1186,6 +1275,7 @@ impl DeskDb {
         project_id: Option<&str>,
         automation_id: Option<&str>,
         status: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit) as i64;
@@ -1203,6 +1293,10 @@ impl DeskDb {
             if let Some(st) = status {
                 args.push(SqlValue::Text(st.to_string()));
                 clauses.push(format!("status = ?{}", args.len()));
+            }
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(automation_run_in_allowed_projects(args.len()));
             }
             args.push(SqlValue::Integer(clamped));
             let limit_param = args.len();
@@ -1241,6 +1335,22 @@ impl DeskDb {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn automation_run_project_ids(&self, run_id: &str) -> Result<Option<Vec<String>>, DbError> {
+        self.with_conn(|conn| {
+            let owners = conn
+                .query_row(
+                    &format!(
+                        "SELECT (SELECT json_group_array(id) FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+                         FROM automation_runs WHERE automation_runs.id = ?1"
+                    ),
+                    [run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(owners.map(|ids| serde_json::from_str(&ids).unwrap_or_default()))
         })
     }
 
@@ -1336,21 +1446,25 @@ impl DeskDb {
     pub fn list_recorded_provider_sessions(
         &self,
         provider_id: &str,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<RecordedProviderSession>, DbError> {
         let normalized = normalize_provider_id(provider_id);
         let max_rows = i64::try_from(limit.max(1)).unwrap_or(500);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, title, resume_token, status
                  FROM sessions
                  WHERE LOWER(provider) = LOWER(?1)
                    AND resume_token IS NOT NULL
                    AND TRIM(resume_token) != ''
+                   AND {}
                  ORDER BY created_at DESC
                  LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![normalized, max_rows], |row| {
+                in_allowed_projects("project_id", 3)
+            ))?;
+            let allowed = allowed_projects_param(allowed_project_ids);
+            let rows = stmt.query_map(params![normalized, max_rows, allowed], |row| {
                 Ok(RecordedProviderSession {
                     session_id: row.get(0)?,
                     title: row.get(1)?,
@@ -1398,21 +1512,56 @@ impl DeskDb {
     }
 
     pub fn activity_summary(&self) -> Result<ActivitySummary, DbError> {
+        self.activity_summary_scoped(|_| true, |_| true)
+    }
+
+    pub fn activity_summary_scoped(
+        &self,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+        mut budget_alert_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
-            let (starting, running, waiting): (i64, i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'starting' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-                 FROM sessions WHERE archived_at IS NULL",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            let mut starting = 0i64;
+            let mut running = 0i64;
+            let mut waiting = 0i64;
+            let mut stmt = conn.prepare(
+                "SELECT status, project_id FROM sessions \
+                 WHERE archived_at IS NULL AND status IN ('starting', 'running', 'waiting')",
             )?;
-            let inbox: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM inbox_items WHERE status = 'open'",
-                [],
-                |r| r.get(0),
-            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (status, project_id) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
+                match status.as_str() {
+                    "starting" => starting += 1,
+                    "running" => running += 1,
+                    "waiting" => waiting += 1,
+                    _ => {}
+                }
+            }
+            let mut inbox = 0i64;
+            let mut inbox_stmt = conn.prepare(&format!(
+                "SELECT {}, {BUDGET_ALERT_SQL} FROM inbox_items WHERE status = 'open'",
+                row_or_session_project("inbox_items")
+            ))?;
+            let inbox_rows = inbox_stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
+            })?;
+            for row in inbox_rows {
+                let (project_id, budget_alert) = row?;
+                let visible = if budget_alert {
+                    budget_alert_visible(project_id.as_deref())
+                } else {
+                    project_visible(project_id.as_deref())
+                };
+                if visible {
+                    inbox += 1;
+                }
+            }
             Ok(ActivitySummary {
                 active: starting + running + waiting,
                 running: starting + running,
@@ -1429,6 +1578,17 @@ impl DeskDb {
         limit: usize,
         cursor: Option<i64>,
     ) -> Result<TranscriptSearchResponse, DbError> {
+        self.search_transcripts_scoped(query, scope, limit, cursor, |_| true)
+    }
+
+    pub fn search_transcripts_scoped(
+        &self,
+        query: &str,
+        scope: crate::models::TranscriptSearchScope<'_>,
+        limit: usize,
+        cursor: Option<i64>,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<TranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
         let clamped = crate::validation::clamp_page_limit(limit);
         let matcher = crate::validation::SearchQueryMatcher::new(&q);
@@ -1440,9 +1600,11 @@ impl DeskDb {
             });
         }
 
-        self.with_conn(|conn| {
-            let mut clauses =
-                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
+        self.with_search_conn(|conn| {
+            let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+                "s.deleted_at IS NULL".to_string(),
+            ];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());
@@ -1468,8 +1630,9 @@ impl DeskDb {
             };
 
             let sql = format!(
-                "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
-                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id
+                "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                        CASE WHEN isrc.text IS NULL THEN i.data END,
+                        i.thread_id, i.kind, s.root_thread_id, s.project_id
                  FROM items i
                  JOIN sessions s ON s.id = i.session_id
                  LEFT JOIN item_search isrc
@@ -1478,6 +1641,11 @@ impl DeskDb {
                  ORDER BY i.rowid DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
+            let mut meta_stmt = conn.prepare_cached(
+                "SELECT json_extract(i.data, '$.toolKind'), i.created_at
+                 FROM items i
+                 WHERE i.rowid = ?1",
+            )?;
             let mut hits = Vec::new();
             let mut owners = HashMap::new();
             let mut last_seen_id: Option<i64> = None;
@@ -1488,30 +1656,24 @@ impl DeskDb {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })?;
             for row in rows {
-                let (
-                    rowid,
-                    sid,
-                    iid,
-                    indexed_text,
-                    raw_data,
-                    tid,
-                    kind,
-                    tool_kind,
-                    created_at,
-                    root,
-                ) = row?;
+                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
                 let text = match indexed_text {
                     Some(t) => t,
-                    None => extract_item_search_text_from_raw(&kind, &raw_data),
+                    None => extract_item_search_text_from_raw(
+                        &kind,
+                        raw_data.as_deref().unwrap_or_default(),
+                    ),
                 };
                 if !matcher.matches(&text) {
                     continue;
@@ -1520,6 +1682,8 @@ impl DeskDb {
                     has_more = true;
                     break;
                 }
+                let (tool_kind, created_at): (Option<String>, String) =
+                    meta_stmt.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 last_seen_id = Some(rowid);
                 let snippet = build_search_snippet(&text, &q, 160);
                 let anchor_item_id = if root.as_deref() == Some(&tid) {
@@ -1613,6 +1777,7 @@ impl DeskDb {
         let overrides = load_price_overrides(self.data_dir());
         let effective_filters = UsageReportFilters {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
@@ -1870,7 +2035,11 @@ impl DeskDb {
 
             finalize_summary(&mut totals, total_sessions.len());
             let by_day = map_session_buckets(day_map, None);
-            let by_provider = map_session_buckets(provider_map, None);
+            let provider_names: HashMap<String, String> = provider_map
+                .keys()
+                .map(|id| (id.clone(), usage_provider_label(id).to_string()))
+                .collect();
+            let by_provider = map_session_buckets(provider_map, Some(&provider_names));
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
             let by_initiator_kind = map_session_buckets(initiator_map, None);
@@ -2107,6 +2276,7 @@ impl DeskDb {
         let overrides = load_price_overrides(self.data_dir());
         let effective_filters = UsageReportFilters {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
@@ -2139,7 +2309,11 @@ impl DeskDb {
             }
 
             let (where_sql, args) =
-                build_af_run_usage_where(&range, effective_filters.project_id);
+                build_af_run_usage_where(
+                    &range,
+                    effective_filters.project_id,
+                    effective_filters.allowed_project_ids,
+                );
             let sql = format!(
                 "SELECT u.session_id, u.provider, u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}
                  FROM usage_ledger u
@@ -2428,6 +2602,17 @@ impl DeskDb {
         project_id: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<String, DbError> {
+        self.usage_csv_for_projects(from, to, project_id, None, tz_offset_minutes)
+    }
+
+    pub fn usage_csv_for_projects(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+        tz_offset_minutes: i32,
+    ) -> Result<String, DbError> {
         struct UsageCsvRow {
             ts: String,
             session_id: String,
@@ -2457,7 +2642,7 @@ impl DeskDb {
 
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
         self.with_conn(|conn| {
-            let (where_sql, args) = build_usage_where(&range, project_id);
+            let (where_sql, args) = build_usage_where(&range, project_id, allowed_project_ids);
             let sql = format!(
                 "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms, prefix_sha256, peak_context_tokens, started_at
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -2795,6 +2980,11 @@ impl DeskDb {
                     )
                 })
                 .transpose()?;
+            let session_latest_model = collected_rows
+                .iter()
+                .map(|row| row.model.trim())
+                .find(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                .map(ToString::to_string);
             for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -2881,7 +3071,7 @@ impl DeskDb {
             finalize_summary(&mut totals, usize::from(turns > 0));
             let context_usage = if let Some((canonical_bot_id, bot_row)) = bot_context {
                 let pref = if table_exists_on_conn(conn, "desk_flags")? {
-                    crate::read_bots::bot_provider_preference_on_conn(conn, &canonical_bot_id)?
+                    crate::bot_answer_source::configured_runtime_on_conn(conn, &canonical_bot_id)?
                 } else {
                     None
                 };
@@ -3048,6 +3238,7 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(count_status.to_string()),
+                        idle: None,
                     },
                 }
             } else {
@@ -3067,12 +3258,12 @@ impl DeskDb {
                             None,
                         )
                     });
-                let eff_model = session_model
+                let explicit_model = session_model
                     .as_deref()
                     .map(str::trim)
                     .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-                    .map(ToString::to_string)
-                    .or(latest_turn_model);
+                    .map(ToString::to_string);
+                let eff_model = explicit_model.clone().or(latest_turn_model);
                 let context_window_tokens =
                     resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
                 let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
@@ -3098,6 +3289,37 @@ impl DeskDb {
                     _ => None,
                 };
                 let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+                let idle = match crate::idle_compaction::read_idle_compaction_policy(self.data_dir()) {
+                    Some(policy) => {
+                        let session_window = resolve_known_model_context_window(
+                            &eff_provider,
+                            explicit_model.or(session_latest_model).as_deref(),
+                        );
+                        let session_threshold = resolve_effective_compaction_threshold(
+                            &eff_role,
+                            session_window,
+                            session_override,
+                            global_pct,
+                        );
+                        Some(
+                            crate::idle_compaction::evaluate_idle_compaction_on_conn(
+                                conn,
+                                policy,
+                                crate::idle_compaction::IdleCompactionQuery {
+                                    session_id,
+                                    exclude_turn_id: None,
+                                    context_window_tokens: session_window,
+                                    now_ms: chrono::Utc::now().timestamp_millis(),
+                                },
+                            )?
+                            .into_summary(
+                                session_threshold.threshold_tokens,
+                                counts.idle_compact_count,
+                            ),
+                        )
+                    }
+                    None => None,
+                };
                 let split_sum = counts
                     .desk_compact_count
                     .saturating_add(counts.provider_compact_count);
@@ -3135,29 +3357,43 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(session_count_status.to_string()),
+                        idle,
                     },
                 }
             };
+            let completion_checks = crate::completion_checks::session_check_usage_on_conn(
+                conn, session_id, &range, &overrides,
+            )?;
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
                 context_usage: Some(context_usage),
+                completion_checks,
             })
         })
     }
 
     pub fn usage_project(&self, project_id: &str) -> Result<UsageProjectSummary, DbError> {
+        self.usage_project_with_ids(project_id, &[project_id.to_string()])
+    }
+
+    pub fn usage_project_with_ids(
+        &self,
+        project_id: &str,
+        ledger_project_ids: &[String],
+    ) -> Result<UsageProjectSummary, DbError> {
+        let ledger_project_ids = json!(ledger_project_ids).to_string();
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut sessions = HashSet::new();
             let mut stmt = conn.prepare(
                 "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
-                 FROM usage_ledger WHERE project_id = ?1",
+                 FROM usage_ledger WHERE project_id IN (SELECT value FROM json_each(?1))",
             )?;
-            let rows = stmt.query_map([project_id], |r| {
+            let rows = stmt.query_map([ledger_project_ids], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -3332,8 +3568,20 @@ impl DeskDb {
         &self,
         data_dir: Option<&Path>,
         tz_offset_minutes: i32,
+        storage_ids: &HashMap<String, String>,
     ) -> Result<UsageBudgetsResponse, DbError> {
-        let offset = parse_tz_offset(tz_offset_minutes)?;
+        let periods = BudgetPeriods::at(&parse_tz_offset(tz_offset_minutes)?, Utc::now())?;
+        self.usage_budgets_in(data_dir, &periods, storage_ids)
+    }
+
+    /// Budgets with what they spent in `periods`. `storage_ids` maps a registered project id to the
+    /// id its usage is stored under.
+    pub fn usage_budgets_in(
+        &self,
+        data_dir: Option<&Path>,
+        periods: &BudgetPeriods,
+        storage_ids: &HashMap<String, String>,
+    ) -> Result<UsageBudgetsResponse, DbError> {
         let settings = data_dir
             .map(read_usage_settings_json)
             .unwrap_or_else(|| json!({ "budgets": [] }));
@@ -3348,16 +3596,12 @@ impl DeskDb {
             });
         }
 
-        let today_local = Utc::now().with_timezone(&offset).date_naive();
-        let tomorrow_local = today_local + Duration::days(1);
-        let month_start_local = NaiveDate::from_ymd_opt(today_local.year(), today_local.month(), 1)
-            .unwrap_or(today_local);
-        let daily_start_str = today_local.format("%Y-%m-%d").to_string();
-        let monthly_start_str = month_start_local.format("%Y-%m-%d").to_string();
+        let daily_start_str = periods.day.format("%Y-%m-%d").to_string();
+        let monthly_start_str = periods.month.format("%Y-%m-%d").to_string();
 
-        let daily_start_utc = local_midnight_utc(today_local, offset)?;
-        let monthly_start_utc = local_midnight_utc(month_start_local, offset)?;
-        let tomorrow_start_utc = local_midnight_utc(tomorrow_local, offset)?;
+        let daily_start_utc = periods.day_start;
+        let monthly_start_utc = periods.month_start;
+        let tomorrow_start_utc = periods.next_day_start;
         let prefilter_from = (monthly_start_utc - Duration::days(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let prefilter_to = (tomorrow_start_utc + Duration::days(1))
@@ -3458,7 +3702,7 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                    .map(|id| storage_ids.get(id).map_or(id, String::as_str).to_string());
                 let limit_usd = budget_obj
                     .get("limitUsd")
                     .and_then(Value::as_f64)
@@ -3641,7 +3885,7 @@ fn load_root_turn_window(
                 .optional()?
                 .ok_or_else(invalid_turn_cursor)?;
             let mut stmt = conn.prepare_cached(
-                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                  FROM turns
                  WHERE session_id = ?1 AND thread_id = ?2
                    AND (started_at, rowid) < (?3, ?4)
@@ -3656,7 +3900,7 @@ fn load_root_turn_window(
                     cursor_rowid,
                     fetch_limit
                 ],
-                |r| Ok((r.get::<_, i64>(9)?, row_to_turn(r)?)),
+                |r| Ok((r.get::<_, i64>(10)?, row_to_turn(r)?)),
             )?;
             let mut out = Vec::new();
             for row in mapped {
@@ -3666,14 +3910,14 @@ fn load_root_turn_window(
         }
         None => {
             let mut stmt = conn.prepare_cached(
-                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                  FROM turns
                  WHERE session_id = ?1 AND thread_id = ?2
                  ORDER BY started_at DESC, rowid DESC
                  LIMIT ?3",
             )?;
             let mapped = stmt.query_map(params![session_id, root_id, fetch_limit], |r| {
-                Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
             })?;
             let mut out = Vec::new();
             for row in mapped {
@@ -3697,12 +3941,12 @@ fn load_root_turn_by_id(
     turn_id: &str,
 ) -> Result<Option<(i64, TurnRecord)>, DbError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
          FROM turns
          WHERE session_id = ?1 AND thread_id = ?2 AND id = ?3 LIMIT 1",
     )?;
     stmt.query_row(params![session_id, root_id, turn_id], |r| {
-        Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+        Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
     })
     .optional()
     .map_err(Into::into)
@@ -3767,7 +4011,7 @@ impl TranscriptWindow<'_> {
                     .collect::<Vec<_>>()
                     .join(",");
                 let sql = format!(
-                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                      FROM turns WHERE session_id = ?1 AND thread_id IN ({placeholders})"
                 );
                 let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
@@ -3775,7 +4019,7 @@ impl TranscriptWindow<'_> {
                 args.extend(chunk.iter().map(|id| SqlValue::Text((*id).to_owned())));
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(args), |r| {
-                    Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                    Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
                 })?;
                 for row in rows {
                     turn_rows.push(row?);
@@ -3850,7 +4094,7 @@ impl TranscriptWindow<'_> {
 
 fn list_turns_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason
          FROM turns WHERE session_id = ?1 ORDER BY started_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map([session_id], row_to_turn)?;
@@ -4414,6 +4658,7 @@ pub(crate) fn extract_item_search_text_from_raw(kind: &str, raw_data: &str) -> S
 #[derive(Debug, Clone, Default)]
 pub struct UsageReportFilters<'a> {
     pub project_id: Option<&'a str>,
+    pub allowed_project_ids: Option<&'a [String]>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub role: Option<&'a str>,
@@ -4542,7 +4787,7 @@ struct SessionReportMetadata {
     pr: Option<Value>,
 }
 
-fn empty_totals() -> TokenCountsSummary {
+pub(crate) fn empty_totals() -> TokenCountsSummary {
     TokenCountsSummary {
         input_tokens: 0,
         output_tokens: 0,
@@ -4563,7 +4808,7 @@ fn empty_totals() -> TokenCountsSummary {
 }
 
 pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
-    if provider == "codex" {
+    if usage_token_overlap(provider).input_includes_cache_writes {
         input.saturating_sub(cache_writes).max(0)
     } else {
         input
@@ -4571,21 +4816,22 @@ pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i6
 }
 
 fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
-    match crate::settings::normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
-        "agy" | "gemini" => reasoning_tokens.max(0),
-        _ => 0,
+    if usage_token_overlap(provider).reasoning_outside_output {
+        reasoning_tokens.max(0)
+    } else {
+        0
     }
 }
 
-struct UsageSample<'a> {
-    provider: &'a str,
-    inp: i64,
-    outp: i64,
-    cr: i64,
-    cw: i64,
-    reas: i64,
-    cost: Option<f64>,
-    cost_source: &'static str,
+pub(crate) struct UsageSample<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) inp: i64,
+    pub(crate) outp: i64,
+    pub(crate) cr: i64,
+    pub(crate) cw: i64,
+    pub(crate) reas: i64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) cost_source: &'static str,
 }
 
 fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
@@ -4596,7 +4842,7 @@ fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
         + additive_reasoning_tokens(sample.provider, sample.reas)
 }
 
-fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
+pub(crate) fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.input_tokens += sample.inp;
     target.output_tokens += sample.outp;
     target.cache_read_tokens += sample.cr;
@@ -4633,7 +4879,7 @@ fn round_usd(value: f64) -> f64 {
     }
 }
 
-fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
+pub(crate) fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
     let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
@@ -4725,13 +4971,7 @@ fn normalize_usage_source(raw: &str, automation_id: Option<&str>) -> &'static st
 }
 
 fn usage_provider_label(provider: &str) -> &str {
-    match provider {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "gemini" => "Gemini",
-        "agy" => "AGY",
-        _ => provider,
-    }
+    provider_display_name(provider)
 }
 
 fn usage_role_label(role: &str) -> &str {
@@ -4994,7 +5234,8 @@ fn load_ledger_report_rows(
     range: &UsageDateRange,
     filters: &UsageReportFilters<'_>,
 ) -> Result<Vec<LedgerReportRow>, DbError> {
-    let (where_sql, args) = build_usage_where(range, filters.project_id);
+    let (where_sql, args) =
+        build_usage_where(range, filters.project_id, filters.allowed_project_ids);
     let sql = format!(
         "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
          FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -5265,18 +5506,18 @@ fn load_automation_names(conn: &Connection) -> Result<HashMap<String, String>, D
     Ok(out)
 }
 
-struct UsageDateRange {
+pub(crate) struct UsageDateRange {
     start_utc: Option<DateTime<Utc>>,
     end_utc: Option<(DateTime<Utc>, bool)>,
     offset: FixedOffset,
 }
 
 impl UsageDateRange {
-    fn has_bounds(&self) -> bool {
+    pub(crate) fn has_bounds(&self) -> bool {
         self.start_utc.is_some() || self.end_utc.is_some()
     }
 
-    fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
+    pub(crate) fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
         if let Some(start) = self.start_utc
             && dt_utc < start
         {
@@ -5417,7 +5658,112 @@ pub(crate) fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (String, Vec<SqlValue>) {
+const AUTOMATION_RUN_PROJECTS_SQL: &str = "\
+    SELECT TRIM(owner.id) AS id FROM (
+      SELECT automation_runs.project_id AS id
+      UNION ALL
+      SELECT CASE WHEN json_valid(target) THEN json_extract(target, '$.projectId') END
+      FROM automations WHERE automations.id = automation_runs.automation_id
+      UNION ALL
+      SELECT sessions.project_id FROM sessions WHERE sessions.id = automation_runs.session_id
+    ) owner WHERE TRIM(owner.id) != ''";
+
+pub(crate) fn allowed_projects_param(allowed_project_ids: Option<&[String]>) -> Option<String> {
+    allowed_project_ids.map(|ids| json!(ids).to_string())
+}
+
+fn listed_in_param(project_expr: &str, param: usize) -> String {
+    format!("(?{param} IS NULL OR {project_expr} IN (SELECT value FROM json_each(?{param})))")
+}
+
+pub(crate) fn in_allowed_projects(project_expr: &str, param: usize) -> String {
+    listed_in_param(&format!("COALESCE(TRIM({project_expr}), '')"), param)
+}
+
+fn row_or_session_project(table: &str) -> String {
+    format!(
+        "COALESCE(NULLIF(TRIM({table}.project_id), ''), \
+         (SELECT project_id FROM sessions WHERE sessions.id = {table}.session_id))"
+    )
+}
+
+pub(crate) fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
+    in_allowed_projects(&row_or_session_project(table), param)
+}
+
+const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
+
+pub(crate) fn inbox_in_allowed_projects(param: usize) -> String {
+    format!(
+        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
+         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
+        row_or_session_in_allowed_projects("inbox_items", param)
+    )
+}
+
+pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
+    in_allowed_projects(
+        &format!("(SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || {bot_expr})"),
+        param,
+    )
+}
+
+pub(crate) fn session_in_allowed_projects(session_expr: &str, param: usize) -> String {
+    listed_in_param(
+        &format!(
+            "(SELECT COALESCE(TRIM(project_id), '') FROM sessions WHERE sessions.id = {session_expr})"
+        ),
+        param,
+    )
+}
+
+fn usage_owner_project(ledger: &str, allowed_param: usize) -> String {
+    format!(
+        "COALESCE(\
+           NULLIF(NULLIF(TRIM({ledger}.project_id), ''), 'unassigned'), \
+           (SELECT NULLIF(TRIM(owner.project_id), '') FROM sessions owner \
+            WHERE owner.id = {ledger}.session_id), \
+           (SELECT flag.value FROM p4_room_members member \
+            JOIN desk_flags flag ON flag.key = 'bot_project_id:' || member.bot_id \
+            WHERE {ledger}.session_id = 'room:' || member.room_id \
+              AND flag.value NOT IN (SELECT value FROM json_each(?{allowed_param})) LIMIT 1), \
+           (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || CASE \
+              WHEN {ledger}.role LIKE 'bot:%' \
+                THEN substr({ledger}.role, 5, instr(substr({ledger}.role, 5) || ':', ':') - 1) \
+              WHEN {ledger}.session_id LIKE 'bot:%' \
+                THEN substr({ledger}.session_id, 5, instr(substr({ledger}.session_id, 5) || ':', ':') - 1) \
+              END))"
+    )
+}
+
+fn automation_run_in_allowed_projects(param: usize) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+           OR '' IN (SELECT value FROM json_each(?{param})))
+         AND NOT EXISTS (
+           SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL})
+           WHERE id NOT IN (SELECT value FROM json_each(?{param}))
+         )"
+    )
+}
+
+fn push_allowed_projects_clause(
+    clauses: &mut Vec<String>,
+    args: &mut Vec<SqlValue>,
+    project_expr: impl FnOnce(usize) -> String,
+    allowed_project_ids: Option<&[String]>,
+) {
+    if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+        args.push(SqlValue::Text(allowed));
+        clauses.push(in_allowed_projects(&project_expr(args.len()), args.len()));
+    }
+}
+
+fn build_usage_where(
+    range: &UsageDateRange,
+    project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
+) -> (String, Vec<SqlValue>) {
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(start) = range.start_utc {
@@ -5441,6 +5787,12 @@ fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (Strin
             clauses.push(format!("project_id = ?{}", args.len()));
         }
     }
+    push_allowed_projects_clause(
+        &mut clauses,
+        &mut args,
+        |param| usage_owner_project("usage_ledger", param),
+        allowed_project_ids,
+    );
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
@@ -5505,6 +5857,7 @@ fn usage_row_matches_filters(
 fn build_af_run_usage_where(
     range: &UsageDateRange,
     project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
 ) -> (String, Vec<SqlValue>) {
     let mut clauses = vec![format!("({AF_RUN_SQL_EXPR}) IS NOT NULL")];
     let mut args: Vec<SqlValue> = Vec::new();
@@ -5532,6 +5885,12 @@ fn build_af_run_usage_where(
             ));
         }
     }
+    push_allowed_projects_clause(
+        &mut clauses,
+        &mut args,
+        |param| usage_owner_project("u", param),
+        allowed_project_ids,
+    );
     (format!("WHERE {}", clauses.join(" AND ")), args)
 }
 
@@ -5559,303 +5918,6 @@ pub(crate) struct ModelPriceRate {
     cache_read_per_m_tok: f64,
     cache_write_per_m_tok: f64,
 }
-
-const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
-    (
-        "claude",
-        "claude-fable-5-2",
-        "Fable 5.2",
-        8.0,
-        40.0,
-        0.2,
-        10.0,
-    ),
-    (
-        "claude",
-        "claude-fable-5-1",
-        "Fable 5.1",
-        10.0,
-        50.0,
-        0.25,
-        12.5,
-    ),
-    ("claude", "claude-fable-5", "Fable 5", 10.0, 50.0, 1.0, 12.5),
-    ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
-    ("claude", "claude-opus-5", "Opus 5", 5.0, 25.0, 0.5, 6.25),
-    (
-        "claude",
-        "claude-opus-4-8",
-        "Opus 4.8",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-7",
-        "Opus 4.7",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-6",
-        "Opus 4.6",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-5",
-        "Opus 4.5",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-1",
-        "Opus 4.1",
-        15.0,
-        75.0,
-        1.5,
-        18.75,
-    ),
-    ("claude", "claude-opus-4", "Opus 4", 15.0, 75.0, 1.5, 18.75),
-    (
-        "claude",
-        "claude-sonnet-5-5",
-        "Sonnet 5.5",
-        2.0,
-        10.0,
-        0.1,
-        2.5,
-    ),
-    ("claude", "claude-sonnet-5", "Sonnet 5", 2.0, 10.0, 0.2, 2.5),
-    (
-        "claude",
-        "claude-sonnet-4-6",
-        "Sonnet 4.6",
-        3.0,
-        15.0,
-        0.3,
-        3.75,
-    ),
-    (
-        "claude",
-        "claude-sonnet-4-5",
-        "Sonnet 4.5",
-        3.0,
-        15.0,
-        0.3,
-        3.75,
-    ),
-    (
-        "claude",
-        "claude-haiku-5-5",
-        "Haiku 5.5",
-        0.1,
-        0.5,
-        0.01,
-        0.125,
-    ),
-    (
-        "claude",
-        "claude-haiku-4-5",
-        "Haiku 4.5",
-        1.0,
-        5.0,
-        0.1,
-        1.25,
-    ),
-    ("claude", "fable", "Fable (latest)", 8.0, 40.0, 0.2, 10.0),
-    ("claude", "opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
-    ("claude", "sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
-    ("claude", "haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
-    (
-        "codex",
-        "gpt-6.2-astra",
-        "GPT-6.2 Astra",
-        8.0,
-        40.0,
-        0.4,
-        10.0,
-    ),
-    ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 2.5),
-    ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 2.5),
-    (
-        "codex",
-        "gpt-6.1-terra",
-        "GPT-6.1 Terra",
-        1.0,
-        5.0,
-        0.05,
-        1.25,
-    ),
-    ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 2.5),
-    ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 12.5),
-    ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.125),
-    ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 5.0),
-    (
-        "codex",
-        "gpt-5.6-terra",
-        "GPT-5.6 Terra",
-        2.0,
-        12.0,
-        0.2,
-        2.5,
-    ),
-    (
-        "codex",
-        "gpt-5.6-luna",
-        "GPT-5.6 Luna",
-        0.2,
-        1.2,
-        0.02,
-        0.25,
-    ),
-    ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 5.0),
-    ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 2.5),
-    (
-        "codex",
-        "gpt-5.4-mini",
-        "GPT-5.4 mini",
-        0.75,
-        4.5,
-        0.075,
-        0.75,
-    ),
-    (
-        "codex",
-        "gpt-5.3-codex",
-        "GPT-5.3 Codex",
-        1.75,
-        14.0,
-        0.175,
-        1.75,
-    ),
-    (
-        "codex",
-        "gpt-5.2-codex",
-        "GPT-5.2 Codex",
-        1.75,
-        14.0,
-        0.175,
-        1.75,
-    ),
-    ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 1.75),
-    (
-        "codex",
-        "gpt-5.1-codex-max",
-        "GPT-5.1 Codex Max",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    (
-        "codex",
-        "gpt-5.1-codex-mini",
-        "GPT-5.1 Codex mini",
-        0.25,
-        2.0,
-        0.025,
-        0.25,
-    ),
-    (
-        "codex",
-        "gpt-5.1-codex",
-        "GPT-5.1 Codex",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 1.25),
-    (
-        "codex",
-        "gpt-5-codex",
-        "GPT-5 Codex",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.25),
-    ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 1.25),
-    ("codex", "o3", "o3", 2.0, 8.0, 0.5, 2.0),
-    ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 1.1),
-    (
-        "gemini",
-        "gemini-5-pro",
-        "Gemini 5 Pro",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-neon",
-        "Gemini 4 Neon",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-flash",
-        "Gemini 4 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-draft",
-        "Gemini 4 Draft",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    ("gemini", "gemini-4", "Gemini 4", 1.25, 10.0, 0.125, 0.0),
-    (
-        "gemini",
-        "gemini-3.8-flash",
-        "Gemini 3.8 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-2.5-pro",
-        "Gemini 2.5 Pro",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-2.5-flash",
-        "Gemini 2.5 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-];
 
 pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
     let Some(dir) = data_dir else {
@@ -5890,7 +5952,13 @@ pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRat
                 .get("cacheWritePerMTok")
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(if provider == "codex" { input } else { 0.0 });
+                .unwrap_or(
+                    if usage_token_overlap(&provider).input_includes_cache_writes {
+                        input
+                    } else {
+                        0.0
+                    },
+                );
             Some(ModelPriceRate {
                 provider,
                 model: model.to_string(),
@@ -5952,23 +6020,34 @@ fn match_price_in_list(
     })
 }
 
+fn price_lookup_keys(provider: &str) -> Vec<&str> {
+    let mut keys = vec![provider];
+    if let Some(known) = ProviderId::resolve(provider) {
+        for catalog in known.registration().price_catalogs {
+            if !keys.contains(&catalog.key) {
+                keys.push(catalog.key);
+            }
+        }
+    }
+    keys
+}
+
 pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
     let norm = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let keys = price_lookup_keys(&norm);
+    let suffixes =
+        ProviderId::resolve(&norm).map_or(&[][..], |known| known.registration().effort_suffixes);
     let mut out = Vec::new();
-    for (entry_provider, model, _, _, _, _, _) in BUNDLED_MODEL_PRICES {
-        let matches = match norm.as_str() {
-            "agy" => matches!(*entry_provider, "gemini" | "claude"),
-            other => *entry_provider == other,
-        };
-        if !matches {
+    for catalog in PRICE_CATALOGS {
+        if !keys.contains(&catalog.key) {
             continue;
         }
-        let m = (*model).to_string();
-        if !out.contains(&m) {
-            out.push(m.clone());
-        }
-        if norm == "agy" {
-            for suffix in ["low", "medium", "high", "xhigh"] {
+        for price in catalog.models {
+            let m = price.model.to_string();
+            if !out.contains(&m) {
+                out.push(m.clone());
+            }
+            for suffix in suffixes {
                 let combined = format!("{m}-{suffix}");
                 if !out.contains(&combined) {
                     out.push(combined);
@@ -5980,18 +6059,18 @@ pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
 }
 
 fn bundled_price_rates() -> Vec<ModelPriceRate> {
-    BUNDLED_MODEL_PRICES
+    PRICE_CATALOGS
         .iter()
-        .map(
-            |(provider, model, _, inp, outp, read, write)| ModelPriceRate {
-                provider: (*provider).to_string(),
-                model: (*model).to_string(),
-                input_per_m_tok: *inp,
-                output_per_m_tok: *outp,
-                cache_read_per_m_tok: *read,
-                cache_write_per_m_tok: *write,
-            },
-        )
+        .flat_map(|catalog| {
+            catalog.models.iter().map(|price| ModelPriceRate {
+                provider: catalog.key.to_string(),
+                model: price.model.to_string(),
+                input_per_m_tok: price.input_per_m_tok,
+                output_per_m_tok: price.output_per_m_tok,
+                cache_read_per_m_tok: price.cache_read_per_m_tok,
+                cache_write_per_m_tok: price.cache_write_per_m_tok,
+            })
+        })
         .collect()
 }
 
@@ -6003,31 +6082,24 @@ fn find_price_rate(
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let norm_model = normalize_price_model(model);
     let bundled = bundled_price_rates();
+    let keys = price_lookup_keys(&norm_provider);
 
     for list in [overrides, bundled.as_slice()] {
-        if let Some(found) = match_price_in_list(&norm_provider, &norm_model, list) {
-            return Some(found);
-        }
-        if norm_provider == "agy" {
-            for alias_provider in ["gemini", "claude"] {
-                if let Some(found) = match_price_in_list(alias_provider, &norm_model, list) {
-                    return Some(found);
-                }
+        for key in &keys {
+            if let Some(found) = match_price_in_list(key, &norm_model, list) {
+                return Some(found);
             }
         }
     }
 
     if let Some((vendor, rest)) = model.split_once('/') {
-        let mapped = match vendor.trim().to_ascii_lowercase().as_str() {
-            "anthropic" => Some("claude"),
-            "openai" => Some("codex"),
-            "google" => Some("gemini"),
-            _ => None,
-        };
-        if let Some(target_provider) = mapped
-            && target_provider != norm_provider
+        let vendor = vendor.trim();
+        if let Some(catalog) = PRICE_CATALOGS
+            .iter()
+            .find(|catalog| catalog.vendor.eq_ignore_ascii_case(vendor))
+            && catalog.key != norm_provider
         {
-            return find_price_rate(target_provider, rest, overrides);
+            return find_price_rate(catalog.key, rest, overrides);
         }
     }
 
@@ -6191,18 +6263,20 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
 }
 
 fn bundled_prices_json() -> Vec<Value> {
-    BUNDLED_MODEL_PRICES
+    PRICE_CATALOGS
         .iter()
-        .map(|(provider, model, label, inp, outp, read, write)| {
-            json!({
-                "provider": provider,
-                "model": model,
-                "label": label,
-                "inputPerMTok": inp,
-                "outputPerMTok": outp,
-                "cacheReadPerMTok": read,
-                "cacheWritePerMTok": write,
-                "asOf": DEFAULT_USAGE_PRICES_AS_OF
+        .flat_map(|catalog| {
+            catalog.models.iter().map(|price| {
+                json!({
+                    "provider": catalog.key,
+                    "model": price.model,
+                    "label": price.label,
+                    "inputPerMTok": price.input_per_m_tok,
+                    "outputPerMTok": price.output_per_m_tok,
+                    "cacheReadPerMTok": price.cache_read_per_m_tok,
+                    "cacheWritePerMTok": price.cache_write_per_m_tok,
+                    "asOf": DEFAULT_USAGE_PRICES_AS_OF
+                })
             })
         })
         .collect()
@@ -6210,457 +6284,13 @@ fn bundled_prices_json() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
 
-    use chrono::Duration;
-
     use super::*;
-    use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
+    use crate::write_usage::RecordTurnUsageInput;
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
-    }
-
-    #[test]
-    fn usage_report_csv_session_and_budgets_respect_tz_offset_unassigned_and_effective_cost() {
-        let dir = std::env::temp_dir().join(format!("af-db-read-usage-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations_dir())).expect("db");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-kst".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-6.2-astra".to_string(),
-            role: "bot".to_string(),
-            source: "bot".to_string(),
-            automation_id: None,
-            input_tokens: 1_000,
-            output_tokens: 500,
-            cache_read_tokens: 0,
-            cache_write_tokens: 300,
-            reasoning_tokens: 100,
-            reported_cost_usd: None,
-            ts: Some("2026-11-29T15:30:00Z".to_string()),
-            ..Default::default()
-        })
-        .expect("insert unassigned kst row");
-
-        let report_kst = db
-            .usage_report_with_tz("2026-11-30", "2026-11-30", None, 540)
-            .expect("kst report");
-        assert_eq!(report_kst.totals.turns, 1);
-        assert_eq!(report_kst.totals.total_tokens, 1_500);
-        assert_eq!(report_kst.totals.input_tokens, 700);
-        assert_eq!(report_kst.totals.cache_write_tokens, 300);
-        assert_eq!(report_kst.by_day.len(), 1);
-        assert_eq!(report_kst.by_day[0].key, "2026-11-30");
-        assert_eq!(report_kst.by_project.len(), 1);
-        assert_eq!(report_kst.by_project[0].key, "unassigned");
-        assert_eq!(report_kst.by_project[0].label, "홈 · 봇");
-
-        let report_utc = db
-            .usage_report_with_tz("2026-11-30", "2026-11-30", None, 0)
-            .expect("utc report");
-        assert_eq!(report_utc.totals.turns, 0);
-
-        let csv = db
-            .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 540)
-            .expect("csv");
-        assert!(csv.contains("costUsd,costSource"));
-        assert!(csv.contains(",700,500,0,300,100,,0.028600,estimated"));
-
-        let sess_kst = db
-            .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 540)
-            .expect("sess kst");
-        assert_eq!(sess_kst.turns, 1);
-        assert_eq!(sess_kst.totals.total_tokens, 1_500);
-        let sess_utc = db
-            .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 0)
-            .expect("sess utc");
-        assert_eq!(sess_utc.turns, 0);
-
-        assert!(
-            db.usage_report_with_tz("2026-11-30", "2026-11-30", None, 900)
-                .is_err()
-        );
-
-        drop(db);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_codex_cache_creation_counts_as_input_once() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "legacy".into(),
-            turn_id: "one".into(),
-            thread_id: "thread".into(),
-            project_id: None,
-            provider: "codex".into(),
-            account_id: None,
-            model: "gpt-5.5".into(),
-            role: "agent".into(),
-            source: "user".into(),
-            automation_id: None,
-            input_tokens: 1_000,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 1_000,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T12:00:00Z".into()),
-            ..Default::default()
-        })
-        .expect("record turn");
-        let csv = db
-            .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 0)
-            .expect("export");
-        assert!(csv.contains(",0,0,0,1000,0,,0.005000,estimated"));
-    }
-
-    #[test]
-    fn usage_limits_marks_past_reset_as_expired_while_preserving_observed_metadata() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let past_reset =
-            (Utc::now() - Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs =
-            (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-            account_id: "default:claude".to_string(),
-            provider: "claude".to_string(),
-            window_id: "5h".to_string(),
-            status: "limited".to_string(),
-            used_percent: Some(100.0),
-            resets_at: Some(past_reset.clone()),
-            observed_at: Some(obs.clone()),
-            session_id: Some("s-exp".to_string()),
-        })
-        .expect("insert window");
-
-        let limits = db.usage_limits().expect("limits");
-        assert_eq!(limits.windows.len(), 1);
-        assert_eq!(limits.windows[0].status, "expired");
-        assert_eq!(limits.windows[0].used_percent, Some(100.0));
-        assert_eq!(
-            limits.windows[0].resets_at.as_deref(),
-            Some(past_reset.as_str())
-        );
-        assert_eq!(limits.windows[0].observed_at, obs);
-    }
-
-    #[test]
-    fn usage_budgets_computes_per_window_spent_usd() {
-        let dir = std::env::temp_dir().join(format!("af-db-budgets-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations_dir())).expect("db");
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let month_day = if Utc::now().day() > 1 {
-            (Utc::now() - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        } else {
-            now_ts.clone()
-        };
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-b1".to_string(),
-            turn_id: "t-today".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: Some("p1".to_string()),
-            provider: "claude".to_string(),
-            account_id: None,
-            model: "claude-sonnet-5-5".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: Some(2.5),
-            ts: Some(now_ts),
-            ..Default::default()
-        })
-        .expect("insert today");
-
-        if Utc::now().day() > 1 {
-            db.record_turn_usage(RecordTurnUsageInput {
-                session_id: "s-b1".to_string(),
-                turn_id: "t-yesterday".to_string(),
-                thread_id: "th-1".to_string(),
-                project_id: Some("p1".to_string()),
-                provider: "claude".to_string(),
-                account_id: None,
-                model: "claude-sonnet-5-5".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: Some(7.5),
-                ts: Some(month_day),
-                ..Default::default()
-            })
-            .expect("insert yesterday");
-        }
-
-        fs::write(
-            dir.join("usage-settings.json"),
-            serde_json::to_string(&json!({
-                "budgets": [
-                    { "id": "b-daily", "projectId": null, "period": "daily", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
-                    { "id": "b-monthly", "projectId": "p1", "period": "monthly", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
-                    { "id": "b-disabled-over", "projectId": null, "period": "daily", "limitUsd": 1.0, "warnAtPercent": 80, "enabled": false },
-                    { "id": "b-enabled-over", "projectId": null, "period": "daily", "limitUsd": 1.0, "warnAtPercent": 80, "enabled": true }
-                ]
-            }))
-            .expect("json"),
-        )
-        .expect("write settings");
-
-        let resp = db.usage_budgets_with_tz(Some(&dir), 0).expect("budgets");
-        assert_eq!(resp.budgets.len(), 4);
-        assert_eq!(resp.budgets[0]["periodStart"], today);
-        assert_eq!(resp.budgets[0]["spentUsd"], 2.5);
-        assert_eq!(resp.budgets[0]["budget"]["spentUsd"], 2.5);
-        assert_eq!(resp.budgets[0]["state"], "ok");
-
-        let expected_monthly = if Utc::now().day() > 1 { 10.0 } else { 2.5 };
-        assert_eq!(resp.budgets[1]["spentUsd"], expected_monthly);
-        assert_eq!(resp.budgets[1]["budget"]["spentUsd"], expected_monthly);
-
-        assert_eq!(resp.budgets[2]["budget"]["id"], "b-disabled-over");
-        assert_eq!(resp.budgets[2]["budget"]["enabled"], false);
-        assert_eq!(resp.budgets[2]["spentUsd"], 2.5);
-        assert_eq!(resp.budgets[2]["state"], "ok");
-
-        assert_eq!(resp.budgets[3]["budget"]["id"], "b-enabled-over");
-        assert_eq!(resp.budgets[3]["budget"]["enabled"], true);
-        assert_eq!(resp.budgets[3]["state"], "exceeded");
-
-        drop(db);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn agy_and_gemini_thinking_tokens_are_added_to_total_tokens_and_estimated_cost() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-agy-think".to_string(),
-            turn_id: "t-agy-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: Some("p-think".to_string()),
-            provider: "agy".to_string(),
-            account_id: None,
-            model: "gemini-4-neon".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 600,
-            output_tokens: 150,
-            cache_read_tokens: 300,
-            cache_write_tokens: 0,
-            reasoning_tokens: 40,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:00:00Z".to_string()),
-            ..Default::default()
-        })
-        .expect("insert agy row");
-
-        let report = db
-            .usage_report("2026-11-30", "2026-11-30", None)
-            .expect("report");
-        assert_eq!(report.totals.total_tokens, 1_090);
-        assert_eq!(report.totals.reasoning_tokens, 40);
-        assert!((report.totals.cost_usd - 0.0026875).abs() < 1e-9);
-
-        let sess = db.usage_session("s-agy-think").expect("session usage");
-        assert_eq!(sess.totals.total_tokens, 1_090);
-        assert!((sess.totals.cost_usd - 0.0026875).abs() < 1e-9);
-
-        let proj = db.usage_project("p-think").expect("project usage");
-        assert_eq!(proj.totals.total_tokens, 1_090);
-        assert!((proj.totals.cost_usd - 0.0026875).abs() < 1e-9);
-    }
-
-    #[test]
-    fn usage_session_populates_latest_turn_context_tokens_without_cumulative_fallback() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-ctx".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "claude".to_string(),
-            account_id: None,
-            model: "claude-sonnet-5-5".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 10_000,
-            output_tokens: 1_000,
-            cache_read_tokens: 75_000,
-            cache_write_tokens: 5_000,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T10:00:00Z".to_string()),
-            last_context_tokens: Some(90_000),
-            ..Default::default()
-        })
-        .expect("insert turn 1");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-ctx".to_string(),
-            turn_id: "t-2".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 20_000,
-            output_tokens: 2_000,
-            cache_read_tokens: 145_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T10:05:00Z".to_string()),
-            last_context_tokens: Some(165_000),
-            ..Default::default()
-        })
-        .expect("insert turn 2");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-ctx".to_string(),
-            turn_id: "t-3".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "agy".to_string(),
-            account_id: None,
-            model: "gemini-4-neon".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 400_000,
-            output_tokens: 5_000,
-            cache_read_tokens: 1_600_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T10:10:00Z".to_string()),
-            last_context_tokens: None,
-            ..Default::default()
-        })
-        .expect("insert turn 3 without context");
-
-        let with_ctx = db.usage_session("s-ctx").expect("session with context");
-        assert_eq!(with_ctx.turns, 3);
-        assert_eq!(with_ctx.latest_turn_context_tokens, Some(165_000));
-        let with_ctx_json = serde_json::to_value(&with_ctx).expect("serialize");
-        assert_eq!(with_ctx_json["latestTurnContextTokens"], 165_000);
-
-        let out_of_range = db
-            .usage_session_in_range("s-ctx", Some("2026-12-01"), Some("2026-12-01"), 0)
-            .expect("empty date range");
-        assert_eq!(out_of_range.turns, 0);
-        assert_eq!(out_of_range.latest_turn_context_tokens, None);
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-legacy-zero".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-2".to_string(),
-            project_id: None,
-            provider: "agy".to_string(),
-            account_id: None,
-            model: "gemini-4-neon".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 500_000,
-            output_tokens: 10_000,
-            cache_read_tokens: 1_500_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T11:00:00Z".to_string()),
-            last_context_tokens: None,
-            ..Default::default()
-        })
-        .expect("insert legacy zero-context row");
-
-        let without_ctx = db
-            .usage_session("s-legacy-zero")
-            .expect("session without context");
-        assert_eq!(without_ctx.turns, 1);
-        assert_eq!(without_ctx.totals.total_tokens, 2_010_000);
-        assert_eq!(without_ctx.latest_turn_context_tokens, None);
-        let without_ctx_json = serde_json::to_value(&without_ctx).expect("serialize");
-        assert!(without_ctx_json.get("latestTurnContextTokens").is_none());
-    }
-
-    #[test]
-    fn default_model_without_reported_cost_is_unpriced_and_zero_estimated() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        for (idx, provider) in ["claude", "codex", "agy", "gemini"].iter().enumerate() {
-            let details = resolve_turn_cost_details(
-                &TurnCostInput {
-                    provider,
-                    model: "default",
-                    input_tokens: 100_000,
-                    output_tokens: 10_000,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    cache_write_5m_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    reasoning_tokens: 0,
-                    reported_cost_usd: None,
-                },
-                &[],
-            );
-            assert_eq!(details, (None, "unpriced"), "provider={provider}");
-
-            let sid = format!("s-default-unpriced-{idx}");
-            db.record_turn_usage(RecordTurnUsageInput {
-                session_id: sid.clone(),
-                turn_id: format!("t-{idx}"),
-                thread_id: format!("th-{idx}"),
-                project_id: None,
-                provider: (*provider).to_string(),
-                account_id: None,
-                model: "default".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 100_000,
-                output_tokens: 10_000,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-12-10T10:00:00Z".to_string()),
-                last_context_tokens: None,
-                ..Default::default()
-            })
-            .expect("insert default-model turn");
-
-            let summary = db.usage_session(&sid).expect("usage session");
-            assert_eq!(summary.totals.unpriced_turns, 1, "provider={provider}");
-            assert_eq!(
-                summary.totals.estimated_cost_usd, 0.0,
-                "provider={provider}"
-            );
-        }
     }
 
     fn record_cost_probe_turn(
@@ -6715,14 +6345,10 @@ mod tests {
     #[test]
     fn unpriced_default_and_unknown_model_turns_have_null_cost_and_count_once() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let cases = [
-            ("claude", "default"),
-            ("codex", "default"),
-            ("agy", "default"),
-            ("codex", "mystery-model-9"),
-            ("claude", "mystery-model-9"),
-            ("agy", "mystery-model-9"),
-        ];
+        let cases: Vec<(&str, &str)> = ["default", "mystery-model-9"]
+            .into_iter()
+            .flat_map(|model| ProviderId::ALL.iter().map(move |p| (p.id(), model)))
+            .collect();
         for (idx, (provider, model)) in cases.iter().enumerate() {
             let sid = format!("s-unpriced-{idx}");
             let tid = format!("t-unpriced-{idx}");
@@ -6741,63 +6367,6 @@ mod tests {
                 csv_cost_cells(&csv, &tid),
                 (String::new(), "unpriced".to_string()),
                 "{provider}/{model}"
-            );
-        }
-    }
-
-    #[test]
-    fn known_model_turn_keeps_estimated_cost_and_zero_unpriced() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        record_cost_probe_turn(&db, "s-known", "t-known", "codex", "gpt-5.4");
-
-        let summary = db.usage_session("s-known").expect("usage session");
-        assert_eq!(summary.totals.turns, 1);
-        assert_eq!(summary.totals.unpriced_turns, 0);
-        assert_eq!(summary.totals.cost_usd, 0.4);
-        assert_eq!(summary.totals.estimated_cost_usd, 0.4);
-
-        let csv = db
-            .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("csv");
-        assert_eq!(
-            csv_cost_cells(&csv, "t-known"),
-            ("0.400000".to_string(), "estimated".to_string())
-        );
-    }
-
-    #[test]
-    fn mixed_known_and_unpriced_turns_sum_known_cost_and_count_unpriced() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        record_cost_probe_turn(&db, "s-mixed", "t-mixed-known", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-mixed", "t-mixed-default", "codex", "default");
-        record_cost_probe_turn(&db, "s-mixed", "t-mixed-unknown", "agy", "mystery-model-9");
-
-        let summary = db.usage_session("s-mixed").expect("usage session");
-        assert_eq!(summary.totals.turns, 3);
-        assert_eq!(summary.totals.unpriced_turns, 2);
-        assert_eq!(summary.totals.cost_usd, 0.4);
-        assert_eq!(summary.totals.estimated_cost_usd, 0.4);
-
-        let report = db
-            .usage_report_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("report");
-        assert_eq!(report.totals.turns, 3);
-        assert_eq!(report.totals.unpriced_turns, 2);
-        assert_eq!(report.totals.cost_usd, 0.4);
-        assert_eq!(report.totals.estimated_cost_usd, 0.4);
-
-        let csv = db
-            .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("csv");
-        assert_eq!(
-            csv_cost_cells(&csv, "t-mixed-known"),
-            ("0.400000".to_string(), "estimated".to_string())
-        );
-        for tid in ["t-mixed-default", "t-mixed-unknown"] {
-            assert_eq!(
-                csv_cost_cells(&csv, tid),
-                (String::new(), "unpriced".to_string()),
-                "{tid}"
             );
         }
     }
@@ -6964,779 +6533,6 @@ mod tests {
         assert_eq!(empty_bd.summary.tokens_per_completed_task, None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn af_run_breakdown_scopes_tasks_per_run_projects_by_path_and_reads_start_meta() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("af-run-r2-test-{}", uuid::Uuid::new_v4()));
-        let repo_a = temp_dir.join("repo-a");
-        let repo_b = temp_dir.join("repo-b");
-        std::fs::create_dir_all(&repo_a).expect("mkdir repo-a");
-        std::fs::create_dir_all(&repo_b).expect("mkdir repo-b");
-        let db =
-            DeskDb::open(&temp_dir.join("desk.db"), Some(&migrations_dir())).expect("open desk db");
-
-        let proj_conn =
-            Connection::open(temp_dir.join("projection.db")).expect("open projection.db");
-        proj_conn
-            .execute_batch(&format!(
-                "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
-                 CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
-                 CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
-                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
-                 INSERT INTO projects (id, path, kit_json) VALUES
-                   ('af-repo-a', '{}', NULL),
-                   ('af-repo-b', '{}', NULL);
-                 INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES
-                   ('af-repo-a', 'run-a', 'issue:1', 'DONE', 'done', '{{}}'),
-                   ('af-repo-a', 'run-b', 'issue:2', 'DONE', 'live', '{{}}'),
-                   ('af-repo-b', 'run-shared', 'issue:3', 'DONE', 'done', '{{}}'),
-                   ('af-repo-a', 'run-meta', 'issue:4', 'DONE', 'done', '{{}}');
-                 INSERT INTO cards (project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json) VALUES
-                   ('af-repo-a', 'card:only', 'issue:5', 'Card Only', 'codex', 'local', NULL, 'run-card-only', 'DONE', NULL);",
-                repo_a.display(),
-                repo_b.display()
-            ))
-            .expect("seed projection.db");
-        drop(proj_conn);
-
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at) VALUES
-                 ('desk-proj-a', 'local', 'Repo A', 'repo-a', ?1, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z'),
-                 ('desk-proj-b', 'local', 'Repo B', 'repo-b', ?2, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z')",
-                params![repo_a.display().to_string(), repo_b.display().to_string()],
-            )?;
-            seed_af_session(conn, "s-a", Some("desk-proj-a"), "done", Some("run-a"), Some("t1"));
-            seed_af_session(conn, "s-b", Some("desk-proj-a"), "done", Some("run-b"), Some("t1"));
-            seed_af_session(
-                conn,
-                "s-shared-a",
-                Some("desk-proj-a"),
-                "done",
-                Some("run-shared"),
-                Some("t-shared"),
-            );
-            seed_af_session(
-                conn,
-                "s-shared-b",
-                Some("desk-proj-b"),
-                "done",
-                Some("run-shared"),
-                Some("t-shared"),
-            );
-            seed_af_session(
-                conn,
-                "s-card-only",
-                Some("desk-proj-a"),
-                "done",
-                Some("run-card-only"),
-                Some("t-card"),
-            );
-            conn.execute(
-                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at, start_meta, af_run, af_task)
-                 VALUES ('s-meta', 'desk-proj-a', 'agent', 'user', 'meta fallback', 's-meta', 'write', 'codex', 'gpt-5.4', 'standard', 'done', '/tmp', '2026-12-10T09:00:00Z', '2026-12-10T09:00:00Z', '{\"afRun\":\"run-meta\",\"afTask\":\"t-meta\"}', NULL, NULL)",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("seed sessions");
-
-        record_cost_probe_turn(&db, "s-a", "turn-a", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-b", "turn-b", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-shared-a", "turn-sa", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-shared-b", "turn-sb", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-card-only", "turn-co", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-meta", "turn-meta", "codex", "gpt-5.4");
-
-        let bd = db
-            .usage_af_run_breakdown_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("breakdown");
-
-        let t1_rows: Vec<&AfTaskUsageRow> = bd.tasks.iter().filter(|t| t.af_task == "t1").collect();
-        assert_eq!(t1_rows.len(), 2);
-        let t1_a = t1_rows
-            .iter()
-            .find(|t| t.af_run == "run-a")
-            .expect("run-a t1");
-        let t1_b = t1_rows
-            .iter()
-            .find(|t| t.af_run == "run-b")
-            .expect("run-b t1");
-        assert!(t1_a.completed);
-        assert!(!t1_b.completed);
-
-        let r_b = bd.runs.iter().find(|r| r.af_run == "run-b").expect("run-b");
-        assert!(!r_b.completed);
-        assert_eq!(r_b.run_state.as_deref(), Some("live"));
-
-        let shared_a = bd
-            .runs
-            .iter()
-            .find(|r| r.project_id.as_deref() == Some("desk-proj-a") && r.af_run == "run-shared")
-            .expect("proj-a run-shared");
-        let shared_b = bd
-            .runs
-            .iter()
-            .find(|r| r.project_id.as_deref() == Some("desk-proj-b") && r.af_run == "run-shared")
-            .expect("proj-b run-shared");
-        assert!(!shared_a.completed);
-        assert!(shared_b.completed);
-
-        let card_only = bd
-            .runs
-            .iter()
-            .find(|r| r.af_run == "run-card-only")
-            .expect("run-card-only");
-        assert!(!card_only.completed);
-
-        let meta_run = bd
-            .runs
-            .iter()
-            .find(|r| r.af_run == "run-meta")
-            .expect("run-meta");
-        assert!(meta_run.completed);
-        assert_eq!(meta_run.af_task.as_deref(), Some("t-meta"));
-
-        assert_eq!(bd.summary.completed_runs, 3);
-        assert_eq!(bd.summary.completed_tasks, 3);
-        assert_eq!(bd.summary.completed_task_tokens, 330_000);
-        assert_eq!(bd.summary.tokens_per_completed_task, Some(110_000.0));
-
-        let filtered = db
-            .usage_af_run_breakdown_with_filters(
-                "2026-12-10",
-                "2026-12-10",
-                0,
-                UsageReportFilters {
-                    provider: Some("claude"),
-                    ..Default::default()
-                },
-            )
-            .expect("filtered");
-        assert!(filtered.runs.is_empty());
-        assert_eq!(filtered.summary.turns, 0);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn session_snapshot_windows_focus_cycles_ties_and_long_history() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let total_turns: usize = 240;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s1', 'p1', 'agent', 'user', 'Long', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'),
-                        ('s2', 'p1', 'agent', 'user', 'Other', 'wk2', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th2', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s1', 'child-owned', 'th1', 'it-t1-0', '2026-12-10T00:00:01Z'),
-                        ('s1', 'nested-stale', 'child-owned', 'deleted-parent', '2026-12-10T00:00:02Z'),
-                        ('s1', 'child-null-parent', 'th1', NULL, '2026-12-10T00:00:03Z'),
-                        ('s1', 'cyc-a', 'cyc-b', 'cyc-b-it', '2026-12-10T00:00:04Z'),
-                        ('s1', 'cyc-b', 'cyc-a', 'cyc-a-it', '2026-12-10T00:00:05Z'),
-                        ('s1', 'cyc-self', NULL, 'cyc-self-it', '2026-12-10T00:00:06Z'),
-                        ('s2', 'th2', NULL, NULL, '2026-12-10T00:00:00Z');",
-            )?;
-            let mut turn_stmt = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', ?1, 'th1', 'completed', ?2)",
-            )?;
-            let mut item_stmt = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', ?1, 'th1', ?2, ?3, 'assistant_message', 'completed', ?4, ?5, ?5)",
-            )?;
-            let pad = "x".repeat(2048);
-            for i in 1..=total_turns {
-                let turn_id = format!("t-{i:03}");
-                let ts = if i == 2 || i == 3 {
-                    "2026-12-10T00:00:02Z".to_string()
-                } else {
-                    format!("2026-12-10T00:{:02}:{:02}Z", i / 60, i % 60)
-                };
-                turn_stmt.execute(params![turn_id, ts])?;
-                for pos in 0..4 {
-                    let item_id = format!("it-t{i}-{pos}");
-                    let data = if i == 1 && pos == 3 {
-                        "{\"text\":\"legacy-no-id\"}".to_string()
-                    } else {
-                        format!(
-                            "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"turn-{i}-{pos}-{pad}\"}}"
-                        )
-                    };
-                    item_stmt.execute(params![item_id, turn_id, (i * 10 + pos) as i64, data, ts])?;
-                }
-            }
-            conn.execute_batch(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', 'child-owned-tu', 'child-owned', 'completed', '2026-12-10T00:00:01Z'),
-                        ('s1', 'nested-stale-tu', 'nested-stale', 'completed', '2026-12-10T00:00:02Z'),
-                        ('s1', 'child-null-tu', 'child-null-parent', 'completed', '2026-12-10T00:00:03Z'),
-                        ('s1', 'cyc-a-tu', 'cyc-a', 'completed', '2026-12-10T00:00:04Z'),
-                        ('s1', 'cyc-b-tu', 'cyc-b', 'completed', '2026-12-10T00:00:05Z'),
-                        ('s1', 'cyc-self-tu', 'cyc-self', 'completed', '2026-12-10T00:00:06Z');
-                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', 'bridge-nested', 'child-owned', 'child-owned-tu', 0, 'subagent', 'completed', '{\"id\":\"bridge-nested\",\"kind\":\"subagent\",\"childThreadId\":\"nested-stale\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'deep-nested', 'nested-stale', 'nested-stale-tu', 0, 'assistant_message', 'completed', '{\"id\":\"deep-nested\",\"kind\":\"assistant_message\",\"text\":\"needle-nested-988\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
-                        ('s1', 'null-parent-first', 'th1', 't-001', 99, 'subagent', 'completed', '{\"id\":\"null-parent-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-null-parent\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'null-parent-dup', 'th1', 't-240', 9999, 'subagent', 'completed', '{\"id\":\"null-parent-dup\",\"kind\":\"subagent\",\"childThreadId\":\"child-null-parent\"}', '2026-12-10T00:04:00Z', '2026-12-10T00:04:00Z'),
-                        ('s1', 'owned-dup', 'th1', 't-240', 10000, 'subagent', 'completed', '{\"id\":\"owned-dup\",\"kind\":\"subagent\",\"childThreadId\":\"child-owned\"}', '2026-12-10T00:04:00Z', '2026-12-10T00:04:00Z'),
-                        ('s1', 'null-child-msg', 'child-null-parent', 'child-null-tu', 0, 'assistant_message', 'completed', '{\"id\":\"null-child-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-null-parent-988\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
-                        ('s1', 'cyc-a-it', 'cyc-a', 'cyc-a-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-a-it\",\"kind\":\"assistant_message\",\"text\":\"needle-cycle-988\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
-                        ('s1', 'cyc-b-it', 'cyc-b', 'cyc-b-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-b-it\",\"kind\":\"assistant_message\",\"text\":\"cycle-b\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
-                        ('s1', 'cyc-self-it', 'cyc-self', 'cyc-self-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-self-it\",\"kind\":\"assistant_message\",\"text\":\"cycle-self\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z');",
-            )?;
-            let plan: String = conn.query_row(
-                "EXPLAIN QUERY PLAN
-                 SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
-                 FROM turns
-                 WHERE session_id = 's1' AND thread_id = 'th1'
-                   AND (started_at, rowid) < ('2026-12-10T00:04:00Z', 240)
-                 ORDER BY started_at DESC, rowid DESC
-                 LIMIT 11",
-                [],
-                |r| r.get::<_, String>(3),
-            )?;
-            assert!(
-                plan.contains("turns_thread_started"),
-                "expected turns_thread_started index in query plan, got: {plan}"
-            );
-            Ok(())
-        })
-        .expect("seed long transcript");
-
-        let snap = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 5,
-                    before: None,
-                    item: Some("deep-nested"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("focused snapshot");
-        assert_eq!(snap.earlier_turns, 0);
-        assert_eq!(snap.has_more_turns, Some(true));
-        assert_eq!(snap.turns.len(), 5);
-        assert_eq!(snap.turns[0].id, "t-236");
-        assert_eq!(snap.turns[4].id, "t-240");
-        assert_eq!(
-            snap.threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th1"]
-        );
-        assert_eq!(snap.items.len(), 5 * 4 + 2);
-
-        let focused = snap.focused.expect("focused turn");
-        let focused_thread_ids: Vec<&str> = focused.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(
-            focused_thread_ids,
-            vec!["th1", "child-owned", "nested-stale", "child-null-parent"]
-        );
-        assert!(focused.turns.iter().any(|t| t.id == "t-001"));
-        assert!(focused.items.iter().any(|i| i.item["id"] == "deep-nested"));
-        assert!(
-            focused
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "null-child-msg")
-        );
-        assert!(!focused.threads.iter().any(|t| t.id.starts_with("cyc-")));
-
-        let legacy_snap = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 5,
-                    before: None,
-                    item: Some("it-t1-3"),
-                    count_earlier: true,
-                }),
-            )
-            .expect("legacy item focus");
-        assert_eq!(legacy_snap.earlier_turns, (total_turns - 5) as i64);
-        assert!(
-            legacy_snap
-                .focused
-                .expect("legacy focused")
-                .turns
-                .iter()
-                .any(|t| t.id == "t-001")
-        );
-
-        for cyc_item in ["cyc-a-it", "cyc-self-it"] {
-            let cyc_snap = db
-                .session_snapshot(
-                    "s1",
-                    Some(SnapshotQuery {
-                        turns: 5,
-                        before: None,
-                        item: Some(cyc_item),
-                        count_earlier: false,
-                    }),
-                )
-                .expect("cycle snapshot");
-            assert!(cyc_snap.focused.is_none());
-            assert!(!cyc_snap.threads.iter().any(|t| t.id.starts_with("cyc-")));
-        }
-
-        let cyc_hits = db
-            .search_transcripts(
-                "needle-cycle-988",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("cycle search");
-        assert_eq!(cyc_hits.hits.len(), 1);
-        assert_eq!(cyc_hits.hits[0].item_id, "cyc-a-it");
-        assert_eq!(cyc_hits.hits[0].anchor_item_id, "cyc-a-it");
-
-        let tie_page = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 2,
-                    before: Some("t-004"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("tie page");
-        assert_eq!(
-            tie_page
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-002", "t-003"]
-        );
-        assert_eq!(tie_page.earlier_turns, 1);
-        assert_eq!(tie_page.has_more_turns, Some(true));
-
-        let tie_split = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("t-003"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("tie split");
-        assert_eq!(
-            tie_split
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-002"]
-        );
-        assert_eq!(tie_split.earlier_turns, 1);
-        assert_eq!(tie_split.has_more_turns, Some(true));
-
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', 't-241', 'th1', 'completed', '2026-12-10T00:05:00Z')",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("append tail turn");
-
-        let after_tail = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("t-003"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("before unaffected by tail append");
-        assert_eq!(
-            after_tail
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-002"]
-        );
-        assert_eq!(after_tail.earlier_turns, 1);
-
-        let exact_boundary = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 2,
-                    before: Some("t-003"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("exact first boundary");
-        assert_eq!(
-            exact_boundary
-                .turns
-                .iter()
-                .filter(|t| t.thread_id == "th1")
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-001", "t-002"]
-        );
-        assert_eq!(
-            exact_boundary
-                .turns
-                .iter()
-                .filter(|t| t.thread_id != "th1")
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["child-owned-tu", "nested-stale-tu", "child-null-tu"]
-        );
-        assert_eq!(exact_boundary.earlier_turns, 0);
-        assert_eq!(exact_boundary.has_more_turns, Some(false));
-
-        let empty_before_first = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 5,
-                    before: Some("t-001"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("before first");
-        assert!(empty_before_first.turns.is_empty());
-        assert!(empty_before_first.items.is_empty());
-        assert_eq!(empty_before_first.threads.len(), 1);
-        assert_eq!(empty_before_first.earlier_turns, 0);
-        assert_eq!(empty_before_first.has_more_turns, Some(false));
-
-        assert!(
-            db.session_snapshot(
-                "s2",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("t-002"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn session_snapshot_skips_unattached_subagent_refs_caches_deep_chains_and_guards_limits() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let chain_depth: usize = 1000;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s1', 'p1', 'agent', 'user', 'R3', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s1', 'orphan-a', NULL, NULL, '2026-12-10T00:00:01Z'),
-                        ('s1', 'cyc-x', 'cyc-y', 'cyc-y-it', '2026-12-10T00:00:02Z'),
-                        ('s1', 'cyc-y', 'cyc-x', 'cyc-x-it', '2026-12-10T00:00:03Z'),
-                        ('s1', 'child-fallback', NULL, NULL, '2026-12-10T00:00:04Z'),
-                        ('s1', 'child-explicit-orphan', 'orphan-a', 'orphan-anchor', '2026-12-10T00:00:05Z'),
-                        ('s1', 'mutual-b', NULL, NULL, '2026-12-10T00:00:06Z'),
-                        ('s1', 'mutual-a', NULL, NULL, '2026-12-10T00:00:07Z');
-                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', 'tu1', 'th1', 'completed', '2026-12-10T00:01:00Z'),
-                        ('s1', 'tu2', 'th1', 'completed', '2026-12-10T00:02:00Z'),
-                        ('s1', 'tu3', 'th1', 'completed', '2026-12-10T00:03:00Z'),
-                        ('s1', 'orphan-tu', 'orphan-a', 'completed', '2026-12-10T00:00:01Z'),
-                        ('s1', 'cyc-x-tu', 'cyc-x', 'completed', '2026-12-10T00:00:02Z'),
-                        ('s1', 'cyc-y-tu', 'cyc-y', 'completed', '2026-12-10T00:00:03Z'),
-                        ('s1', 'fallback-tu', 'child-fallback', 'completed', '2026-12-10T00:00:04Z'),
-                        ('s1', 'explicit-orphan-tu', 'child-explicit-orphan', 'completed', '2026-12-10T00:00:05Z'),
-                        ('s1', 'mutual-b-tu', 'mutual-b', 'completed', '2026-12-10T00:00:06Z'),
-                        ('s1', 'mutual-a-tu', 'mutual-a', 'completed', '2026-12-10T00:00:07Z');
-                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', 'orphan-anchor', 'orphan-a', 'orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"orphan-anchor\",\"kind\":\"assistant_message\",\"text\":\"orphan\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'sub-orphan-first', 'orphan-a', 'orphan-tu', 1, 'subagent', 'completed', '{\"id\":\"sub-orphan-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'cyc-x-it', 'cyc-x', 'cyc-x-tu', 0, 'subagent', 'completed', '{\"id\":\"cyc-x-it\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
-                        ('s1', 'cyc-y-it', 'cyc-y', 'cyc-y-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-y-it\",\"kind\":\"assistant_message\",\"text\":\"cyc-y\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
-                        ('s1', 'sub-root-early', 'th1', 'tu1', 0, 'subagent', 'completed', '{\"id\":\"sub-root-early\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
-                        ('s1', 'chain-root-anchor', 'th1', 'tu1', 1, 'assistant_message', 'completed', '{\"id\":\"chain-root-anchor\",\"kind\":\"assistant_message\",\"text\":\"chain-start\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
-                        ('s1', 'tu2-msg', 'th1', 'tu2', 0, 'assistant_message', 'completed', '{\"id\":\"tu2-msg\",\"kind\":\"assistant_message\",\"text\":\"mid\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
-                        ('s1', 'sub-root-late', 'th1', 'tu3', 0, 'subagent', 'completed', '{\"id\":\"sub-root-late\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:03:00Z', '2026-12-10T00:03:00Z'),
-                        ('s1', 'sub-hijack-explicit', 'th1', 'tu3', 1, 'subagent', 'completed', '{\"id\":\"sub-hijack-explicit\",\"kind\":\"subagent\",\"childThreadId\":\"child-explicit-orphan\"}', '2026-12-10T00:03:01Z', '2026-12-10T00:03:01Z'),
-                        ('s1', 'fallback-msg', 'child-fallback', 'fallback-tu', 0, 'assistant_message', 'completed', '{\"id\":\"fallback-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-fallback-r3\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
-                        ('s1', 'explicit-orphan-msg', 'child-explicit-orphan', 'explicit-orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"explicit-orphan-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-explicit-orphan-r3\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
-                        ('s1', 'mutual-b-to-a', 'mutual-b', 'mutual-b-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-b-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z'),
-                        ('s1', 'mutual-a-to-b', 'mutual-a', 'mutual-a-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-a-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-b\"}', '2026-12-10T00:00:07Z', '2026-12-10T00:00:07Z'),
-                        ('s1', 'mutual-root-to-a', 'th1', 'tu1', 2, 'subagent', 'completed', '{\"id\":\"mutual-root-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
-                        ('s1', 'mutual-b-msg', 'mutual-b', 'mutual-b-tu', 1, 'assistant_message', 'completed', '{\"id\":\"mutual-b-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-r3\"}', '2026-12-10T00:00:08Z', '2026-12-10T00:00:08Z');",
-            )?;
-
-            let mut thread_stmt = conn.prepare(
-                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s1', ?1, ?2, ?3, ?4)",
-            )?;
-            let mut turn_stmt = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', ?1, ?2, 'completed', '2026-12-10T00:01:05Z')",
-            )?;
-            let mut item_stmt = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', ?1, ?2, ?3, 0, 'assistant_message', 'completed', ?4, '2026-12-10T00:01:05Z', '2026-12-10T00:01:05Z')",
-            )?;
-
-            for i in 1..=chain_depth {
-                let tid = format!("chain-{i:04}");
-                let (pt, pi) = if i == 1 {
-                    ("th1".to_string(), "chain-root-anchor".to_string())
-                } else {
-                    (format!("chain-{:04}", i - 1), format!("chain-it-{:04}", i - 1))
-                };
-                let created = format!("2026-12-10T01:{:02}:{:02}Z", (chain_depth - i) / 60, (chain_depth - i) % 60);
-                thread_stmt.execute(params![tid, pt, pi, created])?;
-                let turn_id = format!("chain-tu-{i:04}");
-                turn_stmt.execute(params![turn_id, tid])?;
-                let item_id = format!("chain-it-{i:04}");
-                let text = if i == chain_depth {
-                    "needle-chain-1000-r3"
-                } else {
-                    "hop"
-                };
-                let data = format!(
-                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
-                );
-                item_stmt.execute(params![item_id, tid, turn_id, data])?;
-            }
-
-            for i in 1..=chain_depth {
-                let tid = format!("dead-{i:04}");
-                let prev = if i == 1 { chain_depth } else { i - 1 };
-                let pt = format!("dead-{prev:04}");
-                let pi = format!("dead-it-{prev:04}");
-                thread_stmt.execute(params![tid, pt, pi, "2026-12-10T02:00:00Z"])?;
-                let turn_id = format!("dead-tu-{i:04}");
-                turn_stmt.execute(params![turn_id, tid])?;
-                let item_id = format!("dead-it-{i:04}");
-                let data = format!(
-                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"dead\"}}"
-                );
-                item_stmt.execute(params![item_id, tid, turn_id, data])?;
-            }
-            Ok(())
-        })
-        .expect("seed r3 graph");
-
-        let fallback_hits = db
-            .search_transcripts(
-                "needle-fallback-r3",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search fallback");
-        assert_eq!(fallback_hits.hits.len(), 1);
-        assert_eq!(fallback_hits.hits[0].item_id, "fallback-msg");
-        assert_eq!(fallback_hits.hits[0].anchor_item_id, "sub-root-early");
-
-        let mutual_hits = db
-            .search_transcripts(
-                "needle-mutual-r3",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search mutual");
-        assert_eq!(mutual_hits.hits.len(), 1);
-        assert_eq!(mutual_hits.hits[0].anchor_item_id, "mutual-root-to-a");
-
-        let chain_hits = db
-            .search_transcripts(
-                "needle-chain-1000-r3",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search chain 1000");
-        assert_eq!(chain_hits.hits.len(), 1);
-        assert_eq!(chain_hits.hits[0].item_id, "chain-it-1000");
-        assert_eq!(chain_hits.hits[0].anchor_item_id, "chain-root-anchor");
-
-        let snap_fallback = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("fallback-msg"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("snapshot fallback focus");
-        assert_eq!(
-            snap_fallback
-                .threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th1"]
-        );
-        assert_eq!(
-            snap_fallback
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["tu3"]
-        );
-        let focused = snap_fallback.focused.expect("focused fallback");
-        assert!(focused.threads.iter().any(|t| t.id == "child-fallback"));
-        assert!(focused.threads.iter().any(|t| t.id == "mutual-a"));
-        assert!(focused.threads.iter().any(|t| t.id == "mutual-b"));
-        assert!(focused.threads.iter().any(|t| t.id == "chain-1000"));
-        assert!(
-            !focused
-                .threads
-                .iter()
-                .any(|t| t.id == "child-explicit-orphan")
-        );
-        assert!(!focused.threads.iter().any(|t| t.id.starts_with("dead-")));
-        assert!(focused.turns.iter().any(|t| t.id == "tu1"));
-        assert!(focused.items.iter().any(|i| i.item["id"] == "fallback-msg"));
-
-        let snap_normal_tu1 = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("tu2"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("normal page tu1");
-        assert!(
-            snap_normal_tu1
-                .threads
-                .iter()
-                .any(|t| t.id == "child-fallback")
-        );
-        assert!(
-            snap_normal_tu1
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "fallback-msg")
-        );
-        assert!(
-            !snap_normal_tu1
-                .threads
-                .iter()
-                .any(|t| t.id == "child-explicit-orphan")
-        );
-
-        let snap_explicit_orphan = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("explicit-orphan-msg"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("explicit orphan preserved");
-        assert!(snap_explicit_orphan.focused.is_none());
-        assert_eq!(
-            snap_explicit_orphan
-                .threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th1"]
-        );
-
-        let snap_deep_chain = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("chain-it-1000"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("deep chain 1000 focus");
-        let deep_focused = snap_deep_chain.focused.expect("deep chain focused");
-        assert!(deep_focused.turns.iter().any(|t| t.id == "tu1"));
-        assert!(
-            deep_focused
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "chain-it-1000")
-        );
-
-        let snap_dead_chain = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("dead-it-1000"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("dead chain 1000");
-        assert!(snap_dead_chain.focused.is_none());
-
-        for bad_turns in [0usize, 501, usize::MAX] {
-            let err = db
-                .session_snapshot(
-                    "s1",
-                    Some(SnapshotQuery {
-                        turns: bad_turns,
-                        before: None,
-                        item: None,
-                        count_earlier: true,
-                    }),
-                )
-                .expect_err("invalid turns rejected");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_query",
-                    ..
-                }
-            ));
-        }
-
-        db.with_conn(|conn| {
-            let err = load_root_turn_window(conn, "s1", "th1", 0, None)
-                .expect_err("limit 0 rejected directly");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_query",
-                    ..
-                }
-            ));
-            let (rows, has_more) = load_root_turn_window(conn, "s1", "th1", usize::MAX, None)?;
-            assert_eq!(rows.len(), 3);
-            assert!(!has_more);
-            Ok(())
-        })
-        .expect("direct window limit guards");
     }
 
     #[test]
@@ -8407,356 +7203,5 @@ mod tests {
                 2 * total_edges
             );
         }
-    }
-
-    #[test]
-    fn session_snapshot_parentless_mutual_cycle_1000_nodes_and_51_turn_window() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let n_cycle = 1000usize;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s-cyc', 'p1', 'agent', 'user', 'Cycle', 'wk-c', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-cyc', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'),
-                        ('s-51', 'p1', 'agent', 'user', 'Turns51', 'wk-51', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-51', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s-cyc', 'th-cyc', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s-51', 'th-51', NULL, NULL, '2026-12-10T00:00:00Z');
-                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-cyc', 'tu-c1', 'th-cyc', 'completed', '2026-12-10T00:01:00Z'),
-                        ('s-cyc', 'tu-c2', 'th-cyc', 'completed', '2026-12-10T00:02:00Z');",
-            )?;
-
-            let mut th_stmt = conn.prepare(
-                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s-cyc', ?1, NULL, NULL, ?2)",
-            )?;
-            let mut tu_stmt = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-cyc', ?1, ?2, 'completed', '2026-12-10T00:01:10Z')",
-            )?;
-            let mut it_stmt = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s-cyc', ?1, ?2, ?3, ?4, ?5, 'completed', ?6, '2026-12-10T00:01:10Z', '2026-12-10T00:01:10Z')",
-            )?;
-
-            for i in 1..=n_cycle {
-                let tid = format!("mc-{i:04}");
-                let created = format!("2026-12-10T01:{:02}:{:02}Z", i / 60, i % 60);
-                th_stmt.execute(params![tid, created])?;
-                tu_stmt.execute(params![format!("mc-tu-{i:04}"), tid])?;
-            }
-            for i in 1..=n_cycle {
-                let child = format!("mc-{i:04}");
-                if i == 1 {
-                    let from_next = format!("mc-{:04}", i + 1);
-                    let from_next_tu = format!("mc-tu-{:04}", i + 1);
-                    let data_next = format!(
-                        "{{\"id\":\"mc-sub-2-1\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        "mc-sub-2-1",
-                        from_next,
-                        from_next_tu,
-                        0i64,
-                        "subagent",
-                        data_next
-                    ])?;
-                    let data_root = format!(
-                        "{{\"id\":\"mc-sub-root-1\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        "mc-sub-root-1",
-                        "th-cyc",
-                        "tu-c1",
-                        0i64,
-                        "subagent",
-                        data_root
-                    ])?;
-                } else if i < n_cycle {
-                    let from_next = format!("mc-{:04}", i + 1);
-                    let from_next_tu = format!("mc-tu-{:04}", i + 1);
-                    let sub_next_id = format!("mc-sub-next-{i:04}");
-                    let data_next = format!(
-                        "{{\"id\":\"{sub_next_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        sub_next_id,
-                        from_next,
-                        from_next_tu,
-                        0i64,
-                        "subagent",
-                        data_next
-                    ])?;
-                    let from_prev = format!("mc-{:04}", i - 1);
-                    let from_prev_tu = format!("mc-tu-{:04}", i - 1);
-                    let sub_prev_id = format!("mc-sub-prev-{i:04}");
-                    let data_prev = format!(
-                        "{{\"id\":\"{sub_prev_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        sub_prev_id,
-                        from_prev,
-                        from_prev_tu,
-                        1i64,
-                        "subagent",
-                        data_prev
-                    ])?;
-                } else {
-                    let from_prev = format!("mc-{:04}", i - 1);
-                    let from_prev_tu = format!("mc-tu-{:04}", i - 1);
-                    let sub_prev_id = format!("mc-sub-prev-{i:04}");
-                    let data_prev = format!(
-                        "{{\"id\":\"{sub_prev_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        sub_prev_id,
-                        from_prev,
-                        from_prev_tu,
-                        1i64,
-                        "subagent",
-                        data_prev
-                    ])?;
-                }
-            }
-            it_stmt.execute(params![
-                "mc-msg-1000",
-                "mc-1000",
-                "mc-tu-1000",
-                2i64,
-                "assistant_message",
-                "{\"id\":\"mc-msg-1000\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-1000-rd988\"}"
-            ])?;
-            it_stmt.execute(params![
-                "mc-latest-msg",
-                "th-cyc",
-                "tu-c2",
-                0i64,
-                "assistant_message",
-                "{\"id\":\"mc-latest-msg\",\"kind\":\"assistant_message\",\"text\":\"latest-cyc\"}"
-            ])?;
-
-            let mut tu51 = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-51', ?1, 'th-51', 'completed', ?2)",
-            )?;
-            let mut it51 = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s-51', ?1, 'th-51', ?2, 0, 'assistant_message', 'completed', ?3, ?4, ?4)",
-            )?;
-            for i in 1..=51usize {
-                let turn_id = format!("t51-{i:02}");
-                let item_id = format!("it51-{i:02}");
-                let ts = format!("2026-12-10T02:{:02}:{:02}Z", i / 60, i % 60);
-                let text = if i == 1 {
-                    "needle-51-oldest-db"
-                } else {
-                    "regular-turn"
-                };
-                let data = format!(
-                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
-                );
-                tu51.execute(params![turn_id, ts])?;
-                it51.execute(params![item_id, turn_id, data, ts])?;
-            }
-            Ok(())
-        })
-        .expect("seed mutual cycle and 51-turn session");
-
-        let hits = db
-            .search_transcripts(
-                "needle-mutual-1000-rd988",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search 1000 mutual cycle");
-        assert_eq!(hits.hits.len(), 1);
-        assert_eq!(hits.hits[0].item_id, "mc-msg-1000");
-        assert_eq!(hits.hits[0].anchor_item_id, "mc-sub-root-1");
-
-        let cyc_snap = db
-            .session_snapshot(
-                "s-cyc",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("mc-msg-1000"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("snapshot 1000 mutual cycle");
-        assert_eq!(
-            cyc_snap
-                .threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th-cyc"]
-        );
-        assert_eq!(
-            cyc_snap
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["tu-c2"]
-        );
-        let cyc_focused = cyc_snap.focused.expect("focused 1000 mutual cycle");
-        assert_eq!(cyc_focused.threads.len(), n_cycle + 1);
-        assert!(cyc_focused.turns.iter().any(|t| t.id == "tu-c1"));
-        assert!(!cyc_focused.turns.iter().any(|t| t.id == "tu-c2"));
-        assert!(
-            cyc_focused
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "mc-msg-1000")
-        );
-
-        let snap_51 = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: None,
-                    item: Some("it51-01"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("51-turn outside 20-turn window");
-        assert_eq!(snap_51.earlier_turns, 0);
-        assert_eq!(snap_51.has_more_turns, Some(true));
-        assert_eq!(snap_51.turns.len(), 20);
-        assert_eq!(snap_51.turns.first().expect("first").id, "t51-32");
-        assert_eq!(snap_51.turns.last().expect("last").id, "t51-51");
-        let focused_51 = snap_51.focused.expect("focused turn 1");
-        assert_eq!(
-            focused_51
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t51-01"]
-        );
-        assert!(focused_51.items.iter().any(|i| i.item["id"] == "it51-01"));
-
-        let snap_51_latest = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: None,
-                    item: Some("it51-51"),
-                    count_earlier: true,
-                }),
-            )
-            .expect("51-turn inside latest window");
-        assert!(snap_51_latest.focused.is_none());
-        assert_eq!(snap_51_latest.earlier_turns, 31);
-
-        let page_mid = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: Some("t51-32"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("51-turn page 2");
-        assert_eq!(page_mid.turns.len(), 20);
-        assert_eq!(page_mid.turns.first().expect("first").id, "t51-12");
-        assert_eq!(page_mid.turns.last().expect("last").id, "t51-31");
-        assert_eq!(page_mid.earlier_turns, 11);
-        assert_eq!(page_mid.has_more_turns, Some(true));
-
-        let page_oldest = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: Some("t51-12"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("51-turn page 3");
-        assert_eq!(page_oldest.turns.len(), 11);
-        assert_eq!(page_oldest.turns.first().expect("first").id, "t51-01");
-        assert_eq!(page_oldest.turns.last().expect("last").id, "t51-11");
-        assert_eq!(page_oldest.earlier_turns, 0);
-        assert_eq!(page_oldest.has_more_turns, Some(false));
-
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s-multi', 'p1', 'agent', 'user', 'MultiExit', 'wk-m', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-m', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s-multi', 'th-m', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s-multi', 'me-a', NULL, NULL, '2026-12-10T00:00:01Z'),
-                        ('s-multi', 'me-b', NULL, NULL, '2026-12-10T00:00:02Z'),
-                        ('s-multi', 'me-c', NULL, NULL, '2026-12-10T00:00:03Z');
-                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-multi', 'tu-m1', 'th-m', 'completed', '2026-12-10T00:01:00Z'),
-                        ('s-multi', 'tu-m2', 'th-m', 'completed', '2026-12-10T00:02:00Z'),
-                        ('s-multi', 'me-a-tu', 'me-a', 'completed', '2026-12-10T00:01:01Z'),
-                        ('s-multi', 'me-b-tu', 'me-b', 'completed', '2026-12-10T00:02:01Z'),
-                        ('s-multi', 'me-c-tu', 'me-c', 'completed', '2026-12-10T00:02:02Z');
-                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s-multi', 'me-root-a', 'th-m', 'tu-m1', 0, 'subagent', 'completed', '{\"id\":\"me-root-a\",\"kind\":\"subagent\",\"childThreadId\":\"me-a\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
-                        ('s-multi', 'me-c-to-a', 'me-c', 'me-c-tu', 0, 'subagent', 'completed', '{\"id\":\"me-c-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"me-a\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
-                        ('s-multi', 'me-root-b', 'th-m', 'tu-m2', 0, 'subagent', 'completed', '{\"id\":\"me-root-b\",\"kind\":\"subagent\",\"childThreadId\":\"me-b\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
-                        ('s-multi', 'me-c-to-b', 'me-c', 'me-c-tu', 1, 'subagent', 'completed', '{\"id\":\"me-c-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"me-b\"}', '2026-12-10T00:02:01Z', '2026-12-10T00:02:01Z'),
-                        ('s-multi', 'me-b-to-c', 'me-b', 'me-b-tu', 0, 'subagent', 'completed', '{\"id\":\"me-b-to-c\",\"kind\":\"subagent\",\"childThreadId\":\"me-c\"}', '2026-12-10T00:02:02Z', '2026-12-10T00:02:02Z'),
-                        ('s-multi', 'me-a-to-c', 'me-a', 'me-a-tu', 0, 'subagent', 'completed', '{\"id\":\"me-a-to-c\",\"kind\":\"subagent\",\"childThreadId\":\"me-c\"}', '2026-12-10T00:02:03Z', '2026-12-10T00:02:03Z'),
-                        ('s-multi', 'me-a-msg', 'me-a', 'me-a-tu', 1, 'assistant_message', 'completed', '{\"id\":\"me-a-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-multi-exit-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
-                        ('s-multi', 'me-c-msg', 'me-c', 'me-c-tu', 2, 'assistant_message', 'completed', '{\"id\":\"me-c-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-multi-exit-c\"}', '2026-12-10T00:02:04Z', '2026-12-10T00:02:04Z');",
-            )?;
-            Ok(())
-        })
-        .expect("seed multi-exit db session");
-
-        let me_a_hits = db
-            .search_transcripts(
-                "needle-multi-exit-a",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search multi-exit a");
-        assert_eq!(me_a_hits.hits.len(), 1);
-        assert_eq!(me_a_hits.hits[0].anchor_item_id, "me-root-a");
-
-        let me_c_hits = db
-            .search_transcripts(
-                "needle-multi-exit-c",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search multi-exit c");
-        assert_eq!(me_c_hits.hits.len(), 1);
-        assert_eq!(me_c_hits.hits[0].anchor_item_id, "me-root-b");
-
-        let me_snap = db
-            .session_snapshot(
-                "s-multi",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("me-a-msg"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("snapshot multi-exit focus");
-        let latest_threads: Vec<&str> = me_snap.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(latest_threads, vec!["th-m", "me-b", "me-c"]);
-        let me_focused = me_snap.focused.expect("focused me-a");
-        let focused_threads: Vec<&str> = me_focused.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(focused_threads, vec!["th-m", "me-a"]);
-        assert!(me_focused.items.iter().any(|i| i.item["id"] == "me-a-msg"));
-        assert!(!me_focused.items.iter().any(|i| i.item["id"] == "me-c-msg"));
     }
 }

@@ -5,8 +5,7 @@ const root = resolve(import.meta.dirname, "..");
 const colors = JSON.parse(
   readFileSync(resolve(root, "../../../design/tokens/colors.json"), "utf8"),
 );
-const darkColor = (id) =>
-  colors.tokens.find((token) => token.id === id).dark.web;
+const darkColor = (id) => colors.tokens.find((token) => token.id === id).dark.web;
 const background = darkColor("bg");
 const indexPath = resolve(root, "index.html");
 const manifestPath = resolve(root, "public/manifest.webmanifest");
@@ -29,6 +28,9 @@ const outputs = [
   ["web/favicon.svg", "public/favicon.svg"],
   ["web/apple-touch-icon.png", "public/apple-touch-icon.png"],
 ];
+for (const size of [16, 32, 48, 180]) {
+  outputs.push([`web/favicon-${size}x${size}.png`, `public/favicon-${size}x${size}.png`]);
+}
 for (const size of [192, 512]) {
   outputs.push(
     [`web/icon-${size}x${size}.png`, `public/icons/icon-${size}.png`],

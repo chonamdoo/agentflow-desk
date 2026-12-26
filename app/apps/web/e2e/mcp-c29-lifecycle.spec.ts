@@ -192,7 +192,7 @@ process.exit(1);
 
     await expect(page.getByTestId("mcp-install-id-c29-healthy")).toHaveText("c29-healthy");
     await expect(page.getByTestId("mcp-install-providers-c29-healthy")).toContainText(
-      "Claude Code · Codex · AGY",
+      "Claude Code · Codex · Antigravity",
     );
     await expect(page.getByTestId("mcp-install-usability-c29-healthy")).toHaveText("사용 불가");
     await expect(page.getByTestId("mcp-tool-search-count")).toHaveText("0개 도구");
@@ -279,7 +279,7 @@ test("C29-2: real server manual MCP tab isolates 3 providers, user vs project sc
 
     await page.getByRole("button", { name: /Add server/ }).click();
     let dialog = page.getByTestId("mcp-server-dialog");
-    await dialog.getByRole("button", { name: "AGY" }).click();
+    await dialog.getByRole("button", { name: "Antigravity" }).click();
     await dialog.getByRole("button", { name: "HTTP" }).click();
     await dialog.getByLabel("Name", { exact: true }).fill("agy-global");
     await dialog.getByLabel("URL").fill("https://mcp.example.com/agy");
@@ -311,13 +311,13 @@ test("C29-2: real server manual MCP tab isolates 3 providers, user vs project sc
 
     await page.getByRole("button", { name: /Add server/ }).click();
     dialog = page.getByTestId("mcp-server-dialog");
-    await dialog.getByRole("button", { name: "AGY" }).click();
+    await dialog.getByRole("button", { name: "Antigravity" }).click();
     await dialog.getByRole("button", { name: "HTTP" }).click();
     await dialog.getByLabel("Name", { exact: true }).fill("agy-global");
     await dialog.getByLabel("URL").fill("https://mcp.example.com/agy");
     await expect(dialog.getByTestId("mcp-duplicate-server-warning")).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Review & save" })).toBeDisabled();
-    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.getByRole("button", { name: /^(Cancel|취소)$/ }).click();
 
     await page.getByRole("button", { name: "Test agy-global" }).click();
     await expect(page.getByTestId("mcp-test-result")).toContainText(

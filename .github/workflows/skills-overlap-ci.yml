@@ -16,16 +16,15 @@ on:
       - "server-rs/crates/af-desk-server/src/prompt_compaction.rs"
       - "server-rs/crates/af-desk-server/src/prompt_compaction/**"
       - "server-rs/crates/af-desk-server/src/agent_instructions.rs"
-      - "server-rs/crates/af-desk-server/tests/response_style_redelivery_e2e.rs"
-      - "server-rs/crates/af-desk-server/tests/bot_tone_g1_e2e.rs"
-      - "server-rs/crates/af-desk-server/tests/bot_resume_reseed_e2e.rs"
+      - "server-rs/crates/af-desk-server/tests/s8_bundle_4/response_style_redelivery_e2e.rs"
+      - "server-rs/crates/af-desk-server/tests/s8_bundle_4/bot_resume_reseed_e2e.rs"
       - "server-rs/crates/af-desk-server/tests/history_paging.rs"
       - "server-rs/crates/af-desk-server/src/providers/**"
       - "server-rs/crates/af-desk-server/src/bot_chat_runner.rs"
       - "server-rs/crates/af-desk-server/src/room_runner.rs"
       - "server-rs/crates/af-desk-server/src/session_runner.rs"
       - "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs"
-      - "server-rs/crates/af-desk-server/tests/room_skill_mcp_e2e.rs"
+      - "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs"
       - "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs"
       - "server-rs/crates/af-desk-server/tests/fixtures/fake_af_skill_mcp.rs"
       - "server-rs/crates/af-desk-server/src/bin/dump-mcp-catalog.rs"
@@ -54,16 +53,15 @@ on:
       - "server-rs/crates/af-desk-server/src/prompt_compaction.rs"
       - "server-rs/crates/af-desk-server/src/prompt_compaction/**"
       - "server-rs/crates/af-desk-server/src/agent_instructions.rs"
-      - "server-rs/crates/af-desk-server/tests/response_style_redelivery_e2e.rs"
-      - "server-rs/crates/af-desk-server/tests/bot_tone_g1_e2e.rs"
-      - "server-rs/crates/af-desk-server/tests/bot_resume_reseed_e2e.rs"
+      - "server-rs/crates/af-desk-server/tests/s8_bundle_4/response_style_redelivery_e2e.rs"
+      - "server-rs/crates/af-desk-server/tests/s8_bundle_4/bot_resume_reseed_e2e.rs"
       - "server-rs/crates/af-desk-server/tests/history_paging.rs"
       - "server-rs/crates/af-desk-server/src/providers/**"
       - "server-rs/crates/af-desk-server/src/bot_chat_runner.rs"
       - "server-rs/crates/af-desk-server/src/room_runner.rs"
       - "server-rs/crates/af-desk-server/src/session_runner.rs"
       - "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs"
-      - "server-rs/crates/af-desk-server/tests/room_skill_mcp_e2e.rs"
+      - "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs"
       - "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs"
       - "server-rs/crates/af-desk-server/tests/fixtures/fake_af_skill_mcp.rs"
       - "server-rs/crates/af-desk-server/src/bin/dump-mcp-catalog.rs"
@@ -128,12 +126,24 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@0c5e2b8115b80b4c7c5ddf6ffdd634974642d182 # v5.4.1
+        with:
+          enable-cache: true
+
+      - name: Cache pinned SkillEvaluator tool environment
+        id: skilleval-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            ~/.local/share/uv/tools
+            ~/.local/share/uv/python
+            ~/.local/bin/skillevaluator
+          key: skillevaluator-1.2.1-${{ runner.os }}-py3.13-v2
 
       - name: Install Gitleaks (SHA-256 verified) for SkillEvaluator Tier 1 secrets scan
         run: |
           GITLEAKS_VERSION="8.30.1"
           GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 120 "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
           echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
@@ -141,7 +151,22 @@ jobs:
 
       - name: Install pinned NVIDIA SkillEvaluator CLI
         run: |
-          uv tool install --python 3.13 "skillevaluator==1.2.1"
+          if ! "${HOME}/.local/bin/skillevaluator" --version >/dev/null 2>&1; then
+            attempt=1
+            while true; do
+              rc=0
+              uv tool install --python 3.13 --force "skillevaluator==1.2.1" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                break
+              fi
+              if [ "$attempt" -ge 3 ]; then
+                exit "$rc"
+              fi
+              echo "uv tool install skillevaluator failed (attempt ${attempt}/3, exit ${rc}); retrying..." >&2
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          fi
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
       - name: Run Clippy on af-skills-mcp, af-desk-tools, and dump-mcp-catalog

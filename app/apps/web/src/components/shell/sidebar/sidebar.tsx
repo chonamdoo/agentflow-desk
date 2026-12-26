@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
+import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
@@ -35,68 +36,46 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
-import { LIVE_BOTS, SIDEBAR_BOTS_QUERY_KEY, useConfirmCount, useSidebarBots } from "./sidebar-bots";
+import {
+  LIVE_BOTS,
+  SIDEBAR_BOTS_QUERY_KEY,
+  sidebarBotStatus,
+  useBotApprovals,
+  useConfirmCount,
+  useSidebarBots,
+} from "./sidebar-bots";
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { SubscriptionStrip } from "./subscription-strip";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
 
-function sidebarBotCharacterState(state: string): BotCharacterState {
-  const normalized = state.toLowerCase();
-  if (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "thinking" ||
-    normalized === "browsing" ||
-    normalized === "delegating"
-  ) {
-    return "WORKING";
-  }
-  if (
-    normalized === "needs_you" ||
-    normalized === "waiting_approval" ||
-    normalized === "waiting_human_wall" ||
-    normalized === "waiting"
-  ) {
-    return "NEEDS_YOU";
-  }
-  if (normalized === "estopped") return "ESTOPPED";
-  if (normalized === "blocked") return "BLOCKED";
-  if (normalized === "paused") return "PAUSED";
-  return "IDLE";
-}
+const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterState> = {
+  working: "WORKING",
+  needs: "NEEDS_YOU",
+  paused: "PAUSED",
+  stopped: "ESTOPPED",
+  idle: "IDLE",
+};
 
 function botRowStatusPill(
-  state: string,
+  status: ReturnType<typeof sidebarBotStatus>,
   t: ReturnType<typeof useI18n>["t"],
 ): { text: string; className: string } | null {
-  const normalized = state.toLowerCase();
-  if (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "thinking" ||
-    normalized === "browsing" ||
-    normalized === "delegating"
-  ) {
+  if (status === "working") {
     return {
       text: `● ${t("nav.botStatusWorking")}`,
       className:
         "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]",
     };
   }
-  if (
-    normalized === "needs_you" ||
-    normalized === "waiting_approval" ||
-    normalized === "waiting_human_wall" ||
-    normalized === "waiting"
-  ) {
+  if (status === "needs") {
     return {
       text: `⚠ ${t("nav.botStatusNeeds")}`,
       className:
         "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]",
     };
   }
-  if (normalized === "paused" || normalized === "estopped") {
+  if (status === "paused" || status === "stopped") {
     return {
       text: `⏸ ${t("nav.botStatusPaused")}`,
       className:
@@ -130,7 +109,7 @@ function SectionCollapseButton({
       aria-expanded={!collapsed}
       aria-label={ariaLabel}
       data-testid={testId}
-      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
     >
       {collapsed ? (
         <ChevronRight className="size-3 shrink-0" />
@@ -232,6 +211,8 @@ export function Sidebar({
     (id) => void patchSidebarBot(id, { state: "paused" }),
   );
   const rooms = botsQuery.data?.rooms ?? [];
+  const waitingBotIds = (useBotApprovals(enableLiveBots).data ?? []).map((card) => card.botId);
+  const answering = useAnsweringBotIds();
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
   const selectedSession = sessionId
@@ -278,7 +259,7 @@ export function Sidebar({
 
       <SidebarFilter filter={filter} setFilter={setFilter} />
       <nav
-        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)] [--wash:var(--tile-bg)] [--on-wash:var(--tile-fg)]"
+        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)]"
         data-testid="sidebar-tree-root"
       >
         <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
@@ -342,7 +323,8 @@ export function Sidebar({
             {compact && (
               <button
                 type="button"
-                className={cn(rowBase, "text-[length:var(--t-ui)] text-[var(--e810-accent)]")}
+                data-sidebar-row=""
+                className={cn(rowBase, "text-[length:var(--t-ui)]")}
                 aria-expanded={showProjects}
                 onClick={() => setShowProjects((open) => !open)}
               >
@@ -355,8 +337,9 @@ export function Sidebar({
             {data && data.projects.length === 0 && (
               <button
                 type="button"
+                data-sidebar-row=""
                 onClick={() => openAddProject(true)}
-                className={cn(rowBase, "text-muted-foreground")}
+                className={rowBase}
               >
                 <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
               </button>
@@ -400,7 +383,8 @@ export function Sidebar({
             {!botsCollapsed &&
               (bots.length > 0 ? (
                 bots.map((bot) => {
-                  const pill = botRowStatusPill(bot.state, t);
+                  const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
+                  const pill = botRowStatusPill(status, t);
                   const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
                   return (
                     <NavRow
@@ -415,7 +399,7 @@ export function Sidebar({
                     >
                       <BotCharacter
                         seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                        state={sidebarBotCharacterState(bot.state)}
+                        state={BOT_CHARACTER[status]}
                         size={18}
                         ground="var(--sunk, var(--sidebar))"
                       />
@@ -470,7 +454,7 @@ export function Sidebar({
               (rooms.length > 0 ? (
                 rooms.map((room) => {
                   const roomPill =
-                    room.activeChainStatus === "running" ? botRowStatusPill("running", t) : null;
+                    room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
                   return (
                     <NavRow
                       key={room.roomId}

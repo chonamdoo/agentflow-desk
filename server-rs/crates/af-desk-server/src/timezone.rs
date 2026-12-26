@@ -1,0 +1,136 @@
+use af_desk_db::budget_periods::BudgetPeriods;
+use af_desk_db::migrate::DbError;
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+
+pub fn budget_periods(tz_name: Option<&str>, now: DateTime<Utc>) -> Result<BudgetPeriods, DbError> {
+    match CronTimezone::resolve(tz_name) {
+        CronTimezone::Iana(tz) => BudgetPeriods::at(&tz, now),
+        CronTimezone::Local => BudgetPeriods::at(&chrono::Local, now),
+        CronTimezone::Fixed(offset) => BudgetPeriods::at(&offset, now),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CronTimezone {
+    Iana(chrono_tz::Tz),
+    Local,
+    Fixed(FixedOffset),
+}
+
+impl CronTimezone {
+    pub fn resolve(tz_name: Option<&str>) -> Self {
+        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = trimmed {
+            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
+                return Self::Iana(tz);
+            }
+            return Self::Fixed(resolve_timezone_offset(Some(name), 0));
+        }
+        if let Ok(env_tz) = std::env::var("TZ")
+            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
+        {
+            return Self::Iana(tz);
+        }
+        Self::Local
+    }
+
+    pub fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
+        match self {
+            Self::Iana(tz) => {
+                let local = dt_utc.with_timezone(&tz);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Local => {
+                let local = dt_utc.with_timezone(&chrono::Local);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Fixed(offset) => {
+                let local = dt_utc.with_timezone(&offset);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+        }
+    }
+}
+
+/// Resolves a timezone string (IANA preset or `UTC±HH:MM`) to a `FixedOffset`, falling back to `fallback_offset_minutes`.
+pub fn resolve_timezone_offset(tz_name: Option<&str>, fallback_offset_minutes: i32) -> FixedOffset {
+    let fallback_mins = fallback_offset_minutes.clamp(-720, 840);
+    if let Some(raw) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(mins) = named_timezone_offset_minutes(raw)
+            && let Some(off) = FixedOffset::east_opt(mins * 60)
+        {
+            return off;
+        }
+        if let Some(mins) = parse_utc_offset_minutes(raw)
+            && let Some(off) = FixedOffset::east_opt(mins * 60)
+        {
+            return off;
+        }
+    }
+    FixedOffset::east_opt(fallback_mins * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"))
+}
+
+pub fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
+    match name.to_ascii_lowercase().as_str() {
+        "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
+        "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
+        "america/los_angeles" | "pst" => Some(-480),
+        "america/denver" | "mst" => Some(-420),
+        "america/chicago" | "cst" => Some(-360),
+        "america/new_york" | "est" => Some(-300),
+        "europe/berlin" | "europe/paris" | "cet" => Some(60),
+        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" => Some(480),
+        "australia/sydney" => Some(600),
+        _ => None,
+    }
+}
+
+pub fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
+    let stripped = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("utc"))
+        .or_else(|| raw.strip_prefix("GMT"))
+        .or_else(|| raw.strip_prefix("gmt"))
+        .unwrap_or(raw)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
+        (1, r)
+    } else if let Some(r) = stripped.strip_prefix('-') {
+        (-1, r)
+    } else {
+        return None;
+    };
+    let (h_str, m_str) = match rest.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (rest, "0"),
+    };
+    let hours: i32 = h_str.parse().ok()?;
+    let mins: i32 = m_str.parse().ok()?;
+    if !(0..=14).contains(&hours) || !(0..=59).contains(&mins) {
+        return None;
+    }
+    let total = sign * (hours * 60 + mins);
+    (-720..=840).contains(&total).then_some(total)
+}

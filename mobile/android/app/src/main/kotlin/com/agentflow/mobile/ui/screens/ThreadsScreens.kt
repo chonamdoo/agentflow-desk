@@ -72,6 +72,7 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -235,7 +236,7 @@ fun ThreadsScreen(
         if (!connected) {
             item(key = "unpaired", contentType = "empty") {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
@@ -245,13 +246,9 @@ fun ThreadsScreen(
         }
         if (authExpired) {
             item(key = "auth-expired", contentType = "empty") {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing,
                 )
             }
             return@ScreenList
@@ -259,7 +256,7 @@ fun ThreadsScreen(
         if (errorMessage != null && bots.isEmpty() && rooms.isEmpty()) {
             item(key = "unreachable", contentType = "empty") {
                 EmptyStateCard(
-                    title = "Desk에 연결할 수 없습니다",
+                    title = "Nara에 연결할 수 없습니다",
                     body = formatUserFacingUnreachableBody(errorMessage),
                     actionLabel = "다시 시도",
                     onAction = onRetry,
@@ -288,7 +285,7 @@ fun ThreadsScreen(
             item(key = "empty-bots", contentType = "empty") {
                 EmptyStateCard(
                     title = "봇이 없습니다",
-                    body = "Desk에 등록된 봇이 생기면 여기에 표시됩니다.",
+                    body = "Nara에 등록된 봇이 생기면 여기에 표시됩니다.",
                 )
             }
         }
@@ -2133,7 +2130,7 @@ private fun BotThreadInlineQaCard(
             ) {
                 Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(14.dp))
                 Text(
-                    text = "AgentFlow가 만든 카드",
+                    text = "Nara가 만든 카드",
                     style = MaterialTheme.typography.labelLarge,
                     color = tokens.fg2,
                 )

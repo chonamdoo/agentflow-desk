@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 
 use af_desk_db::write_sessions::TurnOrigin;
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::rusqlite::Connection;
+use af_desk_db::write::new_uuid;
 use af_desk_db::write_bots::ConsumeBotApprovalInput;
 use af_desk_db::write_sessions::repair_empty_waiting_sessions_on_conn;
 use af_desk_db::{DbError, DeskDb};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
@@ -323,6 +328,153 @@ fn unarchive_keeps_updated_at_so_the_newer_role_session_stays_active() {
     );
     let (_, pms) = db.role_session_refs().expect("role session refs");
     assert_eq!(pms.get("proj-unarchive"), Some(&new.id));
+}
+
+fn pm_chat_db() -> DeskDb {
+    DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db")
+}
+
+fn tick() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+fn add_pm_chat(db: &DeskDb, project: &str) -> String {
+    tick();
+    db.create_session(
+        &json!({ "projectId": project, "role": "pm", "cwd": "/tmp/ws" }),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )
+    .expect("create pm chat")
+    .0
+    .id
+}
+
+fn talk_to(db: &DeskDb, session_id: &str) {
+    tick();
+    db.append_session_turn_message(
+        session_id,
+        "send",
+        &json!({ "text": "hello" }),
+        TurnOrigin::Host,
+    )
+    .expect("send");
+    db.append_session_turn_message(session_id, "interrupt", &json!({}), TurnOrigin::Host)
+        .expect("interrupt");
+}
+
+fn set_archived(db: &DeskDb, session_id: &str, archived: bool) {
+    tick();
+    db.set_session_archived(session_id, archived)
+        .expect("set archived");
+}
+
+fn assert_project_pm(db: &DeskDb, project: &str, expected: &str) {
+    assert_eq!(
+        db.active_role_session_id("pm", Some(project))
+            .expect("receiving pm chat"),
+        Some(expected.to_string()),
+        "chat that receives project words"
+    );
+    let (_, pms) = db.role_session_refs().expect("role session refs");
+    assert_eq!(
+        pms.get(project).map(String::as_str),
+        Some(expected),
+        "chat that screens show"
+    );
+}
+
+#[test]
+fn newest_created_pm_chat_receives_project_words() {
+    let db = pm_chat_db();
+    let project = "proj-newest";
+    let old = add_pm_chat(&db, project);
+    talk_to(&db, &old);
+    let new = add_pm_chat(&db, project);
+    talk_to(&db, &new);
+    assert_project_pm(&db, project, &new);
+
+    talk_to(&db, &old);
+    assert_project_pm(&db, project, &new);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET provider = 'unlisted-local-model' WHERE id = ?1",
+            [&new],
+        )?;
+        Ok(())
+    })
+    .expect("unlisted provider");
+    assert_project_pm(&db, project, &new);
+
+    set_archived(&db, &old, true);
+    set_archived(&db, &old, false);
+    assert_project_pm(&db, project, &new);
+
+    set_archived(&db, &new, true);
+    assert_project_pm(&db, project, &old);
+    set_archived(&db, &new, false);
+    assert_project_pm(&db, project, &new);
+
+    talk_to(&db, &old);
+    let (_, _, archived_primary) = db
+        .ensure_role_session_with_archived(
+            "pm",
+            Some(project),
+            true,
+            &json!({ "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("start fresh");
+    assert_eq!(archived_primary.into_iter().next(), Some(new));
+}
+
+#[test]
+fn pm_chats_created_at_the_same_time_are_picked_the_same_way_everywhere() {
+    let db = pm_chat_db();
+    let project = "proj-same-time";
+    let mut ids = [add_pm_chat(&db, project), add_pm_chat(&db, project)];
+    ids.sort();
+    let [low, high] = ids;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET created_at = '2026-12-23T00:00:00+00:00' WHERE id IN (?1, ?2)",
+            [&low, &high],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET updated_at = '2999-01-01T00:00:00+00:00' WHERE id = ?1",
+            [&low],
+        )?;
+        Ok(())
+    })
+    .expect("same creation time");
+    assert_project_pm(&db, project, &high);
+}
+
+#[test]
+fn empty_pm_chat_cleanup_keeps_the_newest_created_one() {
+    let db = pm_chat_db();
+    let project = "proj-empty";
+    let old = add_pm_chat(&db, project);
+    let new = add_pm_chat(&db, project);
+    set_archived(&db, &old, true);
+    set_archived(&db, &old, false);
+
+    let (kept, _) = db
+        .ensure_role_session(
+            "pm",
+            Some(project),
+            false,
+            &json!({ "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("ensure pm chat");
+    assert_eq!(kept.id, new);
+    assert!(
+        db.get_session(&old)
+            .expect("old chat")
+            .archived_at
+            .is_some()
+    );
 }
 
 #[test]
@@ -783,7 +935,7 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior, None),
+            (None, &prior, None, false),
             TurnOrigin::Owner,
         )
     };
@@ -847,7 +999,7 @@ fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_w
             "messages",
             &body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior, None),
+            (None, &prior, None, false),
             TurnOrigin::Owner,
         )
     };
@@ -1811,4 +1963,107 @@ fn room_queue_delete_blocks_unknown_cleans_reserved_and_confirmed_executed_clean
         })
         .expect("pin count");
     assert_eq!(pin_count, 0);
+}
+
+const OVERLAP_BOT_ID: &str = "bot-lost-update";
+
+type WriteLockWait = (Sender<()>, Receiver<()>);
+
+thread_local! {
+    static WRITE_LOCK_WAIT: Cell<Option<WriteLockWait>> = const { Cell::new(None) };
+}
+
+fn pause_until_resumed(_attempt: i32) -> bool {
+    WRITE_LOCK_WAIT
+        .take()
+        .is_some_and(|(waiting, resume)| waiting.send(()).is_ok() && resume.recv().is_ok())
+}
+
+fn rename_overlapping(prepare: impl FnOnce(&DeskDb), concurrent: impl FnOnce(&DeskDb)) -> Value {
+    let dir = std::env::temp_dir().join(format!("af-desk-db-overlap-{}", new_uuid()));
+    let db_path = dir.join("desk.sqlite");
+    let other = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open other desk");
+    let renaming = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open renaming desk");
+    other
+        .create_bot(&json!({
+            "botId": OVERLAP_BOT_ID,
+            "slug": OVERLAP_BOT_ID,
+            "displayName": "Before",
+            "autonomyLevel": 3
+        }))
+        .expect("create bot");
+    prepare(&other);
+
+    let writer = Connection::open(&db_path).expect("open writer");
+    writer
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let rename = thread::spawn(move || {
+        renaming
+            .with_conn(|conn| {
+                conn.busy_handler(Some(pause_until_resumed))
+                    .map_err(Into::into)
+            })
+            .expect("install busy handler");
+        WRITE_LOCK_WAIT.set(Some((waiting_tx, resume_rx)));
+        let renamed = renaming.update_bot(OVERLAP_BOT_ID, &json!({ "displayName": "After" }));
+        WRITE_LOCK_WAIT.set(None);
+        renamed
+    });
+    waiting_rx
+        .recv()
+        .expect("rename waits for the write lock after its first read");
+    writer
+        .execute_batch("ROLLBACK;")
+        .expect("release the write lock");
+    concurrent(&other);
+    resume_tx.send(()).expect("resume rename");
+    rename.join().expect("join rename").expect("rename bot");
+
+    let bot = other.get_bot(OVERLAP_BOT_ID).expect("read bot");
+    let _ = fs::remove_dir_all(&dir);
+    bot
+}
+
+#[test]
+fn bot_rename_overlapping_pause_and_autonomy_cut_keeps_both_changes() {
+    let paused = rename_overlapping(
+        |_| {},
+        |desk| {
+            desk.update_bot(OVERLAP_BOT_ID, &json!({ "state": "paused" }))
+                .expect("pause bot");
+        },
+    );
+    assert_eq!(paused["displayName"], "After");
+    assert_eq!(paused["state"], "paused");
+
+    let lowered = rename_overlapping(
+        |_| {},
+        |desk| {
+            desk.update_bot(OVERLAP_BOT_ID, &json!({ "autonomyLevel": 1 }))
+                .expect("cut autonomy");
+        },
+    );
+    assert_eq!(lowered["displayName"], "After");
+    assert_eq!(lowered["autonomyLevel"], 1);
+}
+
+#[test]
+fn bot_rename_overlapping_estop_release_does_not_write_estopped_back() {
+    let bot = rename_overlapping(
+        |desk| {
+            desk.set_estop(true).expect("engage estop");
+            assert_eq!(
+                desk.get_bot(OVERLAP_BOT_ID).expect("read bot")["state"],
+                "estopped"
+            );
+        },
+        |desk| {
+            desk.set_estop(false).expect("release estop");
+        },
+    );
+    assert_eq!(bot["displayName"], "After");
+    assert_eq!(bot["state"], "active");
 }
