@@ -203,6 +203,7 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val historyEpoch: Int = 0,
     val awaitingRefresh: Boolean = false,
     val resumesAtMessageId: String? = null,
     val hasEarlierTurns: Boolean = false,
@@ -438,6 +439,7 @@ class ProjectSessionViewModel internal constructor(
     private var activeSendId: Long? = null
     private var interruptGeneration: Long = 0L
     private var loadGeneration: Long = 0L
+    private var freshEpoch = 0
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
@@ -871,6 +873,9 @@ class ProjectSessionViewModel internal constructor(
         )
         ensureRealtime(sessionId)
         if (!sameSession || !wasVisible || loadJob?.isActive != true || focusChanged) {
+            if (!sameSession || !wasVisible || loadJob?.isActive != true) {
+                freshEpoch += 1
+            }
             val followed = followedSessionId == sessionId
             if (followed) {
                 followedSessionId = null
@@ -976,6 +981,7 @@ class ProjectSessionViewModel internal constructor(
         if (!visible) {
             if (visibleSessionId == sessionId) {
                 visibleSessionId = null
+                freshEpoch += 1
                 loadGeneration += 1L
                 loadJob?.cancel()
                 loadJob = null
@@ -1094,6 +1100,7 @@ class ProjectSessionViewModel internal constructor(
                         }
                     }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
+                        if (!hasSeenRealtimeDisconnect) freshEpoch += 1
                         hasSeenRealtimeDisconnect = true
                         cancelSubagentStopJobs()
                         val cleared = subagentCoordinator.clearAllControlIds()
@@ -1222,6 +1229,7 @@ class ProjectSessionViewModel internal constructor(
                         if (isRealReconnect || event.sameConnection) {
                             if (isRealReconnect) {
                                 hasSeenRealtimeDisconnect = false
+                                freshEpoch += 1
                                 cancelSubagentStopJobs()
                                 val cleared = subagentCoordinator.clearAllControlIds()
                                 mutableState.value = mutableState.value.copy(subagents = cleared)
@@ -2117,6 +2125,7 @@ class ProjectSessionViewModel internal constructor(
                     else -> "서버에서 이 대화의 작업 중단을 확인했습니다. 파일 변경 여부는 확인되지 않았습니다."
                 }
                 effectChannel.trySend(notice)
+                freshEpoch += 1
                 loadInternal(sid, forcePoll = false, suppressFailureUi = latest.messages.isNotEmpty())
             }
         }
@@ -3818,6 +3827,7 @@ class ProjectSessionViewModel internal constructor(
             }
         }
         mutableState.value = current.copy(
+            historyEpoch = freshEpoch,
             session = mergedSession,
             messages = detail.messages,
             completionChecks = detail.completionChecks,

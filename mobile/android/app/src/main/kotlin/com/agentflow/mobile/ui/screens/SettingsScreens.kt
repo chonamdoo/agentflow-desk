@@ -100,6 +100,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.prefs.DisplayMode
+import com.agentflow.mobile.prefs.ReadAloudScope
 import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
@@ -121,6 +122,7 @@ fun SettingsScreen(
     prefs: DevicePrefsState,
     onNotifications: (Boolean) -> Unit,
     onReadAloud: (Boolean) -> Unit,
+    onReadAloudScope: (ReadAloudScope) -> Unit = {},
     onQuietHours: (Boolean) -> Unit,
     onQuietRange: (LocalTime, LocalTime) -> Unit,
     onDisplayMode: (DisplayMode) -> Unit,
@@ -398,6 +400,7 @@ fun SettingsScreen(
                     color = tokens.fg3,
                     modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
                 )
+                ReadAloudScopeSetting(prefs, onReadAloudScope)
                 HorizontalDivider(color = tokens.line)
                 NaraFormToggleRow(
                     label = "조용한 시간",
