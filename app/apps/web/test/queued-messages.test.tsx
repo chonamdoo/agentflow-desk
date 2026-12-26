@@ -224,9 +224,7 @@ describe("QueuedMessages", () => {
 
     act(() => useConnectionStore.setState({ viewOnly: true }));
     expect(saveBtn.disabled).toBe(true);
-    expect(screen.getByTestId("queued-blocked-reason").textContent).toMatch(
-      /view only|보기 전용/,
-    );
+    expect(screen.getByTestId("queued-blocked-reason").textContent).toMatch(/view only|보기 전용/);
     expect(box.value).toBe("unsaved edit");
     fireEvent.click(saveBtn);
     expect(edit).toHaveBeenCalledTimes(0);

@@ -315,8 +315,7 @@ function QueuedRow({
                 data-testid="queued-send-now-btn"
                 aria-describedby={running ? warningId : undefined}
                 title={
-                  blockedReason ??
-                  t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")
+                  blockedReason ?? t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")
                 }
                 disabled={locked}
                 onClick={handleSendNow}
@@ -471,7 +470,8 @@ export function QueuedMessages({ session, running }: { session: Session; running
   const estopActive = botsStatus.data?.estop ?? false;
   const readOnly = projectArchived || Boolean(session.archivedAt);
   const writeBlockedReason = useWriteBlockedReason();
-  const blockedReason = writeBlockedReason ?? (readOnly ? t("composer.archivedSessionReadonly") : null);
+  const blockedReason =
+    writeBlockedReason ?? (readOnly ? t("composer.archivedSessionReadonly") : null);
   if (messages.length === 0) return null;
   return (
     <QueuedMessagesTray
