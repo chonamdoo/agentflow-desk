@@ -1306,6 +1306,13 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
         return Err("real server must expose compaction.idleCompactEnabled".to_string());
     }
 
+    let invalid_cfg = DeskConfig::new(&url, "invalid-token-0123456789abcdef0123456789")
+        .map_err(|e| format!("invalid config: {e}"))?;
+    let invalid_client =
+        DeskClient::new(invalid_cfg).map_err(|e| format!("invalid client: {e}"))?;
+    let use_invalid_client = Arc::new(AtomicBool::new(false));
+    let use_invalid_cb = Arc::clone(&use_invalid_client);
+
     let dispatched: Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let dispatched_cb = Arc::clone(&dispatched);
@@ -1318,7 +1325,12 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
             factory_stop,
             SettingsPaneCallbacks {
                 on_patch_settings: Arc::new(move |patch| {
-                    let result = rt_cb.block_on(client_cb.patch_settings_document(&patch));
+                    let active_client = if use_invalid_cb.load(Ordering::Acquire) {
+                        &invalid_client
+                    } else {
+                        &client_cb
+                    };
+                    let result = rt_cb.block_on(active_client.patch_settings_document(&patch));
                     if let Ok(mut guard) = dispatched_cb.lock() {
                         guard.push((patch, result));
                     }
@@ -1368,7 +1380,7 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
         ));
     }
 
-    let err = match rt.block_on(client.patch_settings_document(&json!({
+    match rt.block_on(client.patch_settings_document(&json!({
         "compaction": { "idleCompactMinUsedPercent": 91 }
     }))) {
         Ok(_) => return Err("server must reject idleCompactMinUsedPercent=91".to_string()),
@@ -1378,26 +1390,63 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
                     "expected HTTP 400 invalid_compaction_threshold, got status={status} message={message}"
                 ));
             }
-            message
         }
         Err(other) => {
             return Err(format!("expected HTTP 400 rejection for 91, got {other:?}"));
         }
     };
+
+    use_invalid_client.store(true, Ordering::Release);
     pane.update(cx, |p, cx| p.apply_idle_compaction_min_used(85, cx));
-    let _ = dispatched.lock().expect("dispatched").drain(..);
-    pane.update(cx, |p, cx| p.apply_settings_error(err, true, cx));
+    use_invalid_client.store(false, Ordering::Release);
+    let (rejected_patch, rejected_res) = dispatched.lock().expect("dispatched").remove(0);
+    if rejected_patch != json!({ "compaction": { "idleCompactMinUsedPercent": 85 } }) {
+        return Err(format!(
+            "expected rejected idleCompactMinUsedPercent=85 patch, got {rejected_patch}"
+        ));
+    }
+    let rejected_err = match rejected_res {
+        Ok(_) => return Err("unauthorized PATCH must be rejected by real server".to_string()),
+        Err(DeskError::HttpStatus { status, message }) => {
+            if status != 401 && status != 403 {
+                return Err(format!(
+                    "expected HTTP 401/403 from rejected PATCH, got status={status} message={message}"
+                ));
+            }
+            message
+        }
+        Err(other) => {
+            return Err(format!(
+                "expected HTTP 401/403 error from rejected PATCH, got {other:?}"
+            ));
+        }
+    };
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error(rejected_err.clone(), true, cx)
+    });
     {
         let p = pane.read(cx);
         if p.settings.effective_idle_compaction_enabled() != Some(true)
             || p.settings.effective_idle_compaction_min_used_percent() != Some(70)
             || p.idle_compaction_min_used_input.text() != "70"
-            || p.idle_compaction_error.is_none()
+            || p.idle_compaction_error.as_deref() != Some(rejected_err.as_str())
         {
             return Err(
                 "real-server PATCH rejection failed to roll back SettingsPane state".to_string(),
             );
         }
+    }
+
+    let after_rollback = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("post-rollback GET /api/settings: {e}"))?;
+    if after_rollback.effective_idle_compaction_enabled() != Some(true)
+        || after_rollback.effective_idle_compaction_min_used_percent() != Some(70)
+    {
+        return Err(format!(
+            "real server state drifted after rejected PATCH: {:?}",
+            after_rollback.compaction
+        ));
     }
 
     server.shutdown();
