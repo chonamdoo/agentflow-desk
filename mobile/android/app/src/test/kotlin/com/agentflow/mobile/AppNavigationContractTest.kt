@@ -56,7 +56,7 @@ class AppNavigationContractTest {
 
     @Test
     fun threeMainTabsKeepBotsAsADetail() {
-        assertEquals(listOf("홈", "확인", "프로젝트"), TopLevelTab.entries.map { it.labelKo })
+        assertEquals(listOf("대화", "확인", "프로젝트"), TopLevelTab.entries.map { it.labelKo })
         assertEquals(
             listOf(
                 AppDestination.Home,

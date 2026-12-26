@@ -8,7 +8,7 @@ use crate::theme::{
     status_badge, status_pill, top_highlight_hairline, type_scale, well_surface,
 };
 
-const SOURCES: &[&str] = &["theme.rs"];
+const SOURCES: &[&str] = &["desk-ui-kit/src/theme.rs"];
 const LONG_CHIP_LABEL: &str = "긴상태라벨-배포승인대기및자동검증파이프라인실행중-20261208";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ThemeCatalog, SOURCES;

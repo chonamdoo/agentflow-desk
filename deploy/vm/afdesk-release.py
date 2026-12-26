@@ -1054,7 +1054,7 @@ class Host:
         if self.root:
             tool += ["--test-root", self.root]
         unit = [
-            "systemd-run", f"--unit=afdesk-deploy-{deploy_id}", "--description=AgentFlow Desk server deploy",
+            "systemd-run", f"--unit=afdesk-deploy-{deploy_id}", "--description=Nara server deploy",
             "--wait", "--pipe", "--collect", "--quiet",
             "--property=KillMode=control-group",
             "--property=TimeoutStopSec=900",

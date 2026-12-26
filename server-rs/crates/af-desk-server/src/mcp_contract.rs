@@ -4,6 +4,27 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
+pub struct WorkSendShape {
+    pub recipients: usize,
+    pub subject: bool,
+    pub thread: bool,
+}
+
+pub fn work_send_shape(kind: &str) -> Option<WorkSendShape> {
+    let (recipients, subject, thread) = match kind {
+        "gmail" => (usize::MAX, true, true),
+        "slack" => (1, false, true),
+        "telegram" | "discord" | "whatsapp" | "linkedin" => (1, false, false),
+        "x" => (0, false, false),
+        _ => return None,
+    };
+    Some(WorkSendShape {
+        recipients,
+        subject,
+        thread,
+    })
+}
+
 const VALID_SCHEMA_TYPES: [&str; 7] = [
     "object", "array", "string", "boolean", "null", "integer", "number",
 ];
@@ -638,6 +659,36 @@ fn validate_strict_input_node(schema: &Value, path: &str, is_root: bool) -> Resu
     }
     Ok(())
 }
+
+/// MCP tool name for listing work items attached to a session.
+pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk.session.work_items.list";
+/// MCP tool name for creating or updating a session work item.
+pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk.session.work_items.upsert";
+/// MCP tool name for transitioning a session work item's status with completion evidence.
+pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk.session.work_items.transition";
+/// Canonical MCP server name exposed to general session turns for session-scoped work items.
+pub const SESSION_WORK_ITEMS_MCP_SERVER_NAME: &str = "afdesk_work_items";
+/// Environment variable name carrying the per-turn bearer token for Codex without exposing it in argv.
+pub const SESSION_WORK_ITEMS_TOKEN_ENV_VAR: &str = "AFDESK_WORK_ITEMS_TOKEN";
+/// Closed set of work-item MCP tools exposed to session-scoped tokens.
+pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
+    MCP_TOOL_WORK_ITEMS_LIST,
+    MCP_TOOL_WORK_ITEMS_UPSERT,
+    MCP_TOOL_WORK_ITEMS_TRANSITION,
+];
+pub const MCP_TOOL_WORK_SUBMIT_RESULT: &str = "desk.session.work.submit_result";
+pub const MCP_TOOL_WORK_ASK_OWNER: &str = "desk.session.work.ask_owner";
+pub const MCP_TOOL_WORK_REQUEST_SEND: &str = "desk.session.work.request_send";
+pub const SESSION_WORK_TASK_MCP_TOOLS: [&str; 3] = [
+    MCP_TOOL_WORK_SUBMIT_RESULT,
+    MCP_TOOL_WORK_ASK_OWNER,
+    MCP_TOOL_WORK_REQUEST_SEND,
+];
+pub const INLINE_REPORT_MCP_SERVER_NAME: &str = "afdesk_report";
+pub const INLINE_REPORT_TOKEN_ENV_VAR: &str = "AFDESK_REPORT_TOKEN";
+pub const INLINE_REPORT_MCP_FILE_PREFIX: &str = "afdesk-report-mcp";
+pub const MCP_TOOL_RENDER_REPORT: &str = "render_report";
+pub const INLINE_REPORT_MCP_TOOLS: [&str; 1] = [MCP_TOOL_RENDER_REPORT];
 
 #[cfg(test)]
 mod tests {

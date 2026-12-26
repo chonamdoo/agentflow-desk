@@ -290,7 +290,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
                   <Link2 className="mt-px size-3.5 shrink-0" />
                   <span>
                     A link to a <code>.md</code> or <code>.zip</code> file, a GitHub file or a
-                    public gist. AgentFlow downloads it once, sends no credentials, and imports
+                    public gist. Nara downloads it once, sends no credentials, and imports
                     exactly what the preview shows.
                   </span>
                 </p>

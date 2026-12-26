@@ -488,7 +488,7 @@ struct UnifiedChatComposer: View {
                                     }
                                     Text(item.name)
                                         .font(inRoom ? AgentFlowFont.xxs.weight(.medium) : AgentFlowFont.xxs)
-                                        .foregroundStyle(inRoom ? palette.accent : colors?.fg ?? palette.fg)
+                                        .foregroundStyle(inRoom ? palette.fg : colors?.fg ?? palette.fg)
                                         .tracking(inRoom ? 0 : -AgentFlowTypeSize.xxs * 0.03)
                                         .lineLimit(1)
                                         .frame(maxWidth: 150, alignment: .leading)
@@ -506,7 +506,7 @@ struct UnifiedChatComposer: View {
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
-                                            .foregroundStyle(inRoom ? palette.accent : colors?.sub ?? palette.fg3)
+                                            .foregroundStyle(inRoom ? palette.fg2 : colors?.sub ?? palette.fg3)
                                             .frame(
                                                 minWidth: ComposerLayoutMetrics.buttonTouchTarget,
                                                 minHeight: ComposerLayoutMetrics.buttonTouchTarget
@@ -853,16 +853,16 @@ struct UnifiedChatComposer: View {
             HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                 Image(systemName: "bubble.left.and.bubble.right")
                     .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
+                    .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
                     .fixedSize()
                 Text(replyTargetConfig.contextLabelKo)
                     .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
+                    .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Image(systemName: "chevron.down")
                     .font(AgentFlowFont.xxxs.weight(.semibold))
-                    .foregroundStyle(isExplicit ? palette.accent : palette.fg3)
+                    .foregroundStyle(isExplicit ? palette.fg2 : palette.fg3)
                     .fixedSize()
                     .background(
                         GeometryReader { proxy in

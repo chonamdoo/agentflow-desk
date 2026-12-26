@@ -1632,3 +1632,69 @@ fn interrupted_recovery_rejects_evidence_metadata_with_stale_lease() {
     assert_eq!(recovered["code"], "interrupted");
     assert_eq!(recovered["reasonCode"], "interrupted");
 }
+
+#[test]
+fn list_qa_requests_matching_filters_rows_and_preserves_hydrated_json() {
+    let db = open_mem();
+    db.register_qa_node(&json!({
+        "nodeId": "node-list-filter",
+        "sessionId": "sess-list-filter",
+        "platforms": ["android"],
+        "projectIds": ["proj-keep"],
+        "simulators": [{ "platform": "android", "udidOrAvd": "emu-list-filter" }]
+    }))
+    .expect("register node");
+
+    for (request_id, project_id, af_run, commit_sha) in [
+        ("req-keep-1", "proj-keep", "run-keep", "aaaa1111"),
+        ("req-keep-2", "proj-keep", "run-keep", "bbbb2222"),
+        ("req-drop-run", "proj-keep", "run-drop", "cccc3333"),
+        ("req-drop-proj", "proj-drop", "run-keep", "dddd4444"),
+    ] {
+        db.create_qa_request(&json!({
+            "requestId": request_id,
+            "projectId": project_id,
+            "afRun": af_run,
+            "commitSha": commit_sha,
+            "requiredPlatforms": ["android"]
+        }))
+        .expect("create request");
+        db.approve_qa_request(request_id, "owner", None)
+            .expect("approve request");
+    }
+
+    let keep = |item: &serde_json::Value| {
+        item.get("projectId").and_then(serde_json::Value::as_str) == Some("proj-keep")
+            && item.get("afRun").and_then(serde_json::Value::as_str) == Some("run-keep")
+    };
+
+    let full = db.list_qa_requests().expect("list_qa_requests");
+    let expected: Vec<_> = full.into_iter().filter(|item| keep(item)).collect();
+    let filtered = db
+        .list_qa_requests_matching(keep)
+        .expect("list_qa_requests_matching");
+
+    assert_eq!(filtered.len(), 2);
+    assert!(
+        filtered
+            .iter()
+            .any(|item| item["requestId"] == "req-keep-1")
+    );
+    assert!(
+        filtered
+            .iter()
+            .any(|item| item["requestId"] == "req-keep-2")
+    );
+    assert!(
+        !filtered
+            .iter()
+            .any(|item| item["requestId"] == "req-drop-run" || item["requestId"] == "req-drop-proj")
+    );
+    assert!(filtered.iter().all(|item| item["nodeOnline"] == true));
+    assert!(filtered.iter().all(|item| {
+        item["attempts"]
+            .as_array()
+            .is_some_and(|attempts| !attempts.is_empty())
+    }));
+    assert_eq!(filtered, expected);
+}

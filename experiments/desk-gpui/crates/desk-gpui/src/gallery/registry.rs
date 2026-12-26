@@ -404,6 +404,18 @@ screens! {
         frame: Center,
         required: [Typical, Empty],
     },
+    NaraParts => {
+        key: "nara.parts",
+        entries: fixtures::nara_parts::PARTS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraShell => {
+        key: "nara.shell",
+        entries: fixtures::nara_parts::SHELL_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

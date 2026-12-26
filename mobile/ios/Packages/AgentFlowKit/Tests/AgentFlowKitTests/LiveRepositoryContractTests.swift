@@ -707,7 +707,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             id: "inb-1",
             source: .decisionInbox,
             botId: "proj-1",
-            botName: "Desk Inbox",
+            botName: "Nara Inbox",
             runId: "sess-1",
             actionId: "req-1",
             actionClass: .writeLocal,
@@ -1426,9 +1426,9 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(detail.queuedMessages.first?.text, "대기 중")
 
         let afterDelete = try await repo.deleteQueuedMessage(sessionId: "sess-1", messageId: "turn-t-queued")
-        XCTAssertTrue(afterDelete.isEmpty)
+        XCTAssertEqual(afterDelete, [])
         let afterSendNow = try await repo.sendQueuedMessageNow(sessionId: "sess-1", messageId: "turn-t-queued")
-        XCTAssertTrue(afterSendNow.isEmpty)
+        XCTAssertEqual(afterSendNow, [])
         let sideChat = try await repo.createSideChat(sessionId: "sess-1", turnId: "t-done", question: "왜 이 방식인가요?")
         XCTAssertEqual(sideChat.id, "sess-sc")
         XCTAssertTrue(sideChat.isSideChat)

@@ -96,7 +96,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             K::Linkedin,
             "LinkedIn 회사 페이지",
             S::Connected,
-            Some("AgentFlow"),
+            Some("Nara"),
         ),
     ];
     let mcps = &[

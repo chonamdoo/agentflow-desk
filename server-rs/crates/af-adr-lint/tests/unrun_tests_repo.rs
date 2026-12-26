@@ -77,6 +77,7 @@ impl TempRepo {
             allow_legacy_ts: false,
             check_pending_zero: false,
             check_vertical_slice: false,
+            skip_vertical_slice_dod: false,
             check_dead_writes: false,
             dead_write_mode: af_adr_lint::dead_write::DeadWriteMode::Ratchet,
             dead_write_format: af_adr_lint::dead_write::DeadWriteFormat::Text,
@@ -268,4 +269,167 @@ fn a_test_target_with_test_false_in_the_manifest_must_be_listed() {
     let hits = repo.pending_zero();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(hits[0].message.contains("tests/alpha.rs"));
+}
+
+#[test]
+fn autotests_false_catches_plain_orphan_test_file() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/new_orphan.rs",
+        "#[test]\nfn orphan() {}\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].rule, RULE);
+    assert!(hits[0].path.ends_with("tests/new_orphan.rs"));
+    assert!(hits[0].message.contains("autotests = false"));
+}
+
+#[test]
+fn autotests_false_catches_exact_reexec_orphan_test_file() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/exact_orphan.rs",
+        "#[test]\nfn self_exec() { let _ = [\"--exact\", \"self_exec\"]; }\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].rule, RULE);
+    assert!(hits[0].path.ends_with("tests/exact_orphan.rs"));
+    assert!(hits[0].message.contains("autotests = false"));
+}
+
+#[test]
+fn autotests_false_allows_file_included_in_ci_run_suite_all() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n#[path = \"../beta.rs\"]\nmod beta;\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/beta.rs",
+        "#[test]\nfn included() {}\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn autotests_false_does_not_cover_cfg_or_cfg_attr_gated_mods() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        concat!(
+            "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+            "#[cfg(any())]\n#[path = \"../disabled.rs\"]\nmod disabled;\n",
+            "#[cfg(feature = \"extra\")]\n#[path = \"../gated.rs\"]\nmod gated;\n",
+            "#[cfg_attr(all(), path = \"../attr_gated.rs\")]\nmod attr_gated;\n",
+        ),
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/disabled.rs",
+        "#[test]\nfn d() {}\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/gated.rs",
+        "#[test]\nfn g() {}\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/attr_gated.rs",
+        "#[test]\nfn a() {}\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    let paths: Vec<&str> = hits.iter().map(|v| v.path.as_str()).collect();
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert!(paths.iter().any(|p| p.ends_with("tests/disabled.rs")));
+    assert!(paths.iter().any(|p| p.ends_with("tests/gated.rs")));
+    assert!(paths.iter().any(|p| p.ends_with("tests/attr_gated.rs")));
+}
+
+#[test]
+fn autotests_false_catches_orphan_main_whose_test_is_in_child_mod() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+    );
+    repo.write("server-rs/crates/af-x/tests/sub/main.rs", "mod cases;\n");
+    repo.write(
+        "server-rs/crates/af-x/tests/sub/cases.rs",
+        "#[test]\nfn nested() {}\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].rule, RULE);
+    assert!(hits[0].path.ends_with("tests/sub/main.rs"));
+}
+
+#[test]
+fn autotests_false_does_not_cover_file_included_only_by_unrun_target() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    let paths: Vec<&str> = hits.iter().map(|v| v.path.as_str()).collect();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(paths.iter().any(|p| p.ends_with("tests/suite/all.rs")));
+    assert!(paths.iter().any(|p| p.ends_with("tests/alpha.rs")));
 }

@@ -1,3 +1,4 @@
+import { isSideChatSession, type Session } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -15,7 +16,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
@@ -33,6 +34,7 @@ import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
+import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
@@ -42,10 +44,13 @@ import {
   sidebarBotStatus,
   useBotApprovals,
   useConfirmCount,
+  usePendingToolApprovals,
   useSidebarBots,
+  withToolApprovals,
 } from "./sidebar-bots";
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
+import { type SidebarStatusFilter, StatusFilterCapsules } from "./status-filter";
 import { SubscriptionStrip } from "./subscription-strip";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
 
@@ -109,7 +114,7 @@ function SectionCollapseButton({
       aria-expanded={!collapsed}
       aria-label={ariaLabel}
       data-testid={testId}
-      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
     >
       {collapsed ? (
         <ChevronRight className="size-3 shrink-0" />
@@ -148,14 +153,41 @@ export function Sidebar({
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
   const { projectId, sessionId } = useParams({ strict: false });
   const [filter, setFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
   const [showProjects, setShowProjects] = useState(false);
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
+  const [listFades, setListFades] = useState({ up: false, down: false });
+  const baselineMs = useSessionReadStore((s) => s.baselineMs);
+  const seenUpdatedAt = useSessionReadStore((s) => s.seenUpdatedAt);
+  const toolApprovals = usePendingToolApprovals().data ?? [];
   const [botCtxMenu, setBotCtxMenu] = useState<{
     bot: BotApiSummaryRow;
     x: number;
     y: number;
   } | null>(null);
+
+  const bindListScrollFade = useCallback((root: HTMLDivElement | null) => {
+    if (!root) return;
+    const viewport = root.querySelector<HTMLElement>("[data-slot=scroll-area-viewport]");
+    if (!viewport) return;
+    const measure = () => {
+      const up = viewport.scrollTop > 1;
+      const down = viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 1;
+      setListFades((prev) => (prev.up === up && prev.down === down ? prev : { up, down }));
+    };
+    measure();
+    viewport.addEventListener("scroll", measure, { passive: true });
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measure()) : null;
+    observer?.observe(viewport);
+    const content = viewport.firstElementChild;
+    if (content) observer?.observe(content);
+    return () => {
+      viewport.removeEventListener("scroll", measure);
+      observer?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     if (data?.runner.state !== "connected") return;
@@ -201,9 +233,49 @@ export function Sidebar({
   const fixedOrder = Boolean(data?.af?.projects.length);
   const term = filter.trim().toLowerCase();
   const allProjects = data?.projects ?? [];
-  const projects = term
+  const allSessions = data?.sessions ?? [];
+  const readState = { baselineMs, seenUpdatedAt };
+  const waitingSessionIds = new Set<string>();
+  for (const item of withToolApprovals(data?.inbox ?? [], toolApprovals, allSessions)) {
+    if (item.sessionId && item.status === "open") {
+      waitingSessionIds.add(item.sessionId);
+    }
+  }
+  const activeConversations = allSessions.filter(
+    (s) => (s.role === "agent" || s.role === "pm") && !s.archivedAt && !isSideChatSession(s),
+  );
+  const matchesStatus = (s: Session, mode: SidebarStatusFilter): boolean => {
+    if (mode === "all") return true;
+    if (mode === "running") return s.status === "running" || s.status === "starting";
+    if (mode === "waiting") {
+      return s.status === "waiting" || waitingSessionIds.has(s.id);
+    }
+    return isSessionUnread(s, sessionId, readState);
+  };
+  const statusCounts = {
+    all: activeConversations.length,
+    running: activeConversations.filter((s) => matchesStatus(s, "running")).length,
+    waiting: activeConversations.filter((s) => matchesStatus(s, "waiting")).length,
+    unread: activeConversations.filter((s) => matchesStatus(s, "unread")).length,
+  };
+  const visibleSessions =
+    statusFilter === "all"
+      ? allSessions
+      : activeConversations.filter((s) => matchesStatus(s, statusFilter));
+  const projectsWithMatches =
+    statusFilter === "all"
+      ? null
+      : new Set(
+          visibleSessions
+            .map((s) => s.projectId)
+            .filter((id): id is string => typeof id === "string"),
+        );
+  const projectsByTerm = term
     ? allProjects.filter((project) => project.name.toLowerCase().includes(term))
     : allProjects;
+  const projects = projectsWithMatches
+    ? projectsByTerm.filter((project) => projectsWithMatches.has(project.id))
+    : projectsByTerm;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
   const { requestPause, pauseDialog } = useBotPauseConfirmation(
@@ -258,8 +330,14 @@ export function Sidebar({
       </SidebarBrand>
 
       <SidebarFilter filter={filter} setFilter={setFilter} />
+      <StatusFilterCapsules
+        value={statusFilter}
+        counts={statusCounts}
+        singleRow={Boolean(onClose)}
+        onChange={setStatusFilter}
+      />
       <nav
-        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)] [--wash:var(--tile-bg)] [--on-wash:var(--tile-fg)]"
+        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)]"
         data-testid="sidebar-tree-root"
       >
         <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
@@ -269,226 +347,262 @@ export function Sidebar({
         </NavRow>
       </nav>
 
-      <ScrollArea
-        data-testid="sidebar-projects"
-        className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-10 [&_[data-slot=scroll-area-viewport]>div]:block!"
-      >
-        <div className="flex min-w-0 flex-col gap-3 px-[var(--s3u)] pb-[calc(var(--s7u)+var(--s2u))]">
-          {pinned.length > 0 && (
-            <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
-              <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
-                <Pin className="size-3 text-muted-foreground/70" />
-                <SectionLabel>{t("nav.pinned")}</SectionLabel>
+      <div ref={bindListScrollFade} className="mt-2 flex min-h-0 flex-1 flex-col">
+        <ScrollArea
+          data-testid="sidebar-projects"
+          data-fade-up={listFades.up ? "true" : "false"}
+          data-fade-down={listFades.down ? "true" : "false"}
+          className={cn(
+            "min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-[calc(var(--s8u)+var(--s2u))] [&_[data-slot=scroll-area-viewport]>div]:block!",
+            listFades.up &&
+              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_24px,black_100%)]",
+            listFades.down &&
+              !listFades.up &&
+              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(black_0%,black_calc(100%-40px),transparent)]",
+            listFades.up &&
+              listFades.down &&
+              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_24px,black_calc(100%-40px),transparent)]",
+          )}
+        >
+          <div className="flex min-w-0 flex-col gap-3 px-[var(--s3u)] pb-[calc(var(--s7u)+var(--s2u))]">
+            {pinned.length > 0 && (
+              <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
+                <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
+                  <Pin className="size-3 text-muted-foreground/70" />
+                  <SectionLabel>{t("nav.pinned")}</SectionLabel>
+                </div>
+                <SortableProjectGroup
+                  projects={pinned}
+                  sessions={visibleSessions}
+                  label={t("nav.pinned")}
+                  fixedOrder={Boolean(term) || statusFilter !== "all"}
+                  forceExpand={statusFilter !== "all"}
+                />
+              </section>
+            )}
+
+            <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
+              <div className="flex min-h-[var(--sz-control-sm)] items-center pr-[var(--s1u)] pl-[var(--s2u)]">
+                <SectionLabel>
+                  <span>{t("nav.projects")}</span> · {others.length}
+                </SectionLabel>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      className="ml-auto text-muted-foreground"
+                      aria-label={t("nav.addProject")}
+                      onClick={() => openAddProject(true)}
+                    >
+                      <Plus />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t("nav.addAProject")}</TooltipContent>
+                </Tooltip>
               </div>
               <SortableProjectGroup
-                projects={pinned}
-                sessions={data?.sessions ?? []}
-                label={t("nav.pinned")}
-                fixedOrder={Boolean(term)}
+                projects={others}
+                sessions={visibleSessions}
+                label={t("nav.projects")}
+                fixedOrder={fixedOrder || Boolean(term) || folded || statusFilter !== "all"}
+                forceExpand={statusFilter !== "all"}
+                visible={
+                  folded
+                    ? (project, index) => index < 4 || project.id === selectedProjectId
+                    : undefined
+                }
               />
-            </section>
-          )}
-
-          <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
-            <div className="flex min-h-[var(--sz-control-sm)] items-center pr-[var(--s1u)] pl-[var(--s2u)]">
-              <SectionLabel>
-                <span>{t("nav.projects")}</span> · {others.length}
-              </SectionLabel>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    className="ml-auto text-muted-foreground"
-                    aria-label={t("nav.addProject")}
-                    onClick={() => openAddProject(true)}
-                  >
-                    <Plus />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("nav.addAProject")}</TooltipContent>
-              </Tooltip>
-            </div>
-            <SortableProjectGroup
-              projects={others}
-              sessions={data?.sessions ?? []}
-              label={t("nav.projects")}
-              fixedOrder={fixedOrder || Boolean(term) || folded}
-              visible={
-                folded
-                  ? (project, index) => index < 4 || project.id === selectedProjectId
-                  : undefined
-              }
-            />
-            {compact && (
-              <button
-                type="button"
-                className={cn(rowBase, "text-[length:var(--t-ui)] text-[var(--e810-accent)]")}
-                aria-expanded={showProjects}
-                onClick={() => setShowProjects((open) => !open)}
-              >
-                <ChevronDown className={cn("size-4", showProjects && "rotate-180")} />
-                {showProjects
-                  ? t("nav.foldProjects")
-                  : t("nav.showProjects", { count: others.length })}
-              </button>
-            )}
-            {data && data.projects.length === 0 && (
-              <button
-                type="button"
-                onClick={() => openAddProject(true)}
-                className={cn(rowBase, "text-muted-foreground")}
-              >
-                <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
-              </button>
-            )}
-          </section>
-
-          <section
-            aria-label={t("nav.bots")}
-            data-testid="sidebar-bots-section"
-            className="flex min-w-0 flex-col gap-0.5"
-          >
-            <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
-              <SectionCollapseButton
-                label={t("nav.bots")}
-                collapsed={botsCollapsed}
-                count={bots.length}
-                ariaLabel={t("nav.toggleBotsSection")}
-                testId="sidebar-bots-toggle"
-                countTestId="sidebar-bots-collapsed-count"
-                onToggle={() => setBotsCollapsed((prev) => !prev)}
-              />
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    className="ml-auto shrink-0 text-muted-foreground"
-                    aria-label={t("nav.addBot")}
-                    data-testid="sidebar-add-bot-btn"
-                    asChild
-                  >
-                    <Link to="/bots" search={{ create: true }}>
-                      <Plus />
-                    </Link>
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("nav.addBot")}</TooltipContent>
-              </Tooltip>
-            </div>
-
-            {!botsCollapsed &&
-              (bots.length > 0 ? (
-                bots.map((bot) => {
-                  const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
-                  const pill = botRowStatusPill(status, t);
-                  const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
-                  return (
-                    <NavRow
-                      key={bot.botId}
-                      href={`/bots/${bot.botId}`}
-                      link={{ to: "/bots/$botId", params: { botId: bot.botId } }}
-                      ctxOpen={isCtxOpen}
-                      onContextMenu={(event) => {
-                        event.preventDefault();
-                        setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
-                      }}
-                    >
-                      <BotCharacter
-                        seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                        state={BOT_CHARACTER[status]}
-                        size={18}
-                        ground="var(--sunk, var(--sidebar))"
-                      />
-                      <span className="min-w-0 flex-1 truncate font-medium">{bot.displayName}</span>
-                      {pill && (
-                        <span
-                          className={cn(
-                            "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
-                            pill.className,
-                          )}
-                        >
-                          {pill.text}
-                        </span>
-                      )}
-                    </NavRow>
-                  );
-                })
-              ) : (
-                <NavRow href="/bots" link={{ to: "/bots" }}>
-                  <BotCharacter
-                    seed="agentflow-bots"
-                    state="WORKING"
-                    size={18}
-                    ground="var(--sunk, var(--sidebar))"
-                    showPip={false}
-                    decorative
-                    testId="sidebar-bots"
-                  />
-                  <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
-                </NavRow>
-              ))}
-          </section>
-
-          <section
-            aria-label={t("nav.groupRooms")}
-            data-testid="sidebar-rooms-section"
-            className="flex min-w-0 flex-col gap-0.5"
-          >
-            <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
-              <SectionCollapseButton
-                label={t("nav.groupRooms")}
-                collapsed={roomsCollapsed}
-                count={rooms.length}
-                ariaLabel={t("nav.toggleGroupRoomsSection")}
-                testId="sidebar-rooms-toggle"
-                countTestId="sidebar-rooms-collapsed-count"
-                onToggle={() => setRoomsCollapsed((prev) => !prev)}
-              />
-            </div>
-
-            {!roomsCollapsed &&
-              (rooms.length > 0 ? (
-                rooms.map((room) => {
-                  const roomPill =
-                    room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
-                  return (
-                    <NavRow
-                      key={room.roomId}
-                      href={`/bots?room=${room.roomId}`}
-                      link={{ to: "/bots", search: { room: room.roomId } }}
-                    >
-                      <Users className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1 truncate">{room.name}</span>
-                      {roomPill ? (
-                        <span
-                          className={cn(
-                            "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
-                            roomPill.className,
-                          )}
-                        >
-                          {roomPill.text}
-                        </span>
-                      ) : room.memberCount > 0 ? (
-                        <span className="ml-auto shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
-                          {room.memberCount}
-                        </span>
-                      ) : null}
-                    </NavRow>
-                  );
-                })
-              ) : (
+              {statusFilter !== "all" && pinned.length === 0 && others.length === 0 && (
                 <div
-                  data-testid="sidebar-rooms-empty"
-                  className="min-w-0 px-2 py-1 text-xs leading-snug break-words text-muted-foreground"
+                  data-testid="sidebar-filter-empty"
+                  className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
                 >
-                  {t("nav.emptyGroupRooms")}
+                  <span>{t("nav.filterEmpty")}</span>
+                  <button
+                    type="button"
+                    data-testid="sidebar-filter-reset"
+                    onClick={() => setStatusFilter("all")}
+                    className="nara-focus-inset min-h-8 rounded-[var(--r-pill)] bg-[var(--sel)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] hover:bg-[var(--s3)] max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    {t("nav.filterReset")}
+                  </button>
                 </div>
-              ))}
-          </section>
-        </div>
-      </ScrollArea>
+              )}
+              {compact && (
+                <button
+                  type="button"
+                  data-sidebar-row=""
+                  className={cn(rowBase, "text-[length:var(--t-ui)]")}
+                  aria-expanded={showProjects}
+                  onClick={() => setShowProjects((open) => !open)}
+                >
+                  <ChevronDown className={cn("size-4", showProjects && "rotate-180")} />
+                  {showProjects
+                    ? t("nav.foldProjects")
+                    : t("nav.showProjects", { count: others.length })}
+                </button>
+              )}
+              {data && data.projects.length === 0 && (
+                <button
+                  type="button"
+                  data-sidebar-row=""
+                  onClick={() => openAddProject(true)}
+                  className={rowBase}
+                >
+                  <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
+                </button>
+              )}
+            </section>
+
+            <section
+              aria-label={t("nav.bots")}
+              data-testid="sidebar-bots-section"
+              className="flex min-w-0 flex-col gap-0.5"
+            >
+              <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                <SectionCollapseButton
+                  label={t("nav.bots")}
+                  collapsed={botsCollapsed}
+                  count={bots.length}
+                  ariaLabel={t("nav.toggleBotsSection")}
+                  testId="sidebar-bots-toggle"
+                  countTestId="sidebar-bots-collapsed-count"
+                  onToggle={() => setBotsCollapsed((prev) => !prev)}
+                />
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      className="ml-auto shrink-0 text-muted-foreground"
+                      aria-label={t("nav.addBot")}
+                      data-testid="sidebar-add-bot-btn"
+                      asChild
+                    >
+                      <Link to="/bots" search={{ create: true }}>
+                        <Plus />
+                      </Link>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t("nav.addBot")}</TooltipContent>
+                </Tooltip>
+              </div>
+
+              {!botsCollapsed &&
+                (bots.length > 0 ? (
+                  bots.map((bot) => {
+                    const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
+                    const pill = botRowStatusPill(status, t);
+                    const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
+                    return (
+                      <NavRow
+                        key={bot.botId}
+                        href={`/bots/${bot.botId}`}
+                        link={{ to: "/bots/$botId", params: { botId: bot.botId } }}
+                        ctxOpen={isCtxOpen}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                        }}
+                      >
+                        <BotCharacter
+                          seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                          state={BOT_CHARACTER[status]}
+                          size={18}
+                          ground="var(--sunk, var(--sidebar))"
+                        />
+                        <span className="min-w-0 flex-1 truncate font-medium">
+                          {bot.displayName}
+                        </span>
+                        {pill && (
+                          <span
+                            className={cn(
+                              "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
+                              pill.className,
+                            )}
+                          >
+                            {pill.text}
+                          </span>
+                        )}
+                      </NavRow>
+                    );
+                  })
+                ) : (
+                  <NavRow href="/bots" link={{ to: "/bots" }}>
+                    <BotCharacter
+                      seed="agentflow-bots"
+                      state="WORKING"
+                      size={18}
+                      ground="var(--sunk, var(--sidebar))"
+                      showPip={false}
+                      decorative
+                      testId="sidebar-bots"
+                    />
+                    <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
+                  </NavRow>
+                ))}
+            </section>
+
+            <section
+              aria-label={t("nav.groupRooms")}
+              data-testid="sidebar-rooms-section"
+              className="flex min-w-0 flex-col gap-0.5"
+            >
+              <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                <SectionCollapseButton
+                  label={t("nav.groupRooms")}
+                  collapsed={roomsCollapsed}
+                  count={rooms.length}
+                  ariaLabel={t("nav.toggleGroupRoomsSection")}
+                  testId="sidebar-rooms-toggle"
+                  countTestId="sidebar-rooms-collapsed-count"
+                  onToggle={() => setRoomsCollapsed((prev) => !prev)}
+                />
+              </div>
+
+              {!roomsCollapsed &&
+                (rooms.length > 0 ? (
+                  rooms.map((room) => {
+                    const roomPill =
+                      room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
+                    return (
+                      <NavRow
+                        key={room.roomId}
+                        href={`/bots?room=${room.roomId}`}
+                        link={{ to: "/bots", search: { room: room.roomId } }}
+                      >
+                        <Users className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate">{room.name}</span>
+                        {roomPill ? (
+                          <span
+                            className={cn(
+                              "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
+                              roomPill.className,
+                            )}
+                          >
+                            {roomPill.text}
+                          </span>
+                        ) : room.memberCount > 0 ? (
+                          <span className="ml-auto shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
+                            {room.memberCount}
+                          </span>
+                        ) : null}
+                      </NavRow>
+                    );
+                  })
+                ) : (
+                  <div
+                    data-testid="sidebar-rooms-empty"
+                    className="min-w-0 px-2 py-1 text-xs leading-snug break-words text-muted-foreground"
+                  >
+                    {t("nav.emptyGroupRooms")}
+                  </div>
+                ))}
+            </section>
+          </div>
+        </ScrollArea>
+      </div>
 
       <SidebarUpdateNotice />
 

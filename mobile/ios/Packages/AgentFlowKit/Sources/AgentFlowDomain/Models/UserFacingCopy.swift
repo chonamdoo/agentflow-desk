@@ -31,7 +31,7 @@ public enum UserFacingCopy {
     public static let projectsTitle = "프로젝트"
     public static let botsTitle = "봇"
     public static let projectWorkPrSectionTitle = "작업 · PR"
-    public static let homeAssistantName = "AgentFlow 홈"
+    public static let homeAssistantName = "Nara 홈"
     public static let verifiedCompleteLabel = "완료·검증됨"
     public static let readyToMergeLabel = "머지 준비"
     public static let awaitingVerificationLabel = "변경 검증 대기"
@@ -69,11 +69,11 @@ public enum UserFacingCopy {
         guard let trimmed = rawReason?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        let normalized = trimmed.lowercased()
-        if isManualHaltReason(normalized) {
+        let code = trimmed.prefix(while: { $0 != ":" }).lowercased()
+        if isManualHaltReason(code) {
             return "사용자가 대화를 멈췄습니다."
         }
-        switch normalized {
+        switch code {
         case "estop", "estop_active", "e_estop":
             return "전체 봇 멈춤으로 중단되었습니다."
         case "loop_detected", "max_hops", "hop_limit", "halted_loop":
@@ -82,6 +82,28 @@ public enum UserFacingCopy {
             return "토큰 예산 한도에 도달해 중단되었습니다."
         case "timeout", "turn_timeout":
             return "응답 시간을 초과해 중단되었습니다."
+        case "owner_stopped":
+            return "사용자가 대화를 멈췄습니다."
+        case "owner_deleted":
+            return "사용자가 대화를 삭제해 중단되었습니다."
+        case "max_hops_exceeded":
+            return "봇끼리 주고받을 수 있는 횟수를 넘어 멈췄습니다."
+        case "duplicate_edge", "duplicate_brief":
+            return "같은 전달이 되풀이되어 멈췄습니다."
+        case "max_bot_visits_exceeded":
+            return "한 봇에게 전달이 너무 많이 몰려 멈췄습니다."
+        case "room_member_unavailable":
+            return "대화의 봇을 사용할 수 없어 중단되었습니다."
+        case "room_attachment_unavailable":
+            return "첨부 파일이나 자료를 불러오지 못해 중단되었습니다."
+        case "room_target_unavailable":
+            return "답장할 대상 봇을 사용할 수 없어 중단되었습니다."
+        case "room_admission_failed":
+            return "봇 실행을 시작하지 못해 중단되었습니다."
+        case "room_queue_launch_uncertain":
+            return "대기열 실행 상태를 확인하지 못해 중단되었습니다."
+        case "invalid_reply_target":
+            return "답장 대상 설정이 올바르지 않아 중단되었습니다."
         default:
             if containsHangul(trimmed) { return trimmed }
             return "실행이 중단되었습니다."
@@ -138,8 +160,54 @@ public enum UserFacingCopy {
             return "충돌"
         case "spec_approval":
             return "계획 확인"
+        case "triage":
+            return "분류 확인"
+        case "setup_change":
+            return "설정 변경"
+        case "handover":
+            return "넘겨받기"
+        case "escalated":
+            return "상위 확인"
         case "info":
             return "안내"
+        default:
+            return nil
+        }
+    }
+
+    public static func sessionAutonomyLabelKo(_ raw: String?) -> String? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "read_only", "readonly":
+            return "읽기 전용"
+        case "supervised":
+            return "승인 후 실행"
+        case "auto":
+            return "자동"
+        case "full":
+            return "전체 허용"
+        default:
+            return nil
+        }
+    }
+
+    public static func sessionAutonomyDescriptionKo(_ raw: String?) -> String? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "read_only", "readonly":
+            return "파일을 읽기만 해요. 고치거나 커밋하지 않아요."
+        case "supervised":
+            return "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요."
+        case "auto":
+            return "보통 작업은 묻지 않고 진행해요."
+        case "full":
+            return "묻지 않고 모두 실행해요."
         default:
             return nil
         }

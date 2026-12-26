@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { ContextWindow } from "@/components/composer/context-window";
+import { NaraRow } from "@/components/nara";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
@@ -155,6 +156,8 @@ export function DetailsPanel({ session }: { session: Session }) {
 
   return (
     <div
+      data-part="view"
+      data-view-kind="text"
       data-testid="details-panel"
       className="h-full min-h-0 space-y-4 overflow-y-auto p-4 pb-12 scroll-pb-12 scroll-thin"
     >
@@ -197,7 +200,7 @@ export function DetailsPanel({ session }: { session: Session }) {
 
       <section
         aria-label={t("details.stable.aria")}
-        className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+        className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-1 shadow-[var(--lift-1)]"
       >
         <div className="flex items-center justify-between py-2">
           <span className="text-3xs font-semibold tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase">
@@ -279,22 +282,16 @@ export function DetailsPanel({ session }: { session: Session }) {
               {sideChats.length}
             </span>
           </div>
-          <ul className="space-y-1">
+          <ul className="space-y-0.5">
             {sideChats.map((sc) => (
               <li key={sc.id}>
-                <button
-                  type="button"
-                  onClick={() => openSideChat(session.id, sc.id)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
-                >
-                  <StatusDot status={sc.status} />
-                  <span className="min-w-0 flex-1 truncate">
-                    {sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
-                  </span>
-                  <span className="shrink-0 text-3xs text-muted-foreground">
-                    {ago(sc.updatedAt, lang)}
-                  </span>
-                </button>
+                <NaraRow
+                  leading={<StatusDot status={sc.status} />}
+                  title={sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
+                  trailing={ago(sc.updatedAt, lang)}
+                  onSelect={() => openSideChat(session.id, sc.id)}
+                  className="pointer-coarse:min-h-[var(--sz-control-lg)]!"
+                />
               </li>
             ))}
           </ul>
@@ -305,7 +302,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         className="group rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] shadow-[var(--lift-1)]"
         data-testid="details-diagnostics"
       >
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-2xs font-medium text-[var(--fg2,var(--foreground))] [&::-webkit-details-marker]:hidden">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-2xs font-medium text-[var(--fg2,var(--foreground))] pointer-coarse:min-h-[var(--sz-control-lg)]! [&::-webkit-details-marker]:hidden">
           <span className="inline-flex items-center gap-1.5">
             <ChevronDown className="size-3.5 text-[var(--fg3,var(--muted-foreground))] transition-transform group-open:rotate-180" />
             {t("details.diagnostics.title")}

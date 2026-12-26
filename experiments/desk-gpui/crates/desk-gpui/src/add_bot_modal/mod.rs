@@ -5374,7 +5374,7 @@ impl AddBotModal {
                                                 .text_size(px(type_scale::XS2))
                                                 .text_color(rgb(palette.fg4))
                                                 .child(format!(
-                                                    "{} · AgentFlow 제공",
+                                                    "{} · Nara 제공",
                                                     tpl.category.label()
                                                 )),
                                         ),
@@ -9445,6 +9445,7 @@ mod tests {
             );
         }
         assert!(!instructions.contains("AgentFlow"));
+        assert!(!instructions.contains("Nara"));
 
         let ui_tpl_check = BOT_TEMPLATES
             .iter()

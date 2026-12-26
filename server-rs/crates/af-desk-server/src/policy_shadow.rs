@@ -13,18 +13,20 @@ use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
     PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ProviderContractInput,
-    ResolvedModel, StopInput, collect_protected_login_dirs_with_env, effective_autonomy,
-    effective_policy, fold_path_case, has_protected_write_target, is_protected_config_write_target,
-    normalize_lexical_path, normalize_provider_key, normalize_slash_path,
-    path_equals_or_under_folded, resolve_path_for_policy, resolve_path_for_policy_strict,
-    usual_path_spelling,
+    ResolvedModel, StopInput, effective_autonomy, effective_policy, fold_path_case,
+    has_protected_write_target, is_protected_config_write_target, normalize_provider_key,
+    normalize_slash_path, resolve_path_for_policy_strict,
 };
-use bytes::Bytes;
+#[cfg(test)]
 use http::StatusCode;
-use http_body_util::Full;
-use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
+
+pub use crate::stop_guard::{
+    STOP_STATE_UNAVAILABLE_MESSAGE, StopEnforceError, enforce_stop_policy,
+    enforce_stop_run_db_result, enforce_stop_with_input, log_stop_state_unavailable,
+    read_estop_fail_closed, stop_deny_http_response, stop_deny_message,
+};
 
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
 pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
@@ -198,7 +200,7 @@ impl TurnProvenance {
 
 pub fn elevation_grant_for_actor(actor: &str) -> ElevationGrant {
     let trimmed = actor.trim();
-    if crate::oncall_repro::is_owner_approval_actor(trimmed) {
+    if crate::http_primitives::is_owner_approval_actor(trimmed) {
         ElevationGrant::Owner
     } else if trimmed == "mobile:standard" || trimmed.starts_with("mobile:") {
         ElevationGrant::MobileStandard
@@ -789,7 +791,7 @@ fn effective_parent_session_id_of(
     }
 }
 
-pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
+pub fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
     af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
         && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
             .is_some_and(|level| level > AutonomyLevel::ReadOnly)
@@ -1123,7 +1125,7 @@ pub struct ShadowDiff {
     pub mismatches: Vec<&'static str>,
 }
 
-fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+pub fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -1369,198 +1371,12 @@ impl WriteTargetsInput {
     }
 }
 
-pub(crate) fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
-    let mut env_vars = Vec::new();
-    for descriptor in crate::providers::registered_descriptors() {
-        let entry = (
-            descriptor.account_env.profile_dir.env_var_name(),
-            descriptor.login_store.is_none(),
-        );
-        if !entry.0.is_empty() && !env_vars.contains(&entry) {
-            env_vars.push(entry);
-        }
-    }
-    env_vars
-}
-
-fn is_macos_private_path(folded: &str) -> bool {
-    cfg!(target_os = "macos")
-        && ["/etc", "/tmp", "/var"]
-            .iter()
-            .any(|root| path_equals_or_under_folded(folded, root))
-}
-
-pub(crate) fn login_name_key(path: &Path) -> String {
-    let name = normalize_lexical_path(path);
-    let folded = usual_path_spelling(Path::new(&name)).map_or_else(
-        || fold_path_case(&name),
-        |usual| fold_path_case(&normalize_slash_path(&usual.to_string_lossy())),
-    );
-    match folded.strip_prefix("/private") {
-        Some(rest) if is_macos_private_path(rest) => rest.to_string(),
-        _ => folded,
-    }
-}
-
-pub(crate) struct LoginGuard {
-    pub(crate) resolved_dirs: Vec<String>,
-    login_store_names: Vec<String>,
-}
-
-impl LoginGuard {
-    pub(crate) fn for_home(data_dir: &Path, home: Option<&str>) -> Self {
-        let env_vars = registered_provider_home_env_vars();
-        let owned: Vec<(String, bool)> = env_vars
-            .iter()
-            .filter_map(|(key, probe_fs)| {
-                std::env::var(key)
-                    .ok()
-                    .map(|val| val.trim().to_string())
-                    .filter(|val| !val.is_empty())
-                    .map(|val| (val, *probe_fs))
-            })
-            .collect();
-        let refs: Vec<(&str, bool)> = owned
-            .iter()
-            .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
-            .collect();
-        Self::for_home_and_env(data_dir, home, &refs)
-    }
-
-    fn for_home_and_env(
-        data_dir: &Path,
-        home: Option<&str>,
-        provider_home_env_values: &[(&str, bool)],
-    ) -> Self {
-        let base_home_dirs = collect_protected_login_dirs_with_env(None, home, &[]);
-        let mut resolved_dirs = base_home_dirs.clone();
-        for dir in
-            collect_protected_login_dirs_with_env(Some(data_dir), None, provider_home_env_values)
-        {
-            if !resolved_dirs.contains(&dir) {
-                resolved_dirs.push(dir);
-            }
-        }
-        for root in crate::providers::login_dirs::LoginDirs::for_data_dir(data_dir).roots() {
-            let dir = normalize_slash_path(&root.to_string_lossy());
-            if !resolved_dirs.contains(&dir) {
-                resolved_dirs.push(dir);
-            }
-        }
-        let base_home_keys: Vec<String> = base_home_dirs
-            .iter()
-            .map(|dir| login_name_key(Path::new(dir)))
-            .collect();
-        let covered_by_base_home = |candidate: &String| {
-            let key = login_name_key(Path::new(candidate));
-            let prefix = format!("{key}/");
-            base_home_keys
-                .iter()
-                .any(|existing| *existing == key || existing.starts_with(&prefix))
-        };
-        let mut login_store_names: Vec<String> = provider_home_env_values
-            .iter()
-            .filter(|(_, probe_fs)| !probe_fs)
-            .map(|(value, _)| normalize_lexical_path(Path::new(value.trim())))
-            .filter(|name| !covered_by_base_home(name))
-            .collect();
-        if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
-            let home_path = PathBuf::from(home_raw);
-            let home_names = [
-                PathBuf::from(resolve_path_for_policy(&home_path)),
-                PathBuf::from(normalize_lexical_path(&home_path)),
-            ];
-            let home_key = login_name_key(&home_path);
-            login_store_names.retain(|name| {
-                !Path::new(&login_name_key(Path::new(name)))
-                    .strip_prefix(&home_key)
-                    .is_ok_and(|rel| {
-                        let name = home_names[0].join(rel);
-                        covered_by_base_home(&normalize_slash_path(&name.to_string_lossy()))
-                    })
-            });
-            for descriptor in crate::providers::registered_descriptors() {
-                let store_dirs = descriptor
-                    .login_store
-                    .map_or(&[][..], |spec| spec.home_dirs);
-                let private_paths = descriptor
-                    .private_home_dirs()
-                    .map(str::to_string)
-                    .chain(descriptor.credential_files());
-                for rel in private_paths {
-                    if store_dirs
-                        .iter()
-                        .any(|dir| Path::new(&rel).starts_with(dir))
-                    {
-                        let names = home_names
-                            .each_ref()
-                            .map(|name| normalize_slash_path(&name.join(&rel).to_string_lossy()));
-                        if !names.iter().any(covered_by_base_home) {
-                            login_store_names.extend(names);
-                        }
-                        continue;
-                    }
-                    let candidate =
-                        normalize_slash_path(&resolve_path_for_policy(&home_path.join(&rel)));
-                    if candidate.is_empty() || candidate == "/" {
-                        continue;
-                    }
-                    let already_protected = resolved_dirs
-                        .iter()
-                        .any(|dir| candidate == *dir || candidate.starts_with(&format!("{dir}/")));
-                    if !covered_by_base_home(&candidate) && !already_protected {
-                        resolved_dirs.push(candidate);
-                    }
-                }
-            }
-        }
-        let linked_stores: Vec<String> = login_store_names
-            .iter()
-            .filter_map(|name| resolve_path_for_policy_strict(Path::new(name)))
-            .map(|place| normalize_slash_path(&place.to_string_lossy()))
-            .filter(|place| {
-                place != "/" && !login_store_names.contains(place) && !covered_by_base_home(place)
-            })
-            .collect();
-        login_store_names.extend(linked_stores);
-        Self {
-            resolved_dirs,
-            login_store_names,
-        }
-    }
-
-    fn login_store_name_over(&self, path: &Path) -> Option<&str> {
-        let target = login_name_key(path);
-        self.login_store_names
-            .iter()
-            .find(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
-            .map(String::as_str)
-    }
-
-    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
-        usual_path_spelling(path).is_none() || self.login_store_name_over(path).is_some()
-    }
-
-    pub(crate) fn into_dirs(self) -> Vec<String> {
-        let mut dirs = self.resolved_dirs;
-        for name in self.login_store_names {
-            let key = login_name_key(Path::new(&name));
-            let private_name = is_macos_private_path(&key).then(|| format!("/private{key}"));
-            let usual_name =
-                (private_name.is_some() || key != fold_path_case(&name)).then_some(key);
-            for dir in private_name.into_iter().chain(usual_name).chain([name]) {
-                if !dirs.contains(&dir) {
-                    dirs.push(dir);
-                }
-            }
-        }
-        dirs
-    }
-}
-
-pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
-    LoginGuard::for_home(data_dir, home).into_dirs()
-}
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::providers::login_dirs::is_protected_path_for_policy;
+pub use crate::providers::login_dirs::{
+    LoginGuard, collect_protected_login_dirs_with_home, login_name_key,
+    registered_provider_home_env_vars,
+};
 
 pub fn build_protected_path_input(
     data_dir: &Path,
@@ -1611,18 +1427,21 @@ fn build_protected_path_input_with_home(
     }
 }
 
-pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option<&str>) -> bool {
-    let guard = LoginGuard::for_home(data_dir, home);
-    if guard.blocks_by_name(target) {
-        return true;
+const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
+
+pub fn is_forbidden_config_relative_path(rel: &Path) -> bool {
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_lowercase();
+            if FORBIDDEN_READ_CONFIG_DIR_SEGMENTS.contains(&lower.as_str()) {
+                return true;
+            }
+        }
     }
-    let Some(resolved) = resolve_path_for_policy_strict(target) else {
-        return true;
-    };
-    af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &guard.into_dirs())
+    is_forbidden_config_filename(&rel.to_string_lossy())
 }
 
-pub(crate) fn is_forbidden_config_filename(path: &str) -> bool {
+pub fn is_forbidden_config_filename(path: &str) -> bool {
     let norm = normalize_slash_path(path);
     let name = fold_path_case(norm.rsplit('/').next().unwrap_or_default());
     af_protocol::policy::is_forbidden_config_filename(&norm)
@@ -1764,13 +1583,6 @@ pub fn resolve_session_body_write_targets_on_db(
         .and_then(Value::as_str);
     let cwd = body.get("cwd").and_then(Value::as_str);
     resolve_write_targets_input_on_db(db, project_id, worktree_path, cwd, autonomy)
-}
-
-pub fn read_estop_fail_closed(db: &DeskDb) -> bool {
-    match db.get_estop_state() {
-        Ok((active, _, _)) => active,
-        Err(_) => true,
-    }
 }
 
 pub fn read_automations_globally_paused(settings: &Value) -> bool {
@@ -2149,23 +1961,7 @@ pub fn evaluate_protected_path_shadow(
     }
 }
 
-pub fn extract_explicit_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
-    let prefix = format!("{flag}=");
-    let mut iter = argv.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--exec-arg" && flag != "--exec-arg" {
-            let _ = iter.next();
-            continue;
-        }
-        if arg == flag {
-            return iter.next().map(String::as_str);
-        }
-        if let Some(rest) = arg.strip_prefix(&prefix) {
-            return Some(rest);
-        }
-    }
-    None
-}
+pub use crate::af_exec::extract_explicit_flag_value;
 
 fn extract_exec_arg_values(argv: &[String]) -> Vec<&str> {
     let mut values = Vec::new();
@@ -2308,7 +2104,7 @@ fn resolve_unattended_automation_stop_flags_inner(
             .unwrap_or(true),
         None => match db.get_automation(&auto_id) {
             Ok(auto) => {
-                match crate::automation_engine::resolve_effective_project_id(db, &auto, None) {
+                match crate::automation_scope::resolve_effective_project_id(db, &auto, None) {
                     Some(pid) => db
                         .is_automation_project_paused(&auto_id, &pid)
                         .unwrap_or(true),
@@ -2359,33 +2155,6 @@ pub fn bot_requested_provider_target(
                 false,
             ))
         }
-    }
-}
-
-pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> {
-    let input = PolicyInput {
-        stop,
-        disabled_providers: Vec::new(),
-        target: PolicyModelTarget::AfPinned {
-            provider: None,
-            model: None,
-        },
-        protected_paths: ProtectedPathInput::default(),
-        autonomy: AutonomyInput {
-            requested: AutonomyLevel::ReadOnly,
-            owner_cap: AutonomyLevel::Full,
-            unattended_cap: AutonomyLevel::Full,
-            shape_cap: AutonomyLevel::Full,
-            parent_cap: AutonomyLevel::Full,
-            grant: ElevationGrant::Owner,
-            attended: true,
-            is_blackbox: false,
-        },
-        provider_contract: Default::default(),
-    };
-    match effective_policy(&input) {
-        PolicyDecision::Deny(reason) if reason.is_stop_reason() => Err(reason),
-        _ => Ok(()),
     }
 }
 
@@ -2450,7 +2219,7 @@ pub fn enforce_provider_policy_with_stop(
     }
 }
 
-pub(crate) fn provider_policy_input(
+pub fn provider_policy_input(
     settings: &Value,
     params: ProviderPolicyStopParams<'_>,
     target: fn(ModelResolutionInput) -> PolicyModelTarget,
@@ -2564,14 +2333,14 @@ pub fn provider_contract_input_on_db(
     provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
 }
 
-pub(crate) fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
+pub fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
     !matches!(
         db.get_provider_account(account_id),
         Err(af_desk_db::DbError::NotFound { .. })
     )
 }
 
-pub(crate) fn precheck_account<'a>(
+pub fn precheck_account<'a>(
     db: &DeskDb,
     provider: &str,
     account: Option<&'a str>,
@@ -2579,7 +2348,7 @@ pub(crate) fn precheck_account<'a>(
     precheck_account_with(|id| account_row_exists(db, id), provider, account)
 }
 
-pub(crate) fn precheck_account_with<'a>(
+pub fn precheck_account_with<'a>(
     is_stored: impl FnOnce(&str) -> bool,
     provider: &str,
     account: Option<&'a str>,
@@ -2597,7 +2366,7 @@ pub(crate) fn precheck_account_with<'a>(
     }
 }
 
-pub(crate) fn session_target_model_not_allowed(
+pub fn session_target_model_not_allowed(
     settings: &Value,
     provider: &str,
     model: Option<&str>,
@@ -2734,174 +2503,6 @@ pub fn enforce_af_start_policy(
     )
 }
 
-pub fn enforce_stop_policy(
-    db: &DeskDb,
-    host_mode: HostMode,
-    scope_paused: bool,
-    project_paused: bool,
-) -> Result<(), PolicyDenyReason> {
-    enforce_stop_with_input(StopInput {
-        host_mode,
-        estop: read_estop_fail_closed(db),
-        scope_paused,
-        project_paused,
-    })
-}
-
-#[derive(Debug)]
-pub enum StopEnforceError {
-    Denied(PolicyDenyReason),
-    StateUnavailable(DbError),
-}
-
-impl StopEnforceError {
-    pub fn http_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
-        match self {
-            Self::Denied(reason) => stop_deny_http_response(reason, csp_host, skip_csp),
-            Self::StateUnavailable(err) => match err {
-                DbError::NotFound { code, message } => crate::routes_wave0::json_error_opts(
-                    StatusCode::NOT_FOUND,
-                    code,
-                    &message,
-                    csp_host,
-                    skip_csp,
-                ),
-                DbError::InvalidInput { code, message } => crate::routes_wave0::json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    code,
-                    &message,
-                    csp_host,
-                    skip_csp,
-                ),
-                DbError::Conflict { code, message } => crate::routes_wave0::json_error_opts(
-                    StatusCode::CONFLICT,
-                    code,
-                    &message,
-                    csp_host,
-                    skip_csp,
-                ),
-                DbError::Forbidden { code, message } => crate::routes_wave0::json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    code,
-                    &message,
-                    csp_host,
-                    skip_csp,
-                ),
-                DbError::ForbiddenForBot {
-                    code,
-                    message,
-                    bot_id,
-                } => crate::routes_wave0::json_error_for_bot_opts(
-                    StatusCode::FORBIDDEN,
-                    code,
-                    &message,
-                    &bot_id,
-                    csp_host,
-                    skip_csp,
-                ),
-                DbError::Gone { code, message } => crate::routes_wave0::json_error_opts(
-                    StatusCode::GONE,
-                    code,
-                    &message,
-                    csp_host,
-                    skip_csp,
-                ),
-                DbError::InsufficientStorage { code, message } => {
-                    crate::routes_wave0::json_error_opts(
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        code,
-                        &message,
-                        csp_host,
-                        skip_csp,
-                    )
-                }
-                DbError::CapabilityUnavailable {
-                    capability,
-                    reason,
-                    message,
-                } => crate::capability::unavailable_response_with_message(
-                    capability, reason, &message, csp_host, skip_csp,
-                ),
-                other => {
-                    log_stop_state_unavailable(&other);
-                    crate::routes_wave0::json_error_opts(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "database_error",
-                        STOP_STATE_UNAVAILABLE_MESSAGE,
-                        csp_host,
-                        skip_csp,
-                    )
-                }
-            },
-        }
-    }
-
-    pub fn code(&self, unavailable_code: &'static str) -> &'static str {
-        match self {
-            Self::Denied(reason) => reason.as_str(),
-            Self::StateUnavailable(_) => unavailable_code,
-        }
-    }
-
-    pub fn message(&self) -> String {
-        match self {
-            Self::Denied(reason) => stop_deny_message(*reason).to_string(),
-            Self::StateUnavailable(err) => {
-                log_stop_state_unavailable(err);
-                STOP_STATE_UNAVAILABLE_MESSAGE.to_string()
-            }
-        }
-    }
-}
-
-pub const STOP_STATE_UNAVAILABLE_MESSAGE: &str = "Stop policy state unavailable.";
-
-pub fn log_stop_state_unavailable(err: &DbError) {
-    eprintln!("policy_shadow: stop policy state unavailable: {err}");
-}
-
-pub fn enforce_stop_run_db_result(
-    res: Result<Result<(), PolicyDenyReason>, DbError>,
-) -> Result<(), StopEnforceError> {
-    match res {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(reason)) => Err(StopEnforceError::Denied(reason)),
-        Err(err) => Err(StopEnforceError::StateUnavailable(err)),
-    }
-}
-
-pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
-    match reason {
-        PolicyDenyReason::HostBootHold => {
-            "Host is in boot-hold mode; resume the host before starting new work."
-        }
-        PolicyDenyReason::EstopActive => "Desk emergency stop is active.",
-        PolicyDenyReason::ScopePaused => "Execution scope is paused.",
-        PolicyDenyReason::ProjectPaused => "Project execution scope is paused.",
-        PolicyDenyReason::ProviderDisabled => "Provider is disabled.",
-        PolicyDenyReason::CredentialForwardingForbidden => {
-            "The selected account belongs to a different provider; credentials are not forwarded."
-        }
-        PolicyDenyReason::CompletionSpoofingForbidden => {
-            "The provider contract would let a provider signal mark work complete."
-        }
-        PolicyDenyReason::PermissionEscalationDenied => {
-            "The requested parent does not own this child execution."
-        }
-        PolicyDenyReason::ProviderContractUnsupported => {
-            "The provider is not registered with a conforming contract for this execution."
-        }
-        PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
-        PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
-        PolicyDenyReason::ProtectedPath => {
-            "이 폴더에서는 실행할 수 없어요. 보호하는 폴더이거나 실제 위치를 확인할 수 없는 폴더예요. 보통 경로로 프로젝트 폴더를 다시 골라 주세요."
-        }
-        PolicyDenyReason::ReadOnlyUnavailable => {
-            "The provider does not support read-only execution."
-        }
-    }
-}
-
 pub fn stop_deny_db_error(reason: PolicyDenyReason) -> DbError {
     match reason {
         _ if reason.http_status() == Some(403) => DbError::Forbidden {
@@ -2913,24 +2514,6 @@ pub fn stop_deny_db_error(reason: PolicyDenyReason) -> DbError {
             message: stop_deny_message(reason).to_string(),
         },
     }
-}
-
-pub fn stop_deny_http_response(
-    reason: PolicyDenyReason,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Response<Full<Bytes>> {
-    let status = reason
-        .http_status()
-        .and_then(|code| StatusCode::from_u16(code).ok())
-        .unwrap_or(StatusCode::CONFLICT);
-    crate::routes_wave0::json_error_opts(
-        status,
-        reason.as_str(),
-        stop_deny_message(reason),
-        csp_host,
-        skip_csp,
-    )
 }
 
 pub const ESTOP_TURN_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
@@ -2956,13 +2539,17 @@ pub async fn await_cancelled_turn_exits(
     unfinished
 }
 
+pub(crate) trait GlobalHoldSync {
+    fn sync_global_hold(&self, db: &Arc<DeskDb>) -> impl Future<Output = ()> + Send;
+}
+
 pub async fn activate_estop_and_sweep(
     db: &Arc<DeskDb>,
-    state: &crate::routes_batch3::Batch3State,
+    state: &crate::session_state::SessionRuntimeState,
     realtime: &Arc<crate::event_hub::Batch4State>,
 ) -> Result<Value, DbError> {
     let (res, expired_tool_approval_ids) =
-        crate::routes_batch1::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
+        crate::http_primitives::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
     for aid in &expired_tool_approval_ids {
         state.tool_approvals.notify_decided(aid);
     }
@@ -2970,10 +2557,11 @@ pub async fn activate_estop_and_sweep(
     crate::completion_checks::abort_running_checks_if_stopped(db, state).await;
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
-    crate::bot_chat_runner::cancel_all_active_bot_turns(state);
-    crate::room_runner::cancel_all_active_room_runs(state);
+    crate::bot_chat_runner::cancel_all_active_bot_turns(&state.bot);
+    state.bot.cancel_all_active_room_runs();
     realtime.computer_use.terminate_all_helpers().await;
     state
+        .env
         .provider_update
         .terminate_all_active_updates_for_estop()
         .await;
@@ -2984,13 +2572,9 @@ pub async fn activate_estop_and_sweep(
         );
     }
 
-    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
-        db,
-        &state.orchestration().fleet,
-    )
-    .await;
+    state.sync_global_hold(db).await;
 
-    let sweep_result = crate::routes_batch1::run_db(db, move |d| {
+    let sweep_result = crate::http_primitives::run_db(db, move |d| {
         let mut first_err = None;
         let mut touched_ids = Vec::new();
         let mut open_ids = d.list_non_af_sessions_with_open_turns()?;
@@ -3011,7 +2595,7 @@ pub async fn activate_estop_and_sweep(
                 "interrupt",
                 &json!({
                     "reason": "estop_active",
-                    "message": "Desk emergency stop is active"
+                    "message": "Nara emergency stop is active"
                 }),
                 TurnOrigin::Host,
             ) {
@@ -3044,6 +2628,42 @@ pub async fn activate_estop_and_sweep(
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;
     sweep_result?;
     Ok(res)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod login_guard_consts {
+    pub const CANARY: &str = "login-canary";
+
+    pub const DENIED_LOGIN_PATHS: &[&str] = &[
+        ".claude/settings.json",
+        ".claude/.credentials.json",
+        ".codex/config.toml",
+        ".codex/auth.json",
+        ".gemini/oauth_creds.json",
+        ".gemini/antigravity-cli/settings.json",
+        ".gemini/antigravity-cli/oauth_creds.json",
+        ".config/agy/token",
+        ".agy/token",
+        ".synthetic/profile/token",
+        ".synthetic/synthetic-login.json",
+        ".synthetic-store/token",
+        ".synthetic-store/synthetic-store.json",
+        ".config/synthetic/token",
+    ];
+
+    pub const ALLOWED_PATHS: &[&str] = &[
+        ".claude-notes/a.md",
+        ".codex-notes/a.md",
+        ".gemini/GEMINI.md",
+        ".gemini/config/skills/a/SKILL.md",
+        ".gemini-notes/a.md",
+        ".config/agy-notes/a.md",
+        ".config/other/a.md",
+        ".agy-notes/a.md",
+        ".synthetic-notes/a.md",
+        ".synthetic-store-notes/a.md",
+        ".config/synthetic-notes/a.md",
+    ];
 }
 
 #[cfg(test)]

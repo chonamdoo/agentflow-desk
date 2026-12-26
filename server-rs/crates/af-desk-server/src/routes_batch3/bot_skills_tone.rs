@@ -12,9 +12,10 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::run_db;
 use crate::qa_browser::png_diff::{crc32, inflate_raw_deflate};
 use crate::qa_browser::policy::decode_base64;
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
@@ -535,7 +536,7 @@ fn bots_storage_root(ctx: &Batch3Context<'_>) -> Result<PathBuf, Box<Response<Fu
             ctx,
             StatusCode::INTERNAL_SERVER_ERROR,
             "data_dir_unavailable",
-            "Desk data directory unavailable",
+            "Nara data directory unavailable",
         ));
     };
     Ok(data_dir.join("bots"))
@@ -544,7 +545,7 @@ fn bots_storage_root(ctx: &Batch3Context<'_>) -> Result<PathBuf, Box<Response<Fu
 fn require_owner_for_skill_or_tone_mutation(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return Some(api_err(
             ctx,
             StatusCode::FORBIDDEN,

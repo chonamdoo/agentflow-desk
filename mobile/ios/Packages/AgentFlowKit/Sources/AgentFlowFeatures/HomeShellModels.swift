@@ -66,7 +66,7 @@ public struct HomeConnectionPillState: Sendable, Equatable {
                 title: "연결 확인 필요",
                 tone: .needs,
                 action: .openSettings,
-                accessibilityLabel: "Desk 연결 확인 필요, 설정 열기"
+                accessibilityLabel: "Nara 연결 확인 필요, 설정 열기"
             )
         }
         if pendingConfirmations > 0 {
@@ -78,20 +78,20 @@ public struct HomeConnectionPillState: Sendable, Equatable {
             )
         }
         return HomeConnectionPillState(
-            title: "Desk 연결됨",
+            title: "Nara 연결됨",
             tone: .done,
             action: .openSettings,
-            accessibilityLabel: "Desk 연결됨, 설정 열기"
+            accessibilityLabel: "Nara 연결됨, 설정 열기"
         )
     }
 
     public static func resolveIdleBanner(isConnected: Bool, pendingConfirmations: Int) -> HomeConnectionPillState? {
         if !isConnected {
             return HomeConnectionPillState(
-                title: "연결된 Desk 없음 · 기기 연결",
+                title: "연결된 Nara 없음 · 기기 연결",
                 tone: .idle,
                 action: .pair,
-                accessibilityLabel: "연결된 Desk 없음, 기기 연결"
+                accessibilityLabel: "연결된 Nara 없음, 기기 연결"
             )
         }
         if pendingConfirmations > 0 {
@@ -603,7 +603,7 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
             HomeQuickAccessItem(
                 id: .pair,
                 title: "기기 연결",
-                subtitle: activeHostLabel.map { "\($0) 연결됨 · 다시 연결" } ?? "QR 또는 연결 주소로 Desk 연결",
+                subtitle: activeHostLabel.map { "\($0) 연결됨 · 다시 연결" } ?? "QR 또는 연결 주소로 Nara 연결",
                 systemImage: "qrcode"
             )
         ]

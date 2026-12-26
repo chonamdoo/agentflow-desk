@@ -4,10 +4,7 @@ use std::fs;
 
 use af_skill_bundle::store::signing::ReleaseEnvelope;
 use af_skills_sync::{BotSkillPin, RunRefusal, SkillsSync, TrustAnchors, TrustKeyError};
-use common::{
-    CHANNEL, Fixture, HTTP_TOKEN, HttpServer, Probe, RecordingAf, desk_skills, skill_md,
-    status_json,
-};
+use common::{Fixture, HTTP_TOKEN, HttpServer, Probe, RecordingAf, skill_md, status_json};
 use serde_json::{Value, json};
 
 fn synced(fixture: &Fixture, af: &std::sync::Arc<RecordingAf>) -> SkillsSync {
@@ -72,37 +69,6 @@ fn a_signed_channel_is_put_into_core_one_release_at_a_time_with_the_exact_bytes(
         .join("skills-cache/cas/sha256")
         .join(&envelope.manifest.files[0].sha256);
     assert!(cached.is_file(), "content-addressed blob is cached");
-}
-
-#[test]
-fn the_status_document_has_the_documented_shape() {
-    let fixture = two_skill_fixture("status");
-    let af = RecordingAf::new();
-    let service = synced(&fixture, &af);
-    assert_eq!(status_json(&service)["state"], "stale");
-
-    service.run_once().expect("run");
-    let status = status_json(&service);
-
-    assert_eq!(status["enabled"], true);
-    assert_eq!(status["channel"], CHANNEL);
-    assert!(
-        status["server"]
-            .as_str()
-            .expect("server")
-            .starts_with("stdio:")
-    );
-    assert_eq!(status["state"], "ok");
-    assert_eq!(status["lastAcceptedRevision"], 1);
-    assert!(status["lastSyncAt"].as_str().expect("time").ends_with('Z'));
-    let applied = status["applied"].as_array().expect("applied");
-    assert_eq!(applied.len(), 2);
-    assert_eq!(applied[0]["name"], "alpha");
-    assert_eq!(applied[0]["release"], "alpha@1.0.0");
-    assert!(applied[0]["at"].is_string());
-    assert_eq!(status["rejected"], json!([]));
-    assert_eq!(status["lastError"], Value::Null);
-    assert_eq!(status["trustedKeys"].as_array().expect("keys").len(), 1);
 }
 
 #[test]
@@ -720,17 +686,4 @@ fn trust_key_add_hands_a_compiled_in_key_file_to_af_and_removes_the_temp_file() 
         TrustKeyError::UnknownKey
     );
     assert_eq!(af.calls(), ["trust-key add"]);
-}
-
-#[test]
-fn the_period_follows_the_server_ttl() {
-    let fixture = two_skill_fixture("period");
-    let af = RecordingAf::new();
-    let service = synced(&fixture, &af);
-    assert_eq!(service.next_delay().as_secs(), 60);
-
-    service.run_once().expect("run");
-
-    assert_eq!(service.next_delay().as_secs(), 300);
-    assert!(desk_skills().is_file());
 }

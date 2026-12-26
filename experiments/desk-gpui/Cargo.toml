@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
     "crates/desk-protocol",
+    "crates/desk-ui-kit",
+    "crates/desk-pane-chat",
+    "crates/desk-pane-bots",
+    "crates/desk-pane-ops",
     "crates/desk-gpui",
 ]
 
@@ -15,9 +19,11 @@ all = { level = "warn", priority = -1 }
 
 [profile.dev]
 debug = "line-tables-only"
+codegen-units = 256
 
 [profile.test]
 debug = "line-tables-only"
+codegen-units = 256
 
 [profile.release]
 opt-level = 3

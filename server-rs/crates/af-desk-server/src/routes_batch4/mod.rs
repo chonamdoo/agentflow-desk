@@ -149,8 +149,17 @@ pub async fn try_handle_batch4_http(
     decoded_path: &str,
     ctx: &Batch4HttpContext<'_>,
 ) -> Option<Batch4HttpOutcome> {
+    let computer_ctx = crate::computer_use::routes::ComputerHttpContext {
+        db: ctx.db,
+        realtime: ctx.realtime,
+        computer_use: ctx.computer_use,
+        csp_host: ctx.csp_host,
+        skip_csp: ctx.skip_csp,
+        body: ctx.body,
+    };
     if let Some(resp) =
-        crate::computer_use::routes::try_handle_computer_http(method, decoded_path, ctx).await
+        crate::computer_use::routes::try_handle_computer_http(method, decoded_path, &computer_ctx)
+            .await
     {
         return Some(Batch4HttpOutcome::Buffered(resp));
     }

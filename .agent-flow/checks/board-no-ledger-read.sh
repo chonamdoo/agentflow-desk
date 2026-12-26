@@ -24,15 +24,23 @@ for dirpath, dirnames, filenames in os.walk(orch):
     for name in sorted(filenames):
         if name.endswith(".rs"):
             files.append(os.path.join(dirpath, name))
-pm = os.path.join(root, "server-rs/crates/af-desk-db/src/pm_swarm.rs")
-if os.path.isfile(pm):
-    files.append(pm)
-pm_dir = os.path.join(root, "server-rs/crates/af-desk-db/src/pm_swarm")
-for dirpath, dirnames, filenames in os.walk(pm_dir):
-    dirnames.sort()
-    for name in sorted(filenames):
-        if name.endswith(".rs"):
-            files.append(os.path.join(dirpath, name))
+for rel_file in (
+    "server-rs/crates/af-desk-db/src/pm_swarm.rs",
+    "server-rs/crates/af-desk-db-sessions/src/pm_swarm.rs",
+):
+    pm = os.path.join(root, rel_file)
+    if os.path.isfile(pm):
+        files.append(pm)
+for rel_dir in (
+    "server-rs/crates/af-desk-db/src/pm_swarm",
+    "server-rs/crates/af-desk-db-sessions/src/pm_swarm",
+):
+    pm_dir = os.path.join(root, rel_dir)
+    for dirpath, dirnames, filenames in os.walk(pm_dir):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name.endswith(".rs"):
+                files.append(os.path.join(dirpath, name))
 
 violations = []
 for full in files:

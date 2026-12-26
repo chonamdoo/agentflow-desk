@@ -51,7 +51,11 @@ export function PlanToggle({
         <Button
           variant="ghost"
           size="sm"
-          className={cn(TRIGGER_CLASS, value && "bg-primary/10 text-primary hover:text-primary")}
+          className={cn(
+            TRIGGER_CLASS,
+            "nara-focus-inset",
+            value && "bg-[var(--sel)] text-[var(--fg)] hover:text-[var(--fg)]",
+          )}
           aria-label={t("composer.planMode")}
           aria-pressed={value}
           disabled={disabled}

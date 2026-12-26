@@ -1,4 +1,3 @@
-server-rs/crates/af-desk-db/tests/suite/all.rs
 server-rs/crates/af-desk-server#lib
 server-rs/crates/af-desk-server/tests/af_attach_loop_e2e.rs
 server-rs/crates/af-desk-server/tests/oncall_repro_e2e.rs

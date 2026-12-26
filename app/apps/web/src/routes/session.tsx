@@ -51,7 +51,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
           {source ? (source.title ?? source.purpose) : "another session"}
         </Link>
         , read-only, in its own worktree with that session's code. Once the worktree is ready,
-        AgentFlow sends the agent a review brief as its first message. The original session is
+        Nara sends the agent a review brief as its first message. The original session is
         unchanged.
       </EmptyState>
     );
@@ -67,7 +67,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
         >
           {source ? (source.title ?? source.purpose) : "another session"}
         </Link>{" "}
-        with its code so far, in its own worktree and branch. Once the worktree is ready, AgentFlow
+        with its code so far, in its own worktree and branch. Once the worktree is ready, Nara
         sends the agent a brief of the work as its first message. The original session is unchanged.
       </EmptyState>
     );

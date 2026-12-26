@@ -239,7 +239,7 @@ export function useDictation({
       pushToTalk !== null && !leavesTypingAlone(pushToTalk) && isTyping(e.target);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      if (e.key === "Escape" && active.current && !e.isComposing) {
+      if (e.key === "Escape" && active.current && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         handlers.current.cancel();
         return;

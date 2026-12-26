@@ -8,12 +8,12 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
-use crate::mobile_project_scope::ForeignOwners;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
+pub use crate::mobile_project_scope::ForeignOwners;
+use crate::recall_scope::RecallProjectScope;
 
-pub(crate) const INCIDENT_ID_KEYS: [&str; 6] = [
+pub const INCIDENT_ID_KEYS: [&str; 6] = [
     "id",
     "draftId",
     "draft_id",
@@ -31,12 +31,26 @@ pub struct IncidentHttpError {
 }
 
 impl IncidentHttpError {
-    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
             message: message.into(),
             extra: None,
+        }
+    }
+
+    pub fn with_extra(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        extra: Value,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            extra: Some(extra),
         }
     }
 }
@@ -142,13 +156,13 @@ fn default_min_comment_interval() -> u64 {
     300
 }
 
-pub(crate) fn non_empty_json_str(val: Option<&Value>) -> Option<&str> {
+pub fn non_empty_json_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn incident_entry_id(val: &Value) -> Option<&str> {
+pub fn incident_entry_id(val: &Value) -> Option<&str> {
     for key in INCIDENT_ID_KEYS {
         if let Some(id) = non_empty_json_str(val.get(key)) {
             return Some(id);
@@ -157,14 +171,14 @@ pub(crate) fn incident_entry_id(val: &Value) -> Option<&str> {
     None
 }
 
-pub(crate) fn incident_publish_supported() -> bool {
+pub fn incident_publish_supported() -> bool {
     matches!(
         crate::capability::misc::AF_INCIDENT_PUBLISH_STATE,
         crate::capability::State::Available
     )
 }
 
-pub(crate) fn empty_incidents_store() -> Value {
+pub fn empty_incidents_store() -> Value {
     json!({
         "incidents": [],
         "drafts": {},
@@ -230,7 +244,7 @@ fn normalize_incidents_store(mut val: Value) -> Value {
     val
 }
 
-pub(crate) fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpError> {
+pub fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpError> {
     let path = data_dir.join("af-incidents.json");
     match fs::read_to_string(&path) {
         Ok(raw) => {
@@ -259,7 +273,7 @@ pub(crate) fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, Inci
     }
 }
 
-pub(crate) async fn foreign_incident_ids(
+pub async fn foreign_incident_ids(
     db: &Arc<DeskDb>,
     scope: RecallProjectScope,
     store: Value,

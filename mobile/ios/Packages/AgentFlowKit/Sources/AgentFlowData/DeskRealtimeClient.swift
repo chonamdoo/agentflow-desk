@@ -713,6 +713,16 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         }
     }
 
+    public func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent> {
+        streamWebSocketFrames(
+            onResync: { .reconnected },
+            onDisconnect: { .disconnected },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
+            HostResourcesRealtimeParser.parseEvents(from: data)
+        }
+    }
+
     package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
         streamWebSocketFrames(
             onResync: { .reconnected },

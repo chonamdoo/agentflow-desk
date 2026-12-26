@@ -33,7 +33,7 @@ public struct AuthoritySummaryCard: View {
                 Image(systemName: "checkmark.shield")
                     .foregroundStyle(palette.fg2)
                     .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                Text(summary.title.isEmpty ? "AgentFlow 검증 요약" : summary.title)
+                Text(summary.title.isEmpty ? "Nara 검증 요약" : summary.title)
                     .font(AgentFlowFont.xxxs.weight(.bold))
                     .tracking(0.6)
                     .foregroundStyle(palette.fg2)

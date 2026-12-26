@@ -3,8 +3,8 @@ import type { MouseEvent, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export const rowBase =
-  "group/row relative flex min-h-[var(--shell-nav-height)] pointer-coarse:min-h-[var(--sz-control-lg)] w-full min-w-0 items-center gap-[calc(var(--s3u)+var(--shell-stroke))] rounded-[var(--r-md)] px-[var(--s3u)] text-[length:var(--t-body)] font-medium text-[var(--fg3)] outline-none transition-[background-color,color] duration-[var(--dur-1)] hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-2";
-export const rowActive = "bg-[var(--wash)] font-semibold text-[var(--on-wash)]";
+  "group/row relative flex min-h-[var(--shell-nav-height)] pointer-coarse:min-h-[var(--sz-control-lg)] w-full min-w-0 items-center gap-[calc(var(--s3u)+var(--shell-stroke))] rounded-[var(--r-md)] px-[var(--s3u)] text-[length:var(--t-body)] font-medium";
+export const rowActive = "font-semibold";
 
 /**
  * The rows under a project (PM, sessions, automations, archived): a guide line drawn under the
@@ -51,6 +51,9 @@ export function NavRow({
     <Link
       {...link}
       title={title}
+      data-sidebar-row=""
+      data-active={active ? "true" : undefined}
+      aria-current={active ? "page" : undefined}
       data-ctx-open={ctxOpen ? "" : undefined}
       onContextMenu={onContextMenu}
       className={cn(rowBase, active && rowActive, className)}

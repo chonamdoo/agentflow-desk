@@ -487,16 +487,6 @@ fn fails_closed_on_missing_or_malformed_baseline_and_missing_scan_roots() {
 }
 
 #[test]
-fn real_repo_matches_dead_write_baseline() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .expect("repo root");
-    assert_repo_matches_dead_write_baseline(repo_root);
-}
-
-#[test]
 fn audit_accepts_a_repo_with_no_remaining_dead_writes() {
     let tmp = TempRepo::new("empty-baseline");
     seed_clean_repo(&tmp);

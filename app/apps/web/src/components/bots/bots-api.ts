@@ -468,7 +468,7 @@ export interface ComputerStreamFrameEvent {
   readonly computerState: "idle" | "bot_control" | "wall_wait" | "human_control";
 }
 
-export const SERVER_UNREACHABLE_MESSAGE = "Failed to reach AgentFlow server";
+export const SERVER_UNREACHABLE_MESSAGE = "Failed to reach Nara server";
 
 function clampAutonomyLevel(level: number): 0 | 1 | 2 | 3 {
   if (level === 1 || level === 2 || level === 3) return level;
@@ -477,6 +477,34 @@ function clampAutonomyLevel(level: number): 0 | 1 | 2 | 3 {
 
 export function normalizeBotWriteMode(value: unknown): BotWriteMode {
   return value === "workspace_write" ? "workspace_write" : "read_only";
+}
+
+export function normalizeBotComputerState(
+  computerState: string | null | undefined,
+  takeoverState?: string | null,
+): "idle" | "bot_control" | "wall_wait" | "human_control" {
+  const primary = typeof computerState === "string" ? computerState.trim() : "";
+  const takeover = typeof takeoverState === "string" ? takeoverState.trim() : "";
+  if (
+    primary === "human_control" ||
+    primary === "user_takeover" ||
+    takeover === "user_takeover" ||
+    takeover === "human_control"
+  ) {
+    return "human_control";
+  }
+  if (
+    primary === "wall_wait" ||
+    primary === "waiting_approval" ||
+    takeover === "waiting_approval" ||
+    takeover === "wall_wait"
+  ) {
+    return "wall_wait";
+  }
+  if (primary === "bot_control" || takeover === "bot_control") {
+    return "bot_control";
+  }
+  return "idle";
 }
 
 export function isArchivedBotState(state: string | null | undefined): boolean {
@@ -547,10 +575,6 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
   };
 }
 
-export function mapApiBotsToRosterItems(rows: readonly BotApiSummaryRow[]): BotRosterItem[] {
-  return filterActiveApiBots(rows).map(mapApiBotToRosterItem);
-}
-
 export function mergeBotDetailIntoRosterItem(
   base: BotRosterItem,
   detail: BotDetailPayload,
@@ -599,7 +623,10 @@ export function mergeBotDetailIntoRosterItem(
       : {}),
     ...(detail.instructionsMd !== undefined ? { instructionsMd: detail.instructionsMd } : {}),
     currentRunId: detail.currentRunId ?? null,
-    computerState: detail.computerState ?? base.computerState,
+    computerState:
+      detail.computerState !== undefined
+        ? normalizeBotComputerState(detail.computerState)
+        : base.computerState,
     ephemeralSessions: (detail.ephemeralSessions ?? []).map((sess) => ({
       sessionId: sess.botId,
       title: sess.displayName,
@@ -774,9 +801,37 @@ async function fetchJsonOptional<T>(
   }
 }
 
+async function fetchBotsListResult(
+  signal?: AbortSignal,
+): Promise<{ readonly bots: BotApiSummaryRow[] | null; readonly error: string | null }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots`, {
+      credentials: "include",
+      signal,
+    });
+    if (!res.ok) {
+      return {
+        bots: null,
+        error: await readApiErrorMessage(res, "봇 목록을 불러오지 못했어요"),
+      };
+    }
+    const payload = (await res.json().catch(() => null)) as { bots?: BotApiSummaryRow[] } | null;
+    return {
+      bots: Array.isArray(payload?.bots) ? filterActiveApiBots(payload.bots) : null,
+      error: null,
+    };
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      return { bots: null, error: null };
+    }
+    return { bots: null, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
 export interface BotsInitialHydration {
   readonly status: BotsStatusPayload | null;
   readonly bots: BotApiSummaryRow[] | null;
+  readonly botsError: string | null;
   readonly needsYouCards: BotCardItem[] | null;
   readonly packs: ScenarioPackV1[] | null;
   readonly rooms: BotRoomSummary[] | null;
@@ -794,33 +849,41 @@ function pathBasename(rawPath?: string): string {
 export async function fetchBotsInitialHydration(
   signal?: AbortSignal,
 ): Promise<BotsInitialHydration> {
-  const [statusRaw, botsRaw, approvalsRaw, packsRaw, roomsRaw, studiosRaw, afStateRaw, libraryRaw] =
-    await Promise.all([
-      fetchJsonOptional<BotsStatusPayload>("/api/bots/status", signal),
-      fetchJsonOptional<{ bots?: BotApiSummaryRow[] }>("/api/bots", signal),
-      fetchJsonOptional<{ cards?: BotCardItem[] }>("/api/bots/approvals", signal),
-      fetchJsonOptional<{ packs?: ScenarioPackV1[] }>("/api/bots/packs", signal),
-      fetchJsonOptional<{
-        rooms?: BotRoomSummary[];
-      }>("/api/bots/rooms", signal),
-      fetchJsonOptional<{
-        studios?: Array<{
-          id: string;
-          name: string;
-          category?: string;
-          updatedAt?: string;
-        }>;
-      }>("/api/studios", signal),
-      fetchJsonOptional<{
-        projects?: Array<{
-          id: string;
-          path?: string;
-          name?: string;
-          updatedAt?: string;
-        }>;
-      }>("/api/af/state", signal),
-      fetchJsonOptional<{ entries?: BotLibraryEntry[] }>("/api/bots/library", signal),
-    ]);
+  const [
+    statusRaw,
+    botsResult,
+    approvalsRaw,
+    packsRaw,
+    roomsRaw,
+    studiosRaw,
+    afStateRaw,
+    libraryRaw,
+  ] = await Promise.all([
+    fetchJsonOptional<BotsStatusPayload>("/api/bots/status", signal),
+    fetchBotsListResult(signal),
+    fetchJsonOptional<{ cards?: BotCardItem[] }>("/api/bots/approvals", signal),
+    fetchJsonOptional<{ packs?: ScenarioPackV1[] }>("/api/bots/packs", signal),
+    fetchJsonOptional<{
+      rooms?: BotRoomSummary[];
+    }>("/api/bots/rooms", signal),
+    fetchJsonOptional<{
+      studios?: Array<{
+        id: string;
+        name: string;
+        category?: string;
+        updatedAt?: string;
+      }>;
+    }>("/api/studios", signal),
+    fetchJsonOptional<{
+      projects?: Array<{
+        id: string;
+        path?: string;
+        name?: string;
+        updatedAt?: string;
+      }>;
+    }>("/api/af/state", signal),
+    fetchJsonOptional<{ entries?: BotLibraryEntry[] }>("/api/bots/library", signal),
+  ]);
 
   const studios: WorkspaceLinkItem[] | null = Array.isArray(studiosRaw?.studios)
     ? studiosRaw.studios.map((s) => ({
@@ -844,7 +907,8 @@ export async function fetchBotsInitialHydration(
 
   return {
     status: statusRaw,
-    bots: Array.isArray(botsRaw?.bots) ? filterActiveApiBots(botsRaw.bots) : null,
+    bots: botsResult.bots,
+    botsError: botsResult.error,
     needsYouCards: Array.isArray(approvalsRaw?.cards) ? approvalsRaw.cards : null,
     packs: Array.isArray(packsRaw?.packs) ? packsRaw.packs : null,
     rooms: Array.isArray(roomsRaw?.rooms)
@@ -1812,9 +1876,30 @@ export function subscribeBotComputerStream(params: {
   const handleStatus = (evt: Event) => {
     const messageEvent = evt as MessageEvent<string>;
     try {
-      const parsed = JSON.parse(messageEvent.data) as ComputerStreamStatusEvent;
-      if (parsed && parsed.type === "status") {
-        params.onStatus(parsed);
+      const parsed = JSON.parse(messageEvent.data) as Partial<
+        Omit<ComputerStreamStatusEvent, "computerState" | "at">
+      > & {
+        type?: unknown;
+        botId?: unknown;
+        at?: unknown;
+        computerState?: string | null;
+        takeoverState?: string | null;
+      };
+      if (parsed && parsed.type === "status" && typeof parsed.botId === "string") {
+        const takeoverState =
+          typeof parsed.takeoverState === "string" ? parsed.takeoverState : null;
+        params.onStatus({
+          type: "status",
+          botId: parsed.botId,
+          at: typeof parsed.at === "number" ? parsed.at : Date.now(),
+          computerState: normalizeBotComputerState(parsed.computerState, takeoverState),
+          arbiterOwner: typeof parsed.arbiterOwner === "string" ? parsed.arbiterOwner : null,
+          takeoverState,
+          estop: Boolean(parsed.estop),
+          ...(typeof parsed.blockedReason === "string"
+            ? { blockedReason: parsed.blockedReason }
+            : {}),
+        });
       }
     } catch {
       return;
@@ -1824,10 +1909,15 @@ export function subscribeBotComputerStream(params: {
   const handleFrame = (evt: Event) => {
     const messageEvent = evt as MessageEvent<string>;
     try {
-      const parsed = JSON.parse(messageEvent.data) as ComputerStreamFrameEvent;
+      const parsed = JSON.parse(messageEvent.data) as Omit<
+        ComputerStreamFrameEvent,
+        "computerState"
+      > & { computerState?: string | null };
       if (parsed && parsed.type === "frame") {
+        const normalizedState = normalizeBotComputerState(parsed.computerState);
+        const redacted = Boolean(parsed.redacted) || normalizedState === "human_control";
         const blob =
-          !parsed.redacted && parsed.dataBase64
+          !redacted && parsed.dataBase64
             ? decodeBase64ToBlob(parsed.dataBase64, parsed.mimeType)
             : null;
         params.onFrame(
@@ -1839,7 +1929,7 @@ export function subscribeBotComputerStream(params: {
             mimeType: parsed.mimeType,
             width: parsed.width,
             height: parsed.height,
-            redacted: parsed.redacted,
+            redacted,
           },
           blob,
         );

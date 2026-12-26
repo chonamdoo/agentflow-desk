@@ -198,6 +198,24 @@ export const ReviewVerdictSubmission = ReviewVerdict.extend({
 export type ReviewVerdictSubmission = z.infer<typeof ReviewVerdictSubmission>;
 
 /** A work item of the factory loop. */
+export const PostMergeRevert = z.object({
+  number: z.int().positive(),
+  url: z.string().min(1),
+  check: z.string().min(1),
+});
+export type PostMergeRevert = z.infer<typeof PostMergeRevert>;
+
+export const PostMergeState = z.object({
+  result: z.string().min(1),
+  source: z.string().nullable().default(null),
+  since: z.string().nullable().default(null),
+  until: z.string().nullable().default(null),
+  humanReason: z.string().nullable().default(null),
+  deploymentRecord: z.string().nullable().default(null),
+  revert: PostMergeRevert.nullable().default(null),
+});
+export type PostMergeState = z.infer<typeof PostMergeState>;
+
 export const FactoryItem = z.object({
   id: Id,
   projectId: Id,
@@ -214,6 +232,8 @@ export const FactoryItem = z.object({
   stage: FactoryItemStage,
   /** The pipeline (bug, feature, docs); null until classified. */
   type: WorkType.nullable().default(null),
+  /** The server's own work type, which may name one that has no pipeline of its own. */
+  workType: z.string().nullish(),
   classification: Classification.nullable().default(null),
   /** Whether the factory may act on it by itself (see `WorkTrust`). */
   trust: WorkTrust.default("trusted"),
@@ -261,6 +281,7 @@ export const FactoryItem = z.object({
   reason: z.string().nullable(),
   /** Why it failed or was escalated: its own work, the infrastructure, or stuck until a person looks (see `FactoryFailureKind`). */
   failureKind: FactoryFailureKind.nullable().default(null),
+  heldRetry: z.enum(["rereview", "rebuild"]).nullable().optional(),
   /**
    * The pull request a rebuild replaced: after three requests to rebase it still conflicted, so
    * the work was redone from the default branch and that PR is closed once the new one opens.
@@ -270,6 +291,7 @@ export const FactoryItem = z.object({
   /** Last thing the loop noted about it (waiting on a conflict, merge budget, ...). */
   note: z.string().nullable(),
   mergeSha: z.string().nullable(),
+  postMerge: PostMergeState.nullable().optional(),
   /**
    * How the merge queue merged it (see `MergePath`); null until the factory merges it, and for
    * a merge a person made on GitHub.
@@ -322,9 +344,6 @@ export const FactoryItem = z.object({
   finishedAt: Timestamp.nullable(),
 });
 export type FactoryItem = z.infer<typeof FactoryItem>;
-
-/** Size limit defaults before 0.4.4, upgraded to the current defaults when a loop is read. */
-export const LEGACY_SIZE_LIMITS = { maxChangedLines: 800, maxChangedFiles: 40 } as const;
 
 /**
  * What a review does when the provider chosen for it is unavailable (not installed, not signed
@@ -794,6 +813,7 @@ export const FactoryWorkItem = z.object({
   stage: FactoryItemStage,
   step: PipelineStep.default("intake"),
   type: WorkType.nullable().default(null),
+  workType: z.string().nullish(),
   trust: WorkTrust.default("trusted"),
   author: z.string().nullable().default(null),
   source: FactoryItemSource,
@@ -805,6 +825,7 @@ export const FactoryWorkItem = z.object({
   note: z.string().nullable(),
   /** Why it failed, for items that did (see `FactoryFailureKind`). */
   failureKind: FactoryFailureKind.nullable().default(null),
+  heldRetry: z.enum(["rereview", "rebuild"]).nullable().optional(),
   /** When it entered its current pipeline step; null when unknown (use `updatedAt`). */
   stepSince: Timestamp.nullable().default(null),
   mergedAt: Timestamp.nullable().default(null),
@@ -834,6 +855,7 @@ export const FactoryWorkItem = z.object({
     .default(null),
   /** What it cost so far (all its sessions, all time); null when not computed. */
   cost: FactoryItemCost.nullable().default(null),
+  postMerge: PostMergeState.nullable().optional(),
   updatedAt: Timestamp,
 });
 export type FactoryWorkItem = z.infer<typeof FactoryWorkItem>;
@@ -966,6 +988,14 @@ export const FactoryStartThrottle = z.object({
 });
 export type FactoryStartThrottle = z.infer<typeof FactoryStartThrottle>;
 
+export const FactoryWorkerRefusal = z.object({
+  provider: z.string().nullable(),
+  code: z.string().min(1),
+  missing: z.string().nullable(),
+  message: z.string().min(1),
+});
+export type FactoryWorkerRefusal = z.infer<typeof FactoryWorkerRefusal>;
+
 /** `GET /api/projects/:id/factory`: everything the factory panel shows. */
 export const FactoryStatus = z.object({
   projectId: Id,
@@ -985,6 +1015,7 @@ export const FactoryStatus = z.object({
   tuning: FactoryTuning,
   spendToday: FactorySpendToday,
   startThrottle: FactoryStartThrottle.nullable().optional(),
+  workerRefusal: FactoryWorkerRefusal.nullable().optional(),
   mergesToday: z.int().nonnegative(),
   /** Today's merges, failures and reverts and the 7-day median time to merge. */
   stats: FactoryStats.prefault({}),
@@ -1075,9 +1106,25 @@ export type FactoryAllowLargeChangeRequest = z.infer<typeof FactoryAllowLargeCha
 
 /** Payloads of the factory's persisted events (projected into `factory_*` tables). */
 export const FACTORY_EVENT_PAYLOADS = {
-  "factory.loop.updated": z.object({ loop: FactoryLoop }),
-  "factory.item.updated": z.object({ item: FactoryItem }),
+  "factory.loop.updated": z.object({
+    projectId: Id,
+    state: z.string().min(1),
+    action: z.string().optional(),
+    executed: z.boolean().optional(),
+    executedCount: z.int().nonnegative().optional(),
+    queuedCount: z.int().nonnegative().optional(),
+    mode: AutonomyMode.optional(),
+    killSwitch: z.boolean().optional(),
+  }),
+  "factory.item.updated": z.object({
+    projectId: Id,
+    itemId: Id,
+    stage: z.string(),
+  }),
   "factory.digest.created": z.object({ projectId: Id, digestId: Id, day: z.string() }),
-  /** A lesson recorded, recorded again (`times`) or forgotten (`removedAt`); an upsert. */
-  "factory.lesson.updated": z.object({ lesson: FactoryLesson }),
+  "factory.lesson.updated": z.object({
+    projectId: Id,
+    lessonId: Id,
+    removed: z.boolean(),
+  }),
 } as const;

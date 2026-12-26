@@ -708,7 +708,7 @@ async fn gc_run_keeps_a_folder_with_an_open_terminal() {
     rig.refused(
         "open terminal",
         StatusCode::CONFLICT,
-        "worktree_active_session",
+        "worktree_open_terminal",
     )
     .await;
 }

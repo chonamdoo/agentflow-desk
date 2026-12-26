@@ -664,21 +664,22 @@ final class MviReducersTests: XCTestCase {
 
     func testProjectSessionQueuedMessageDoubleTapAndFailurePreservation() {
         let reducer = ProjectSessionReducer()
-        let queued = SessionQueuedMessage(id: "turn-q1", text: "먼저 처리해 줘", sender: "user")
-        var state = ProjectSessionState(sessionId: "sess-1", queuedMessages: [queued])
+        let queued = QueuedSessionMessage(id: "turn-q1", sessionId: "sess-1", text: "먼저 처리해 줘", sender: "user")
+        var state = ProjectSessionState(sessionId: "sess-1")
+        state.queuedMessages = [queued]
 
         let first = reducer.reduce(state: state, intent: .sendQueuedMessageNow(messageId: "turn-q1"))
-        XCTAssertEqual(first.effects, [.sendQueuedMessageNow(sessionId: "sess-1", messageId: "turn-q1")])
+        XCTAssertEqual(first.effects, [.postSendQueuedNow(sessionId: "sess-1", messageId: "turn-q1")])
         let second = reducer.reduce(state: first.state, intent: .sendQueuedMessageNow(messageId: "turn-q1"))
         XCTAssertTrue(second.effects.isEmpty)
 
         state = reducer.reduce(
             state: first.state,
-            intent: .queueActionFailed(sessionId: "sess-1", messageId: "turn-q1", message: "이미 전송됨")
+            intent: .queuedMessageActionFailed(sessionId: "sess-1", messageId: "turn-q1", code: nil, message: "이미 전송됨")
         ).state
         XCTAssertEqual(state.queuedMessages, [queued])
-        XCTAssertTrue(state.pendingQueueActionIds.isEmpty)
-        XCTAssertEqual(state.queueError, "이미 전송됨")
+        XCTAssertNil(state.queueActionMessageId)
+        XCTAssertEqual(state.queueNotice, "이미 전송됨")
     }
 
     func testNotificationsReducerDismissLockAndFailurePreservation() {

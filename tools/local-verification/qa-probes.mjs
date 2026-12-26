@@ -33,24 +33,35 @@ function plain(value) {
   return copy
 }
 
-async function bounded(call, milliseconds) {
+async function bounded(call, milliseconds, parentSignal) {
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) throw blocked('invalid_timeout')
+  if (parentSignal?.aborted) throw blocked('cancelled')
   const controller = new AbortController()
   const started = performance.now()
-  let timer
+  let timer, onAbort
   const expiry = new Promise((_, reject) => {
     timer = setTimeout(() => {
       controller.abort()
       reject(blocked('timeout'))
     }, milliseconds)
+    if (parentSignal) {
+      onAbort = () => {
+        controller.abort()
+        reject(blocked('cancelled'))
+      }
+      parentSignal.addEventListener('abort', onAbort, { once: true })
+    }
   })
   try {
     const value = await Promise.race([Promise.resolve().then(() => call(controller.signal)), expiry])
+    if (parentSignal?.aborted) throw blocked('cancelled')
     if (performance.now() - started > milliseconds) throw blocked('timeout')
     return value
   } catch (error) {
     throw error instanceof ProbeStop ? error : blocked('callback_failed', error)
   } finally {
     clearTimeout(timer)
+    if (parentSignal && onAbort) parentSignal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -97,7 +108,7 @@ function mismatch(expected, observed) {
   return fields.length && JSON.stringify(Object.fromEntries(fields.map(field => [field, [expected[field], observed[field]]])))
 }
 
-export async function observePair({ rule, subjects, positive, negative, timeoutMs = 10_000 }) {
+export async function observePair({ rule, subjects, positive, negative, timeoutMs = 10_000, signal }) {
   requireInput(isName(rule) && isRecord(subjects) && Object.keys(subjects).length > 0, 'rule_and_subjects_required')
   const allowed = sampleOf(positive), denied = sampleOf(negative)
   const fields = Object.keys(allowed.expected).sort()
@@ -107,7 +118,7 @@ export async function observePair({ rule, subjects, positive, negative, timeoutM
   for (const [subject, observe] of Object.entries(subjects)) {
     for (const [phase, sample] of [['positive', allowed], ['negative', denied], ['positive-again', allowed]]) {
       try {
-        const raw = await bounded(signal => observe(structuredClone(sample.input), signal), timeoutMs)
+        const raw = await bounded(probeSignal => observe(structuredClone(sample.input), probeSignal, phase), timeoutMs, signal)
         const observed = observationOf(raw, fields)
         observations.push({ subject, phase, observed })
         const difference = mismatch(sample.expected, observed)
@@ -162,7 +173,7 @@ async function reduceEvents(state, accepts) {
   return changed
 }
 
-export async function shrinkFailure({ events, failures, replay, check, save, maxAttempts = 100, maxMs = 5_000 }) {
+export async function shrinkFailure({ events, failures, replay, check, save, maxAttempts = 100, maxMs = 5_000, signal }) {
   requireInput(Array.isArray(events) && events.length > 0, 'events_required')
   const target = signature(failures)
   requireInput(target !== '', 'shrink_requires_a_failure')
@@ -182,7 +193,7 @@ export async function shrinkFailure({ events, failures, replay, check, save, max
     const remaining = deadline - performance.now()
     if (result.attempts >= limit || remaining <= 0) throw exhausted
     result.attempts++
-    const value = await bounded(signal => check(candidate.map(unpack), signal), remaining)
+    const value = await bounded(probeSignal => check(candidate.map(unpack), probeSignal), remaining, signal)
     return signature(failuresOf(value))
   }
   const seen = new Set()
@@ -237,7 +248,27 @@ export function fileStore(directory) {
   return record => writeFileSync(join(directory, `${record.stage}.json`), JSON.stringify(record, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true })
 }
 
-function reportOf(value, required) {
+function checkReportConsistency(report, totalChecks, passing, expectedHead) {
+  if (report.head !== undefined && (typeof report.head !== 'string' || (expectedHead && report.head !== expectedHead)))
+    throw blocked('stale_report')
+  if (report.build !== undefined && (typeof report.build !== 'string' || (expectedHead && report.build !== expectedHead)))
+    throw blocked('stale_report')
+  if (report.verdict !== undefined && report.verdict !== (passing ? 'green' : 'request-changes'))
+    throw blocked('conflicting_report')
+  if (report.ok !== undefined && (typeof report.ok !== 'boolean' || report.ok !== passing))
+    throw blocked('conflicting_report')
+  if (report.exit !== undefined && (!Number.isInteger(report.exit) || (report.exit === 0) !== passing))
+    throw blocked('conflicting_report')
+  if (report.status !== undefined) {
+    const allowed = passing ? ['passed', 'green', 'ok'] : ['failed', 'request-changes']
+    if (typeof report.status !== 'string' || !allowed.includes(report.status))
+      throw blocked('conflicting_report')
+  }
+  if (report.executed !== undefined && (!Number.isSafeInteger(report.executed) || report.executed <= 0 || report.executed !== totalChecks))
+    throw blocked('conflicting_report')
+}
+
+function reportOf(value, required, { expectedHead } = {}) {
   let report
   try {
     report = plain(value)
@@ -247,8 +278,12 @@ function reportOf(value, required) {
   if (!isRecord(report) || !isRecord(report.checks)) throw blocked('malformed_report')
   if (!Object.values(report.checks).every(count => Number.isInteger(count) && count >= 0)) throw blocked('malformed_report')
   const count = rule => Object.hasOwn(report.checks, rule) ? report.checks[rule] : 0
-  for (const { rule } of failuresOf(report.failures)) if (!count(rule)) throw blocked('failure_without_execution')
-  for (const rule of required) if (!count(rule)) throw rejected(`check_missing:${rule}`)
+  const failures = failuresOf(report.failures)
+  for (const { rule } of failures) if (!count(rule)) throw blocked('failure_without_execution')
+  const totalChecks = Object.values(report.checks).reduce((sum, countValue) => sum + countValue, 0)
+  const missing = required.filter(rule => !count(rule))
+  checkReportConsistency(report, totalChecks, failures.length === 0 && missing.length === 0, expectedHead)
+  if (missing.length) throw rejected(`check_missing:${missing[0]}`)
   return report
 }
 
@@ -302,9 +337,9 @@ function sameFilesystemTarget(copy, source) {
   }
 }
 
-export async function verifyMutation({ intended, source, create, digest, mutate, restore, run, dispose, timeoutMs = 600_000 }) {
+export async function verifyMutation({ intended, source, create, digest, mutate, restore, run, dispose, timeoutMs = 600_000, expectedHead, signal }) {
   const rules = intendedRules(intended)
-  const invoke = (callback, ...args) => bounded(signal => callback(...args, signal), timeoutMs)
+  const invoke = (callback, ...args) => bounded(probeSignal => callback(...args, probeSignal), timeoutMs, signal)
   const digestOf = async target => {
     const value = await invoke(digest, target)
     if (!isName(value)) throw blocked('invalid_digest')
@@ -339,7 +374,7 @@ export async function verifyMutation({ intended, source, create, digest, mutate,
       const raw = await invoke(run, copy)
       await requireDigest(copy, expected, 'run_changed_source')
       await requireSource()
-      return reportOf(raw, rules)
+      return reportOf(raw, rules, { expectedHead })
     })
   })
   const attempt = async (reason, action) => {
@@ -356,7 +391,7 @@ export async function verifyMutation({ intended, source, create, digest, mutate,
   return { ...result, problems }
 }
 
-export async function verifyModel({ intended, normal, defect, rules, run, timeoutMs = 600_000 }) {
+export async function verifyModel({ intended, normal, defect, rules, run, timeoutMs = 600_000, expectedHead, signal }) {
   const targets = intendedRules(intended)
   const { safety, recovery } = rules ?? {}
   requireInput([safety, recovery].every(list => Array.isArray(list) && list.length > 0 && list.every(isName)), 'safety_and_recovery_rules_required')
@@ -365,8 +400,8 @@ export async function verifyModel({ intended, normal, defect, rules, run, timeou
   let bounds
   return settle(intended, reports => controlCycle(intended, reports, async phase => {
     const isDefect = phase === 'defect'
-    const raw = await bounded(signal => run(structuredClone(isDefect ? bad : good), signal), timeoutMs)
-    const report = reportOf(raw, isDefect ? targets : [...safety, ...recovery, ...targets])
+    const raw = await bounded(probeSignal => run(structuredClone(isDefect ? bad : good), probeSignal), timeoutMs, signal)
+    const report = reportOf(raw, isDefect ? targets : [...safety, ...recovery, ...targets], { expectedHead })
     if (!Number.isInteger(report.states) || report.states < 1) throw blocked('no_states_explored')
     if (!isRecord(report.bounds) || !Object.keys(report.bounds).length) throw blocked('bounds_missing')
     bounds ??= report.bounds

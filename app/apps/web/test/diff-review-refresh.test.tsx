@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffPanel } from "@/components/workbench/diff-panel";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 import { useDiffReviewStore } from "@/stores/diff-review";
 import { renderWithClient } from "./utils";
 
@@ -19,7 +21,10 @@ vi.mock("@pierre/diffs/react", async () => {
   const { parsePatchRows } = await import("@/lib/diff-review");
   function PatchDiff(props: {
     patch: string;
-    options: { onGutterUtilityClick: (range: SelectedLineRange) => void };
+    options: {
+      enableGutterUtility?: boolean;
+      onGutterUtilityClick?: (range: SelectedLineRange) => void;
+    };
     lineAnnotations?: DiffLineAnnotation[];
     renderAnnotation: (a: DiffLineAnnotation) => ReactNode;
   }) {
@@ -35,18 +40,21 @@ vi.mock("@pierre/diffs/react", async () => {
           return (
             <div key={`${side}:${line}`}>
               <div data-row={`${side}:${line}`}>
-                <button
-                  type="button"
-                  aria-label={`+ ${side}:${line}`}
-                  onClick={() =>
-                    props.options.onGutterUtilityClick({
-                      start: line,
-                      side,
-                      end: line,
-                      endSide: side,
-                    })
-                  }
-                />
+                {props.options.enableGutterUtility !== false &&
+                  props.options.onGutterUtilityClick && (
+                    <button
+                      type="button"
+                      aria-label={`+ ${side}:${line}`}
+                      onClick={() =>
+                        props.options.onGutterUtilityClick?.({
+                          start: line,
+                          side,
+                          end: line,
+                          endSide: side,
+                        })
+                      }
+                    />
+                  )}
                 <code>{r.marker + r.text}</code>
               </div>
               {here.map((a) => (
@@ -111,14 +119,15 @@ const session = {
  * `patch.current`; the turn's view only once `turnDiff` settles, when given. Sent messages
  * land in `sendMessage`.
  */
-function renderPanel(opts: { turnDiff?: Promise<void> } = {}) {
+function renderPanel(opts: { turnDiff?: Promise<void>; targetSession?: Session } = {}) {
+  const activeSession = opts.targetSession ?? session;
   const patch = { current: guarded };
   const base = createMockClient();
   const sendMessage = vi.fn(async (..._args: Parameters<CodeDenClient["sendMessage"]>) => {});
   const client = {
     ...base,
     sendMessage,
-    getSnapshot: async () => ({ sessions: [session], projects: [] }) as unknown as Snapshot,
+    getSnapshot: async () => ({ sessions: [activeSession], projects: [] }) as unknown as Snapshot,
     gitStatus: async () => ({ branch: "b", baseBranch: "main", ahead: 0, behind: 0, files: [] }),
     getDiff: async (_id: string, scope: DiffResult["scope"]): Promise<DiffResult> => {
       if (scope.kind === "turn") await opts.turnDiff;
@@ -166,7 +175,8 @@ const outdatedList = () => within(screen.getByRole("region", { name: "Outdated c
 const sendButton = () => screen.getByRole("button", { name: /Send to agent/ }) as HTMLButtonElement;
 
 afterEach(() => {
-  useDiffReviewStore.setState({ comments: {}, sending: {} });
+  useDiffReviewStore.setState({ comments: {}, sending: {}, pendingKeys: {} });
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
   vi.restoreAllMocks();
 });
 
@@ -204,5 +214,57 @@ describe("Diff review comments when the diff refreshes", () => {
     const text = sendMessage.mock.calls[0]?.[1].text ?? "";
     expect(text).toContain(`${path}, new line 2`);
     expect(text).not.toContain("new line 4");
+  });
+
+  it("blocks adding, editing, and deleting comments and explains why for archived and view-only sessions", async () => {
+    const emptyArchived = renderPanel({
+      targetSession: { ...session, archivedAt: "2026-12-01T00:00:00Z" } as Session,
+    });
+    await waitFor(() => expect(document.querySelector('[data-row="additions:2"]')).not.toBeNull());
+    expect(screen.queryByRole("button", { name: "+ additions:2" })).toBeNull();
+    expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
+    expect(screen.getByTestId("diff-comment-readonly-reason").textContent).toContain("archived");
+    emptyArchived.unmount();
+
+    const store = useDiffReviewStore.getState();
+    store.start(sid, {
+      path,
+      scopeKey: "session",
+      range: { start: 2, side: "additions", end: 2, endSide: "additions" },
+      quote: ["+  if (items.length === 0) return 0;"],
+    });
+    const savedId = useDiffReviewStore.getState().comments[sid]?.[0]?.id ?? "";
+    store.setDraft(sid, savedId, "Existing review note.");
+    store.save(sid, savedId);
+
+    const withCommentArchived = renderPanel({
+      targetSession: { ...session, archivedAt: "2026-12-01T00:00:00Z" } as Session,
+    });
+    await screen.findByText("Existing review note.");
+    expect(screen.queryByRole("button", { name: "+ additions:2" })).toBeNull();
+    expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Edit comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Delete comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent).toContain("archived");
+    withCommentArchived.unmount();
+
+    useConnectionStore.setState({ viewOnly: true });
+    renderPanel();
+    await screen.findByText("Existing review note.");
+    expect(screen.queryByRole("button", { name: "+ additions:2" })).toBeNull();
+    expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Edit comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Delete comment" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent).toBe(
+      VIEW_ONLY_SEND_REASON,
+    );
   });
 });

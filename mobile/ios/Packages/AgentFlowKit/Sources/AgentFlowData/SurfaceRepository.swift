@@ -57,33 +57,23 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
-    public func dismissNotification(id: String) async throws {
-        struct DismissBody: Encodable, Sendable {
-            let ids: [String]
-        }
-        struct DismissResponse: Decodable, Sendable {
-            let updated: Int?
-            let skippedAfIds: [String]?
-        }
-        let context = try await profileStore.activeRequestContext()
-        guard context.profile.scope == .standard else {
-            throw DomainError.serverRefused(
-                code: "mobile_readonly",
-                message: "보기 전용으로 연결된 기기에서는 알림을 숨길 수 없습니다."
-            )
-        }
-        let response: DismissResponse = try await profileStore.executeIsolated(context: context) { pinned in
-            try await apiClient.post(
-                baseURL: pinned.profile.baseURL,
+    public func dismissNotifications(ids: [String]) async throws -> InboxDismissResult {
+        try await profileStore.executeIsolated { context in
+            guard context.profile.scope != .readonly else {
+                throw DomainError.serverRefused(
+                    code: "mobile_readonly",
+                    message: "보기 전용으로 연결된 기기에서는 알림을 치울 수 없습니다."
+                )
+            }
+            let response: DismissInboxResponseDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
                 path: "/api/inbox/dismiss",
-                body: DismissBody(ids: [id]),
-                bearerToken: pinned.token
+                body: DismissInboxRequestDTO(ids: ids),
+                bearerToken: context.token
             )
-        }
-        if let skipped = response.skippedAfIds, skipped.contains(id) {
-            throw DomainError.serverRefused(
-                code: "af_inbox_read_only",
-                message: "작업 원장에서 관리하는 알림은 여기서 숨길 수 없습니다."
+            return InboxDismissResult(
+                updated: response.updated ?? 0,
+                skippedAfIds: response.skippedAfIds ?? []
             )
         }
     }

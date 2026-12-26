@@ -87,8 +87,11 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .environment(\.naraSheetCoordinator, router.sheetCoordinator)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope { router.reconcileProjects([]) }
+            if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
+                router.reconcileProjects([])
+            }
             projectNotes.select(scope)
         }
     }
@@ -135,6 +138,11 @@ public struct RootView: View {
     private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
         let project = stores.projects.state.projects.first { $0.id == projectId }
         let session = project?.sessions.first { $0.id == sessionId }
+        router.recordLastProjectSession(
+            hostId: stores.connection.state.activeProfile?.id,
+            projectId: projectId,
+            sessionId: sessionId
+        )
         router.push(
             .projectSession(
                 projectId: projectId,
@@ -163,6 +171,11 @@ public struct RootView: View {
             unreadCount: stores.notifications.state.unreadCount,
             onOpen: open,
             onOpenSession: { session, project in
+                router.recordLastProjectSession(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projectId: project.id,
+                    sessionId: session.id
+                )
                 router.push(
                     .projectSession(
                         projectId: project.id,
@@ -174,6 +187,7 @@ public struct RootView: View {
             },
             onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
                 guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
+                router.markStartupRestoreHandled(for: stores.connection.state.activeProfile?.id)
                 stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
                 stores.orchestrator.send(.attachMaterial(draft))
                 selection.wrappedValue = nil
@@ -320,8 +334,37 @@ public struct RootView: View {
             }
         }
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
-        .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
-            router.reconcileProjects(Set(ids))
+        .onChange(of: stores.projects.state.projects, initial: true) { _, projects in
+            router.reconcileProjects(Set(projects.map(\.id)))
+            if stores.projects.state.loadedRevision > 0 {
+                router.markHostProjectsLoaded(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projects: projects
+                )
+            }
+        }
+        .onChange(of: stores.projects.state.loadedRevision, initial: true) { _, revision in
+            guard revision > 0 else { return }
+            router.markHostProjectsLoaded(
+                hostId: stores.connection.state.activeProfile?.id,
+                projects: stores.projects.state.projects
+            )
+        }
+        .onChange(of: router.selectedTab) { _, tab in
+            if tab == .home {
+                router.openLastProjectSessionIfNeeded(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projects: stores.projects.state.projects
+                )
+            }
+        }
+        .onChange(of: router.homePath.isEmpty) { _, isEmpty in
+            if isEmpty, router.selectedTab == .home {
+                router.openLastProjectSessionIfNeeded(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projects: stores.projects.state.projects
+                )
+            }
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(
@@ -391,8 +434,14 @@ public struct RootView: View {
             }
             #endif
         }
-        .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in openPendingAppLink() }
-        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in openPendingAppLink() }
+        .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in
+            router.activeHostId = stores.connection.state.activeProfile?.id
+            openPendingAppLink()
+        }
+        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in
+            router.activeHostId = stores.connection.state.activeProfile?.id
+            openPendingAppLink()
+        }
         .alert(
             "링크를 열 수 없습니다",
             isPresented: Binding(get: { router.linkNotice != nil }, set: { if !$0 { router.linkNotice = nil } })
@@ -422,12 +471,20 @@ public struct RootView: View {
                 stores.bots.send(.load)
             }
         }
-        .onChange(of: stores.connection.state.activeProfile?.id) { previousProfileId, nextProfileId in
-            if previousProfileId != nil { router.leavePreviousComputer() }
-            stores.projects.send(.loaded([]))
-            if nextProfileId != nil { stores.projects.send(.load) }
+        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { previousProfileId, nextProfileId in
+            router.activeHostId = nextProfileId
+            if previousProfileId != nil, previousProfileId != nextProfileId {
+                router.leavePreviousComputer()
+                router.resetStartupRestore(for: nextProfileId)
+            }
+            if previousProfileId != nextProfileId {
+                stores.projects.send(.resetForConnectionChange)
+            }
+            if nextProfileId != nil, previousProfileId != nextProfileId {
+                stores.projects.send(.load)
+            }
             stores.syncConnectionBoundary()
-            if nextProfileId != nil {
+            if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
                 stores.bots.send(.loadResumableSessions)
@@ -457,6 +514,32 @@ public struct RootView: View {
             for await _ in stores.roomRealtimeClient.streamInboxEvents() {
                 if Task.isCancelled { break }
                 stores.notifications.send(.load)
+            }
+        }
+        .task(id: stores.connection.state.activeProfile?.id) {
+            guard let hostId = stores.connection.state.activeProfile?.id else {
+                stores.hostResources.send(.syncActiveHost(hostId: nil))
+                return
+            }
+            stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
+                switch event {
+                case .changed(let payload):
+                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
+                case .reconnected:
+                    stores.hostResources.send(.reconnected)
+                case .disconnected:
+                    stores.hostResources.send(.setOffline(true))
+                }
+            }
+        }
+        .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
+            let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
+            stores.hostResources.send(.setOffline(offline))
+        }
+        .onChange(of: stores.connection.state.requiresRepair) { _, requiresRepair in
+            if requiresRepair {
+                stores.hostResources.send(.setOffline(true))
             }
         }
         .background(
@@ -517,23 +600,29 @@ public struct RootView: View {
         if hasTopShellBanner {
             VStack(spacing: 0) {
                 if stores.connection.state.requiresRepair {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text("세션 인증이 만료되었습니다")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                            Text("자동 새로고침을 멈췄습니다. 기기를 다시 연결해 주세요.")
-                                .font(AgentFlowFont.xxxs)
-                                .opacity(0.85)
-                        }
-                        Spacer(minLength: 0)
-                        Button("다시 연결") {
-                            router.isPairingPresented = true
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
-                    }
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2)
-                    .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+                    NaraNote(
+                        message: NaraCopy.connectionExpired,
+                        tone: .failed,
+                        actionTitle: NaraCopy.reconnect,
+                        actionIdentifier: "connection-expired-reconnect",
+                        onAction: { router.isPairingPresented = true }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("connection-expired-note")
+                } else if !stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil {
+                    NaraNote(
+                        message: NaraCopy.offline,
+                        tone: .offline,
+                        actionTitle: NaraCopy.reconnect,
+                        actionIdentifier: "connection-offline-retry",
+                        onAction: { stores.refreshAll() }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("connection-offline-note")
                 }
                 HostModeBannerView(
                     state: stores.hostMode.state,
@@ -545,10 +634,26 @@ public struct RootView: View {
         AccountFailoverToastHost(store: stores.accountFailover) {
             router.push(.settings)
         }
+        HostResourcesSheetHostView(
+            store: stores.hostResources,
+            currentProjectId: currentHostProjectId
+        )
+    }
+
+    private var currentHostProjectId: String? {
+        HostResourcesScopeResolver.currentProjectId(
+            selectedTab: router.selectedTab,
+            homePath: router.homePath,
+            confirmationsPath: router.confirmationsPath,
+            projectsPath: router.projectsPath,
+            botsPath: router.botsPath,
+            projectDetailId: router.projectDetailId
+        )
     }
 
     private var hasTopShellBanner: Bool {
         stores.connection.state.requiresRepair
+            || (!stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil)
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
@@ -623,7 +728,8 @@ public struct RootView: View {
                         projectName,
                         created.id
                     )
-                }
+                },
+                hostResourcesStore: stores.hostResources
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
@@ -639,6 +745,11 @@ public struct RootView: View {
                     : [:],
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
+                    router.recordLastProjectSession(
+                        hostId: stores.connection.state.activeProfile?.id,
+                        projectId: projectId,
+                        sessionId: created.id
+                    )
                     stores.projects.send(.load)
                     router.replace(
                         .newProjectSession(projectId: projectId, projectName: projectName),
@@ -955,6 +1066,12 @@ public struct RootView: View {
             )
             NotificationsView(
                 store: stores.notifications,
+                canDismiss: profile?.scope == .standard && !stores.connection.state.requiresRepair,
+                isOffline: profile == nil
+                    || stores.connection.state.requiresRepair
+                    || (stores.connection.state.health == nil
+                        && !stores.connection.state.isCheckingHealth
+                        && stores.connection.state.errorMessage != nil),
                 canMutate: canMutate,
                 mutationBlockedReason: blockedReason
             ) { item in

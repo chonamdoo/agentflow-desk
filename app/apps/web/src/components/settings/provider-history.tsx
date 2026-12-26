@@ -32,7 +32,7 @@ export function ProviderHistorySettings() {
   return (
     <SettingsSection
       title="Provider apps"
-      description="Some providers' own apps list every conversation on this machine as yours. AgentFlow keeps the sessions it starts out of those lists."
+      description="Some providers' own apps list every conversation on this machine as yours. Nara keeps the sessions it starts out of those lists."
     >
       {withHistory.map((p) => (
         <HideHistoryRow key={p.id} provider={p} />
@@ -45,8 +45,8 @@ function HideHistoryRow({ provider }: { provider: ProviderInfo }) {
   const [open, setOpen] = useState(false);
   return (
     <SettingRow
-      label={`Hide AgentFlow's sessions from the ${provider.displayName} app`}
-      help="New sessions are hidden when each turn ends. This hides the ones from before: only sessions AgentFlow started, never your own. They are archived, not deleted, and AgentFlow can still resume them."
+      label={`Hide Nara's sessions from the ${provider.displayName} app`}
+      help="New sessions are hidden when each turn ends. This hides the ones from before: only sessions Nara started, never your own. They are archived, not deleted, and Nara can still resume them."
     >
       <Button size="xs" variant="outline" onClick={() => setOpen(true)}>
         <EyeOff /> Review
@@ -74,9 +74,9 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
     <Dialog open onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="sm:max-w-xl" data-testid="hide-provider-history">
         <DialogHeader>
-          <DialogTitle>Hide AgentFlow's sessions from {app}</DialogTitle>
+          <DialogTitle>Hide Nara's sessions from {app}</DialogTitle>
           <DialogDescription>
-            Only sessions AgentFlow started, found by its own record of them. They are archived in{" "}
+            Only sessions Nara started, found by its own record of them. They are archived in{" "}
             {app}, not deleted.
           </DialogDescription>
         </DialogHeader>
@@ -100,18 +100,18 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
           </div>
         ) : preview.isPending ? (
           <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" /> Looking for AgentFlow's sessions in {app}...
+            <Loader2 className="size-4 animate-spin" /> Looking for Nara's sessions in {app}...
           </p>
         ) : preview.isError ? (
           <p className="text-[13px] text-status-failed">{preview.error.message}</p>
         ) : entries.length === 0 ? (
           <p className="text-[13px] text-muted-foreground">
-            None of AgentFlow's sessions are listed in {app}.
+            None of Nara's sessions are listed in {app}.
           </p>
         ) : (
           <div className="space-y-2">
             <p className="text-[13px]">
-              {plural(entries.length, "session")} AgentFlow started{" "}
+              {plural(entries.length, "session")} Nara started{" "}
               {entries.length === 1 ? "is" : "are"} listed in {app}:
             </p>
             <ul
