@@ -175,6 +175,14 @@ impl SessionSubscription {
         }
     }
 
+    pub async fn wait_revoked(&mut self) {
+        let deadline = tokio::time::Instant::from_std(self.expires_at);
+        tokio::select! {
+            _ = self.active.wait_for(|active| !*active) => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         *self.active.borrow() && self.expires_at > Instant::now()
     }
