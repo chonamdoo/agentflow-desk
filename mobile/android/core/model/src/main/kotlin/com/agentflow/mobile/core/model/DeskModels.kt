@@ -33,6 +33,7 @@ data class BotSummary(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
     @kotlinx.serialization.Transient val hasServerSlug: Boolean = false,
 ) {
     val isPaused: Boolean
@@ -579,9 +580,12 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val liveSurfaceAvailable: Boolean = false,
+    val sideChatAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
     val followupsEnabled: Boolean = true,
     val followupsSendOnClick: Boolean = false,
+    val knownSessionIds: Set<String>? = null,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -884,13 +888,18 @@ data class ProjectSessionSummary(
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
-    val isSideChat: Boolean = false,
+    val parentSessionId: String? = null,
+    val forkKind: String? = null,
+    val archivedAt: String? = null,
 ) {
+    val isSideChat: Boolean
+        get() = forkKind.equals("side_chat", ignoreCase = true)
+
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
 
     val isArchived: Boolean
-        get() = status.trim().equals("archived", ignoreCase = true)
+        get() = !archivedAt.isNullOrBlank() || status.trim().equals("archived", ignoreCase = true)
 
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
@@ -964,6 +973,19 @@ data class ProjectSessionMessage(
 }
 
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
+
+fun formatReplyQuote(text: String, maxChars: Int = 280): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+    val clipped = if (trimmed.length > maxChars) trimmed.take(maxChars).trimEnd() + "…" else trimmed
+    return clipped.lineSequence().joinToString("\n") { line -> "> $line" }
+}
+
+fun appendQuotedReply(draft: String, replyText: String, maxChars: Int = 280): String {
+    val quote = formatReplyQuote(replyText, maxChars)
+    if (quote.isEmpty()) return draft
+    return if (draft.isEmpty()) quote else "$draft\n\n$quote"
+}
 
 fun isRustWhitespace(c: Char): Boolean = when (c) {
     in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
@@ -1123,6 +1145,8 @@ data class ProjectSessionDetail(
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
     val activeTodoPlan: ActiveTodoPlan? = null,
     val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),

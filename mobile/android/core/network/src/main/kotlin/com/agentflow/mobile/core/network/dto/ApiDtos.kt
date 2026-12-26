@@ -78,6 +78,7 @@ data class BotDto(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
 )
 
 @Serializable
@@ -327,6 +328,19 @@ data class SessionForkedFromDto(
 )
 
 @Serializable
+data class SideChatRequestDto(
+    val question: String? = null,
+    val turnId: String? = null,
+)
+
+@Serializable
+data class SideChatResponseDto(
+    val sessionId: String = "",
+    val session: SessionDto? = null,
+    val seq: Long? = null,
+)
+
+@Serializable
 data class SessionDto(
     val id: String,
     val projectId: String? = null,
@@ -379,19 +393,6 @@ data class SendNowQueueResponseDto(
 )
 
 @Serializable
-data class SideChatRequestDto(
-    val question: String? = null,
-    val turnId: String? = null,
-)
-
-@Serializable
-data class SideChatResponseDto(
-    val sessionId: String = "",
-    val session: SessionDto? = null,
-    val seq: Long? = null,
-)
-
-@Serializable
 data class SessionItemDto(
     val sessionId: String = "",
     val threadId: String = "",
@@ -421,6 +422,24 @@ data class SessionDetailResponseDto(
     val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
     val activeTodoPlan: JsonElement? = null,
+)
+
+@Serializable
+data class SessionFocusedTurnDto(
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+)
+
+@Serializable
+data class SessionWindowResponseDto(
+    val session: SessionDto? = null,
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+    val focused: SessionFocusedTurnDto? = null,
+    val earlierTurns: Int = 0,
+    val hasMoreTurns: Boolean = false,
 )
 
 @Serializable
@@ -1347,9 +1366,18 @@ data class RevokeDeviceResponseDto(
 )
 
 @Serializable
+data class PushQuietHoursDto(
+    val enabled: Boolean,
+    val start: String,
+    val end: String,
+    val timezone: String,
+)
+
+@Serializable
 data class PushTokenRequestDto(
     val platform: String,
     val token: String,
+    val quietHours: PushQuietHoursDto? = null,
 )
 
 @Serializable

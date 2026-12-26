@@ -175,9 +175,10 @@ public final class AppStores {
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
     let botRepo: any BotRepository
     private let evidenceRepo: any EvidenceRepository
-    private let pushRepo: any PushRegistrationRepository
+    private let pushSync: PushRegistrationCoordinator
     private let qaRepo: any QaRepository
     private let clearRealtimeConnectionId: @Sendable () -> Void
+    let searchHitSessionStore: @MainActor (@escaping SessionDetailFetch) -> ProjectSessionStore
     private var connectionBoundary = ConnectionBoundaryTracker()
     private var lastBotScope: MobileScope?
     private var inboxBoundary: InboxBoundaryTracker
@@ -398,7 +399,8 @@ public final class AppStores {
         self.composerModelRepository = container.liveRepository()
         self.botRepo = botRepo
         self.evidenceRepo = evidenceRepo
-        self.pushRepo = pushRepo
+        let pushSync = PushRegistrationCoordinator(pushRepo: pushRepo)
+        self.pushSync = pushSync
         self.qaRepo = qaRepo
         self.appUpdates = AppUpdateStoreFactory.make()
         self.networkReachability = NetworkReachabilityObserver()
@@ -418,7 +420,8 @@ public final class AppStores {
             deviceRepo: deviceRepo,
             pushRepo: pushRepo,
             signer: signer,
-            pairRemoteHost: pairRemoteHost
+            pairRemoteHost: pairRemoteHost,
+            pushSync: pushSync
         )
         self.connection = connection
         self.inboxBoundary = InboxBoundaryTracker(connection.state)
@@ -584,13 +587,6 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
-                case .fetchRunDiff(let runId):
-                    do {
-                        dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(Self.errorMessage(error))"))
-                    }
                 case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill):
                     do {
                         let result = try await botRepo.sendBotChatMessage(
@@ -747,13 +743,16 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
-                case .postBrowserWallResolve(let botId, let action, let runId):
+                case .postBrowserWallResolve(let botId, let action, let runId, let wallAt):
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         try await botRepo.resolveBrowserWall(botId: botId, action: action, runId: runId)
-                        dispatch(.browserWallResolved(botId: botId))
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.browserWallResolved(botId: botId, runId: runId, wallAt: wallAt))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(Self.errorMessage(error))"))
+                        dispatch(.browserWallFailed(botId: botId, runId: runId, wallAt: wallAt, message: Self.errorMessage(error)))
                     }
                 case .fetchResumableSessions:
                     do {
@@ -925,12 +924,17 @@ public final class AppStores {
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]
                     do {
-                        let (incoming, context) = try await roomRepo.loadRoom(roomId: roomId)
-                        let page = try? await botRepo.fetchRoomMessagesPage(
-                            roomId: roomId,
-                            beforeSeq: nil,
-                            limit: RoomDetailState.defaultMessagePageSize
-                        )
+                        func fetchFirstPage() async -> RoomMessagesPage? {
+                            try? await botRepo.fetchRoomMessagesPage(
+                                roomId: roomId,
+                                beforeSeq: nil,
+                                limit: RoomDetailState.defaultMessagePageSize
+                            )
+                        }
+                        async let roomTask = roomRepo.loadRoom(roomId: roomId)
+                        async let pageTask = fetchFirstPage()
+                        let (incoming, context) = try await roomTask
+                        let page = await pageTask
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
                         guard connection == selfRoomConnection.current else { return }
@@ -1190,12 +1194,22 @@ public final class AppStores {
         }
         self.projects = projectsStore
 
-        self.projectSession = Self.makeProjectSessionStore(
+        let sharedSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
             currentHost: currentHost,
             notifyIfUnauthorized: notifyIfUnauthorized,
             onClearRealtimeConnectionId: clearRealtimeConnectionId
         )
+        self.projectSession = sharedSession
+        self.searchHitSessionStore = Self.searchHitStores(sharingDraftsWith: sharedSession) { fetchDetail in
+            Self.makeProjectSessionStore(
+                projectRepo: projectRepo,
+                currentHost: currentHost,
+                notifyIfUnauthorized: notifyIfUnauthorized,
+                onClearRealtimeConnectionId: clearRealtimeConnectionId,
+                fetchDetail: fetchDetail
+            )
+        }
 
         let haltStore = Self.makeHaltStore(
             estopRepo: estopRepo,
@@ -1337,10 +1351,13 @@ public final class AppStores {
 
         self.notifications = NotificationsStore(initialState: NotificationsState(), reducer: NotificationsReducer()) { effect, dispatch in
             let token = access.begin()
+            let hostId = currentHost()
             Task {
                 switch effect {
                 case .restoreReadIds:
+                    guard access.isCurrent(token) else { return }
                     dispatch(.readIdsRestored(readStore.load()))
+                    dispatch(.lastReadRestored(readStore.loadLastRead(hostId: hostId)))
                 case .fetchNotifications(let generation):
                     guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
@@ -1358,6 +1375,8 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .persistLastRead(let date):
+                    readStore.saveLastRead(date, hostId: hostId)
                 case .dismissNotification(let id):
                     guard access.isCurrent(token) else { return }
                     do {
@@ -1377,12 +1396,22 @@ public final class AppStores {
             }
         }
 
+        @MainActor final class UsageFetchBox { var activeFetch: Task<Void, Never>? }
+        let usageFetchBox = UsageFetchBox()
         self.usage = UsageStore(initialState: UsageState(), reducer: UsageReducer()) { effect, send in
             let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchUsage:
-                    do { dispatch(.loaded(try await usageRepo.fetchUsage(now: Date()))) } catch { dispatch(.loadFailed(Self.errorMessage(error))) }
+            switch effect {
+            case .fetchUsage:
+                usageFetchBox.activeFetch?.cancel()
+                usageFetchBox.activeFetch = Task {
+                    do {
+                        let overview = try await usageRepo.fetchUsage(now: Date())
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loaded(overview))
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loadFailed(Self.errorMessage(error)))
+                    }
                 }
             }
         }
@@ -1397,22 +1426,7 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
-            let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
-                    let prs = await MainActor.run { board.state.pullRequests }
-                    do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
-                    } catch {
-                        dispatch(.loadFailed(Self.errorMessage(error)))
-                    }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
-                }
-            }
-        }
+        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,
@@ -1630,6 +1644,7 @@ public final class AppStores {
         if shouldReset {
             clearRealtimeConnectionId()
             checklistConnection.current += 1
+            pushSync.reset()
             Self.resetStoresForConnectionBoundary(
                 bots: bots,
                 orchestrator: orchestrator,
@@ -1748,6 +1763,7 @@ public final class AppStores {
         connection.send(.load)
         syncConnectionBoundary()
         syncSessionScope()
+        syncPushRegistration()
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
@@ -1864,9 +1880,20 @@ public final class AppStores {
 
     private func pushTokenArrived(_ result: Result<String, DomainError>) {
         switch result {
-        case .success(let token): registerPush(token: token)
+        case .success: syncPushRegistration()
         case .failure(let error): connection.send(.pushRegistration(.failed(Self.errorMessage(error))))
         }
+    }
+
+    public func syncPushRegistration() {
+        let scope = HostScope { [connection] in connection.state.computerKey }
+        let dispatchForHost = scope.limit { [connection] intent in connection.send(intent) }
+        pushSync.sync(
+            connectionState: connection.state,
+            onRegistered: { dispatchForHost(.pushRegistration(.registered)) },
+            onUnauthorized: { dispatchForHost(.sessionUnauthorized) },
+            onFailed: { message in dispatchForHost(.pushRegistration(.failed(message))) }
+        )
     }
 
     public static func shouldAutoRegisterBiometricKey(
@@ -2011,8 +2038,10 @@ public final class AppStores {
         projectRepo: any ProjectRepository,
         currentHost: @escaping @MainActor () -> String? = { "default" },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
-        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {}
+        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {},
+        fetchDetail: (@Sendable (String) async throws -> ProjectSessionDetail)? = nil
     ) -> ProjectSessionStore {
+        let loadDetail = fetchDetail ?? { try await projectRepo.fetchSessionDetail(sessionId: $0) }
         @MainActor final class FetchTaskBox {
             var activeFetch: Task<Void, Never>?
         }
@@ -2027,7 +2056,7 @@ public final class AppStores {
                 fetchBox.activeFetch = Task {
                     guard !Task.isCancelled else { return }
                     do {
-                        let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
+                        let detail = try await loadDetail(sessionId)
                         guard !Task.isCancelled else { return }
                         dispatch(.loaded(detail, generation: generation))
                     } catch is CancellationError {
@@ -2053,17 +2082,22 @@ public final class AppStores {
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
-            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
+            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments, let clientMessageId):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: nil
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: nil,
+                                quoteRefs: [],
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(
@@ -2071,22 +2105,28 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
                 }
-            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef):
+            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef, let clientMessageId):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: materialRef
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef,
+                                quoteRefs: [],
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(
@@ -2094,7 +2134,8 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
@@ -2111,17 +2152,19 @@ public final class AppStores {
             ):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: materialRef,
-                            quoteRefs: quoteRefs,
-                            excludeMemoryIds: [],
-                            clientMessageId: clientMessageId
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef,
+                                quoteRefs: quoteRefs,
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         let recallRefusal: ConversationRecallBlockReason? =
@@ -2139,7 +2182,8 @@ public final class AppStores {
                                 message: displayMessage,
                                 sendToken: sendToken,
                                 refusal: MaterialSendRefusalKind.parse(error: error),
-                                recallRefusal: recallRefusal
+                                recallRefusal: recallRefusal,
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
@@ -2278,10 +2322,29 @@ public final class AppStores {
         signer: any BiometricSigner,
         pairRemoteHost: PairRemoteHostUseCase
     ) -> ConnectionStore {
+        makeConnectionStore(
+            connectionRepo: connectionRepo,
+            deviceRepo: deviceRepo,
+            pushRepo: pushRepo,
+            signer: signer,
+            pairRemoteHost: pairRemoteHost,
+            pushSync: nil
+        )
+    }
+
+    static func makeConnectionStore(
+        connectionRepo: any ConnectionRepository,
+        deviceRepo: any DeviceRepository,
+        pushRepo: any PushRegistrationRepository,
+        signer: any BiometricSigner,
+        pairRemoteHost: PairRemoteHostUseCase,
+        pushSync: PushRegistrationCoordinator?
+    ) -> ConnectionStore {
         @MainActor final class ConnectionRef {
             weak var store: ConnectionStore?
         }
         let connectionRef = ConnectionRef()
+        let resolvedPushSync = pushSync ?? PushRegistrationCoordinator(pushRepo: pushRepo)
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
             let scope = HostScope { connectionRef.store?.state.computerKey }
             let dispatchForHost = scope.limit(dispatch)
@@ -2303,6 +2366,7 @@ public final class AppStores {
                                 return ConnectionReducer.shouldCommitPairing(state: currentState, attemptId: attemptId)
                             }
                         )
+                        resolvedPushSync.reset()
                         dispatch(.pairingSucceeded(profile, attemptId: attemptId))
                     } catch is CancellationError {
                         break
@@ -2312,14 +2376,20 @@ public final class AppStores {
                 case .activateProfile(let id):
                     do {
                         _ = try await connectionRepo.selectProfile(id: id)
+                        resolvedPushSync.reset()
                         dispatch(.profileSelected(id))
                     } catch {
                         dispatch(.profileActionFailed("컴퓨터를 전환하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .removeProfile(let id):
                     do {
+                        let previousActiveId = await connectionRepo.activeProfile()?.id
                         try await connectionRepo.deleteProfile(id: id)
-                        dispatch(.profileDeleted(id, activeId: await connectionRepo.activeProfile()?.id))
+                        let nextActiveId = await connectionRepo.activeProfile()?.id
+                        if id == previousActiveId || nextActiveId != previousActiveId {
+                            resolvedPushSync.reset()
+                        }
+                        dispatch(.profileDeleted(id, activeId: nextActiveId))
                     } catch {
                         dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(Self.errorMessage(error))"))
                     }
@@ -2356,18 +2426,14 @@ public final class AppStores {
                         dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe), attemptId: attemptId))
                     }
                 case .registerPendingPush:
-                    if let token = PushTokenCenter.shared.currentToken {
-                        do {
-                            try await pushRepo.registerApnsToken(token)
-                            dispatchForHost(.pushRegistration(.registered))
-                        } catch DomainError.noActiveProfile {
-                            break
-                        } catch DomainError.unauthorized {
-                            dispatchForHost(.sessionUnauthorized)
-                        } catch {
-                            dispatchForHost(.pushRegistration(.failed(Self.errorMessage(error))))
-                        }
-                    } else if await NotificationPermission.isAuthorized() {
+                    if let state = connectionRef.store?.state, PushTokenCenter.shared.currentToken != nil {
+                        resolvedPushSync.sync(
+                            connectionState: state,
+                            onRegistered: { dispatchForHost(.pushRegistration(.registered)) },
+                            onUnauthorized: { dispatchForHost(.sessionUnauthorized) },
+                            onFailed: { message in dispatchForHost(.pushRegistration(.failed(message))) }
+                        )
+                    } else if PushTokenCenter.shared.currentToken == nil, await NotificationPermission.isAuthorized() {
                         await MainActor.run {
                             PushTokenCenter.requestRemoteRegistration()
                         }
@@ -2376,6 +2442,7 @@ public final class AppStores {
                     do {
                         try await deviceRepo.revokeCurrentDevice()
                         try await connectionRepo.deleteProfile(id: profileId)
+                        resolvedPushSync.reset()
                         dispatch(.disconnected(profileId))
                     } catch {
                         dispatch(.disconnectFailed("연결을 해제하지 못했습니다: \(Self.errorMessage(error))"))
@@ -2394,6 +2461,7 @@ public final class AppStores {
                             )
                         }
                         try await connectionRepo.deleteProfile(id: profileId)
+                        resolvedPushSync.reset()
                         dispatch(.disconnected(profileId))
                     } catch {
                         dispatch(.signOutFailed("로그아웃하지 못했습니다: \(Self.errorMessage(error))"))
@@ -2435,21 +2503,147 @@ public final class AppStores {
             }
         }
     }
+}
 
-    /// Hands the APNs token to the connected Desk. Without a connection the token stays held and
-    /// goes out after pairing; the status is `.registered` only after the Desk accepted it.
-    private func registerPush(token: String) {
-        let send = HostScope { [connection] in connection.state.computerKey }.limit(connection.send)
-        Task { [pushRepo] in
-            do {
-                try await pushRepo.registerApnsToken(token)
-                send(.pushRegistration(.registered))
-            } catch DomainError.noActiveProfile {
-                return
-            } catch DomainError.unauthorized {
-                send(.sessionUnauthorized)
-            } catch {
-                send(.pushRegistration(.failed(Self.errorMessage(error))))
+struct PushSyncKey: Sendable, Equatable {
+    let profileId: String
+    let environmentId: String?
+    let pairedGeneration: UInt64
+    let token: String
+    let quietHours: QuietHoursSchedule
+}
+
+@MainActor
+final class PushRegistrationCoordinator {
+    private let pushRepo: any PushRegistrationRepository
+    private let defaults: UserDefaults
+    private let tokenProvider: () -> String?
+    private let timeZoneProvider: () -> String
+    private var epoch: UInt64 = 0
+    private var lastSyncedKey: PushSyncKey?
+    private var inFlightKey: PushSyncKey?
+    private var pendingKey: PushSyncKey?
+    private var activeTask: Task<Void, Never>?
+
+    init(
+        pushRepo: any PushRegistrationRepository,
+        defaults: UserDefaults = .standard,
+        tokenProvider: @escaping () -> String? = { PushTokenCenter.shared.currentToken },
+        timeZoneProvider: @escaping () -> String = { TimeZone.autoupdatingCurrent.identifier }
+    ) {
+        self.pushRepo = pushRepo
+        self.defaults = defaults
+        self.tokenProvider = tokenProvider
+        self.timeZoneProvider = timeZoneProvider
+    }
+
+    var lastSentKey: PushSyncKey? { lastSyncedKey }
+
+    func reset() {
+        epoch &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        lastSyncedKey = nil
+        inFlightKey = nil
+        pendingKey = nil
+    }
+
+    func sync(
+        connectionState: ConnectionState,
+        onRegistered: @escaping @MainActor () -> Void,
+        onUnauthorized: @escaping @MainActor () -> Void,
+        onFailed: @escaping @MainActor (String) -> Void
+    ) {
+        guard !connectionState.requiresRepair,
+              let profile = connectionState.activeProfile,
+              let token = tokenProvider() else {
+            return
+        }
+        let key = PushSyncKey(
+            profileId: profile.id,
+            environmentId: profile.environmentId,
+            pairedGeneration: connectionState.pairedGeneration,
+            token: token,
+            quietHours: DevicePreferences.quietHoursSchedule(defaults, timeZoneIdentifier: timeZoneProvider())
+        )
+        let existingSession = inFlightKey ?? lastSyncedKey
+        if let existingSession,
+           (existingSession.profileId != key.profileId
+               || existingSession.environmentId != key.environmentId
+               || existingSession.pairedGeneration != key.pairedGeneration) {
+            reset()
+        }
+        if inFlightKey != nil {
+            pendingKey = (inFlightKey == key) ? nil : key
+            return
+        }
+        if lastSyncedKey == key {
+            return
+        }
+        start(
+            key: key,
+            onRegistered: onRegistered,
+            onUnauthorized: onUnauthorized,
+            onFailed: onFailed
+        )
+    }
+
+    private func start(
+        key: PushSyncKey,
+        onRegistered: @escaping @MainActor () -> Void,
+        onUnauthorized: @escaping @MainActor () -> Void,
+        onFailed: @escaping @MainActor (String) -> Void
+    ) {
+        let requestEpoch = epoch
+        inFlightKey = key
+        activeTask = Task { @MainActor [weak self, pushRepo] in
+            guard let self else { return }
+            var currentKey = key
+            while true {
+                guard self.epoch == requestEpoch, !Task.isCancelled else { return }
+                self.inFlightKey = currentKey
+                do {
+                    try await pushRepo.registerApnsToken(currentKey.token, quietHours: currentKey.quietHours)
+                    guard self.epoch == requestEpoch, !Task.isCancelled else { return }
+                    self.lastSyncedKey = currentKey
+                    self.inFlightKey = nil
+                    if let next = self.pendingKey {
+                        self.pendingKey = nil
+                        if next != self.lastSyncedKey {
+                            currentKey = next
+                            continue
+                        }
+                    }
+                    self.activeTask = nil
+                    onRegistered()
+                    return
+                } catch is CancellationError {
+                    return
+                } catch DomainError.noActiveProfile {
+                    guard self.epoch == requestEpoch else { return }
+                    self.inFlightKey = nil
+                    self.pendingKey = nil
+                    self.activeTask = nil
+                    return
+                } catch DomainError.unauthorized {
+                    guard self.epoch == requestEpoch else { return }
+                    self.reset()
+                    onUnauthorized()
+                    return
+                } catch {
+                    guard self.epoch == requestEpoch, !Task.isCancelled else { return }
+                    self.inFlightKey = nil
+                    self.lastSyncedKey = nil
+                    if let next = self.pendingKey, next != currentKey {
+                        self.pendingKey = nil
+                        currentKey = next
+                        continue
+                    }
+                    self.pendingKey = nil
+                    self.activeTask = nil
+                    onFailed(UserFacingCopy.errorMessageKo(error))
+                    return
+                }
             }
         }
     }

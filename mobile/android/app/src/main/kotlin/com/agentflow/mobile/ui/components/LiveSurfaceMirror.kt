@@ -1,0 +1,618 @@
+package com.agentflow.mobile.ui.components
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.LiveSurfaceConstants
+import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
+import com.agentflow.mobile.core.model.LiveSurfaceKey
+import com.agentflow.mobile.core.model.formatLiveSurfaceTime
+import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private class DecodedLiveSurfaceFrame(
+    val generation: Long,
+    val frameSeq: Long,
+    val bitmap: Bitmap?,
+)
+
+@Composable
+internal fun LiveSurfaceChip(
+    state: LiveSurfaceUiState,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!state.available || state.surfaces.isEmpty()) return
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.pill)
+    val accent = when {
+        state.isDisconnected -> tokens.failed
+        state.isReconnecting -> tokens.running
+        else -> tokens.fg
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+        horizontalArrangement = Arrangement.Start,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(shape)
+                .background(tokens.s2, shape)
+                .border(AgentFlowBorder.hairline, tokens.line2, shape)
+                .clickable(role = Role.Button, onClick = onOpen)
+                .heightIn(min = NaraTouchMetrics.touchTarget)
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u)
+                .testTag("live-surface-chip"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        ) {
+            Icon(
+                imageVector = DsIcons.Device,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            )
+            Text(
+                text = state.chipLabel,
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun LiveSurfaceMirrorOverlay(
+    state: LiveSurfaceUiState,
+    frameBytes: ByteArray?,
+    onClose: () -> Unit,
+    onSwitchSurface: (String) -> Unit,
+    onReconnect: () -> Unit,
+    onClaimControl: () -> Unit,
+    onReleaseControl: () -> Unit,
+    onTap: (x: Double, y: Double) -> Unit,
+    onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onKey: (LiveSurfaceKey) -> Unit,
+    onToggleTextInput: (Boolean) -> Unit,
+    onEditTextDraft: (String) -> Unit,
+    onSubmitText: (isComposing: Boolean) -> Unit,
+    onCaptureScreenshot: () -> Unit,
+    onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
+    decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
+    if (!state.isOpen || state.activeSurface == null) return
+
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        LiveSurfaceMirrorContent(
+            state = state,
+            frameBytes = frameBytes,
+            onClose = onClose,
+            onSwitchSurface = onSwitchSurface,
+            onReconnect = onReconnect,
+            onClaimControl = onClaimControl,
+            onReleaseControl = onReleaseControl,
+            onTap = onTap,
+            onSwipe = onSwipe,
+            onKey = onKey,
+            onToggleTextInput = onToggleTextInput,
+            onEditTextDraft = onEditTextDraft,
+            onSubmitText = onSubmitText,
+            onCaptureScreenshot = onCaptureScreenshot,
+            onFrameRendered = onFrameRendered,
+            decodeDispatcher = decodeDispatcher,
+        )
+    }
+}
+
+@Composable
+internal fun LiveSurfaceMirrorContent(
+    state: LiveSurfaceUiState,
+    frameBytes: ByteArray?,
+    onClose: () -> Unit,
+    onSwitchSurface: (String) -> Unit,
+    onReconnect: () -> Unit,
+    onClaimControl: () -> Unit,
+    onReleaseControl: () -> Unit,
+    onTap: (x: Double, y: Double) -> Unit,
+    onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onKey: (LiveSurfaceKey) -> Unit,
+    onToggleTextInput: (Boolean) -> Unit,
+    onEditTextDraft: (String) -> Unit,
+    onSubmitText: (isComposing: Boolean) -> Unit,
+    onCaptureScreenshot: () -> Unit,
+    onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
+    decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
+    val active = state.activeSurface ?: return
+    val tokens = AgentFlowTokens.colors
+    var switcherOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var textFieldValue by remember(active.surfaceId) {
+        mutableStateOf(TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length)))
+    }
+    LaunchedEffect(state.textInputDraft) {
+        if (state.textInputDraft != textFieldValue.text) {
+            textFieldValue = TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length))
+        }
+    }
+    val canSwitch = state.surfaces.size > 1
+    val canControlNow = state.canSendControlInput
+    val canInteract = !state.isReadOnly && active.canControl &&
+        !state.isDisconnected && !state.isReconnecting
+    val showHome = canInteract && active.actions.home
+    val showBack = canInteract && active.actions.back
+    val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
+        !state.sensitiveRedacted && !state.isDisconnected && !state.isReconnecting
+    val header = state.latestFrameHeader
+    val frameGen = header?.generation
+    val frameSeq = header?.frameSeq
+    val hasBytes = frameBytes != null && frameBytes.isNotEmpty()
+    val currentOnFrameRendered by rememberUpdatedState(onFrameRendered)
+    var lastAckedFrame by remember(active.surfaceId) { mutableStateOf<Pair<Long, Long>?>(null) }
+    var decodedFrame by remember(active.surfaceId) { mutableStateOf<DecodedLiveSurfaceFrame?>(null) }
+    LaunchedEffect(frameGen, frameSeq, hasBytes, frameBytes) {
+        if (frameGen == null || frameSeq == null || !hasBytes || frameBytes == null) {
+            decodedFrame = null
+            return@LaunchedEffect
+        }
+        val decoded = withContext(decodeDispatcher) {
+            runCatching { BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size) }.getOrNull()
+        }
+        decodedFrame = DecodedLiveSurfaceFrame(
+            generation = frameGen,
+            frameSeq = frameSeq,
+            bitmap = decoded,
+        )
+        val id = frameGen to frameSeq
+        if (lastAckedFrame != id) {
+            lastAckedFrame = id
+            currentOnFrameRendered(frameGen, frameSeq)
+        }
+    }
+    val bitmap = decodedFrame?.takeIf {
+        header != null && it.generation == header.generation && it.frameSeq <= header.frameSeq
+    }?.bitmap
+    Surface(
+            modifier = Modifier.fillMaxSize().testTag("live-surface-overlay"),
+            color = tokens.bg,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                        .background(tokens.s1)
+                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    NaraHeadIconButton(
+                        icon = DsIcons.Close,
+                        contentDescription = "닫기",
+                        onClick = onClose,
+                        modifier = Modifier.testTag("live-surface-close"),
+                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                .clickable(enabled = canSwitch, role = Role.Button) { switcherOpen = true }
+                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
+                                .testTag("live-surface-switch"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(
+                                    text = active.displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = tokens.fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                active.subtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (canSwitch) {
+                                Icon(
+                                    imageVector = DsIcons.ChevronDown,
+                                    contentDescription = null,
+                                    tint = tokens.fg2,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = switcherOpen,
+                            onDismissRequest = { switcherOpen = false },
+                        ) {
+                            state.surfaces.forEach { item ->
+                                DropdownMenuItem(
+                                    text = { Text(item.displayName) },
+                                    onClick = {
+                                        switcherOpen = false
+                                        onSwitchSurface(item.surfaceId)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    if (showHome) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.TabHome,
+                            contentDescription = "홈",
+                            enabled = canInteract,
+                            onClick = { onKey(LiveSurfaceKey.HOME) },
+                            modifier = Modifier.testTag("live-surface-home"),
+                        )
+                    }
+                    if (showBack) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Back,
+                            contentDescription = "뒤로",
+                            enabled = canInteract,
+                            onClick = { onKey(LiveSurfaceKey.BACK) },
+                            modifier = Modifier.testTag("live-surface-back"),
+                        )
+                    }
+                    Box {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Dots,
+                            contentDescription = "더 보기",
+                            onClick = { moreOpen = true },
+                            modifier = Modifier.testTag("live-surface-more"),
+                        )
+                        DropdownMenu(
+                            expanded = moreOpen,
+                            onDismissRequest = { moreOpen = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("화면 캡처") },
+                                enabled = canCapture,
+                                onClick = {
+                                    moreOpen = false
+                                    onCaptureScreenshot()
+                                },
+                            )
+                            if (canInteract && active.actions.unicodeText) {
+                                DropdownMenuItem(
+                                    text = { Text("글자 입력") },
+                                    onClick = {
+                                        moreOpen = false
+                                        onToggleTextInput(true)
+                                    },
+                                )
+                            }
+                            if (canSwitch) {
+                                DropdownMenuItem(
+                                    text = { Text("기기 바꾸기") },
+                                    onClick = {
+                                        moreOpen = false
+                                        switcherOpen = true
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("닫기") },
+                                onClick = {
+                                    moreOpen = false
+                                    onClose()
+                                },
+                            )
+                        }
+                    }
+                }
+
+                if (state.isReconnecting || state.isDisconnected) {
+                    val lastFrameSuffix = formatLiveSurfaceTime(state.lastFrameAt)
+                        ?.let { " · 마지막 화면 $it" }.orEmpty()
+                    NaraNote(
+                        title = if (state.isReconnecting) "다시 연결하는 중" else "연결이 끊겼어요",
+                        reason = (state.errorMessage ?: "화면 연결 상태를 확인해 주세요.") + lastFrameSuffix,
+                        actionLabel = "다시 연결",
+                        onAction = onReconnect,
+                        isError = state.isDisconnected,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u)
+                            .testTag("live-surface-reconnect-banner"),
+                    )
+                } else if (!state.errorMessage.isNullOrBlank()) {
+                    NaraNote(
+                        title = "조작 안내",
+                        reason = state.errorMessage,
+                        isError = true,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u)
+                            .testTag("live-surface-error-notice"),
+                    )
+                }
+
+                if (state.sensitiveRedacted) {
+                    NaraNote(
+                        title = "민감한 화면 보호 중",
+                        reason = "인증 화면이 보여 잠시 가렸어요.",
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u)
+                            .testTag("live-surface-sensitive-notice"),
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s3u),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val aspect = (active.geometry?.aspectRatio ?: (9f / 19.5f)).coerceIn(0.3f, 3.0f)
+                    val frameShape = RoundedCornerShape(AgentFlowRadius.lg)
+                    Box(
+                        modifier = Modifier
+                            .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                            .clip(frameShape)
+                            .background(tokens.sunk, frameShape)
+                            .border(AgentFlowBorder.hairline, tokens.line, frameShape)
+                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
+                                if (canInteract) {
+                                    detectTapGestures { offset ->
+                                        val w = size.width.toDouble()
+                                        val h = size.height.toDouble()
+                                        if (w > 0.0 && h > 0.0) {
+                                            onTap(
+                                                (offset.x / w).coerceIn(0.0, 1.0),
+                                                (offset.y / h).coerceIn(0.0, 1.0),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
+                                if (canInteract) {
+                                    var dragStart = Offset.Zero
+                                    var dragEnd = Offset.Zero
+                                    var startedAtMs = 0L
+                                    detectDragGestures(
+                                        onDragStart = { start ->
+                                            dragStart = start
+                                            dragEnd = start
+                                            startedAtMs = System.currentTimeMillis()
+                                        },
+                                        onDrag = { change, _ ->
+                                            dragEnd = change.position
+                                            change.consume()
+                                        },
+                                        onDragEnd = {
+                                            val w = size.width.toDouble()
+                                            val h = size.height.toDouble()
+                                            if (w > 0.0 && h > 0.0) {
+                                                val durationMs = (System.currentTimeMillis() - startedAtMs)
+                                                    .toInt()
+                                                    .coerceIn(1, 5_000)
+                                                onSwipe(
+                                                    (dragStart.x / w).coerceIn(0.0, 1.0),
+                                                    (dragStart.y / h).coerceIn(0.0, 1.0),
+                                                    (dragEnd.x / w).coerceIn(0.0, 1.0),
+                                                    (dragEnd.y / h).coerceIn(0.0, 1.0),
+                                                    durationMs,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            .testTag("live-surface-viewport"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val currentBitmap = bitmap
+                        if (currentBitmap != null && !state.sensitiveRedacted) {
+                            Image(
+                                bitmap = currentBitmap.asImageBitmap(),
+                                contentDescription = "${active.displayName} 화면",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
+                            )
+                        } else {
+                            Text(
+                                text = when {
+                                    state.sensitiveRedacted -> "민감한 화면을 보호하고 있어요"
+                                    state.isReconnecting -> "다시 연결하는 중…"
+                                    state.isDisconnected -> "연결이 끊겼어요"
+                                    else -> "화면을 불러오는 중…"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                    }
+                }
+
+                state.noticeMessage?.let { notice ->
+                    Text(
+                        text = notice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg2,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u)
+                            .testTag("live-surface-notice"),
+                    )
+                }
+
+                if (state.textInputOpen && canControlNow) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(tokens.s1)
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        OutlinedTextField(
+                            value = textFieldValue,
+                            onValueChange = { next ->
+                                textFieldValue = next
+                                onEditTextDraft(next.text)
+                            },
+                            label = { Text("${active.displayName}에 넣을 글") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("live-surface-text-input"),
+                        )
+                        val isComposing = textFieldValue.composition != null
+                        PrimaryActionButton(
+                            label = "넣기",
+                            onClick = { onSubmitText(isComposing) },
+                            enabled = !isComposing && textFieldValue.text.isNotBlank(),
+                            modifier = Modifier.testTag("live-surface-text-send"),
+                        )
+                        NaraHeadIconButton(
+                            icon = DsIcons.Close,
+                            contentDescription = "글자 입력 닫기",
+                            onClick = { onToggleTextInput(false) },
+                        )
+                    }
+                } else if (active.reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED) {
+                    NaraNote(
+                        title = "기기가 잠겨 있어요",
+                        reason = "잠금을 푼 뒤 다시 조작해 주세요.",
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                            .testTag("live-surface-locked-notice"),
+                    )
+                } else if (state.isReadOnly || !active.canControl) {
+                    NaraNote(
+                        title = "보기만 할 수 있어요",
+                        reason = "조작은 허용한 컴퓨터에서 해요.",
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                            .testTag("live-surface-readonly-note"),
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(tokens.s1)
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        val isLocalOwner = active.controlOwner == LiveSurfaceControlOwner.USER &&
+                            state.holdsLocalControlLease
+                        Text(
+                            text = when {
+                                isLocalOwner -> "내가 다루는 중"
+                                active.controlOwner == LiveSurfaceControlOwner.USER -> "다른 기기에서 다루는 중"
+                                active.controlOwner == LiveSurfaceControlOwner.AGENT ->
+                                    "${active.controlOwnerLabel?.takeIf { it.isNotBlank() } ?: "에이전트"}가 다루는 중"
+                                else -> "대기 중"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                            modifier = Modifier.weight(1f),
+                        )
+                        SecondaryActionButton(
+                            label = if (isLocalOwner) "돌려주기" else "넘겨받기",
+                            onClick = if (isLocalOwner) onReleaseControl else onClaimControl,
+                            enabled = !state.isDisconnected && !state.isReconnecting,
+                            modifier = Modifier.testTag("live-surface-control-toggle"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+@Composable
+private fun NaraHeadIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.size(NaraTouchMetrics.touchTarget),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) tokens.fg2 else tokens.fg4,
+        )
+    }
+}

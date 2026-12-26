@@ -2246,7 +2246,7 @@ mod tests {
         let af_script = format!(
             "#!/bin/sh\n\
              case \"$1\" in\n\
-               state-root) exit 1 ;;\n\
+               state-root) printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'; exit 0 ;;\n\
                host) printf '{host}\\n'; exit 0 ;;\n\
                status)\n\
                  printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"p\",\"path\":\"{wt}\",\"board\":{{\"runs\":[{{\"run\":\"{run}\",\"origin\":\"card:race\",\"host\":\"{host}\",\"provider\":\"claude\",\"desired\":\"live\",\"card_state\":\"IDLE\",\"attempt\":{{\"task\":\"t1\",\"n\":1}},\"worktree\":\"{wt}\",\"exec_args\":[\"--permission-mode\",\"auto\"]}}],\"cards\":[{{\"key\":\"card:race\",\"origin\":\"card:race\",\"provider\":\"claude\",\"card_state\":\"IDLE\",\"host\":\"{host}\",\"run\":\"{run}\"}}]}}}}],\"global\":{{}}}}\\n'\n\
@@ -2268,6 +2268,7 @@ mod tests {
             host = host_id,
             wt = wt.display(),
             run = run_id,
+            state_root = root.join("state-root").display(),
         );
         fs::write(&af_bin, af_script).expect("write fake af");
         fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -2357,6 +2358,7 @@ mod tests {
             format!(
                 "#!/bin/sh\n\
                  case \"$1\" in\n\
+                   state-root) printf '{{\"resolved\":\"{root}/state-root\",\"source\":\"env\"}}\\n' ;;\n\
                    host) echo {host} ;;\n\
                    status) cat '{root}/board.json' ;;\n\
                    start) : > '{root}/called'; sleep 1; : > '{root}/ended'; echo '{{\"run\":\"r\"}}' ;;\n\

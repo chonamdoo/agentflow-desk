@@ -5,6 +5,8 @@ public enum PhaseBCapabilityContract {
     public static let projectsMaterials = "projects.materials"
     public static let sessionsMaterialRefGuard = "sessions.material_ref_guard"
     public static let botsResultChecklists = "bots.result_checklists"
+    public static let sessionsInlineReports = "sessions.inline_reports"
+    public static let sessionsCompletionChecks = "sessions.completion_checks"
 }
 
 public enum ServerCapabilityAvailability: Sendable, Equatable, Hashable {
@@ -21,6 +23,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
     public let projectsMaterials: ServerCapabilityAvailability
     public let sessionsMaterialRefGuard: ServerCapabilityAvailability
     public let botsResultChecklists: ServerCapabilityAvailability
+    public let sessionsInlineReports: ServerCapabilityAvailability
+    public let sessionsCompletionChecks: ServerCapabilityAvailability
     public let liveSurface: LiveSurfaceCapabilities
 
     public init(
@@ -28,12 +32,16 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         projectsMaterials: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsMaterialRefGuard: ServerCapabilityAvailability = .unavailable(reason: nil),
         botsResultChecklists: ServerCapabilityAvailability = .unavailable(reason: nil),
+        sessionsInlineReports: ServerCapabilityAvailability = .unavailable(reason: nil),
+        sessionsCompletionChecks: ServerCapabilityAvailability = .unavailable(reason: nil),
         liveSurface: LiveSurfaceCapabilities = LiveSurfaceCapabilities()
     ) {
         self.schema = schema
         self.projectsMaterials = projectsMaterials
         self.sessionsMaterialRefGuard = sessionsMaterialRefGuard
         self.botsResultChecklists = botsResultChecklists
+        self.sessionsInlineReports = sessionsInlineReports
+        self.sessionsCompletionChecks = sessionsCompletionChecks
         self.liveSurface = liveSurface
     }
 
@@ -43,7 +51,9 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         schema: PhaseBCapabilityContract.schemaVersion,
         projectsMaterials: .available,
         sessionsMaterialRefGuard: .available,
-        botsResultChecklists: .available
+        botsResultChecklists: .available,
+        sessionsInlineReports: .available,
+        sessionsCompletionChecks: .available
     )
 
     public var supportsProjectsMaterials: Bool {
@@ -58,6 +68,14 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         schema == PhaseBCapabilityContract.schemaVersion && botsResultChecklists.isAvailable
     }
 
+    public var supportsInlineReports: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && sessionsInlineReports.isAvailable
+    }
+
+    public var supportsCompletionChecks: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && sessionsCompletionChecks.isAvailable
+    }
+
     public static func resolve(
         schema: Int?,
         items: [String: ServerCapabilityAvailability]
@@ -70,6 +88,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
             projectsMaterials: items[PhaseBCapabilityContract.projectsMaterials] ?? .unavailable(reason: nil),
             sessionsMaterialRefGuard: items[PhaseBCapabilityContract.sessionsMaterialRefGuard] ?? .unavailable(reason: nil),
             botsResultChecklists: items[PhaseBCapabilityContract.botsResultChecklists] ?? .unavailable(reason: nil),
+            sessionsInlineReports: items[PhaseBCapabilityContract.sessionsInlineReports] ?? .unavailable(reason: nil),
+            sessionsCompletionChecks: items[PhaseBCapabilityContract.sessionsCompletionChecks] ?? .unavailable(reason: nil),
             liveSurface: LiveSurfaceCapabilities(
                 surface: items[LiveSurfaceContract.capLiveSurface]?.isAvailable == true,
                 android: items[LiveSurfaceContract.capLiveAndroid]?.isAvailable == true,

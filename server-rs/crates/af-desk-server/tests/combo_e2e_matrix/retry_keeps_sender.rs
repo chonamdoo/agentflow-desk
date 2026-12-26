@@ -566,6 +566,54 @@ async fn a_message_left_after_unarchiving_goes_out_once_when_pressed_twice() {
 }
 
 #[tokio::test]
+async fn a_message_added_to_the_queue_runs_with_the_narrower_rights() {
+    for provider in SupportedProvider::ALL {
+        for (from, on_phone) in [
+            (Some(true), false),
+            (Some(true), true),
+            (Some(false), true),
+            (Some(false), false),
+            (None, false),
+        ] {
+            let case = format!("{} from phone: {from:?} on {on_phone}", provider.id());
+            let chat = Chat::open("added-to-queue", provider, Some("one")).await;
+            let body = json!({ "text": "two" });
+            match from {
+                Some(from_phone) => {
+                    let path = format!("/api/sessions/{}/queue", chat.sid);
+                    let token = chat.senders(from_phone).0;
+                    chat.call(token, Method::POST, &path, body).await;
+                }
+                None => {
+                    chat.db
+                        .enqueue_session_message(&chat.sid, &body, None, &[], None)
+                        .expect("a message with no kept sender");
+                }
+            }
+            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+            let path = format!("{two}/send-now");
+            let token = chat.senders(on_phone).0;
+            let sent = chat.call(token, Method::POST, &path, json!({})).await;
+            assert_eq!(sent["status"], "steered", "{case}: {sent}");
+            assert_eq!(
+                chat.answers().await,
+                [
+                    answer("one", "interrupted", ""),
+                    answer("two", "completed", "reply-2"),
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                chat.full_access(),
+                [true, from == Some(false) && !on_phone],
+                "{case}"
+            );
+            chat.harness.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_message_pressed_on_several_devices_at_once_goes_out_once_with_the_winners_rights() {
     join_all(
         SupportedProvider::ALL

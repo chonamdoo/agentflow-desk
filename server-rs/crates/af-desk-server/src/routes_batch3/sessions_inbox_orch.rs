@@ -714,6 +714,7 @@ struct TurnDispatchEnv<'a> {
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
+    provenance: crate::policy_shadow::TurnProvenance,
     recall_scope: crate::approved_recall::RecallProjectScope,
 }
 
@@ -728,6 +729,7 @@ impl<'a> TurnDispatchEnv<'a> {
             realtime: ctx.realtime,
             data_dir: ctx.data_dir,
             actor: ctx.actor,
+            provenance: crate::policy_shadow::TurnProvenance::for_actor(ctx.actor),
             recall_scope,
         }
     }
@@ -827,6 +829,7 @@ async fn deliver_host_turn(
         realtime,
         data_dir,
         actor: "bot:pm_runtime",
+        provenance: crate::policy_shadow::TurnProvenance::for_actor("bot:pm_runtime"),
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
     };
     let sid = session_id.to_string();
@@ -915,7 +918,7 @@ async fn dispatch_session_turn_action_locked(
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
-    let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
+    let turn_provenance = env.provenance;
     let provider_update_action = Arc::clone(&env.state.env.provider_update);
     let state_for_concurrency = Arc::clone(env.state);
     let reserved_account_turn: Arc<
@@ -963,22 +966,76 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
-                crate::policy_shadow::ProviderPolicyParams {
+            let picks_host_login = selection.as_ref().is_some_and(|s| s.picks_host_login());
+            let effective_account = if picks_host_login {
+                req_account.map(ToString::to_string)
+            } else {
+                crate::session_runner::effective_chat_account_id(
                     db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+            };
+            let policy_account = crate::policy_shadow::precheck_account(
+                db,
+                req_provider,
+                effective_account.as_deref(),
+            );
+            let chat_account_unavailable = !picks_host_login
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    effective_account.as_deref(),
+                )?;
+            let skip_chat_account_readiness = chat_account_unavailable
+                && !crate::policy_shadow::account_belongs_to_other_provider_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )
+                && (db.session_has_client_message(&sid_c, &body)?
+                    || crate::session_runner::calls_a_bot(db, &body)?);
+            let account_ready = if skip_chat_account_readiness {
+                true
+            } else {
+                crate::policy_shadow::is_requested_account_ready_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )?
+            };
+            crate::policy_shadow::seed_provider_policy_logged(
+                db,
+                &data_dir_for_db,
+                "provider_policy",
+            );
+            let provider_contract =
+                crate::policy_shadow::provider_contract_input_for_accounts_on_db(
+                    db,
+                    req_provider,
+                    &[policy_account],
+                    cross_parent_control,
+                );
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    provider_contract,
+                    stop: af_protocol::policy::StopInput {
+                        host_mode,
+                        estop: crate::policy_shadow::read_estop_fail_closed(db),
+                        scope_paused: false,
+                        project_paused: false,
+                    },
                     data_dir: &data_dir_for_db,
-                    host_mode,
-                    scope_paused: false,
-                    project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
-                    requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
-                    account_ready: true,
+                    requested_account: policy_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy,
                 },
-                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -987,16 +1044,7 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
-                && crate::session_runner::chat_account_is_unavailable(
-                    db,
-                    &sid_c,
-                    req_provider,
-                    req_account,
-                )?
-                && !db.session_has_client_message(&sid_c, &body)?
-                && !crate::session_runner::calls_a_bot(db, &body)?
-            {
+            if chat_account_unavailable && !skip_chat_account_readiness {
                 return Err(DbError::Conflict {
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
@@ -1222,11 +1270,25 @@ async fn dispatch_session_turn_action_locked(
         }
         if !is_duplicate && !saved_attachments.is_empty() {
             let project_id = db.get_session(&sid_c).ok().and_then(|s| s.project_id);
+            let (thread_id, item_id) = match (
+                !is_control,
+                val.get("threadId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+                val.get("itemId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+            ) {
+                (true, Some(tid), Some(iid)) => (Some(tid), Some(iid)),
+                _ => (None, None),
+            };
             register_saved_attachments_as_artifacts_on_db(
                 db,
                 &data_dir_for_db,
                 project_id.as_deref(),
                 Some(&sid_c),
+                thread_id,
+                item_id,
                 &saved_attachments,
             );
         }
@@ -1755,6 +1817,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 realtime: &realtime,
                 data_dir: &data_dir,
                 actor: "system:role_wake",
+                provenance: crate::policy_shadow::TurnProvenance::for_actor("system:role_wake"),
                 recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             };
             let mut val = dispatch_session_turn_action_locked(
@@ -1778,6 +1841,7 @@ impl RoleWakePort for EnvRoleWakePort {
 fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
     WakeRequest {
         target,
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: None,
         raw_sha256: None,
@@ -2062,6 +2126,7 @@ async fn deliver_home_binding(
 ) -> Response<Full<Bytes>> {
     let request = WakeRequest {
         target: RoleTarget::Pm(project_id),
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: Some(binding.binding_id.clone()),
         raw_sha256: Some(raw_sha256),
@@ -3228,11 +3293,26 @@ pub async fn handle(
                     )?;
                 }
                 if !is_dup && !saved_attachments.is_empty() {
+                    let (thread_id, item_id) = match (
+                        turn_val
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                        turn_val
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                    ) {
+                        (Some(tid), Some(iid)) => (Some(tid), Some(iid)),
+                        _ => (None, None),
+                    };
                     register_saved_attachments_as_artifacts_on_db(
                         db,
                         &data_dir_for_db,
                         project_id_for_art.as_deref(),
                         Some(&sid_c),
+                        thread_id,
+                        item_id,
                         &saved_attachments,
                     );
                 }
@@ -4907,6 +4987,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        if source.archived_at.is_some() || source.status == "archived" {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot start a side chat on an archived session".to_string(),
+            });
+        }
         new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
@@ -5146,22 +5232,36 @@ async fn handle_queue(
             }
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
+        let sent_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut pending = saved_attachments;
+            let new_ids = pending.artifact_ids();
+            let mut added = false;
             let result = db.enqueue_session_message(
                 &sid,
                 &input,
                 sender.as_deref(),
-                Some(&mut || pending.publish()),
+                &new_ids,
+                Some(&mut || {
+                    added = true;
+                    pending.publish()
+                }),
             )?;
+            if added {
+                crate::policy_shadow::remember_turn_sender_db(db, &sid, &result.0.id, sent_by);
+            }
             let saved_attachments = pending.finish();
-            if !saved_attachments.is_empty() {
+            if added && !saved_attachments.is_empty() {
                 let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                 register_saved_attachments_as_artifacts_on_db(
                     db,
                     &data_dir_for_db,
                     project_id.as_deref(),
                     Some(&sid),
+                    None,
+                    None,
                     &saved_attachments,
                 );
             }
@@ -5190,15 +5290,31 @@ async fn handle_queue(
         }
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
+        if let Some(denied) =
+            super::queued_turns::refuse_unless_owner_or_phone(ctx, &sid, mid, method).await
+        {
+            return Some(denied);
+        }
         let mid_peek = mid.to_string();
         let sid_peek = sid.clone();
         let data_dir_peek = ctx.data_dir.to_path_buf();
         let host_mode_peek = ctx.host_state.current_mode();
-        let send_now_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let clicked_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
         let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
-        let peeked = match run_db(ctx.db, move |db| {
+        let (peeked, rights) = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
+            if current.archived_at.is_some() || current.status == "archived" {
+                return Err(DbError::Conflict {
+                    code: if matches!(current.role.as_str(), "orchestrator" | "pm") {
+                        "role_session_archived"
+                    } else {
+                        "session_archived"
+                    },
+                    message: format!("Session {sid_peek} is archived"),
+                });
+            }
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
+            let rights = super::queued_turns::send_now_rights(db, &sid_peek, &mid_peek, clicked_by);
             super::queued_turns::check_send_now(
                 db,
                 &data_dir_peek,
@@ -5208,14 +5324,14 @@ async fn handle_queue(
                 &queued.input,
                 &super::queued_turns::SendNowAs {
                     selected: None,
-                    provenance: send_now_provenance,
+                    provenance: rights,
                 },
             )?;
-            Ok(queued)
+            Ok((queued, rights))
         })
         .await
         {
-            Ok(msg) => msg,
+            Ok(found) => found,
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
@@ -5272,23 +5388,44 @@ async fn handle_queue(
             }
         };
         let dispatched = match dispatch_session_turn_action_locked(
-            &TurnDispatchEnv::with_scope(ctx, queue_recall_scope),
+            &TurnDispatchEnv {
+                provenance: rights,
+                ..TurnDispatchEnv::with_scope(ctx, queue_recall_scope)
+            },
             sid.clone(),
             "steer".to_string(),
             ingested_body,
             (None, effort_patch),
             saved_attachments,
-            (None, true, TurnOrigin::Owner),
+            (None, rights.attended, TurnOrigin::Owner),
         )
         .await
         {
             Ok(val) => val,
             Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
         };
+        let bind_target = match (
+            dispatched
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            dispatched
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(tid), Some(iid)) => Some((tid.to_string(), iid.to_string())),
+            _ => None,
+        };
         let mid_del = mid.to_string();
         let sid_del = sid.clone();
         let (popped, messages) = match run_db(ctx.db, move |db| {
-            db.delete_or_send_queued_message(&sid_del, &mid_del, true)
+            let target = bind_target
+                .as_ref()
+                .map(|(tid, iid)| (tid.as_str(), iid.as_str()));
+            db.finish_send_now_queued_message(&sid_del, &mid_del, target)
         })
         .await
         {
@@ -5314,6 +5451,14 @@ async fn handle_queue(
             && let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(msg_part)
         {
             return Some(super::queued_turns::change(ctx, sid, msg_part, turn_id, method).await);
+        }
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
+        if (*method == Method::PATCH || *method == Method::DELETE)
+            && let Some(denied) =
+                super::queued_turns::refuse_unless_owner_or_phone(ctx, &sid, msg_part, method).await
+        {
+            return Some(denied);
         }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
@@ -5345,7 +5490,9 @@ async fn handle_queue(
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
-                let result = db.update_queued_message(&sid, &mid_owned, &input)?;
+                let new_ids: Vec<String> =
+                    saved_attachments.iter().map(|att| att.id.clone()).collect();
+                let result = db.update_queued_message(&sid, &mid_owned, &input, &new_ids)?;
                 if !saved_attachments.is_empty() {
                     let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                     register_saved_attachments_as_artifacts_on_db(
@@ -5353,6 +5500,8 @@ async fn handle_queue(
                         &data_dir_for_db,
                         project_id.as_deref(),
                         Some(&sid),
+                        None,
+                        None,
                         &saved_attachments,
                     );
                 }
@@ -6642,6 +6791,7 @@ mod tests {
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",
+            provenance: crate::policy_shadow::TurnProvenance::for_actor("owner"),
             recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         };
         super::dispatch_session_turn_action_locked(

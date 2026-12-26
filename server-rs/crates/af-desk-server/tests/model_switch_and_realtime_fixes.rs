@@ -716,7 +716,12 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
             "name": "Realtime Test",
             "path": repo_dir.display().to_string(),
             "kind": "github",
-            "github": { "owner": "acme", "repo": "demo" }
+            "github": {
+                "owner": "acme",
+                "repo": "demo",
+                "remoteUrl": "https://github.com/acme/demo.git",
+                "defaultBranch": "main"
+            }
         })),
     )
     .await;

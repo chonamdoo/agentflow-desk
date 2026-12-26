@@ -123,7 +123,6 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
-import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
@@ -137,6 +136,7 @@ import com.agentflow.mobile.core.network.dto.QaJobResultDto
 import com.agentflow.mobile.core.network.dto.QaNodeDto
 import com.agentflow.mobile.core.network.dto.QaNodeSimulatorDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
@@ -148,6 +148,7 @@ import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.dto.SessionThreadDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.SkillScriptApprovalDto
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
@@ -193,6 +194,7 @@ object DeskMappers {
             provider = dto.provider?.takeIf { it.isNotBlank() },
             model = dto.model?.takeIf { it.isNotBlank() },
             writeMode = dto.writeMode?.trim()?.takeIf { it.isNotEmpty() },
+            projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -1030,7 +1032,9 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
-            isSideChat = dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true),
+            parentSessionId = dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
+            forkKind = dto.forkedFrom?.kind?.takeIf { it.isNotBlank() },
+            archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -1047,6 +1051,9 @@ object DeskMappers {
         return byRun
     }
 
+    fun mapKnownSessionIds(sessions: List<SessionDto>): Set<String> =
+        sessions.mapNotNullTo(mutableSetOf()) { it.id.trim().takeIf(String::isNotEmpty) }
+
     fun mapRegisteredProjects(
         projects: List<ProjectDto>,
         sessions: List<SessionDto>,
@@ -1055,10 +1062,7 @@ object DeskMappers {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
-            it.archivedAt.isNullOrBlank() &&
-                !it.status.equals("archived", ignoreCase = true) &&
-                !it.projectId.isNullOrBlank() &&
-                !it.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
+            it.id.isNotBlank() && it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
         }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
@@ -1213,6 +1217,36 @@ object DeskMappers {
             activeTodoPlanOuterTurnState = activeTodoPlanOuterTurnState,
             queuedMessages = queuedMessages,
             followups = followups,
+        )
+    }
+
+    fun mapSessionWindow(
+        dto: SessionWindowResponseDto,
+        fallbackSessionId: String,
+        queuedMessages: List<QueuedMessageDto> = emptyList(),
+    ): ProjectSessionDetail {
+        val older = dto.focused?.items.orEmpty()
+        val detail = mapSessionDetail(
+            SessionDetailResponseDto(
+                session = dto.session,
+                items = older + dto.items,
+                threads = dto.focused?.threads.orEmpty() + dto.threads,
+                turns = dto.focused?.turns.orEmpty() + dto.turns,
+                queuedMessages = queuedMessages,
+            ),
+            fallbackSessionId,
+        )
+        val recent = dto.items.mapTo(mutableSetOf()) { entry ->
+            (entry.item as? JsonObject)?.get("id").primitiveContentOrNull()?.takeIf { it.isNotBlank() }
+                ?: "${entry.turnId}-${entry.position}"
+        }
+        val onlyOneOlderTurn = older.isNotEmpty() && dto.earlierTurns == 1
+        val adjacent = onlyOneOlderTurn ||
+            (older.isNotEmpty() && dto.items.minOfOrNull { it.position } == older.maxOf { it.position } + 1)
+        val skipsTurns = !adjacent && detail.messages.any { it.messageId !in recent }
+        return detail.copy(
+            resumesAtMessageId = if (skipsTurns) detail.messages.firstOrNull { it.messageId in recent }?.messageId else null,
+            hasEarlierTurns = dto.hasMoreTurns && !onlyOneOlderTurn,
         )
     }
 

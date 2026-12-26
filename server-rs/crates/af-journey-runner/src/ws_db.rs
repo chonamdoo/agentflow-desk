@@ -200,10 +200,6 @@ impl Drop for WsClientPool {
     }
 }
 
-pub fn check_db_assert(db_path: &Path, assert: &DbAssert) -> Result<u64, String> {
-    check_db_assert_classified(db_path, assert).map_err(CheckError::into_message)
-}
-
 pub fn check_db_assert_classified(db_path: &Path, assert: &DbAssert) -> Result<u64, CheckError> {
     if !is_valid_sql_ident(&assert.table) {
         return Err(CheckError::Harness(format!(

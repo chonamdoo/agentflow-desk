@@ -54,6 +54,9 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
         case .approvalExpired:
             return "확인 유효 시간이 지나 처리할 수 없습니다."
         case .serverRefused(let code, let message):
+            if let accountMessage = ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: code) {
+                return accountMessage
+            }
             return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
         case .networkFailure(let message):
             return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "네트워크 오류로 요청을 처리하지 못했습니다.")
@@ -963,7 +966,7 @@ public protocol IncidentRepository: Sendable {
 
 public protocol EvidenceRepository: Sendable {
     func fetchEvidence(project: String, run: String, state: CardState, title: String, pullRequests: [RunPullRequest]) async throws -> RunEvidence
-    func performAction(project: String, run: String, action: RunAction) async throws -> ActionResult
+    func performAction(project: String, run: String, action: RunAction, answer: RunActionAnswer) async throws -> ActionResult
     /// Image bytes for one visual artifact, already checked against the recorded SHA-256.
     func fetchEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data
 }
@@ -978,7 +981,13 @@ public protocol DeviceRepository: Sendable {
 
 public protocol PushRegistrationRepository: Sendable {
     /// Registers this device's APNs token with the connected Desk.
-    func registerApnsToken(_ token: String) async throws
+    func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws
+}
+
+public extension PushRegistrationRepository {
+    func registerApnsToken(_ token: String) async throws {
+        try await registerApnsToken(token, quietHours: nil)
+    }
 }
 
 public protocol HostModeRepository: Sendable {

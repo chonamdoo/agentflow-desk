@@ -82,6 +82,7 @@ import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -110,6 +111,7 @@ import java.time.LocalTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.model.BotSummary
+import kotlinx.coroutines.flow.Flow
 
 @Composable
 fun SettingsScreen(
@@ -157,6 +159,7 @@ fun SettingsScreen(
     hostsBusy: Boolean = false,
     onSwitchHost: (String) -> Unit = {},
     onRemoveHost: (String) -> Unit = {},
+    realtimeEvents: Flow<DeskRealtimeEvent>? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
@@ -237,7 +240,19 @@ fun SettingsScreen(
             if (workspacePage == "구성") {
                 AgentConfiguration(host, workspace, projects, { workspacePage = null }, { page = SettingsPage.CHANNELS }, onOpenHealthStudio, modifier, onCloseSettings = onBack)
             } else {
-                FlowBrowser(host, workspace, projects, bots, { workspacePage = null }, onBots, onSchedules, onProjects, modifier, onCloseSettings = onBack)
+                FlowBrowser(
+                    host,
+                    workspace,
+                    projects,
+                    bots,
+                    { workspacePage = null },
+                    onBots,
+                    onSchedules,
+                    onProjects,
+                    modifier,
+                    onCloseSettings = onBack,
+                    realtimeEvents = realtimeEvents,
+                )
             }
         }
         return

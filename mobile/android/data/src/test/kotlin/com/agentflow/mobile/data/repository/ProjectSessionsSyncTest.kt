@@ -35,8 +35,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockWebServer
 import retrofit2.Response
+import java.io.IOException
 
 class ProjectSessionsSyncTest {
 
@@ -125,6 +127,10 @@ class ProjectSessionsSyncTest {
         assertEquals(StatusTone.IDLE, snapshot.projects[0].sessions[1].statusTone)
         assertNull(snapshot.projects[0].sessions[1].linkedCardState)
         assertTrue(snapshot.projects[1].sessions.isEmpty())
+        assertEquals(
+            setOf("sess-older", "sess-latest", "sess-archived"),
+            snapshot.knownSessionIds,
+        )
     }
 
     @Test
@@ -398,6 +404,41 @@ class ProjectSessionsSyncTest {
         item = item.copy(projectId = "project")
         replaceBinding = true
         assertNull(readKind())
+    }
+
+    @Test
+    fun materialSuggestionClearsOnEmptyOrAuthOrMissingAndFailsOnTransientError() = runTest {
+        val hosts = FakeHostRepo("mobile:standard")
+        val host = requireNotNull(hosts.activeProfile.value)
+        val registry = ActiveHostRegistry().apply { update(host.baseUrl, null, host.id, host.pairedAtEpochMs) }
+        var nextResponse: () -> Response<ProjectMaterialKindsDto> = {
+            Response.success(ProjectMaterialKindsDto("project", emptyList()))
+        }
+        val api = object : StubApiService() {
+            override suspend fun getRecentProjectMaterialKind(projectId: String, binding: HostBinding): Response<ProjectMaterialKindsDto> =
+                nextResponse()
+        }
+        val repo = QuickInstructionRepositoryImpl(hosts, api, registry)
+
+        val empty = repo.recentProjectMaterial(host, "project")
+        assertTrue(empty.isSuccess)
+        assertNull(empty.getOrNull())
+
+        for (status in listOf(401, 403, 404, 410)) {
+            nextResponse = { Response.error(status, "".toResponseBody()) }
+            val result = repo.recentProjectMaterial(host, "project")
+            assertTrue("HTTP $status must clear cache", result.isSuccess)
+            assertNull(result.getOrNull())
+        }
+
+        for (status in listOf(500, 503)) {
+            nextResponse = { Response.error(status, "".toResponseBody()) }
+            val result = repo.recentProjectMaterial(host, "project")
+            assertTrue("HTTP $status must preserve cache", result.isFailure)
+        }
+
+        nextResponse = { throw IOException("network down") }
+        assertTrue(repo.recentProjectMaterial(host, "project").isFailure)
     }
 
     @Test
@@ -745,7 +786,7 @@ class ProjectSessionsSyncTest {
     }
 
     @Test
-    fun mappersExcludeSideChatsFromProjectListAndSeparateQueuedTurns() {
+    fun mappersPreserveSideChatMetadataAndSeparateQueuedTurns() {
         val projects = listOf(
             ProjectDto(id = "p1", name = "Main", path = "/tmp/p1"),
         )
@@ -763,7 +804,11 @@ class ProjectSessionsSyncTest {
             ),
         )
         val mappedProjects = DeskMappers.mapRegisteredProjects(projects, sessions)
-        assertEquals(listOf("s-main"), mappedProjects.single().sessions.map { it.sessionId })
+        val mappedSessions = mappedProjects.single().sessions
+        assertEquals(listOf("s-main", "s-side"), mappedSessions.map { it.sessionId })
+        val mappedSide = mappedSessions.first { it.sessionId == "s-side" }
+        assertTrue(mappedSide.isSideChat)
+        assertEquals("s-main", mappedSide.parentSessionId)
         assertTrue(DeskMappers.mapProjectSession(sessions[1]).isSideChat)
 
         val json = NetworkModule.provideJson()

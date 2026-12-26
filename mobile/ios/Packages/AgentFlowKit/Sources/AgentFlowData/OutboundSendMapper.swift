@@ -7,14 +7,22 @@ enum OutboundSendMapper {
         let cards: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] = (dto.cards ?? []).reduce(into: [:]) { acc, card in
             acc[card.approvalId] = card
         }
+        let stopped = DtoMapper.mapStoppedRuns(dto.cards)
+        let stoppedIds = Set(stopped.map(\.id))
+        let stoppedRuns = Set(stopped.map(\.runId))
         let listed = Set(dto.approvals.map(\.approvalId))
-        let pending = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cards[item.approvalId], previewWire: previews[item.approvalId])
-        }
+        let pending = dto.approvals
+            .filter { item in
+                !stoppedIds.contains(item.approvalId)
+                    && !(item.actionClass == "resume_run" && stoppedRuns.contains(item.runId))
+            }
+            .map { item in
+                DtoMapper.mapApproval(item, card: cards[item.approvalId], previewWire: previews[item.approvalId])
+            }
         let unsent = (dto.cards ?? [])
-            .filter { !listed.contains($0.approvalId) }
+            .filter { !listed.contains($0.approvalId) && !stoppedIds.contains($0.approvalId) }
             .compactMap { unsentApproval($0, previewWire: previews[$0.approvalId]) }
-        return pending + unsent
+        return pending + unsent + stopped
     }
 
     private static func unsentApproval(
@@ -42,7 +50,8 @@ enum OutboundSendMapper {
             createdAt: card.createdAt,
             expiresAt: card.expiresAt,
             summary: card.summary,
-            sendPreview: card.sendPreview
+            sendPreview: card.sendPreview,
+            skillScript: card.skillScript
         )
         return DtoMapper.mapApproval(item, card: card, previewWire: previewWire, awaitingSend: true)
     }

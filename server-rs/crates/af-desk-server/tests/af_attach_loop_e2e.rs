@@ -685,6 +685,7 @@ async fn invoker_spawn_af_supervised_reaps_its_child_when_the_audit_write_fails(
     let home = root.join("home");
     fs::create_dir_all(&home).expect("create home");
     let af = FakeAf::install(&root.join("bin"));
+    af.knob("state_root", &root.join("af-state").display().to_string());
     write_lock(&home, &af);
     let run = af.start_run("card:auditfail", Some(FAKE_HOST_ID));
     let worktree = af.worktree(&run);
@@ -848,6 +849,7 @@ async fn invoker_spawn_af_supervised_outlives_its_handle_and_logs_the_call() {
     let home = root.join("home");
     fs::create_dir_all(&home).expect("create home");
     let af = FakeAf::install(&root.join("bin"));
+    af.knob("state_root", &root.join("af-state").display().to_string());
     write_lock(&home, &af);
     let run = af.start_run("card:sup1", Some(FAKE_HOST_ID));
     let worktree = af.worktree(&run);
@@ -907,6 +909,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
     let home = root.join("home");
     fs::create_dir_all(&home).expect("create home");
     let af = FakeAf::install(&root.join("bin"));
+    af.knob("state_root", &root.join("af-state").display().to_string());
     write_lock(&home, &af);
     let argv = vec!["start".to_string(), "task".to_string()];
     let err = spawn_af_supervised(AfSupervisedSpawn {
@@ -4886,7 +4889,7 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
     let (_, before) = fx.get("/api/inbox").await;
     assert!(has_item(&before, &id), "{before}");
 
-    fx.af.knob("status_delay", "0.5");
+    fx.af.knob("status_hold", "");
     let calls_before = fx.af_calls_logged();
     let (st, body) = fx
         .request(
@@ -4896,7 +4899,7 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
         )
         .await;
     assert_eq!(fx.af_calls_logged(), calls_before);
-    let _ = fs::remove_file(fx.af.state.join("status_delay"));
+    fs::remove_file(fx.af.state.join("status_hold")).expect("release af status");
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "ok": true, "cleared": ["stalled"] }));
     let (_, after) = fx.get("/api/inbox").await;

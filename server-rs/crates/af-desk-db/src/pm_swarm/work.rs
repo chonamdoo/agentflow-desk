@@ -51,6 +51,14 @@ impl DeskDb {
         SessionsDb(&self.handle).pm_work_plan_parent(plan_id)
     }
 
+    pub fn live_pm_work_parent_for_run(
+        &self,
+        project_id: &str,
+        run_or_request_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        SessionsDb(&self.handle).live_pm_work_parent_for_run(project_id, run_or_request_id)
+    }
+
     pub fn accepted_pm_work_slices(&self, plan_id: &str) -> Result<HashSet<String>, DbError> {
         SessionsDb(&self.handle).accepted_pm_work_slices(plan_id)
     }

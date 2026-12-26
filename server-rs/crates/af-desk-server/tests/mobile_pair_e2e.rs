@@ -146,17 +146,26 @@ async fn read_frame(ws: &mut Socket) -> Value {
 }
 
 async fn assert_revoked(ws: &mut Socket) {
-    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
         .await
         .expect("revoked socket still open");
     match next {
-        None | Some(Ok(Message::Close(_)) | Err(Error::ConnectionClosed)) => {}
-        Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
-        Some(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
-        Some(Err(err)) => panic!("unexpected websocket error: {err}"),
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(
+                frame.code,
+                CloseCode::Library(4001),
+                "unexpected close code: {frame:?}"
+            );
+            assert_eq!(frame.reason.as_str(), "session_revoked");
+        }
+        Some(Ok(Message::Close(frame))) => {
+            panic!("revoked socket closed without 4001 frame: {frame:?}");
+        }
         Some(Ok(_)) => panic!("revoked socket received data"),
+        Some(Err(err)) => panic!("unexpected websocket error: {err}"),
+        None => panic!("revoked socket closed without 4001 frame"),
     }
 }
 
@@ -2362,6 +2371,151 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
         marker_path.exists(),
         "web owner terminal must execute marker script"
     );
+
+    shutdown_server(srv).await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn readonly_phone_toggles_own_push_token() {
+    let root = temp_dir("readonly-push-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
+    let port = srv.port();
+    let state = srv.state();
+    let db = state.db.as_ref().expect("db");
+
+    let pair_session = |scope: String, device_id: String| async move {
+        let req_body = json!({ "allowLoopback": true, "scope": scope });
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&req_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "issue pair code failed: {issued}");
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            None,
+            Some(&json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device_id,
+                "deviceName": device_id,
+                "platform": "ios",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pair exchange failed: {exchanged}");
+        (
+            exchanged["sessionId"]
+                .as_str()
+                .expect("sessionId")
+                .to_string(),
+            exchanged["sessionToken"]
+                .as_str()
+                .expect("sessionToken")
+                .to_string(),
+        )
+    };
+
+    let (std_id, std_tok) =
+        pair_session("mobile:standard".to_string(), "dev-std-e2e".to_string()).await;
+    let (ro_id, ro_tok) =
+        pair_session("mobile:readonly".to_string(), "dev-ro-e2e".to_string()).await;
+
+    let (st, reg_std) = send_http(
+        port,
+        "POST",
+        "/api/mobile/push-token",
+        None,
+        Some(&std_tok),
+        Some(&json!({ "platform": "apns", "token": "tok-std" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "std push register: {reg_std}");
+
+    let (st, reg_ro) = send_http(
+        port,
+        "POST",
+        "/api/mobile/push-token",
+        None,
+        Some(&ro_tok),
+        Some(&json!({
+            "deviceId": std_id,
+            "platform": "apns",
+            "token": "tok-ro",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ro push register: {reg_ro}");
+    assert_eq!(reg_ro["registered"], true);
+
+    let tokens = db.list_mobile_push_tokens().expect("list tokens");
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.device_id == ro_id)
+            .map(|t| t.token.as_str()),
+        Some("tok-ro")
+    );
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.device_id == std_id)
+            .map(|t| t.token.as_str()),
+        Some("tok-std")
+    );
+
+    let (st, del_ro) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/push-token",
+        None,
+        Some(&ro_tok),
+        Some(&json!({ "deviceId": std_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ro push delete: {del_ro}");
+    assert_eq!(del_ro["removed"], true);
+
+    let tokens = db.list_mobile_push_tokens().expect("list tokens after del");
+    assert!(tokens.iter().all(|t| t.device_id != ro_id));
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.device_id == std_id)
+            .map(|t| t.token.as_str()),
+        Some("tok-std")
+    );
+
+    let std_device_path = format!("/api/mobile/devices/{std_id}");
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/mobile/push-token",
+            Some(json!({ "platform": "apns", "token": "tok-put" })),
+        ),
+        (
+            "POST",
+            "/api/mobile/biometric-key",
+            Some(json!({ "deviceId": std_id, "publicKey": "KEY_X" })),
+        ),
+        ("DELETE", std_device_path.as_str(), None),
+    ] {
+        let (st, refused) = send_http(port, method, path, None, Some(&ro_tok), body.as_ref()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+    }
 
     shutdown_server(srv).await;
     let _ = fs::remove_dir_all(&root);

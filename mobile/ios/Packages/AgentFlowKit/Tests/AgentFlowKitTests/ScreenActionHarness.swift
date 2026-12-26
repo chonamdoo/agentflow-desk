@@ -167,6 +167,14 @@ final class HostedScreen {
         return true
     }
 
+    func shows(_ text: String) -> Bool {
+        elements().contains {
+            let element = $0 as AnyObject
+            let value: (() -> Any?)? = element.accessibilityValue
+            return element.accessibilityLabel?() == text || value?() as? String == text
+        }
+    }
+
     func identifiers() -> [String] {
         elements().compactMap { ($0 as AnyObject).accessibilityIdentifier?() }.filter { !$0.isEmpty }
     }
@@ -191,6 +199,9 @@ final class HostedScreen {
             let next = queue.removeFirst()
             if let element = next as? NSAccessibilityElementProtocol { found.append(element) }
             queue += (next as AnyObject).accessibilityChildren?() ?? []
+            if let table = next as? NSTableView {
+                queue += (0..<table.numberOfRows).compactMap { table.rowView(atRow: $0, makeIfNecessary: true) }
+            }
         }
         return found
     }

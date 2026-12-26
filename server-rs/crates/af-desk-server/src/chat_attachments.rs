@@ -1622,6 +1622,8 @@ impl PendingUploads {
                     sha256: Some(&sha256),
                     project_id: None,
                     session_id: None,
+                    thread_id: None,
+                    item_id: None,
                 },
             )?;
         }
@@ -1712,6 +1714,8 @@ impl PendingUploads {
                         sha256: Some(&sha256),
                         project_id: None,
                         session_id: None,
+                        thread_id: None,
+                        item_id: None,
                     },
                 )?;
             }
@@ -1772,6 +1776,10 @@ impl PendingUploads {
 
     pub fn has_uploads(&self) -> bool {
         !self.files.is_empty()
+    }
+
+    pub fn artifact_ids(&self) -> Vec<String> {
+        self.files.iter().map(|att| att.id.clone()).collect()
     }
 
     pub fn publish(&mut self) -> std::io::Result<()> {
@@ -2010,6 +2018,8 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     data_dir: &Path,
     project_id: Option<&str>,
     session_id: Option<&str>,
+    thread_id: Option<&str>,
+    item_id: Option<&str>,
     attachments: &[SavedChatAttachment],
 ) {
     for att in attachments {
@@ -2028,6 +2038,8 @@ pub fn register_saved_attachments_as_artifacts_on_db(
             sha256: sha256.as_deref(),
             project_id,
             session_id,
+            thread_id,
+            item_id,
         });
     }
 }
@@ -2059,19 +2071,7 @@ pub fn rehydrate_saved_attachments(
             .filter(|s| !s.is_empty())
             .and_then(|raw| resolve_contained_attachment_file(data_dir, Path::new(raw)));
 
-        let artifact_id = item
-            .get("source")
-            .filter(|s| s.get("type").and_then(Value::as_str) == Some("artifact"))
-            .and_then(|s| s.get("artifactId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                item.get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+        let artifact_id = af_desk_db::write_sessions::attachment_artifact_id(item);
 
         let mut artifact_meta = None;
         if resolved_path.is_none()

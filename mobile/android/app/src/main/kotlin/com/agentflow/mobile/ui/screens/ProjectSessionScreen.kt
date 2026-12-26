@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -60,6 +61,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -88,11 +90,14 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.appendQuotedReply
+import com.agentflow.mobile.core.model.formatReplyQuote
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.HostResourcesFormatter
 import com.agentflow.mobile.ui.components.HostResourcesUiState
+import com.agentflow.mobile.ui.components.SideChatSheet
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
@@ -110,6 +115,7 @@ internal enum class ProjectSessionComposerLockReason {
     OFFLINE,
     INACCESSIBLE,
     SYNCING,
+    ARCHIVED,
     READ_ONLY,
 }
 
@@ -121,6 +127,8 @@ internal fun resolveProjectSessionComposerLockReason(
     isOffline: Boolean = false,
     isInaccessible: Boolean = false,
     sessionSynced: Boolean = true,
+    isArchived: Boolean = false,
+    sessionLoaded: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
@@ -128,7 +136,8 @@ internal fun resolveProjectSessionComposerLockReason(
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
     isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
-    !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
+    !sessionSynced || !sessionLoaded -> ProjectSessionComposerLockReason.SYNCING
+    isArchived -> ProjectSessionComposerLockReason.ARCHIVED
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
     else -> null
 }
@@ -140,6 +149,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.INACCESSIBLE -> "이 대화에는 메시지를 보낼 수 없어요."
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
+    ProjectSessionComposerLockReason.ARCHIVED -> "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
 }
 
@@ -161,6 +171,7 @@ fun ProjectSessionScreen(
     onInterrupt: (() -> Unit)? = null,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     onReconnect: (() -> Unit)? = null,
@@ -178,12 +189,23 @@ fun ProjectSessionScreen(
     onTellPm: ((projectId: String, sessionTitle: String, answerText: String) -> Unit)? = null,
     onExportSessionJson: (((String) -> Unit) -> Unit)? = null,
     onDismissAnswerMenuNotice: (() -> Unit)? = null,
+    focusItemId: String? = null,
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    sideChatAvailable: Boolean = false,
+    providerSupportsReadOnly: Boolean = false,
+    onOpenSideChat: (String) -> Unit = {},
+    onCloseSideChat: () -> Unit = {},
+    onEditSideChatDraft: (String) -> Unit = {},
+    onSelectSideChat: (String) -> Unit = {},
+    onNewSideChatQuestion: () -> Unit = {},
+    onSendSideChat: () -> Unit = {},
     followupsEnabled: Boolean = true,
     followupsSendOnClick: Boolean = false,
     onSendFollowup: ((String) -> Unit)? = null,
+    liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
+    liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -202,8 +224,10 @@ fun ProjectSessionScreen(
         isOffline = effectiveOffline,
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
+        isArchived = session?.isArchived == true,
+        sessionLoaded = session != null,
     )
-    val canSendRole = lockReason == null
+    val canSendRole = lockReason == null && !state.isDeleted
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
@@ -298,6 +322,12 @@ fun ProjectSessionScreen(
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
+            focus = searchHitFocus(
+                state = state,
+                itemId = focusItemId.takeIf { sessionSynced },
+                indicatorShown = state.isSending || isTurnActive,
+                approvalsAtEndShown = state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd,
+            ),
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
@@ -316,11 +346,16 @@ fun ProjectSessionScreen(
                             onClick = recallActions.onOpenSearchSheet,
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
-                        compactAction?.invoke()
+                        if (!state.isDeleted) compactAction?.invoke()
                     }
                 }
             }
-            if (isInaccessible) {
+            if (state.hasEarlierTurns) {
+                item(key = "search-window-line") {
+                    SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
+                }
+            }
+            if (isInaccessible && !state.isDeleted) {
                 item(key = "nara-inaccessible-session-note") {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         NaraNote(
@@ -349,7 +384,7 @@ fun ProjectSessionScreen(
                         actions = workItemsActions,
                     )
                 }
-                if (toolApprovalsSlot != null && !showsApprovalsAtEnd) {
+                if (toolApprovalsSlot != null && !showsApprovalsAtEnd && !state.isDeleted) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -367,7 +402,7 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null && !isInaccessible) {
+            if (state.errorMessage != null && !isInaccessible && !state.isDeleted) {
                 item {
                     NaraNote(
                         title = "대화를 불러오지 못했어요",
@@ -386,7 +421,7 @@ fun ProjectSessionScreen(
                         color = tokens.fg3,
                     )
                 }
-            } else if (state.messages.isEmpty() && state.errorMessage == null) {
+            } else if (state.messages.isEmpty() && state.errorMessage == null && !state.isDeleted) {
                 if (session?.isArchived == true) {
                     item(key = "archived-empty-state") {
                         EmptyStateCard(
@@ -420,63 +455,89 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
-                val userQuestion = state.messages[index].userQuestion
-                if (userQuestion != null) {
-                    val requestId = userQuestion.requestId
-                    SessionQuestionCard(
-                        userQuestion = userQuestion,
-                        disabledReason = when {
-                            lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                ) {
+                    if (state.messages[index].messageId == state.resumesAtMessageId) {
+                        SearchWindowLine("중간 대화는 생략했어요")
+                    }
+                    val userQuestion = state.messages[index].userQuestion
+                    if (userQuestion != null) {
+                        val requestId = userQuestion.requestId
+                        SessionQuestionCard(
+                            userQuestion = userQuestion,
+                            disabledReason = when {
+                                state.isDeleted -> "다른 기기에서 삭제된 대화라 답할 수 없어요."
+                                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
+                                session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                                lockReason != null -> projectSessionLockNoticeText(lockReason)
+                                onAnswerQuestion == null ->
+                                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                                else -> null
+                            },
+                            isSending = requestId in parityState.answeringRequestIds,
+                            isSent = requestId in parityState.answeredRequestIds,
+                            errorMessage = parityState.questionErrors[requestId],
+                            onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
+                        )
+                    } else {
+                        val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                        val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
+                        val answerBlockedReason = when {
+                            state.isDeleted -> "다른 기기에서 삭제된 대화에서는 사용할 수 없어요."
                             lockReason != null -> projectSessionLockNoticeText(lockReason)
-                            session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
-                            onAnswerQuestion == null ->
-                                projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                            session?.isArchived == true -> "보관된 대화에서는 사용할 수 없어요."
                             else -> null
-                        },
-                        isSending = requestId in parityState.answeringRequestIds,
-                        isSent = requestId in parityState.answeredRequestIds,
-                        errorMessage = parityState.questionErrors[requestId],
-                        onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
-                    )
-                    return@items
-                }
-                val answerBlockedReason = when {
-                    lockReason != null -> projectSessionLockNoticeText(lockReason)
-                    session?.isArchived == true -> "보관된 대화에서는 사용할 수 없어요."
-                    else -> null
-                }
-                val answerQuoteText = state.messages[index].displayContent.trim().take(2_000)
-                SessionMessageRow(
-                    message = state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
-                    sessionId = state.sessionId,
-                    isSideChat = session?.isSideChat == true,
-                    projectId = session?.projectId,
-                    sessionRole = session?.role ?: "agent",
-                    sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
-                    answerActionEnabled = canSendRole && session?.isArchived != true,
-                    answerActionBlockedReason = answerBlockedReason,
-                    isAnswerActionBusy = parityState.creatingSideChat || parityState.tellingPm || parityState.exportingSession,
-                    onQuoteAnswer = if (canSendRole && session?.isArchived != true && answerQuoteText.isNotEmpty()) {
-                        {
-                            val quoted = answerQuoteText.lines().joinToString("\n") { "> $it" }
-                            val nextDraft = if (state.inputText.isBlank()) "$quoted\n\n" else "$quoted\n\n${state.inputText}"
-                            onEditInput(nextDraft)
                         }
-                    } else {
-                        null
-                    },
-                    onCreateSideChat = onCreateSideChat,
-                    onTellPm = onTellPm,
-                    onExportSessionJson = onExportSessionJson,
-                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
-                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
-                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
-                        onEditInput(nextInput)
-                    } else {
-                        null
-                    },
-                )
+                        val answerActionEnabled = canSendRole && session?.isArchived != true && !state.isDeleted
+                        val answerQuoteText = state.messages[index].displayContent.trim().take(2_000)
+                        SessionMessageRow(
+                            message = state.messages[index],
+                            onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                            sessionId = state.sessionId,
+                            isSideChat = session?.isSideChat == true,
+                            projectId = session?.projectId,
+                            sessionRole = session?.role ?: "agent",
+                            sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
+                            answerActionEnabled = answerActionEnabled,
+                            answerActionBlockedReason = answerBlockedReason,
+                            isAnswerActionBusy = parityState.creatingSideChat || parityState.tellingPm || parityState.exportingSession,
+                            onQuoteAnswer = if (answerActionEnabled && answerQuoteText.isNotEmpty()) {
+                                {
+                                    val quoted = answerQuoteText.lines().joinToString("\n") { "> $it" }
+                                    val nextDraft = if (state.inputText.isBlank()) "$quoted\n\n" else "$quoted\n\n${state.inputText}"
+                                    onEditInput(nextDraft)
+                                }
+                            } else {
+                                null
+                            },
+                            onCreateSideChat = onCreateSideChat,
+                            onTellPm = onTellPm,
+                            onExportSessionJson = onExportSessionJson,
+                            isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                            onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                                val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                                onEditInput(nextInput)
+                            } else {
+                                null
+                            },
+                            onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline) {
+                                { replyText ->
+                                    onEditInput(appendQuotedReply(state.inputText, replyText))
+                                    runCatching { composerFocusRequester.requestFocus() }
+                                }
+                            } else {
+                                null
+                            },
+                            onSideChatQuote = if (showSideChatEntry && sideChatAllowedNow) {
+                                { replyText -> onOpenSideChat(formatReplyQuote(replyText)) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
             }
             if (state.activeTodoPlan != null) {
                 val outerTurn = when {
@@ -497,9 +558,14 @@ fun ProjectSessionScreen(
             } else {
                 reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             }
-            if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
+            if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd && !state.isDeleted) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
+                }
+            }
+            state.continuedSessionId?.let { next ->
+                item(key = "continued-conversation") {
+                    ContinuedConversationCard { onOpenExistingSession?.invoke(next, state.projectName) }
                 }
             }
             if (state.isSending) {
@@ -588,6 +654,14 @@ fun ProjectSessionScreen(
                     TextButton(onClick = onDismissAnswerMenuNotice) { Text("닫기") }
                 }
             }
+        }
+        if (sessionSynced && searchHitMissing(state, focusItemId)) {
+            NoticeBox(
+                title = "찾은 메시지를 보여 드릴 수 없어요",
+                body = "지워졌거나 이 화면에 보이지 않는 항목이에요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
+            )
         }
         val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
         val deckEntries = buildList {
@@ -706,14 +780,30 @@ fun ProjectSessionScreen(
                 )
             },
             offline = effectiveOffline,
-            controlsEnabled = lockReason == null,
+            controlsEnabled = canSendRole,
             noticeMessage = state.queueNoticeMessage,
             onSendNow = queueActions.onSendNow,
             onKeepAfterTurn = queueActions.onKeepAfterTurn,
             onCancel = queueActions.onCancel,
             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
         )
-        if (lockReason != null) {
+        if (state.isDeleted) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(tokens.s1)
+                    .navigationBarsPadding(),
+            ) {
+                NoticeBox(
+                    title = "삭제된 대화예요",
+                    body = "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요.",
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u)
+                        .testTag("session-deleted-notice"),
+                )
+            }
+        } else if (lockReason != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -754,7 +844,15 @@ fun ProjectSessionScreen(
                         text = projectSessionLockNoticeText(lockReason),
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
-                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
+                            .then(
+                                if (lockReason == ProjectSessionComposerLockReason.ARCHIVED) {
+                                    Modifier.testTag("project-session-archived-notice")
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     )
                 }
             }
@@ -819,6 +917,7 @@ fun ProjectSessionScreen(
             } else {
                 null
             }
+            liveSurfaceChipSlot?.invoke()
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
@@ -838,6 +937,7 @@ fun ProjectSessionScreen(
                 modelEnabled = !composerBusy && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
+                onRefreshModels = onRefreshModels.takeIf { canSendRole },
                 attachments = state.attachments,
                 onRemoveAttachment = onRemoveAttachment,
                 errorBanner = starterNoticeBanner,
@@ -911,14 +1011,41 @@ fun ProjectSessionScreen(
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
             )
             if (showAttachmentSheet) {
+                val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                val sideChatAllowed = canSendRole && providerSupportsReadOnly
+                val sideChatSubtitle = when {
+                    lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 잠깐 물어보기를 쓸 수 없어요."
+                    lockReason != null -> projectSessionLockNoticeText(lockReason)
+                    !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 잠깐 물어보기를 쓸 수 없어요."
+                    else -> "원래 대화를 멈추지 않고 읽기 전용으로 따로 물어봅니다"
+                }
                 ChatAttachmentSheet(
                     onDismiss = { showAttachmentSheet = false },
                     onTakePhoto = picker.launchCamera,
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
                     onOpenRecallQuote = recallActions.onOpenSearchSheet,
+                    showSideChat = showSideChatEntry,
+                    sideChatEnabled = sideChatAllowed,
+                    sideChatSubtitle = sideChatSubtitle,
+                    onOpenSideChat = { onOpenSideChat("") },
                 )
             }
+        }
+        if (state.sideChat.isOpen) {
+            SideChatSheet(
+                draft = state.sideChat.draft,
+                activeChildSessionId = state.sideChat.activeChildSessionId,
+                messages = state.sideChat.messages,
+                history = state.sideChat.history,
+                isSending = state.sideChat.isSending,
+                errorMessage = state.sideChat.errorMessage,
+                onEditDraft = onEditSideChatDraft,
+                onSelectHistory = onSelectSideChat,
+                onNewQuestion = onNewSideChatQuestion,
+                onSend = onSendSideChat,
+                onDismiss = onCloseSideChat,
+            )
         }
         if (state.recall.isSearchSheetOpen) {
             OwnerRecallSearchSheet(
@@ -941,6 +1068,7 @@ fun ProjectSessionScreen(
                 onDismiss = { todoSheetOpen = false },
             )
         }
+        liveSurfaceOverlaySlot?.invoke()
     }
 }
 
@@ -972,6 +1100,8 @@ internal fun SessionMessageRow(
     onExportSessionJson: (((String) -> Unit) -> Unit)? = null,
     isSessionActive: Boolean = false,
     onRestoreUnsent: ((String) -> Unit)? = null,
+    onFollowUpQuote: ((String) -> Unit)? = null,
+    onSideChatQuote: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -1056,6 +1186,43 @@ internal fun SessionMessageRow(
                     if (message.content.isNotBlank()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CopyTextButton(text = message.content)
+                            if (onFollowUpQuote != null || onSideChatQuote != null) {
+                                var menuOpen by remember(message.messageId) { mutableStateOf(false) }
+                                Box {
+                                    TextButton(
+                                        onClick = { menuOpen = true },
+                                        modifier = Modifier
+                                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                                            .testTag("assistant-msg-more-${message.messageId}"),
+                                    ) {
+                                        Text("더 보기", color = tokens.fg2)
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuOpen,
+                                        onDismissRequest = { menuOpen = false },
+                                        containerColor = tokens.s1,
+                                    ) {
+                                        if (onFollowUpQuote != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("이 답변으로 이어 묻기", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onFollowUpQuote(message.content)
+                                                },
+                                            )
+                                        }
+                                        if (onSideChatQuote != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("하던 일은 두고 잠깐 물어보기", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onSideChatQuote(message.content)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             if (sessionId.isNotBlank()) {
                                 AnswerMenuButton(
                                     message = message,

@@ -374,11 +374,14 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
                 capabilities: capabilities,
                 scope: context.profile.scope
             )
+            let effectiveWebHandoffCapability: PersonalCapabilityState = capabilities.schemaVerified
+                ? capabilities.webHandoff
+                : .unverified
             let handoffStatus = await Self.resolveWebHandoffStatus(
                 api: api,
                 context: context,
                 sessionId: webSessionId,
-                capability: capabilities.webHandoff
+                capability: effectiveWebHandoffCapability
             )
             return PersonalOverviewPayload(
                 capabilities: capabilities,
@@ -763,7 +766,8 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
         sessionId: String?,
         capability: PersonalCapabilityState
     ) async -> PersonalWebHandoffStatus {
-        guard let sessionId,
+        guard capability == .available,
+              let sessionId,
               !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let encoded = try? encodeIdentifier(sessionId, field: "sessionId") else {
             return .ownerHostGuidance(capability: capability, webSessionId: sessionId)

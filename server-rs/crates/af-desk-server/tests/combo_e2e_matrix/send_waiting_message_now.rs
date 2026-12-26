@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::write_sessions::TurnOrigin;
-use af_desk_server::policy_shadow::{TurnProvenance, park_queued_turn_provenance_db};
+use af_desk_server::policy_shadow::{
+    TurnProvenance, park_queued_turn_provenance_db, remember_turn_sender_db,
+};
 use af_desk_server::providers::SupportedProvider;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -660,5 +662,117 @@ async fn a_phone_deletes_and_sends_what_a_person_sent_in_a_project_it_may_use() 
         }
     }
     send(&harness, &sid, "later").await;
+    harness.shutdown().await;
+}
+
+type Refusal<'a> = (&'a str, Vec<(Method, String)>, (StatusCode, &'a str));
+
+async fn refused(harness: &SandboxHarness, expected: Vec<Refusal<'_>>) {
+    for (token, requests, (denied, code)) in expected {
+        for (method, path) in requests {
+            let body = json!({ "text": "changed" });
+            let (status, answered) = call_as(harness, token, method.clone(), &path, body).await;
+            assert_eq!(status, denied, "{method} {path}: {answered}");
+            assert_eq!(
+                answered["error"]["code"], code,
+                "{method} {path}: {answered}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_added_to_the_queue_is_changed_only_by_those_who_may_change_a_waiting_one() {
+    let harness = SandboxHarness::start("phone-added").await;
+    let db = open_db(&harness);
+    let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
+    let projects = two_projects(&harness).await;
+    let bind = |role: &str, project: Option<&str>| {
+        db.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET role = ?2, project_id = ?3 WHERE id = ?1",
+                (&sid, role, project),
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("session kind");
+    };
+    bind("worker", Some(&projects[0]));
+    let mine = phone(&harness, "mobile:standard", &[&projects[0]]).await;
+    let stranger = phone(&harness, "mobile:standard", &[&projects[1]]).await;
+    let viewer = phone(&harness, "mobile:readonly", &[&projects[0]]).await;
+    let anywhere = phone(&harness, "mobile:standard", &[]).await;
+
+    for text in ["typed", "drop this"] {
+        let path = format!("/api/sessions/{sid}/queue");
+        let (status, added) = call_as(
+            &harness,
+            SANDBOX_TOKEN,
+            Method::POST,
+            &path,
+            json!({ "text": text }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+    }
+    for text in ["from a bot", "nobody signed"] {
+        let (row, _) = db
+            .enqueue_session_message(&sid, &json!({ "text": text }), None, &[], None)
+            .expect("queued");
+        if text == "from a bot" {
+            let bot = TurnProvenance::for_actor("bot:helper");
+            remember_turn_sender_db(&db, &sid, &row.id, bot);
+        }
+    }
+    let typed = waiting_path(&harness, &sid, "typed").await;
+    let dropped = waiting_path(&harness, &sid, "drop this").await;
+    let bot = waiting_path(&harness, &sid, "from a bot").await;
+    let unsigned = waiting_path(&harness, &sid, "nobody signed").await;
+    let before = waiting(&harness, &sid).await;
+
+    let edit = |path: &str| vec![(Method::PATCH, path.to_string())];
+    let every = |path: &str| {
+        vec![
+            (Method::PATCH, path.to_string()),
+            (Method::DELETE, path.to_string()),
+            (Method::POST, format!("{path}/send-now")),
+        ]
+    };
+    let owner_only = (StatusCode::FORBIDDEN, "owner_required");
+    let unseen = (StatusCode::NOT_FOUND, "session_not_found");
+    let read_only = (StatusCode::FORBIDDEN, "forbidden");
+    refused(
+        &harness,
+        vec![
+            (&mine, edit(&typed), owner_only),
+            (&anywhere, edit(&typed), owner_only),
+            (&mine, every(&bot), owner_only),
+            (&mine, every(&unsigned), owner_only),
+            (&anywhere, every(&bot), owner_only),
+            (&anywhere, every(&unsigned), owner_only),
+            (&stranger, every(&typed), unseen),
+            (&viewer, every(&typed), read_only),
+        ],
+    )
+    .await;
+    bind("orchestrator", None);
+    refused(
+        &harness,
+        vec![
+            (&mine, every(&typed), owner_only),
+            (&anywhere, every(&typed), owner_only),
+        ],
+    )
+    .await;
+    bind("worker", Some(&projects[0]));
+    assert_eq!(waiting(&harness, &sid).await, before);
+    assert_eq!(calls(&harness), 1);
+
+    let (status, removed) = call_as(&harness, &mine, Method::DELETE, &dropped, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    let path = format!("{typed}/send-now");
+    let (status, sent) = call_as(&harness, &mine, Method::POST, &path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
     harness.shutdown().await;
 }

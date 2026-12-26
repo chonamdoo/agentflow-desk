@@ -265,7 +265,7 @@ final class MobileDesignTests: XCTestCase {
         let opened = reducer.reduce(state: EvidenceState(), intent: .open(run))
         XCTAssertEqual(
             opened.effects,
-            [.fetchEvidence(project: "p", run: "run_1", state: .readyToMerge, title: "run_1")]
+            [.fetchEvidence(project: "p", run: "run_1", state: .readyToMerge, title: "run_1", generation: 1)]
         )
 
         let approval = BoardCard(
@@ -283,14 +283,14 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertFalse(evidence(.needsYou).isRunDoneVerified)
 
         let action = RunAction(index: 0, op: "approve", label: "병합 승인", actionKey: "")
-        let loaded = reducer.reduce(state: opened.state, intent: .loaded(evidence(.readyToMerge)))
+        let loaded = reducer.reduce(state: opened.state, intent: .loaded(evidence(.readyToMerge), generation: 1))
         let performing = reducer.reduce(state: loaded.state, intent: .perform(action))
-        XCTAssertEqual(performing.state.pendingActionIndex, 0)
+        XCTAssertEqual(performing.state.attempt?.phase, .sending)
         XCTAssertEqual(performing.effects, [.runAction(project: "p", run: "run_1", action: action)])
         let again = reducer.reduce(state: performing.state, intent: .perform(action))
         XCTAssertTrue(again.effects.isEmpty, "a second tap while pending is ignored")
-        let done = reducer.reduce(state: performing.state, intent: .performed(ActionResult(exitCode: 3, stderr: "")))
-        XCTAssertNil(done.state.pendingActionIndex)
+        let done = reducer.reduce(state: performing.state, intent: .performed(run: "run_1", ActionResult(exitCode: 3, stderr: "")))
+        XCTAssertEqual(done.state.attempt?.phase, .finished)
         XCTAssertEqual(done.state.lastResult?.afExit, .busy)
     }
 
@@ -371,6 +371,18 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertFalse(quiet.contains(at(12, 0), calendar: calendar))
         XCTAssertFalse(QuietHours(isEnabled: false).contains(at(23, 30), calendar: calendar))
         XCTAssertTrue(QuietHours(startMinute: 13 * 60, endMinute: 14 * 60).contains(at(13, 10), calendar: calendar))
+    }
+
+    func testQuietHoursScheduleFormatsHHmmAndPreservesDisabledFlag() {
+        XCTAssertEqual(
+            QuietHours().schedule(timeZoneIdentifier: "Asia/Seoul"),
+            QuietHoursSchedule(enabled: true, start: "22:00", end: "07:00", timezone: "Asia/Seoul")
+        )
+        XCTAssertEqual(
+            QuietHours(isEnabled: false, startMinute: 9 * 60 + 5, endMinute: 18 * 60 + 30)
+                .schedule(timeZoneIdentifier: "America/New_York"),
+            QuietHoursSchedule(enabled: false, start: "09:05", end: "18:30", timezone: "America/New_York")
+        )
     }
 
     // MARK: - GenUI submit
