@@ -47,5 +47,6 @@ uuid = { version = "1", features = ["v4", "v5"] }
 
 [dev-dependencies]
 af-desk-providers = { path = "../af-desk-providers", features = ["test-support"] }
+af-desk-direct-api = { path = "../af-desk-direct-api", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
