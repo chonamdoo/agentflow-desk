@@ -1141,6 +1141,7 @@ struct UnifiedChatComposer: View {
     private func submitFinalDictation() {
         guard canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active,
               voiceController.consumeSend(currentText: text, destination: voiceDestination) else { return }
+        isFocused.wrappedValue = false
         onSubmit()
     }
 
