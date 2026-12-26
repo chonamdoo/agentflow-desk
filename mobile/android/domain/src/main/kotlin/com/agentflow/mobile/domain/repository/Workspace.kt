@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.StarterIssueItem
 
 enum class ResponseStylePreset(val wire: String, val labelKo: String) {
     DEFAULT("default", "쉬운 설명 · 간결체"),
@@ -41,6 +42,8 @@ sealed interface WorkspaceEdit {
         val title: String,
         val provider: String? = null,
         val accountId: String? = null,
+        val issue: StarterIssueItem? = null,
+        val workKey: String? = null,
     ) : WorkspaceEdit
     data class Rename(val session: String, val title: String) : WorkspaceEdit
     data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
