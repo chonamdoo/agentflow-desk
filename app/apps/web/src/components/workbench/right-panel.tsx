@@ -218,10 +218,7 @@ export function SessionRightStack({
   if ((!showOverview || (sections.length === 0 && !showHostSection)) && !activePip) return null;
 
   const hostHeaderContent = showHostSection ? (
-    <section
-      data-overview-section="host-resources"
-      className="flex flex-col gap-[var(--s2u)]"
-    >
+    <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       <HostServersSection
         servers={hostServers}

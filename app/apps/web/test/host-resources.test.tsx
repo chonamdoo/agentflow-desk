@@ -1,6 +1,10 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HostResourceNote, HostResourcesBar, HostServersSection } from "@/components/shell/host-resources";
+import {
+  HostResourceNote,
+  HostResourcesBar,
+  HostServersSection,
+} from "@/components/shell/host-resources";
 import type { HostLocalServer, HostResourcesSnapshot } from "@/generated/contracts";
 import { createMockClient } from "@/lib/api/mock";
 import { formatHostPressureAlert, sortAndFilterHostServers } from "@/lib/host-resources";
@@ -31,7 +35,13 @@ function makeResources(overrides: Partial<HostResourcesSnapshot> = {}): HostReso
 function makeServers(): HostLocalServer[] {
   return [
     { port: 3000, host: "localhost", url: "http://localhost:3000", label: "API", source: "host" },
-    { port: 4226, host: "localhost", url: "http://localhost:4226", label: "sccache", source: "agent" },
+    {
+      port: 4226,
+      host: "localhost",
+      url: "http://localhost:4226",
+      label: "sccache",
+      source: "agent",
+    },
     {
       port: 5174,
       host: "localhost",
@@ -91,7 +101,7 @@ afterEach(() => {
 });
 
 describe("host resources formatting and WS state transitions (§57)", () => {
-  it("formats cpu, memory, disk pressure alerts with null omission and no forbidden raw fields", () => {
+  it("formats cpu, memory, disk pressure alerts with null omission, English pluralization, and no raw fields", () => {
     const cpu = formatHostPressureAlert(
       makeResources({
         hostName: "맥북",
@@ -107,6 +117,30 @@ describe("host resources formatting and WS state transitions (§57)", () => {
     expect(cpu?.title).toBe("맥북이 바빠요");
     expect(cpu?.reason).toBe("작업 2개가 빈 CPU를 기다리고 있어요");
     expect(cpu?.metrics).toBe("CPU 94% · 대기 2 · 남은 공간 4.2 GB");
+
+    const cpuOneEn = formatHostPressureAlert(
+      makeResources({
+        hostName: "Mac",
+        cpuBusyRatio: 0.91,
+        overloaded: true,
+        pressureKind: "cpu",
+        waitingTasksCount: 1,
+      }),
+      "en",
+    );
+    expect(cpuOneEn?.reason).toBe("1 task waiting for CPU");
+
+    const cpuTwoEn = formatHostPressureAlert(
+      makeResources({
+        hostName: "Mac",
+        cpuBusyRatio: 0.91,
+        overloaded: true,
+        pressureKind: "cpu",
+        waitingTasksCount: 2,
+      }),
+      "en",
+    );
+    expect(cpuTwoEn?.reason).toBe("2 tasks waiting for CPU");
 
     const memNull = formatHostPressureAlert(
       makeResources({
@@ -169,10 +203,7 @@ describe("host resources formatting and WS state transitions (§57)", () => {
     });
 
     const view = renderWithClient(
-      <HostResourceNote
-        resources={useConnectionStore.getState().hostResources}
-        variant="stack"
-      />,
+      <HostResourceNote resources={useConnectionStore.getState().hostResources} variant="stack" />,
       createMockClient(),
     );
     expect(screen.getByTestId("host-resource-alert")).toBeTruthy();
@@ -182,9 +213,24 @@ describe("host resources formatting and WS state transitions (§57)", () => {
     act(() => useConnectionStore.getState().markDisconnected(Date.now()));
     expect(screen.queryByTestId("host-resource-alert")).toBeNull();
   });
+
+  it("clears host resources and servers when auth becomes unauthorized", () => {
+    useConnectionStore.getState().setHostStatus({
+      mode: "normal",
+      headlessHost: false,
+      canResume: false,
+      instanceId: "inst-1",
+      hostResources: makeResources({ pressureKind: "disk", diskLow: true }),
+      servers: makeServers(),
+    });
+    useConnectionStore.getState().setAuth("unauthorized");
+    expect(useConnectionStore.getState().hostResources).toBeNull();
+    expect(useConnectionStore.getState().hostServers).toEqual([]);
+    expect(useConnectionStore.getState().hostServersLoaded).toBe(false);
+  });
 });
 
-describe("host servers sorting, pagination, copy, and routing", () => {
+describe("host servers sorting, pagination, copy, routing, and sheet stability", () => {
   it("sorts current project > other project > agent > host and filters mobile to project only", () => {
     const sorted = sortAndFilterHostServers(makeServers(), { currentProjectId: "proj-active" });
     expect(sorted.map((s) => s.port)).toEqual([5173, 6006, 5174, 4226, 3000]);
@@ -197,7 +243,7 @@ describe("host servers sorting, pagination, copy, and routing", () => {
     expect(mobile.map((s) => s.port)).toEqual([5173, 6006, 5174]);
   });
 
-  it("renders 없음 for 0 servers, paginates 5 servers with 더 보기/접기, routes project vs external, and copies URL on desktop", async () => {
+  it("renders 없음 for 0 servers, paginates 5 servers, routes only current project in-app (single open call), and copies URL on desktop", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText },
@@ -206,9 +252,15 @@ describe("host servers sorting, pagination, copy, and routing", () => {
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     const client = createMockClient();
     const browserOpenSpy = vi.spyOn(client.browser, "open");
+    const browserNavigateSpy = vi.spyOn(client.browser, "navigate");
 
     const emptyView = renderWithClient(
-      <HostServersSection servers={[]} sessionId="s-1" currentProjectId="proj-active" hasWorkbench />,
+      <HostServersSection
+        servers={[]}
+        sessionId="s-1"
+        currentProjectId="proj-active"
+        hasWorkbench
+      />,
       client,
     );
     expect(emptyView.container.textContent).toContain("없음");
@@ -233,23 +285,27 @@ describe("host servers sorting, pagination, copy, and routing", () => {
     expect(rows).toHaveLength(5);
     expect(screen.getByTestId("host-servers-more").textContent).toContain("접기");
 
-    const firstRow = rows[0];
+    const currentProjectRow = rows[0];
+    const otherProjectRow = rows[2];
     const agentRow = rows[3];
-    expect(firstRow).toBeTruthy();
+    expect(currentProjectRow).toBeTruthy();
+    expect(otherProjectRow).toBeTruthy();
     expect(agentRow).toBeTruthy();
-    if (!firstRow || !agentRow) return;
-    fireEvent.click(firstRow);
+    if (!currentProjectRow || !otherProjectRow || !agentRow) return;
+
+    fireEvent.click(currentProjectRow);
     await waitFor(() => {
+      expect(browserOpenSpy).toHaveBeenCalledTimes(1);
       expect(browserOpenSpy).toHaveBeenCalledWith("s-1", "http://localhost:5173");
+      expect(browserNavigateSpy).not.toHaveBeenCalled();
       expect(useLayoutStore.getState().rightTab).toBe("browser");
     });
 
+    fireEvent.click(otherProjectRow);
+    expect(openSpy).toHaveBeenCalledWith("http://localhost:5174", "_blank", "noopener,noreferrer");
+
     fireEvent.click(agentRow);
-    expect(openSpy).toHaveBeenCalledWith(
-      "http://localhost:4226",
-      "_blank",
-      "noopener,noreferrer",
-    );
+    expect(openSpy).toHaveBeenCalledWith("http://localhost:4226", "_blank", "noopener,noreferrer");
 
     const firstCopy = screen.getAllByTestId("host-server-copy")[0];
     expect(firstCopy).toBeTruthy();
@@ -263,8 +319,9 @@ describe("host servers sorting, pagination, copy, and routing", () => {
     expect(screen.getAllByTestId("host-server-row")).toHaveLength(3);
   });
 
-  it("shows top bar on mobile with only project servers and no copy button in sheet", () => {
+  it("keeps sheet open only until user closes it across pressure toggles and blocks mobile localhost window.open without session", () => {
     mockMatchMedia(true);
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     useConnectionStore.getState().setHostStatus({
       mode: "normal",
       headlessHost: false,
@@ -278,18 +335,51 @@ describe("host servers sorting, pagination, copy, and routing", () => {
       <HostResourcesBar
         rightOverviewVisible={false}
         inlineDockOpen={false}
-        sessionId="s-1"
-        currentProjectId="proj-active"
-        hasWorkbench
+        sessionId={null}
+        currentProjectId={undefined}
+        hasWorkbench={false}
       />,
       createMockClient(),
     );
 
-    expect(screen.getByTestId("host-resource-alert")).toBeTruthy();
     fireEvent.click(screen.getByTestId("host-resource-bar-view"));
     expect(screen.getByTestId("host-resources-sheet")).toBeTruthy();
+    expect(screen.queryByTestId("host-server-copy")).toBeNull();
+    fireEvent.click(screen.getByTestId("host-servers-toggle"));
     const rows = screen.getAllByTestId("host-server-row");
     expect(rows).toHaveLength(3);
-    expect(screen.queryByTestId("host-server-copy")).toBeNull();
+    expect(rows[0]?.tagName).toBe("DIV");
+    expect(openSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useConnectionStore.getState().setHostResources({
+        hostResources: makeResources(),
+      });
+    });
+    expect(screen.getByTestId("host-resources-sheet")).toBeTruthy();
+    expect(screen.queryByTestId("host-resource-alert")).toBeNull();
+
+    act(() => {
+      useConnectionStore.getState().setHostResources({
+        hostResources: makeResources({ pressureKind: "disk", diskLow: true }),
+      });
+    });
+    expect(screen.getByTestId("host-resources-sheet")).toBeTruthy();
+    expect(screen.getByTestId("host-resource-alert")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("host-resources-sheet")).toBeNull();
+
+    act(() => {
+      useConnectionStore.getState().setHostResources({
+        hostResources: makeResources(),
+      });
+    });
+    act(() => {
+      useConnectionStore.getState().setHostResources({
+        hostResources: makeResources({ pressureKind: "cpu", overloaded: true }),
+      });
+    });
+    expect(screen.queryByTestId("host-resources-sheet")).toBeNull();
   });
 });

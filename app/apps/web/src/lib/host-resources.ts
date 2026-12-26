@@ -71,7 +71,9 @@ export function formatHostPressureAlert(
       : resources.waitingTasksCount > 0
         ? lang === "ko"
           ? `작업 ${resources.waitingTasksCount}개가 빈 CPU를 기다리고 있어요`
-          : `${resources.waitingTasksCount} tasks waiting for CPU`
+          : resources.waitingTasksCount === 1
+            ? "1 task waiting for CPU"
+            : `${resources.waitingTasksCount} tasks waiting for CPU`
         : lang === "ko"
           ? "작업이 평소보다 느릴 수 있어요"
           : "Tasks may run slower than usual";
@@ -124,11 +126,7 @@ export function sortAndFilterHostServers(
   const currentProjectId = options?.currentProjectId;
   const mobileOnly = Boolean(options?.mobileOnly);
   const rank = (server: HostLocalServer): number => {
-    if (
-      server.source === "project" &&
-      currentProjectId &&
-      server.projectId === currentProjectId
-    ) {
+    if (server.source === "project" && currentProjectId && server.projectId === currentProjectId) {
       return 0;
     }
     return SERVER_SOURCE_RANK[server.source];
@@ -143,10 +141,7 @@ export function formatHostServerAddress(server: HostLocalServer): string {
   return `${server.host}:${server.port}`;
 }
 
-function formatHostServerSourceLabel(
-  source: HostServerSource,
-  lang: HostResourcesLocale,
-): string {
+function formatHostServerSourceLabel(source: HostServerSource, lang: HostResourcesLocale): string {
   if (lang === "en") {
     return source === "project" ? "Project" : source === "agent" ? "Agent" : "Host";
   }

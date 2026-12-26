@@ -4402,6 +4402,26 @@
     }
   }
 
+  .nara-host-head {
+    min-height: var(--sz-control-md);
+  }
+
+  .nara-host-row {
+    min-height: var(--sz-control-lg);
+  }
+
+  @media (max-width: 767.98px) {
+    .nara-host-head,
+    button.nara-host-head {
+      min-height: calc(var(--sz-control-lg) + var(--s1u));
+    }
+
+    .nara-host-row,
+    button.nara-host-row {
+      min-height: calc(var(--sz-control-lg) + var(--s3u));
+    }
+  }
+
   .nara-focus-inset:focus-visible {
     outline: var(--border-focus) solid var(--fg3);
     outline-offset: calc(-1 * var(--border-focus));

@@ -1,16 +1,12 @@
-import {
-  AlertTriangle,
-  ChevronDown,
-  Copy,
-  Folder,
-  Globe,
-  Monitor,
-  Sparkles,
-} from "lucide-react";
+import { AlertTriangle, ChevronDown, Copy, Folder, Globe, Monitor, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { NaraNote, NaraRow, NaraSheet } from "@/components/nara";
-import type { HostLocalServer, HostResourcesSnapshot, HostServerSource } from "@/generated/contracts";
+import type {
+  HostLocalServer,
+  HostResourcesSnapshot,
+  HostServerSource,
+} from "@/generated/contracts";
 import { useClient } from "@/lib/api";
 import {
   formatHostPressureAlert,
@@ -137,26 +133,28 @@ export function HostServersSection({
   const initialSlice = visibleServers.slice(0, INITIAL_SERVER_COUNT);
   const overflowSlice = showAll ? visibleServers.slice(INITIAL_SERVER_COUNT) : [];
 
+  const isCurrentProjectInApp = (server: HostLocalServer): boolean =>
+    Boolean(
+      server.source === "project" &&
+        currentProjectId &&
+        server.projectId === currentProjectId &&
+        sessionId &&
+        hasWorkbench,
+    );
+
   const handleOpenServer = (server: HostLocalServer) => {
     if (!isSafeHttpUrl(server.url)) return;
-    if (server.source === "project" && sessionId && hasWorkbench) {
+    if (isCurrentProjectInApp(server) && sessionId) {
       onBeforeOpen?.();
       openRightTab("browser");
-      void client.browser
-        .open(sessionId, server.url)
-        .then(async (res) => {
-          if (res.tabs.length > 0 && res.tabs.every((tab) => tab.url !== server.url)) {
-            const activeTabId = res.tabs.find((tab) => tab.active)?.tabId ?? res.tabs[0]?.tabId;
-            await client.browser.navigate(sessionId, server.url, activeTabId);
-          }
-        })
-        .catch((error: unknown) => {
-          toast.error(t("hostServers.openFailed"), {
-            description: error instanceof Error ? error.message : String(error),
-          });
+      void client.browser.open(sessionId, server.url).catch((error: unknown) => {
+        toast.error(t("hostServers.openFailed"), {
+          description: error instanceof Error ? error.message : String(error),
         });
+      });
       return;
     }
+    if (viewport.phone) return;
     window.open(server.url, "_blank", "noopener,noreferrer");
   };
 
@@ -178,6 +176,7 @@ export function HostServersSection({
   const renderRow = (server: HostLocalServer) => {
     const address = formatHostServerAddress(server);
     const subtitle = formatHostServerSubtitle(server, locale);
+    const canOpen = !viewport.phone || isCurrentProjectInApp(server);
     return (
       <div
         key={`${server.source}:${server.port}`}
@@ -191,8 +190,8 @@ export function HostServersSection({
           leading={<ServerSourceIcon source={server.source} />}
           title={address}
           subtitle={subtitle}
-          onSelect={() => handleOpenServer(server)}
-          className="min-h-[var(--sz-control-lg)] min-w-0 flex-1 gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]"
+          onSelect={canOpen ? () => handleOpenServer(server) : undefined}
+          className="nara-host-row min-w-0 flex-1 gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]"
         />
         {!viewport.phone && (
           <button
@@ -211,10 +210,6 @@ export function HostServersSection({
     );
   };
 
-  const controlRowHeight = viewport.phone
-    ? "min-h-[var(--sz-control-lg)]"
-    : "min-h-[var(--sz-control-md)]";
-
   if (visibleServers.length === 0) {
     return (
       <div data-testid="host-servers-section" className={className}>
@@ -222,10 +217,7 @@ export function HostServersSection({
           leading={<Globe className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />}
           title={t("hostServers.title")}
           trailing={t("hostServers.none")}
-          className={cn(
-            controlRowHeight,
-            "gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]",
-          )}
+          className="nara-host-head gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]"
         />
       </div>
     );
@@ -251,10 +243,7 @@ export function HostServersSection({
           </span>
         }
         onSelect={() => setUserExpanded(!expanded)}
-        className={cn(
-          controlRowHeight,
-          "gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]",
-        )}
+        className="nara-host-head gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]"
       />
       {expanded && (
         <div className="flex flex-col gap-[calc(var(--s1u)/2)]">
@@ -278,10 +267,7 @@ export function HostServersSection({
                   : t("hostServers.showMore", { count: hiddenCount })
               }
               onSelect={() => setShowAll((prev) => !prev)}
-              className={cn(
-                controlRowHeight,
-                "gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)] text-[var(--fg3)]",
-              )}
+              className="nara-host-head gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)] text-[var(--fg3)]"
             />
           )}
           {overflowSlice.map(renderRow)}
@@ -291,12 +277,14 @@ export function HostServersSection({
   );
 }
 
-function ActiveHostResourcesBar({
+export function HostResourcesBar({
+  rightOverviewVisible,
   inlineDockOpen,
   sessionId,
   currentProjectId,
   hasWorkbench,
 }: {
+  rightOverviewVisible: boolean;
   inlineDockOpen: boolean;
   sessionId: string | null;
   currentProjectId?: string;
@@ -305,20 +293,29 @@ function ActiveHostResourcesBar({
   const { t } = useI18n();
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
+  const offline = useClientDisconnected();
   const hostResources = useConnectionStore((s) => s.hostResources);
   const hostServers = useConnectionStore((s) => s.hostServers);
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
   const [sheetOpen, setSheetOpen] = useState(false);
 
-  const pressureKind = resolveHostPressureKind(hostResources);
+  const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
   const mobileProjectServers = viewport.phone
     ? sortAndFilterHostServers(hostServers, { currentProjectId, mobileOnly: true })
     : [];
   const showMobileServerTrigger =
-    viewport.phone && !pressureKind && hostServersLoaded && mobileProjectServers.length > 0;
-
-  if (!pressureKind && !showMobileServerTrigger) return null;
+    !offline &&
+    !rightOverviewVisible &&
+    viewport.phone &&
+    !pressureKind &&
+    hostServersLoaded &&
+    mobileProjectServers.length > 0;
+  const showBar =
+    !offline &&
+    !rightOverviewVisible &&
+    !sheetOpen &&
+    (Boolean(pressureKind) || showMobileServerTrigger);
 
   const handleOpenDetails = () => {
     if (inlineDockOpen && sessionId && viewportWidth >= 1181) {
@@ -330,26 +327,28 @@ function ActiveHostResourcesBar({
 
   return (
     <>
-      <div className="shrink-0 px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s2u)] max-md:px-[var(--s3u)]">
-        {pressureKind ? (
-          <HostResourceNote
-            resources={hostResources}
-            variant="bar"
-            onAction={handleOpenDetails}
-          />
-        ) : (
-          <div className="mx-auto w-full max-w-2xl rounded-[var(--r-lg)] bg-[var(--card)] shadow-[var(--lift-1)]">
-            <NaraRow
-              testId="host-resources-sheet-trigger"
-              leading={<Globe className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />}
-              title={t("hostServers.title")}
-              trailing={mobileProjectServers.length}
-              onSelect={() => setSheetOpen(true)}
-              className="min-h-[var(--sz-control-lg)] gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] text-[length:var(--t-ui)]"
+      {showBar && (
+        <div className="shrink-0 px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s2u)] max-md:px-[var(--s3u)]">
+          {pressureKind ? (
+            <HostResourceNote
+              resources={hostResources}
+              variant="bar"
+              onAction={handleOpenDetails}
             />
-          </div>
-        )}
-      </div>
+          ) : (
+            <div className="mx-auto w-full max-w-2xl rounded-[var(--r-lg)] bg-[var(--card)] shadow-[var(--lift-1)]">
+              <NaraRow
+                testId="host-resources-sheet-trigger"
+                leading={<Globe className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />}
+                title={t("hostServers.title")}
+                trailing={mobileProjectServers.length}
+                onSelect={() => setSheetOpen(true)}
+                className="nara-host-head gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] text-[length:var(--t-ui)]"
+              />
+            </div>
+          )}
+        </div>
+      )}
       <NaraSheet
         open={sheetOpen}
         title={t("hostResources.sheetTitle")}
@@ -371,30 +370,5 @@ function ActiveHostResourcesBar({
         </div>
       </NaraSheet>
     </>
-  );
-}
-
-export function HostResourcesBar({
-  rightOverviewVisible,
-  inlineDockOpen,
-  sessionId,
-  currentProjectId,
-  hasWorkbench,
-}: {
-  rightOverviewVisible: boolean;
-  inlineDockOpen: boolean;
-  sessionId: string | null;
-  currentProjectId?: string;
-  hasWorkbench: boolean;
-}) {
-  const offline = useClientDisconnected();
-  if (offline || rightOverviewVisible) return null;
-  return (
-    <ActiveHostResourcesBar
-      inlineDockOpen={inlineDockOpen}
-      sessionId={sessionId}
-      currentProjectId={currentProjectId}
-      hasWorkbench={hasWorkbench}
-    />
   );
 }

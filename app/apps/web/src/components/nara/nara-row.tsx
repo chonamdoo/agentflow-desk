@@ -20,7 +20,6 @@ export function NaraRow({
   state = "default",
   selectable = false,
   checked = false,
-  disabled = false,
   testId,
   ariaExpanded,
   onSelect,
@@ -36,7 +35,6 @@ export function NaraRow({
   state?: NaraRowState;
   selectable?: boolean;
   checked?: boolean;
-  disabled?: boolean;
   testId?: string;
   ariaExpanded?: boolean;
   onSelect?: () => void;
@@ -131,7 +129,6 @@ export function NaraRow({
         data-selected={selected ? "true" : undefined}
         aria-current={selected ? "true" : undefined}
         aria-expanded={ariaExpanded}
-        disabled={disabled}
         onClick={onSelect}
         className={classes}
       >
