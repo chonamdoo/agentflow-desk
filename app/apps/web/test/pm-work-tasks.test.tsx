@@ -1,0 +1,257 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { ServerToClientMessage, type Session, type Snapshot } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import {
+  isWorkTaskSession,
+  WorkTaskDetailResponseSchema,
+  WorkTaskListResponseSchema,
+  workTaskStatusMeta,
+} from "@/lib/pm-work-tasks";
+import { activeSessions } from "@/lib/session-filter";
+import { useConnectionStore } from "@/stores/connection";
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({
+    to,
+    params,
+    children,
+    ...rest
+  }: {
+    to: string;
+    params?: Record<string, string>;
+    children: React.ReactNode;
+    [key: string]: unknown;
+  }) => {
+    const href = params
+      ? Object.entries(params).reduce((acc, [key, value]) => acc.replace(`$${key}`, value), to)
+      : to;
+    return (
+      <a href={href} {...rest}>
+        {children}
+      </a>
+    );
+  },
+}));
+
+const FIXTURE = JSON.parse(
+  readFileSync(
+    resolve(process.cwd(), "../../../design/fixtures/pm-work-tasks/responses.json"),
+    "utf8",
+  ),
+) as {
+  event: unknown;
+  list: {
+    tasks: Array<Record<string, unknown>>;
+    [key: string]: unknown;
+  };
+  details: Record<string, unknown>;
+};
+
+function makeQueryClient(pmWorkTasksAvailable: boolean) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  client.setQueryData<Partial<Snapshot>>(["snapshot"], {
+    capabilities: {
+      schema: 1,
+      items: {
+        "sessions.pm_work_tasks": pmWorkTasksAvailable
+          ? { state: "available" }
+          : { state: "unavailable", reason: "disabled" },
+      },
+    } as Snapshot["capabilities"],
+  });
+  return client;
+}
+
+function renderPanel(pmWorkTasksAvailable: boolean, sessionId = "session-pm") {
+  const qc = makeQueryClient(pmWorkTasksAvailable);
+  return render(
+    <QueryClientProvider client={qc}>
+      <ClientProvider client={createMockClient()}>
+        <PmWorkTasksPanel sessionId={sessionId} />
+      </ClientProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  useConnectionStore.setState({ viewOnly: false, hostMode: "normal" });
+});
+
+describe("PM work tasks contracts and panel", () => {
+  it("parses canonical fixture list, details, and ws event", () => {
+    const list = WorkTaskListResponseSchema.parse(FIXTURE.list);
+    expect(list.tasks.length).toBeGreaterThan(0);
+    for (const detail of Object.values(FIXTURE.details)) {
+      const parsed = WorkTaskDetailResponseSchema.parse(detail);
+      expect(parsed.task.id.length).toBeGreaterThan(0);
+    }
+    const wsEvent = ServerToClientMessage.parse(FIXTURE.event);
+    expect(wsEvent.type).toBe("work_tasks");
+    if (wsEvent.type === "work_tasks") {
+      expect(wsEvent.revision).toBe(list.revision);
+    }
+  });
+
+  it("hides work_task sessions from activeSessions and handles unknown statuses safely", () => {
+    const regular = {
+      id: "s-regular",
+      projectId: "p-1",
+      role: "agent",
+      purpose: "work",
+      updatedAt: "2026-12-23T05:00:00Z",
+      archivedAt: null,
+    } as Session;
+    const child = {
+      id: "s-task",
+      projectId: "p-1",
+      role: "agent",
+      purpose: "work_task",
+      parentSessionId: "s-pm",
+      updatedAt: "2026-12-23T05:01:00Z",
+      archivedAt: null,
+    } as Session;
+    expect(isWorkTaskSession(child)).toBe(true);
+    expect(isWorkTaskSession(regular)).toBe(false);
+    expect(activeSessions([regular, child], "p-1").map((s) => s.id)).toEqual(["s-regular"]);
+    expect(workTaskStatusMeta("future_unknown_state")).toEqual({
+      labelKo: "상태 확인 필요",
+      tone: "idle",
+    });
+  });
+
+  it("renders nothing and makes zero fetches when sessions.pm_work_tasks is disabled", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    renderPanel(false);
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("renders dynamic provider rows, hides null changedFiles, expands detail, and toggles pause/resume", async () => {
+    const baseList = structuredClone(FIXTURE.list);
+    const first = baseList.tasks[0] as Record<string, unknown>;
+    first.provider = "future-provider-x";
+    first.changedFiles = null;
+    const second = baseList.tasks[1] as Record<string, unknown>;
+    second.canPause = false;
+    second.canResume = true;
+    second.status = "paused";
+
+    const detailBody = structuredClone(FIXTURE.details.choiceOpen) as Record<string, unknown>;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/pause") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            task: { ...first, status: "paused", canPause: false, canResume: true },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/work-tasks/slice-poster")) {
+        return new Response(JSON.stringify(detailBody), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(baseList), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPanel(true);
+
+    const panel = await screen.findByTestId("pm-work-tasks-panel");
+    expect(panel).toBeTruthy();
+    expect(screen.getByTestId("pm-work-task-provider-slice-poster").textContent).toBe(
+      "future-provider-x",
+    );
+    expect(screen.getByTestId("pm-work-task-row-slice-poster").textContent).not.toContain(
+      "바뀐 파일",
+    );
+    expect(screen.getByTestId("pm-work-task-open-slice-poster").getAttribute("href")).toBe(
+      "/sessions/session-poster",
+    );
+
+    fireEvent.click(screen.getByTestId("pm-work-task-detail-toggle-slice-poster"));
+    const detail = await screen.findByTestId("pm-work-task-detail-slice-poster");
+    expect(detail.textContent).toContain("두 가지 색으로 그렸어요");
+    expect(screen.queryByTestId("pm-work-task-attempts-slice-poster")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("pm-work-task-pause-slice-poster"));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) =>
+            String(url).endsWith("/work-tasks/slice-poster/pause") && init?.method === "POST",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("disables pause and resume controls when viewOnly is active", async () => {
+    useConnectionStore.setState({ viewOnly: true });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(FIXTURE.list), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+    renderPanel(true);
+    const pauseBtn = (await screen.findByTestId(
+      "pm-work-task-pause-slice-poster",
+    )) as HTMLButtonElement;
+    expect(pauseBtn.disabled).toBe(true);
+  });
+
+  it("shows prior attempts only when present and hides them when omitted", async () => {
+    const detailWithAttempts = {
+      ...(structuredClone(FIXTURE.details.choiceOpen) as Record<string, unknown>),
+      attempts: [
+        {
+          attempt: 1,
+          sessionId: "session-poster-old",
+          status: "failed",
+          reason: "error",
+          startedAt: "2026-12-23T04:00:00Z",
+          endedAt: "2026-12-23T04:05:00Z",
+        },
+      ],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/work-tasks/slice-poster")) {
+        return new Response(JSON.stringify(detailWithAttempts), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(FIXTURE.list), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderPanel(true);
+    fireEvent.click(await screen.findByTestId("pm-work-task-detail-toggle-slice-poster"));
+    const attempts = await screen.findByTestId("pm-work-task-attempts-slice-poster");
+    expect(attempts.textContent).toContain("1번째");
+    expect(attempts.querySelector("a")?.getAttribute("href")).toBe("/sessions/session-poster-old");
+  });
+});

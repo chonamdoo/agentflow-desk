@@ -54,6 +54,7 @@ import { SessionCostChip } from "@/components/usage/session-cost";
 import { copyWithFeedback } from "@/lib/copy";
 import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useI18n } from "@/lib/i18n";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
@@ -291,6 +292,16 @@ export function ThreadHeader({
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-[var(--s1u)]">
+        {isWorkTaskSession(session) && session.parentSessionId && (
+          <Link
+            to="/sessions/$sessionId"
+            params={{ sessionId: session.parentSessionId }}
+            data-testid="work-task-back-to-pm"
+            className="inline-flex min-h-9 shrink-0 items-center rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg,var(--foreground))] transition-colors hover:border-[var(--line-2,var(--border))] pointer-coarse:min-h-[var(--sz-control-lg)]"
+          >
+            PM 대화
+          </Link>
+        )}
         {!estopActive && (
           <SessionCostChip
             sessionId={session.id}
