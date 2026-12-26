@@ -1293,7 +1293,28 @@ async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
         );
     }
 
+    let event_seq_before: i64 = {
+        let db = af_desk_db::DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db");
+        db.with_conn(|conn| {
+            let seq = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })?;
+            Ok(seq)
+        })
+        .expect("read event seq before bad patch")
+    };
+
     for bad_patch in [
+        json!([]),
+        json!("str"),
+        json!(123),
+        json!(null),
+        json!({ "extra": true }),
+        json!({ "factoryLimits": { "dailyBudgetUsd": 25 }, "unknown": true }),
         json!({ "factoryLimits": { "dailyBudgetUsd": 10.0, "maxConcurrent": 1 } }),
         json!({ "tuning": { "spotCheckPercent": 10 } }),
         json!({ "limits": { "dailyBudgetUsd": 10.0 } }),
@@ -1312,6 +1333,33 @@ async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
             "patch={bad_patch} err={err}"
         );
     }
+
+    let event_seq_after: i64 = {
+        let db = af_desk_db::DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db");
+        db.with_conn(|conn| {
+            let seq = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })?;
+            Ok(seq)
+        })
+        .expect("read event seq after bad patch")
+    };
+    assert_eq!(event_seq_after, event_seq_before);
+
+    let (st, after_reject_proj) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{after_reject_proj}");
+    assert_eq!(after_reject_proj["factoryLimits"], valid_limits);
 
     let (st, after_reject) = http_req(
         port,
