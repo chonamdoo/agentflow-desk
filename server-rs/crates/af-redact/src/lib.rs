@@ -3374,6 +3374,10 @@ mod tests {
             last_out = large_out;
         }
         assert!(
+            large_min < Duration::from_secs(5),
+            "absolute latency bound exceeded: n={n} took {large_min:?}"
+        );
+        assert!(
             large_min < small_min.saturating_mul(64),
             "expected linear scaling: n={small_n} took {small_min:?}, n={n} took {large_min:?}"
         );

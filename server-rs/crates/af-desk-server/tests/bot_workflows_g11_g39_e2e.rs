@@ -5127,6 +5127,24 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         )
         .expect("wf");
     let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER hold_tamper_handoff AFTER INSERT ON workflow_handoffs \
+             BEGIN UPDATE workflow_handoffs SET state = 'superseded' WHERE handoff_id = NEW.handoff_id; END;",
+        )?)
+    })
+    .expect("hold handoff");
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
+    assert_eq!(
+        started["workflowRun"]["status"], "WAITING_HANDOFF",
+        "{started}"
+    );
     let skill_md = h
         .data_dir
         .join("bots")
@@ -5135,13 +5153,18 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         .join("skill-tamp")
         .join("SKILL.md");
     fs::write(&skill_md, "TAMPERED").expect("tamper");
-    let started = db
-        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
-        .expect("start");
-    let run_id = started["workflowRun"]["workflowRunId"]
-        .as_str()
-        .expect("run")
-        .to_string();
+    let released_rows = db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER hold_tamper_handoff")?;
+            let changed = conn.execute(
+                "UPDATE workflow_handoffs SET state = 'dispatched' \
+                 WHERE workflow_run_id = ?1 AND state = 'superseded'",
+                [&run_id],
+            )?;
+            Ok(changed)
+        })
+        .expect("release handoff");
+    assert_eq!(released_rows, 1);
     let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
         std::sync::Arc::clone(&db),
         std::sync::Arc::clone(&rt),

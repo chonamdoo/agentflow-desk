@@ -1538,6 +1538,8 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
             "same_id_reregister",
             "switch_binding_installed",
             "account_delete_answer_wins",
+            "same_id_reregister_answer_wins",
+            "switch_binding_installed_answer_wins",
             "answer_then_rebind",
             "estop_on",
             "estop_on_off",
@@ -1872,7 +1874,9 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                 "account_delete" | "same_id_reregister" | "switch_binding_installed" => {
                     &["bot_not_active"]
                 }
-                "account_delete_answer_wins" => &["binding_changed"],
+                "account_delete_answer_wins"
+                | "same_id_reregister_answer_wins"
+                | "switch_binding_installed_answer_wins" => &["binding_changed"],
                 "answer_then_rebind" => &["bot_not_active"],
                 "estop_on" => &["estop_active", "direct_api_cancelled"],
                 "estop_on_off" => &["estop_active", "binding_changed", "direct_api_cancelled"],

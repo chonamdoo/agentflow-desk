@@ -318,22 +318,22 @@ async fn estop_epoch_increments_monotonically_within_same_ms_and_interrupts_acti
         assert_eq!(stored_epoch, epoch);
         prev_epoch = epoch;
     }
-    db.with_conn(|conn| {
-        Ok(conn.execute_batch(
-            "CREATE TRIGGER pin_desk_flag_time AFTER UPDATE OF value ON desk_flags \
-             BEGIN UPDATE desk_flags SET updated_at = 1000 WHERE key = NEW.key; END;",
-        )?)
-    })
-    .expect("pin flag timestamps");
+    let pinned_ms = 1_700_000_000_000i64;
     let mut saw_same_ms_collision = false;
     let mut prev_ts = -1i64;
     for step in 0..20 {
         let enabled = step % 2 == 0;
-        let res = db.set_estop(enabled).expect("toggle pinned estop");
+        let res = db
+            .set_estop_at_for_test(enabled, pinned_ms)
+            .expect("toggle pinned estop");
         let epoch = res["estopEpoch"].as_i64().expect("pinned epoch");
+        let updated_at = res["updatedAt"].as_i64().expect("pinned updatedAt");
         assert_eq!(epoch, prev_epoch + 1, "step {step}");
+        assert_eq!(updated_at, pinned_ms, "step {step}");
         let (flag, ts, stored_epoch) = db.get_estop_state().expect("pinned state");
         assert_eq!(flag, enabled);
+        assert_eq!(ts, pinned_ms);
+        assert_eq!(ts, updated_at);
         assert_eq!(stored_epoch, epoch);
         if ts == prev_ts {
             saw_same_ms_collision = true;
@@ -345,8 +345,6 @@ async fn estop_epoch_increments_monotonically_within_same_ms_and_interrupts_acti
         saw_same_ms_collision,
         "pinned toggles must share one stored millisecond timestamp"
     );
-    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER pin_desk_flag_time")?))
-        .expect("unpin flag timestamps");
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 
