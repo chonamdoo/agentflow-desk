@@ -813,6 +813,7 @@ mod updates_boundary_e2e {
         assert_eq!(initial["updateAvailable"], json!(false));
         assert_eq!(initial["available"], json!(false));
         assert_eq!(initial["error"], Value::Null);
+        assert_eq!(initial["checkConfigured"], json!(false));
 
         let (st, refreshed) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
         assert_eq!(st, StatusCode::OK, "{refreshed}");
@@ -820,6 +821,7 @@ mod updates_boundary_e2e {
         assert_eq!(refreshed["checkedAt"], Value::Null);
         assert_eq!(refreshed["updateAvailable"], json!(false));
         assert_eq!(refreshed["available"], json!(false));
+        assert_eq!(refreshed["checkConfigured"], json!(false));
         assert!(
             refreshed["error"]
                 .as_str()
@@ -1712,6 +1714,7 @@ mod updates_boundary_e2e {
             assert_eq!(owner_get["checkedAt"], json!("2026-12-07T00:00:00Z"));
             assert_eq!(owner_get["updateAvailable"], json!(false));
             assert_eq!(owner_get["available"], json!(false));
+            assert_eq!(owner_get["checkConfigured"], json!(false));
             assert!(
                 owner_get["error"]
                     .as_str()
@@ -1727,6 +1730,7 @@ mod updates_boundary_e2e {
             assert_eq!(ro_get["checkedAt"], json!("2026-12-07T00:00:00Z"));
             assert_eq!(ro_get["updateAvailable"], json!(false));
             assert_eq!(ro_get["available"], json!(false));
+            assert_eq!(ro_get["checkConfigured"], json!(false));
             assert!(
                 ro_get["error"]
                     .as_str()
@@ -1785,6 +1789,7 @@ mod updates_boundary_e2e {
         assert_eq!(pos_owner["updateAvailable"], json!(true));
         assert_eq!(pos_owner["available"], json!(true));
         assert_eq!(pos_owner["error"], Value::Null);
+        assert_eq!(pos_owner["checkConfigured"], json!(true));
         assert_eq!(feed_hits.load(Ordering::SeqCst), 0);
         assert_eq!(
             fs::read_to_string(&configured_cache).expect("disk"),
@@ -1803,6 +1808,7 @@ mod updates_boundary_e2e {
         assert_eq!(pos_ro["updateAvailable"], json!(true));
         assert_eq!(pos_ro["available"], json!(true));
         assert_eq!(pos_ro["checkedAt"], json!("2026-12-07T00:00:00Z"));
+        assert_eq!(pos_ro["checkConfigured"], json!(true));
         assert_eq!(feed_hits.load(Ordering::SeqCst), 0);
 
         let (st, ro_cfg_refresh) = api_req_token(
@@ -1828,6 +1834,7 @@ mod updates_boundary_e2e {
         assert_eq!(err_refresh["checkedAt"], json!("2026-12-07T00:00:00Z"));
         assert_eq!(err_refresh["updateAvailable"], json!(false));
         assert_eq!(err_refresh["available"], json!(false));
+        assert_eq!(err_refresh["checkConfigured"], json!(true));
         assert!(
             err_refresh["error"]
                 .as_str()

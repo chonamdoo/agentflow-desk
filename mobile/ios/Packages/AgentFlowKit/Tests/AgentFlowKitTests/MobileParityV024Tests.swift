@@ -1138,11 +1138,11 @@ final class MobileParityV024Tests: XCTestCase {
     }
 
     func testComposerModelFormattersGroupProvidersAndResolveEffortLabels() {
-        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providerLabel: "Server Label"), "Server Label")
-        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("claude"), "Claude")
-        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("codex"), "Codex")
-        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy"), "Antigravity")
-        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("antigravity"), "Antigravity")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providerLabel: "Server Label", providers: knownProviders), "Server Label")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("claude", providers: knownProviders), "Claude")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("codex", providers: knownProviders), "Codex")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providers: knownProviders), "Antigravity")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("antigravity", providers: knownProviders), "Antigravity")
 
         XCTAssertEqual(ComposerModelFormatters.effortLabelKo(nil), "기본")
         XCTAssertEqual(ComposerModelFormatters.effortLabelKo("low"), "낮음")
@@ -1155,7 +1155,7 @@ final class MobileParityV024Tests: XCTestCase {
         let codex = ComposerModel(accountId: "host:codex", provider: "codex", model: "gpt-5.4", label: "Codex · GPT-5.4", providerLabel: "Codex", efforts: ["low", "medium", "high"], defaultEffort: "medium")
         let claude = ComposerModel(accountId: "host:claude", provider: "claude", model: "claude-opus-4-1", label: "Claude · Opus 4.1", providerLabel: "Claude", efforts: ["low", "high", "max"], defaultEffort: "high")
 
-        let grouped = ComposerModelFormatters.groupedByProvider([agy, codex, claude])
+        let grouped = ComposerModelFormatters.groupedByProvider([agy, codex, claude], providers: knownProviders)
         XCTAssertEqual(grouped.map(\.provider), ["claude", "codex", "agy"])
 
         let resolvedDefault = ComposerModelFormatters.resolvedSelection(option: codex, current: nil)

@@ -35,7 +35,18 @@ pub struct VerifiedMobileSession {
     pub bound_host: String,
     pub node_id: Option<String>,
     pub allowed_project_ids: Vec<String>,
+    pub project_scope_restricted: bool,
     pub allowed_platforms: Vec<String>,
+}
+
+impl VerifiedMobileSession {
+    pub fn project_scope(&self) -> crate::recall_scope::RecallProjectScope {
+        if self.project_scope_restricted || !self.allowed_project_ids.is_empty() {
+            crate::recall_scope::RecallProjectScope::Projects(self.allowed_project_ids.clone())
+        } else {
+            crate::recall_scope::RecallProjectScope::Unrestricted
+        }
+    }
 }
 
 pub fn is_valid_mobile_scope(scope: &str) -> bool {
