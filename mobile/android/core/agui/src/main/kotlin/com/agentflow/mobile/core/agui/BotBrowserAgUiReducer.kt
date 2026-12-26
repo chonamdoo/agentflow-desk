@@ -90,6 +90,15 @@ object BotBrowserEventMapper {
         return AgUiEvent.BotBrowserWallEvent(wall = wall, timestamp = fallbackTimestamp)
     }
 
+    fun parseWallResolved(obj: JsonObject, fallbackTimestamp: Long): AgUiEvent.BotBrowserWallResolvedEvent {
+        val botId = obj.str("botId") ?: throw AgUiParseException("Missing required field: botId")
+        return AgUiEvent.BotBrowserWallResolvedEvent(
+            botId = botId,
+            runId = obj.str("runId"),
+            timestamp = fallbackTimestamp,
+        )
+    }
+
     fun parseResolvedRunId(obj: JsonObject): String =
         obj.str("runId") ?: throw AgUiParseException("Missing required field: runId")
 
@@ -140,7 +149,10 @@ object BotBrowserActivityReducer {
                 message = step.summary ?: BotBrowserWallAlert.HEADLINE_KO,
                 atEpochMs = step.atEpochMs,
             )
-        } else if (step.status == BotBrowserStepStatus.SUCCEEDED && step.kind != BotBrowserStepKind.CLOSE) {
+        } else if (
+            step.status == BotBrowserStepStatus.SUCCEEDED &&
+            wallMatchesEvent(state.activeWall, event.botId, event.runId)
+        ) {
             null
         } else {
             state.activeWall
@@ -190,6 +202,23 @@ object BotBrowserActivityReducer {
 
     fun reduceWallResolved(
         state: BotBrowserActivityState,
+        event: AgUiEvent.BotBrowserWallResolvedEvent,
+    ): BotBrowserActivityState {
+        val nextWall = if (wallMatchesEvent(state.activeWall, event.botId, event.runId)) {
+            null
+        } else {
+            state.activeWall
+        }
+        return state.copy(
+            botId = state.botId.ifBlank { event.botId },
+            runId = state.runId ?: event.runId,
+            activeWall = nextWall,
+            updatedAtEpochMs = maxOf(state.updatedAtEpochMs, event.timestamp),
+        )
+    }
+
+    fun reduceWallResolved(
+        state: BotBrowserActivityState,
         runId: String,
         timestamp: Long,
     ): BotBrowserActivityState {
@@ -199,5 +228,14 @@ object BotBrowserActivityReducer {
             activeWall = null,
             updatedAtEpochMs = maxOf(state.updatedAtEpochMs, timestamp),
         )
+    }
+
+    private fun wallMatchesEvent(
+        wall: BotBrowserWallAlert?,
+        botId: String,
+        runId: String?,
+    ): Boolean {
+        if (wall == null || wall.botId != botId) return false
+        return wall.runId == null || runId == null || wall.runId == runId
     }
 }

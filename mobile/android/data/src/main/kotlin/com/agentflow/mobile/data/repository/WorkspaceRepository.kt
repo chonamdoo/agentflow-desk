@@ -25,6 +25,7 @@ import dagger.Lazy
 import kotlinx.serialization.json.intOrNull
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
 import java.io.IOException
 import javax.inject.Inject
 import kotlinx.serialization.SerializationException
@@ -360,6 +361,21 @@ internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     change.accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("accountId", it) }
     change.project.defaultModel?.let { put("model", it) }
     change.project.defaultEffort?.let { put("effort", it) }
+    val validIssue = change.issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+    val resolvedWorkKey = change.workKey?.trim()?.takeIf { it.isNotEmpty() }
+        ?: validIssue?.let { "issue:${it.repo.trim()}#${it.number}" }
+    resolvedWorkKey?.let { put("workKey", it) }
+    validIssue?.let { issue ->
+        val cleanRepo = issue.repo.trim()
+        val cleanTitle = StarterIssuesDraftPolicy.sanitizePlainTitle(issue.title)
+        val cleanState = issue.state.trim()
+        putJsonObject("issue") {
+            put("repo", cleanRepo)
+            put("number", issue.number)
+            if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+            if (cleanState.isNotEmpty()) put("state", cleanState)
+        }
+    }
 }
 
 private const val DAILY_ALERT = "mobile-daily-alert"
