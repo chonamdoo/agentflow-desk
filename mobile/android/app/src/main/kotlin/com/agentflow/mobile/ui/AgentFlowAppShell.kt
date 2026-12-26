@@ -925,6 +925,7 @@ fun AgentFlowAppShell(
                                 emptyMap()
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            lastReadEpochMs = lastRead,
                         )
                     }
                 }
