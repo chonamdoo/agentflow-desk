@@ -1268,7 +1268,7 @@ impl BuildEnv {
             .calls()
             .into_iter()
             .filter_map(|c| match c {
-                AfCallRecord::Start { request, .. } => Some(request),
+                AfCallRecord::Start { request, .. } => Some(*request),
                 _ => None,
             })
             .collect()
