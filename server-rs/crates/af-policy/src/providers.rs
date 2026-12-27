@@ -133,6 +133,7 @@ pub struct ProviderRegistration {
     pub limit_scope: LimitScope,
     pub price_catalogs: &'static [&'static PriceCatalog],
     pub effort_suffixes: &'static [&'static str],
+    pub model_aliases: &'static [&'static str],
     pub unsplit_cache_writes_are_5m: bool,
 }
 
@@ -217,6 +218,9 @@ provider_registry! {
         ]),
         price_catalogs: &[&ANTHROPIC_PRICES],
         effort_suffixes: &[],
+        model_aliases: &[
+            "default", "best", "opusplan", "fable", "opus", "sonnet", "haiku",
+        ],
         unsplit_cache_writes_are_5m: true,
     },
     Codex => ProviderRegistration {
@@ -237,6 +241,7 @@ provider_registry! {
         limit_scope: LimitScope::Account,
         price_catalogs: &[&OPENAI_PRICES],
         effort_suffixes: &[],
+        model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
     },
     Agy => ProviderRegistration {
@@ -257,6 +262,7 @@ provider_registry! {
         limit_scope: LimitScope::Account,
         price_catalogs: &[&GOOGLE_PRICES, &ANTHROPIC_PRICES],
         effort_suffixes: &["low", "medium", "high", "xhigh"],
+        model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
     },
     #[cfg(feature = "synthetic-provider")]
@@ -278,6 +284,7 @@ provider_registry! {
         limit_scope: LimitScope::Account,
         price_catalogs: &[],
         effort_suffixes: &[],
+        model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
     },
     #[cfg(feature = "synthetic-provider")]
@@ -299,6 +306,7 @@ provider_registry! {
         limit_scope: LimitScope::Account,
         price_catalogs: &[],
         effort_suffixes: &[],
+        model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
     },
 }
