@@ -234,7 +234,8 @@ function loadedDelivery(run, version, delivery) {
     : run.delivered.includes(reference);
 }
 
-function loadedArm(run, arm) {
+export function loadedArm(run, arm) {
+  if (arm.version === undefined) return true;
   if (arm.version === noQaVersion) return noQaLoaded(run);
   if (arm.delivery !== undefined) return loadedDelivery(run, arm.version, arm.delivery);
   return loadedQa(run, arm.version);
