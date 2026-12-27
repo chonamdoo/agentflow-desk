@@ -658,7 +658,6 @@ fn approved_realtime_db_writes_emit_exact_events_only_on_success() {
         .create_session(
             &json!({
                 "projectId": proj.id,
-                "provider": "claude",
                 "cwd": repo_dir.to_string_lossy()
             }),
             UsageInitiatorKind::Unknown,
@@ -976,6 +975,121 @@ fn approved_realtime_db_writes_emit_exact_events_only_on_success() {
         assert_eq!(ev.payload["status"], status);
         assert!(!ev.payload.to_string().contains(secret_text));
     }
+
+    db.close().expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn github_write_readback_failures_roll_back_github_updated_events() {
+    let dir = temp_dir("github-readback-rollback");
+    let repo_dir = dir.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open");
+
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Demo",
+            "path": repo_dir.to_string_lossy()
+        }))
+        .expect("create project");
+    let cursor = db.head_seq().expect("cursor");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER drop_inserted_issue AFTER INSERT ON github_issues
+             BEGIN DELETE FROM github_issues WHERE project_id = NEW.project_id AND number = NEW.number; END;",
+        )?;
+        Ok(())
+    })
+    .expect("install issue trigger");
+    assert!(
+        db.record_created_github_issue(
+            &proj.id,
+            &json!({
+                "number": 41,
+                "title": "Should roll back",
+                "url": "https://github.com/acme/demo/issues/41"
+            }),
+        )
+        .is_err()
+    );
+    assert_eq!(db.head_seq().expect("head"), cursor);
+    assert!(
+        db.list_github_issues(&proj.id)
+            .expect("list issues")
+            .is_empty()
+    );
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER drop_inserted_issue;")?;
+        Ok(())
+    })
+    .expect("drop issue trigger");
+
+    db.sync_github_cache(
+        &proj.id,
+        &[],
+        &[json!({
+            "number": 42,
+            "title": "Merge rollback",
+            "state": "open",
+            "url": "https://github.com/acme/demo/pull/42",
+            "headBranch": "feat/rb",
+            "baseBranch": "main"
+        })],
+    )
+    .expect("seed pr");
+    let after_seed = db.head_seq().expect("after_seed");
+    assert_eq!(after_seed, cursor + 1);
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER drop_merged_pr AFTER UPDATE ON github_prs
+             BEGIN DELETE FROM github_prs WHERE project_id = NEW.project_id AND number = NEW.number; END;",
+        )?;
+        Ok(())
+    })
+    .expect("install pr trigger");
+    assert!(db.mark_github_pr_merged(&proj.id, 42).is_err());
+    assert_eq!(db.head_seq().expect("head"), after_seed);
+    let pr = db
+        .find_github_pr("42", Some(&proj.id))
+        .expect("pr still present");
+    assert_eq!(pr["state"], "open");
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER drop_merged_pr;")?;
+        Ok(())
+    })
+    .expect("drop pr trigger");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER corrupt_issue_on_sync AFTER INSERT ON github_sync_state
+             BEGIN UPDATE github_issues SET comments = 'bad-int' WHERE project_id = NEW.project_id; END;
+             CREATE TRIGGER corrupt_issue_on_sync_upd AFTER UPDATE ON github_sync_state
+             BEGIN UPDATE github_issues SET comments = 'bad-int' WHERE project_id = NEW.project_id; END;",
+        )?;
+        Ok(())
+    })
+    .expect("install sync trigger");
+    assert!(
+        db.sync_github_cache(
+            &proj.id,
+            &[json!({
+                "number": 43,
+                "title": "Sync rollback",
+                "url": "https://github.com/acme/demo/issues/43"
+            })],
+            &[],
+        )
+        .is_err()
+    );
+    assert_eq!(db.head_seq().expect("head"), after_seed);
+    assert!(
+        db.list_github_issues(&proj.id)
+            .expect("list issues after rollback")
+            .is_empty()
+    );
 
     db.close().expect("close");
     let _ = fs::remove_dir_all(&dir);

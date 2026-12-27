@@ -3053,24 +3053,24 @@ async fn handle_github(
             }
             let fresh_prs = prs.clone();
             let pid_save = project_id.clone();
-            let res = run_db(ctx.db, move |db| {
+            let (res, synced_committed) = run_db(ctx.db, move |db| {
                 let (saved_issues, saved_prs) = db.sync_github_cache(&pid_save, &issues, &prs)?;
-                crate::session_pr_feedback::bind_verified_synced_project_prs(
+                let bind_res = crate::session_pr_feedback::bind_verified_synced_project_prs(
                     db, &pid_save, &fresh_prs,
-                )?;
-                Ok((
-                    saved_issues,
-                    saved_prs,
-                    db.get_github_sync_status(&pid_save)?,
-                ))
+                );
+                let sync_status = db.get_github_sync_status(&pid_save);
+                Ok(match (bind_res, sync_status) {
+                    (Ok(_), Ok(status)) => (Ok((saved_issues, saved_prs, status)), true),
+                    (Err(err), _) | (_, Err(err)) => (Err(err), true),
+                })
             })
-            .await;
+            .await
+            .unwrap_or_else(|err| (Err(err), false));
+            if synced_committed && let Some(srv) = ctx.server_state.as_ref() {
+                crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
+            }
             return Some(match res {
                 Ok((mut saved_issues, mut saved_prs, sync_status)) => {
-                    if let Some(srv) = ctx.server_state.as_ref() {
-                        crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
-                            .await;
-                    }
                     for record in saved_issues.iter_mut().chain(&mut saved_prs) {
                         public_github_record(&aliases, record);
                     }

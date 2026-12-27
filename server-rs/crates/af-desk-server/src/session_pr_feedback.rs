@@ -1548,8 +1548,20 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
                 db_save.upsert_github_prs_reconciled(&pid_bind, &prs, matching_pr_number)
             })
             .await;
-            if matches!(saved, Ok(Ok(()))) {
-                sync_db_events_and_notify(&db, &realtime).await;
+            match saved {
+                Ok(Ok(())) => {
+                    sync_db_events_and_notify(&db, &realtime).await;
+                }
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "Post-turn PR ownership reconcile failed for session {session_id} (project {project_id}): {err}"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Post-turn PR ownership reconcile task failed for session {session_id} (project {project_id}): {err}"
+                    );
+                }
             }
         }
     });

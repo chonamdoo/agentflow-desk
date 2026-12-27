@@ -3157,77 +3157,188 @@ fn upsert_github_pr_tx(
     Ok(())
 }
 
+fn list_github_issues_on_conn(conn: &Connection, project_id: &str) -> Result<Vec<Value>, DbError> {
+    let mut sessions_by_number: HashMap<i64, Vec<(String, Value)>> = HashMap::new();
+    let mut sstmt = conn.prepare(
+        "SELECT id, issue FROM sessions \
+         WHERE project_id = ?1 AND archived_at IS NULL AND deleted_at IS NULL AND status != 'archived' AND issue IS NOT NULL \
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let srows = sstmt.query_map([project_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in srows {
+        let (sid, raw_issue) = row?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw_issue)
+            && let Some(num) = parsed
+                .get("number")
+                .and_then(Value::as_i64)
+                .filter(|&n| n > 0)
+        {
+            sessions_by_number
+                .entry(num)
+                .or_default()
+                .push((sid, parsed));
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at
+         FROM github_issues WHERE project_id = ?1 ORDER BY number DESC",
+    )?;
+    let rows = stmt.query_map([project_id], |r| {
+        let number = r.get::<_, i64>(1)?;
+        let url = r.get::<_, String>(4)?;
+        let session_ids: Vec<String> = sessions_by_number
+            .get(&number)
+            .map(|bucket| {
+                bucket
+                    .iter()
+                    .filter(|(_, parsed)| {
+                        af_desk_db_delivery::starter_issues::session_issue_matches_cached_issue(
+                            parsed, number, &url,
+                        )
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_labels: Option<Value> = serde_json::from_str(&r.get::<_, String>(5)?).ok();
+        let state = if r.get::<_, String>(3)?.trim().eq_ignore_ascii_case("closed") {
+            "closed"
+        } else {
+            "open"
+        };
+        Ok(json!({
+            "projectId": r.get::<_, String>(0)?, "number": number, "title": r.get::<_, String>(2)?,
+            "state": state, "url": url, "labels": normalize_github_labels(raw_labels.as_ref()),
+            "author": r.get::<_, Option<String>>(6)?, "body": r.get::<_, Option<String>>(7)?,
+            "comments": r.get::<_, i64>(8)?.max(0), "createdAt": r.get::<_, Option<String>>(9)?,
+            "updatedAt": r.get::<_, String>(10)?, "closedAt": r.get::<_, Option<String>>(11)?,
+            "stateReason": normalize_github_issue_state_reason(r.get::<_, Option<String>>(12)?.as_deref()),
+            "sessionIds": session_ids, "syncedAt": r.get::<_, String>(13)?,
+        }))
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn get_github_issue_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    number: i64,
+) -> Result<Value, DbError> {
+    list_github_issues_on_conn(conn, project_id)?
+        .into_iter()
+        .find(|v| v["number"].as_i64() == Some(number))
+        .ok_or_else(|| DbError::NotFound {
+            code: "issue_not_found",
+            message: format!("No issue {number}"),
+        })
+}
+
+fn list_github_prs_on_conn(conn: &Connection, project_id: &str) -> Result<Vec<Value>, DbError> {
+    let sql = format!("{GITHUB_PR_SELECT} WHERE project_id = ?1 ORDER BY number DESC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([project_id], row_to_github_pr)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn find_github_pr_scoped_on_conn(
+    conn: &Connection,
+    pr_ref: &str,
+    project_id: Option<&str>,
+    mut project_matches: impl FnMut(&str, Option<&str>) -> bool,
+) -> Result<Value, DbError> {
+    let trimmed = pr_ref.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "Pull request identifier is required".into(),
+        });
+    }
+    let not_found = || DbError::NotFound {
+        code: "pr_not_found",
+        message: format!("No pull request '{trimmed}'"),
+    };
+    let pos = |s: &str| {
+        s.trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(not_found)
+    };
+    let (number, ref_pid, repo_prefix): (i64, Option<&str>, Option<String>) =
+        if let Some((pid, ns)) = trimmed.split_once(':') {
+            let pid = pid.trim();
+            if pid.is_empty()
+                || trimmed.contains('/')
+                || ns.contains(':')
+                || project_id.is_some_and(|p| p != pid)
+            {
+                return Err(not_found());
+            }
+            (pos(ns)?, Some(pid), None)
+        } else if let Some((owner, rest)) = trimmed.split_once('/') {
+            let (repo, ns) = rest.split_once('/').ok_or_else(not_found)?;
+            let (o, r) = (owner.trim(), repo.trim());
+            if o.is_empty() || r.is_empty() || ns.contains('/') {
+                return Err(not_found());
+            }
+            (
+                pos(ns)?,
+                None,
+                Some(format!(
+                    "{}/{}",
+                    o.to_ascii_lowercase(),
+                    r.to_ascii_lowercase()
+                )),
+            )
+        } else {
+            (pos(trimmed)?, None, None)
+        };
+    let eff_pid = ref_pid.or(project_id);
+    let suffix = repo_prefix.map(|slug| format!("/{slug}/pull/{number}"));
+    let sql = format!("{GITHUB_PR_SELECT} WHERE number = ?1 ORDER BY updated_at DESC");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut matches: Vec<Value> = stmt
+        .query_map([number], row_to_github_pr)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|pr| {
+            pr["projectId"]
+                .as_str()
+                .is_some_and(|row_pid| project_matches(row_pid, eff_pid))
+                && suffix.as_deref().is_none_or(|sfx| {
+                    pr["url"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                        .ends_with(sfx)
+                })
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(DbError::NotFound {
+            code: "pr_not_found",
+            message: format!("No pull request #{number}"),
+        });
+    }
+    if matches.len() > 1 {
+        return Err(DbError::Conflict {
+            code: "ambiguous_pr_number",
+            message: format!("Pull request #{number} matches multiple projects; specify projectId"),
+        });
+    }
+    Ok(matches.remove(0))
+}
+
 impl DeskDb {
     pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut sessions_by_number: HashMap<i64, Vec<(String, Value)>> = HashMap::new();
-            let mut sstmt = conn.prepare(
-                "SELECT id, issue FROM sessions \
-                 WHERE project_id = ?1 AND archived_at IS NULL AND deleted_at IS NULL AND status != 'archived' AND issue IS NOT NULL \
-                 ORDER BY created_at DESC, id DESC",
-            )?;
-            let srows = sstmt.query_map([project_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in srows {
-                let (sid, raw_issue) = row?;
-                if let Ok(parsed) = serde_json::from_str::<Value>(&raw_issue)
-                    && let Some(num) = parsed
-                        .get("number")
-                        .and_then(Value::as_i64)
-                        .filter(|&n| n > 0)
-                {
-                    sessions_by_number
-                        .entry(num)
-                        .or_default()
-                        .push((sid, parsed));
-                }
-            }
-            let mut stmt = conn.prepare(
-                "SELECT project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at
-                 FROM github_issues WHERE project_id = ?1 ORDER BY number DESC",
-            )?;
-            let rows = stmt.query_map([project_id], |r| {
-                let number = r.get::<_, i64>(1)?;
-                let url = r.get::<_, String>(4)?;
-                let session_ids: Vec<String> = sessions_by_number
-                    .get(&number)
-                    .map(|bucket| {
-                        bucket
-                            .iter()
-                            .filter(|(_, parsed)| {
-                                af_desk_db_delivery::starter_issues::session_issue_matches_cached_issue(
-                                    parsed, number, &url,
-                                )
-                            })
-                            .map(|(sid, _)| sid.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let raw_labels: Option<Value> = serde_json::from_str(&r.get::<_, String>(5)?).ok();
-                let state = if r.get::<_, String>(3)?.trim().eq_ignore_ascii_case("closed") { "closed" } else { "open" };
-                Ok(json!({
-                    "projectId": r.get::<_, String>(0)?, "number": number, "title": r.get::<_, String>(2)?,
-                    "state": state, "url": url, "labels": normalize_github_labels(raw_labels.as_ref()),
-                    "author": r.get::<_, Option<String>>(6)?, "body": r.get::<_, Option<String>>(7)?,
-                    "comments": r.get::<_, i64>(8)?.max(0), "createdAt": r.get::<_, Option<String>>(9)?,
-                    "updatedAt": r.get::<_, String>(10)?, "closedAt": r.get::<_, Option<String>>(11)?,
-                    "stateReason": normalize_github_issue_state_reason(r.get::<_, Option<String>>(12)?.as_deref()),
-                    "sessionIds": session_ids, "syncedAt": r.get::<_, String>(13)?,
-                }))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
+        self.with_conn(|conn| list_github_issues_on_conn(conn, project_id))
     }
 
     pub fn get_github_issue(&self, project_id: &str, number: i64) -> Result<Value, DbError> {
-        self.list_github_issues(project_id)?
-            .into_iter()
-            .find(|v| v["number"].as_i64() == Some(number))
-            .ok_or_else(|| DbError::NotFound {
-                code: "issue_not_found",
-                message: format!("No issue {number}"),
-            })
+        self.with_conn(|conn| get_github_issue_on_conn(conn, project_id, number))
     }
 
     pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
@@ -3279,10 +3390,9 @@ impl DeskDb {
                         }),
                     )?;
                 }
-                Ok(())
+                get_github_issue_on_conn(tx, project_id, number)
             })
-        })?;
-        self.get_github_issue(project_id, number)
+        })
     }
 
     pub fn get_github_sync_status(&self, project_id: &str) -> Result<Option<Value>, DbError> {
@@ -3364,35 +3474,42 @@ impl DeskDb {
         prs: &[Value],
     ) -> Result<(Vec<Value>, Vec<Value>), DbError> {
         let now = now_iso();
-        self.with_conn(|conn| with_write_tx(conn, |tx| {
-            for issue in issues {
-                let (Some(n), Some(t), Some(u)) = (issue["number"].as_i64().filter(|&n| n > 0), str_f(issue, "title"), str_f(issue, "url")) else { continue; };
-                upsert_github_issue_tx(tx, project_id, n, t, u, issue, &now)?;
-            }
-            for pr in prs {
-                upsert_github_pr_tx(tx, project_id, pr, &now)?;
-            }
-            tx.execute(
-                "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
-                 ON CONFLICT(project_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
-                params![project_id, now],
-            )?;
-            append_event_on_conn(
-                tx,
-                None,
-                "github.updated",
-                &json!({
-                    "projectId": project_id,
-                    "kind": "sync",
-                    "number": Value::Null,
-                }),
-            )?;
-            Ok(())
-        }))?;
-        Ok((
-            self.list_github_issues(project_id)?,
-            self.list_github_prs(project_id)?,
-        ))
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for issue in issues {
+                    let (Some(n), Some(t), Some(u)) = (
+                        issue["number"].as_i64().filter(|&n| n > 0),
+                        str_f(issue, "title"),
+                        str_f(issue, "url"),
+                    ) else {
+                        continue;
+                    };
+                    upsert_github_issue_tx(tx, project_id, n, t, u, issue, &now)?;
+                }
+                for pr in prs {
+                    upsert_github_pr_tx(tx, project_id, pr, &now)?;
+                }
+                tx.execute(
+                    "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
+                     ON CONFLICT(project_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
+                    params![project_id, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "github.updated",
+                    &json!({
+                        "projectId": project_id,
+                        "kind": "sync",
+                        "number": Value::Null,
+                    }),
+                )?;
+                Ok((
+                    list_github_issues_on_conn(tx, project_id)?,
+                    list_github_prs_on_conn(tx, project_id)?,
+                ))
+            })
+        })
     }
 
     pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
@@ -3405,93 +3522,10 @@ impl DeskDb {
         &self,
         pr_ref: &str,
         project_id: Option<&str>,
-        mut project_matches: impl FnMut(&str, Option<&str>) -> bool,
+        project_matches: impl FnMut(&str, Option<&str>) -> bool,
     ) -> Result<Value, DbError> {
-        let trimmed = pr_ref.trim().trim_matches('/');
-        if trimmed.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_request",
-                message: "Pull request identifier is required".into(),
-            });
-        }
-        let not_found = || DbError::NotFound {
-            code: "pr_not_found",
-            message: format!("No pull request '{trimmed}'"),
-        };
-        let pos = |s: &str| {
-            s.trim()
-                .parse::<i64>()
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(not_found)
-        };
-        let (number, ref_pid, repo_prefix): (i64, Option<&str>, Option<String>) =
-            if let Some((pid, ns)) = trimmed.split_once(':') {
-                let pid = pid.trim();
-                if pid.is_empty()
-                    || trimmed.contains('/')
-                    || ns.contains(':')
-                    || project_id.is_some_and(|p| p != pid)
-                {
-                    return Err(not_found());
-                }
-                (pos(ns)?, Some(pid), None)
-            } else if let Some((owner, rest)) = trimmed.split_once('/') {
-                let (repo, ns) = rest.split_once('/').ok_or_else(not_found)?;
-                let (o, r) = (owner.trim(), repo.trim());
-                if o.is_empty() || r.is_empty() || ns.contains('/') {
-                    return Err(not_found());
-                }
-                (
-                    pos(ns)?,
-                    None,
-                    Some(format!(
-                        "{}/{}",
-                        o.to_ascii_lowercase(),
-                        r.to_ascii_lowercase()
-                    )),
-                )
-            } else {
-                (pos(trimmed)?, None, None)
-            };
-        let eff_pid = ref_pid.or(project_id);
-        let suffix = repo_prefix.map(|slug| format!("/{slug}/pull/{number}"));
         self.with_conn(|conn| {
-            let sql = format!("{GITHUB_PR_SELECT} WHERE number = ?1 ORDER BY updated_at DESC");
-            let mut stmt = conn.prepare(&sql)?;
-            let mut matches: Vec<Value> = stmt
-                .query_map([number], row_to_github_pr)?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|pr| {
-                    pr["projectId"]
-                        .as_str()
-                        .is_some_and(|row_pid| project_matches(row_pid, eff_pid))
-                        && suffix.as_deref().is_none_or(|sfx| {
-                            pr["url"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim_end_matches('/')
-                                .to_ascii_lowercase()
-                                .ends_with(sfx)
-                        })
-                })
-                .collect();
-            if matches.is_empty() {
-                return Err(DbError::NotFound {
-                    code: "pr_not_found",
-                    message: format!("No pull request #{number}"),
-                });
-            }
-            if matches.len() > 1 {
-                return Err(DbError::Conflict {
-                    code: "ambiguous_pr_number",
-                    message: format!(
-                        "Pull request #{number} matches multiple projects; specify projectId"
-                    ),
-                });
-            }
-            Ok(matches.remove(0))
+            find_github_pr_scoped_on_conn(conn, pr_ref, project_id, project_matches)
         })
     }
 
@@ -3516,10 +3550,14 @@ impl DeskDb {
                         "number": number,
                     }),
                 )?;
-                Ok(())
+                find_github_pr_scoped_on_conn(
+                    tx,
+                    &number.to_string(),
+                    Some(project_id),
+                    |row_pid, eff_pid| eff_pid.is_none_or(|pid| row_pid == pid),
+                )
             })
-        })?;
-        self.find_github_pr(&number.to_string(), Some(project_id))
+        })
     }
 
     pub fn list_session_github(&self, session_id: &str) -> Result<Value, DbError> {
@@ -3561,12 +3599,7 @@ impl DeskDb {
     }
 
     pub fn list_github_prs(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let sql = format!("{GITHUB_PR_SELECT} WHERE project_id = ?1 ORDER BY number DESC");
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([project_id], row_to_github_pr)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
+        self.with_conn(|conn| list_github_prs_on_conn(conn, project_id))
     }
 
     pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {

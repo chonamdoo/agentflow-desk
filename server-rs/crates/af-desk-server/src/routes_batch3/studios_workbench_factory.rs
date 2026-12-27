@@ -3857,22 +3857,7 @@ async fn workbench_git_commit(
 
     match outcome {
         Ok(Ok((payload, ev_branch, ev_sha))) => {
-            let ev_sid = session_id.to_string();
-            let ev_payload = json!({
-                "projectId": project_id,
-                "sessionId": session_id,
-                "action": "commit",
-                "branch": ev_branch,
-                "commitSha": ev_sha,
-            });
-            if run_db(ctx.db, move |d| {
-                d.append_event(Some(&ev_sid), "git.updated", &ev_payload)
-            })
-            .await
-            .is_ok()
-            {
-                crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            }
+            emit_git_updated(ctx, session_id, project_id, "commit", ev_branch, ev_sha).await;
             json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
         }
         Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
@@ -3939,6 +3924,60 @@ async fn is_configured_git_remote(workdir: &Path, remote: &str) -> bool {
         && String::from_utf8_lossy(&output.stdout)
             .lines()
             .any(|name| name == remote)
+}
+
+async fn emit_git_updated(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    project_id: Option<&str>,
+    action: &'static str,
+    branch: Option<String>,
+    commit_sha: Option<String>,
+) {
+    let ev_sid = session_id.to_string();
+    let ev_payload = json!({
+        "projectId": project_id,
+        "sessionId": session_id,
+        "action": action,
+        "branch": branch,
+        "commitSha": commit_sha,
+    });
+    match run_db(ctx.db, move |d| {
+        d.append_event(Some(&ev_sid), "git.updated", &ev_payload)
+    })
+    .await
+    {
+        Ok(_) => {
+            crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
+        Err(err) => {
+            eprintln!(
+                "Failed to append git.updated ({action}) event for session {session_id}: {err}"
+            );
+        }
+    }
+}
+
+fn resolve_push_source_ref(branch: Option<&str>) -> Option<&str> {
+    let Some(raw) = branch else {
+        return Some("HEAD");
+    };
+    let stripped = raw.strip_prefix('+').unwrap_or(raw);
+    if stripped.is_empty()
+        || stripped.starts_with('-')
+        || stripped.starts_with(':')
+        || stripped.contains('*')
+    {
+        return None;
+    }
+    if let Some((src, dst)) = stripped.split_once(':') {
+        if src.is_empty() || src.starts_with('-') || dst.is_empty() || dst.contains(':') {
+            return None;
+        }
+        Some(src)
+    } else {
+        Some(stripped)
+    }
 }
 
 fn should_set_push_upstream(branch: Option<&str>) -> bool {
@@ -4046,12 +4085,18 @@ async fn workbench_git_push(
                         Some(b) => Some(b),
                         None => current_branch(&workdir).await.ok().or(fallback_branch),
                     };
-                    let ev_sha = run_git_readonly(&workdir, &["rev-parse", "HEAD"])
-                        .await
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        .filter(|s| !s.is_empty());
+                    let ev_sha = match resolve_push_source_ref(branch.as_deref()) {
+                        Some(src_ref) => {
+                            let rev_arg = format!("{src_ref}^{{commit}}");
+                            run_git_readonly(&workdir, &["rev-parse", "--verify", &rev_arg])
+                                .await
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        }
+                        None => None,
+                    };
                     Ok((
                         json!({ "ok": true, "remote": remote, "branch": branch }),
                         ev_branch,
@@ -4071,22 +4116,7 @@ async fn workbench_git_push(
 
     match outcome {
         Ok(Ok((payload, ev_branch, ev_sha))) => {
-            let ev_sid = session_id.to_string();
-            let ev_payload = json!({
-                "projectId": project_id,
-                "sessionId": session_id,
-                "action": "push",
-                "branch": ev_branch,
-                "commitSha": ev_sha,
-            });
-            if run_db(ctx.db, move |d| {
-                d.append_event(Some(&ev_sid), "git.updated", &ev_payload)
-            })
-            .await
-            .is_ok()
-            {
-                crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            }
+            emit_git_updated(ctx, session_id, project_id, "push", ev_branch, ev_sha).await;
             json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
         }
         Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
@@ -5232,6 +5262,78 @@ mod workbench_subpath_tests {
             );
             assert!(!ev.payload.to_string().contains("secret commit note"));
         }
+
+        let main_sha = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git_in(&repo, &["checkout", "-b", "other-branch"]);
+        fs::write(repo.join("b.txt"), "other\n").expect("write b");
+        git_in(&repo, &["add", "b.txt"]);
+        git_in(&repo, &["commit", "-m", "other commit"]);
+        let other_sha = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_ne!(main_sha, other_sha);
+        git_in(&repo, &["checkout", &branch_name]);
+
+        let cursor_other = db.head_seq().expect("head");
+        let push_other = call(
+            &push_path,
+            serde_json::to_vec(&serde_json::json!({
+                "remote": "origin",
+                "branch": "other-branch"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(push_other.status(), StatusCode::OK);
+        let push_refspec = call(
+            &push_path,
+            serde_json::to_vec(&serde_json::json!({
+                "remote": "origin",
+                "branch": "other-branch:refs/heads/renamed-other"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(push_refspec.status(), StatusCode::OK);
+        let push_delete = call(
+            &push_path,
+            serde_json::to_vec(&serde_json::json!({
+                "remote": "origin",
+                "branch": ":refs/heads/renamed-other"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(push_delete.status(), StatusCode::OK);
+
+        let head_after_other = db.head_seq().expect("head");
+        let other_events = db
+            .list_events_in_range(cursor_other, head_after_other, 50)
+            .expect("other events");
+        assert_eq!(other_events.len(), 3);
+        assert_eq!(other_events[0].payload["commitSha"], other_sha);
+        assert_eq!(other_events[1].payload["commitSha"], other_sha);
+        assert_eq!(other_events[2].payload["commitSha"], Value::Null);
+
+        assert_eq!(super::resolve_push_source_ref(None), Some("HEAD"));
+        assert_eq!(
+            super::resolve_push_source_ref(Some("other-branch")),
+            Some("other-branch")
+        );
+        assert_eq!(
+            super::resolve_push_source_ref(Some("+other-branch:refs/heads/dst")),
+            Some("other-branch")
+        );
+        assert_eq!(
+            super::resolve_push_source_ref(Some(":refs/heads/dst")),
+            None
+        );
+        assert_eq!(super::resolve_push_source_ref(Some("--delete")), None);
+        assert_eq!(super::resolve_push_source_ref(Some("-d")), None);
+        assert_eq!(
+            super::resolve_push_source_ref(Some("refs/heads/*:refs/heads/*")),
+            None
+        );
+        assert_eq!(super::resolve_push_source_ref(Some("a:b:c")), None);
+        assert_eq!(super::resolve_push_source_ref(Some("src:")), None);
 
         let _ = fs::remove_dir_all(&base);
     }
