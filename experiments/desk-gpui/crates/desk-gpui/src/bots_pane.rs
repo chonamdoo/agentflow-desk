@@ -6262,6 +6262,16 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn active_browser_wall(&self, bot_id: &str) -> Option<&BotBrowserWallEvent> {
+        self.browser_state_by_bot
+            .get(bot_id.trim())
+            .and_then(|state| state.active_wall.as_ref())
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
     pub fn set_routines(
         &mut self,
         bot_id: &str,
@@ -12226,12 +12236,26 @@ impl BotsPane {
                 col = col.child(render_browser_activity_card(browser_state, palette));
             }
             if let Some(wall) = &browser_state.active_wall {
-                col = col.child(self.render_browser_wall_card(
-                    &bot.bot_id,
-                    wall,
-                    palette,
-                    pane_entity,
-                ));
+                col = col.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock()
+                                    && let Some(bounds) = children.first().copied()
+                                {
+                                    map.insert("bots-browser-wall-card", bounds);
+                                }
+                            })
+                        })
+                        .child(self.render_browser_wall_card(
+                            &bot.bot_id,
+                            wall,
+                            palette,
+                            pane_entity,
+                        )),
+                );
             }
         }
         col
@@ -17727,6 +17751,18 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .gap(px(space::S2U))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(bounds) = children.first().copied() {
+                                    map.insert("bots-browser-wall-finish", bounds);
+                                }
+                                if let Some(bounds) = children.get(1).copied() {
+                                    map.insert("bots-browser-wall-abort", bounds);
+                                }
+                            }
+                        })
+                    })
                     .child(
                         div()
                             .id("bots-browser-wall-finish")
