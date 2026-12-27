@@ -72,7 +72,7 @@ export function buttonLabelOf(
     .trim();
 }
 
-export function actionNameOf(node: A2UiComponentNode): string {
+function actionNameOf(node: A2UiComponentNode): string {
   const action = node.props.action;
   return action && typeof action === "object" ? resolveA2UiActionName(action) : "";
 }
