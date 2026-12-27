@@ -144,6 +144,28 @@ pub struct NetworkStateBundle {
     pub vpn_probe: Option<TailscaleVpnProbe>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnarchiveQueueSummary {
+    pub total: usize,
+    pub held: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnarchiveQueueState {
+    Loaded(UnarchiveQueueSummary),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideChatParentStatus {
+    Loading,
+    Available,
+    Archived,
+    ProjectArchived,
+    Deleted,
+    Unknown,
+}
+
 #[derive(Debug)]
 pub struct ThreadLoadedPayload {
     pub title: String,
@@ -157,6 +179,9 @@ pub struct ThreadLoadedPayload {
     pub item_error_resets_at: HashMap<String, String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
+    pub side_chat_deliveries: HashMap<String, desk_protocol::SideChatDelivery>,
+    pub side_chat_completed_answer: Option<String>,
+    pub forked_from: Option<desk_protocol::ForkOrigin>,
     pub raw_item_count: usize,
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
@@ -700,7 +725,18 @@ pub enum BackendMsg {
     },
     SessionUnarchived {
         session_id: String,
+        session_title: Option<String>,
         result: Result<(), &'static str>,
+        queued: UnarchiveQueueState,
+    },
+    AddSideChatToParent {
+        parent_session_id: String,
+        answer: String,
+    },
+    SideChatParentChecked {
+        generation: u64,
+        parent_session_id: String,
+        status: SideChatParentStatus,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -1546,6 +1582,7 @@ impl BackendMsg {
                 | Self::HostResumeResult(_)
                 | Self::SubagentStopFailed(_)
                 | Self::SessionUnarchived { .. }
+                | Self::SideChatParentChecked { .. }
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
@@ -4078,9 +4115,15 @@ impl BackendController {
                             return None;
                         };
                         let id = rec.item.id().unwrap_or("item").to_string();
-                        Some((id, sanitize_user_prompt(&u.input.text)))
+                        let raw_text = if u.side_chat_delivery.is_some() {
+                            desk_protocol::strip_side_chat_header(&u.input.text)
+                        } else {
+                            u.input.text.as_str()
+                        };
+                        Some((id, sanitize_user_prompt(raw_text)))
                     });
                     let mut item_thread_ids = HashMap::new();
+                    let mut side_chat_deliveries = HashMap::new();
                     for rec in &snap.items {
                         if let Some(id) = rec.item.id()
                             && !rec.thread_id.is_empty()
@@ -4088,7 +4131,24 @@ impl BackendController {
                             item_thread_ids.insert(id.to_string(), rec.thread_id.clone());
                             item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
                         }
+                        if let Item::UserMessage(u) = &rec.item
+                            && let Some(delivery) = u.side_chat_delivery.clone()
+                        {
+                            side_chat_deliveries.insert(u.id.clone(), delivery);
+                        }
                     }
+                    let side_chat_completed_answer = if snap
+                        .session
+                        .forked_from
+                        .as_ref()
+                        .and_then(|f| f.kind.as_deref())
+                        == Some("side_chat")
+                    {
+                        last_completed_side_chat_answer(&snap)
+                    } else {
+                        None
+                    };
+                    let forked_from = snap.session.forked_from.clone();
                     let provider = snap.session.provider.clone();
                     let autonomy = snap.session.autonomy.clone();
                     let effective_autonomy = snap.session.effective_autonomy.clone();
@@ -4126,6 +4186,9 @@ impl BackendController {
                         item_error_resets_at,
                         items: views,
                         item_thread_ids,
+                        side_chat_deliveries,
+                        side_chat_completed_answer,
+                        forked_from,
                         raw_item_count,
                         work_items,
                         seq,
@@ -4582,6 +4645,53 @@ impl BackendController {
                 .map_err(|err| SecretRequestFailure::from(&err));
             let _ = tx
                 .send(BackendMsg::SecretRequestAnswered { ticket, result })
+                .await;
+        });
+    }
+
+    pub fn lookup_side_chat_parent(&self, parent_session_id: String) {
+        let (client, tx) = self.scoped_client();
+        let generation = tx.connection();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SideChatParentChecked {
+                generation,
+                parent_session_id,
+                status: SideChatParentStatus::Unknown,
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let status = match client
+                .get_session_snapshot(&parent_session_id, Some(1))
+                .await
+            {
+                Ok(snap) => {
+                    if snap
+                        .session
+                        .archived_at
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                        || format!("{:?}", snap.session.status).eq_ignore_ascii_case("archived")
+                    {
+                        SideChatParentStatus::Archived
+                    } else if snap.project_archived {
+                        SideChatParentStatus::ProjectArchived
+                    } else {
+                        SideChatParentStatus::Available
+                    }
+                }
+                Err(DeskError::HttpStatus { status: 404, .. }) => SideChatParentStatus::Deleted,
+                Err(err) if err.api_error_code().as_deref() == Some("session_not_found") => {
+                    SideChatParentStatus::Deleted
+                }
+                Err(_) => SideChatParentStatus::Unknown,
+            };
+            let _ = tx
+                .send(BackendMsg::SideChatParentChecked {
+                    generation,
+                    parent_session_id,
+                    status,
+                })
                 .await;
         });
     }
@@ -15838,6 +15948,34 @@ fn core_inline_blocks(
     (!resolved.is_empty()).then(|| Arc::new(resolved))
 }
 
+pub fn last_completed_side_chat_answer(snap: &desk_protocol::SessionSnapshot) -> Option<String> {
+    let turn_status: HashMap<&str, TurnStatus> = snap
+        .turns
+        .iter()
+        .map(|t| (t.id.as_str(), t.status))
+        .collect();
+    let root_thread = snap
+        .threads
+        .iter()
+        .find(|t| t.parent_thread_id.is_none())
+        .map(|t| t.id.as_str());
+    snap.items.iter().rev().find_map(|rec| {
+        if let Some(root) = root_thread
+            && rec.thread_id != root
+        {
+            return None;
+        }
+        if turn_status.get(rec.turn_id.as_str()).copied() != Some(TurnStatus::Completed) {
+            return None;
+        }
+        let Item::AssistantMessage(a) = &rec.item else {
+            return None;
+        };
+        let text = a.text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    })
+}
+
 fn item_to_view(
     rec: &desk_protocol::ItemRecord,
     turn: Option<&desk_protocol::Turn>,
@@ -15847,7 +15985,12 @@ fn item_to_view(
 
     match &rec.item {
         Item::UserMessage(u) => {
-            let text_body = sanitize_user_prompt(&u.input.text);
+            let raw_text = if u.side_chat_delivery.is_some() {
+                desk_protocol::strip_side_chat_header(&u.input.text)
+            } else {
+                u.input.text.as_str()
+            };
+            let text_body = sanitize_user_prompt(raw_text);
             let attach_labels: Vec<String> = u
                 .input
                 .attachments
@@ -18431,6 +18574,7 @@ Idle: 2
                         from: None,
                         origin: None,
                     },
+                    side_chat_delivery: None,
                 }),
             );
             record.created_at = at;
@@ -18564,6 +18708,7 @@ Idle: 2
                             from: None,
                             origin: None,
                         },
+                        side_chat_delivery: None,
                     }),
                 ),
                 make_record(
