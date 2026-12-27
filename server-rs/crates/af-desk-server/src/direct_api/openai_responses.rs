@@ -125,6 +125,7 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool.input_schema,
+                    "strict": false,
                 })
             })
             .collect();

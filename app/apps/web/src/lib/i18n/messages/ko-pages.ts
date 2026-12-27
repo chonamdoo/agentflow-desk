@@ -2839,6 +2839,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.queue.waitingGroup": "기다리는 말 {count}",
   "thread.queue.statusWaiting": "대기 중",
   "thread.queue.statusAfterTurn": "답이 끝나면 보내요",
+  "thread.queue.held": "휴대폰 연결이 바뀌어 멈춘 말이에요.",
+  "thread.queue.heldFrom": "{device}에서 보낸 말이 멈춰 있어요.",
+  "thread.queue.heldOwnerOnly": "소유자만 보내거나 지울 수 있어요.",
+  "thread.queue.behindHeld": "앞의 멈춘 말을 기다려요",
   "thread.queue.restoredToComposer": "취소한 말을 입력창으로 돌려놓았어요",
   "thread.queue.restoredWithLostAttachments":
     "취소한 말을 입력창으로 돌려놓았어요. 첨부 파일은 남지 않아요.",

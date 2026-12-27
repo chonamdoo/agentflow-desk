@@ -242,7 +242,7 @@ impl ProviderAdapter for AgyAdapter {
             auto_fallback_priority: None,
             af_coding_delegation: false,
             text_only_one_shot: false,
-            supports_isolated_bot_resume: true,
+            supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
                 crate::providers::ReadOnlyLockSpec {
@@ -256,6 +256,10 @@ impl ProviderAdapter for AgyAdapter {
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
             interactive_question: false,
+            subagents: false,
+            fork_handoff: true,
+            images: true,
+            plan_mode: true,
             subagent_stop: false,
             history_hide: false,
             hooks: false,

@@ -2818,3 +2818,384 @@ fn spec_approval_lifecycle_blocks_build_until_approved_and_supports_changes_requ
         ]
     );
 }
+
+#[test]
+fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
+    let legacy_json = serde_json::json!({
+        "id": "legacy-revise-1",
+        "issue": {
+            "repo": "acme/demo",
+            "number": 201,
+            "title": "Legacy item",
+            "author": "alice",
+            "labels": [],
+            "created_at": 100
+        },
+        "work_type": "bug",
+        "trust": "trusted",
+        "last_request_id": "req-legacy",
+        "data": {
+            "stage": "verifying",
+            "substage": "ci",
+            "run": "run-1",
+            "done_sha": "sha1",
+            "pr": {
+                "number": 201,
+                "url": "https://github.com/acme/demo/pull/201",
+                "head_sha": "sha1"
+            },
+            "gates": {
+                "passed": true,
+                "head_sha": "sha1",
+                "reviewable_lines": 5,
+                "reviewable_files": 1,
+                "protected_paths": [],
+                "diff_integrity": "complete",
+                "failure_reason": null
+            },
+            "ci_wait_since": 110
+        }
+    });
+    let replayed: ItemState =
+        serde_json::from_value(legacy_json).expect("legacy item deserializes without fixAttempts");
+    assert_eq!(replayed.fix_attempts, 0);
+    assert_eq!(replayed.retry_count, 0);
+    assert_eq!(replayed.step(), "ci");
+
+    let rev1 = next(
+        &replayed,
+        ItemEvent::ReviseRequested {
+            new_request_id: "req-fix-1".to_string(),
+            max_fix_attempts: 99,
+            reason: Some("changes_requested".to_string()),
+            feedback: None,
+        },
+    )
+    .expect("first auto-revise allowed");
+    assert_eq!(rev1.stage(), ItemStage::Queued);
+    assert_eq!(rev1.step(), "queued");
+    assert_eq!(rev1.fix_attempts, 1);
+    assert_eq!(rev1.retry_count, 0);
+    assert_eq!(rev1.last_request_id.as_deref(), Some("req-fix-1"));
+
+    let mut round2_ci = rev1;
+    round2_ci = next(&round2_ci, ItemEvent::StartInitiated).expect("start init r2");
+    round2_ci = next(
+        &round2_ci,
+        ItemEvent::StartAccepted {
+            run: "run-2".to_string(),
+        },
+    )
+    .expect("start accepted r2");
+    round2_ci = next(
+        &round2_ci,
+        ItemEvent::RunDone {
+            sha: "sha2".to_string(),
+        },
+    )
+    .expect("run done r2");
+    assert_eq!(round2_ci.step(), "publishing");
+    round2_ci = next(
+        &round2_ci,
+        ItemEvent::Published {
+            pr: PrRef {
+                number: 201,
+                url: "https://github.com/acme/demo/pull/201".to_string(),
+                head_sha: "sha2".to_string(),
+            },
+        },
+    )
+    .expect("published r2");
+    assert_eq!(round2_ci.step(), "gates");
+    round2_ci = next(
+        &round2_ci,
+        ItemEvent::GatesEvaluated {
+            report: GateReport {
+                passed: true,
+                head_sha: "sha2".to_string(),
+                reviewable_lines: 6,
+                reviewable_files: 1,
+                protected_paths: vec![],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: None,
+                comment_policy_violations: 0,
+                comment_policy_summary: vec![],
+            },
+            at: 200,
+        },
+    )
+    .expect("gates r2");
+    assert_eq!(round2_ci.step(), "ci");
+
+    let rev2 = next(
+        &round2_ci,
+        ItemEvent::ReviseRequested {
+            new_request_id: "req-fix-2".to_string(),
+            max_fix_attempts: 99,
+            reason: Some("changes_requested".to_string()),
+            feedback: None,
+        },
+    )
+    .expect("second auto-revise allowed");
+    assert_eq!(rev2.fix_attempts, 2);
+    assert_eq!(rev2.retry_count, 0);
+
+    let mut round3_ci = rev2;
+    round3_ci = next(&round3_ci, ItemEvent::StartInitiated).expect("start init r3");
+    round3_ci = next(
+        &round3_ci,
+        ItemEvent::StartAccepted {
+            run: "run-3".to_string(),
+        },
+    )
+    .expect("start accepted r3");
+    round3_ci = next(
+        &round3_ci,
+        ItemEvent::RunDone {
+            sha: "sha3".to_string(),
+        },
+    )
+    .expect("run done r3");
+    round3_ci = next(
+        &round3_ci,
+        ItemEvent::Published {
+            pr: PrRef {
+                number: 201,
+                url: "https://github.com/acme/demo/pull/201".to_string(),
+                head_sha: "sha3".to_string(),
+            },
+        },
+    )
+    .expect("published r3");
+    round3_ci = next(
+        &round3_ci,
+        ItemEvent::GatesEvaluated {
+            report: GateReport {
+                passed: true,
+                head_sha: "sha3".to_string(),
+                reviewable_lines: 7,
+                reviewable_files: 1,
+                protected_paths: vec![],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: None,
+                comment_policy_violations: 0,
+                comment_policy_summary: vec![],
+            },
+            at: 300,
+        },
+    )
+    .expect("gates r3");
+
+    let third_err = next(
+        &round3_ci,
+        ItemEvent::ReviseRequested {
+            new_request_id: "req-fix-3".to_string(),
+            max_fix_attempts: 99,
+            reason: Some("changes_requested".to_string()),
+            feedback: None,
+        },
+    );
+    assert_eq!(
+        third_err,
+        Err(Rejected::FixAttemptsExhausted {
+            fix_attempts: 2,
+            max_fix_attempts: af_factory_core::MAX_FACTORY_FIX_ATTEMPTS,
+        })
+    );
+
+    let escalated = next(
+        &round3_ci,
+        ItemEvent::ReviewEscalated {
+            reason: HeldReason::NeedsHuman,
+        },
+    )
+    .expect("escalates to needs_human");
+    assert_eq!(escalated.stage(), ItemStage::Held);
+    assert_eq!(escalated.step(), "held");
+    assert_eq!(escalated.fix_attempts, 2);
+    assert_eq!(escalated.retry_count, 0);
+    assert_eq!(
+        af_factory_core::desired_inbox(&escalated),
+        Some((
+            InboxKind::Held {
+                reason: HeldReason::NeedsHuman
+            },
+            InboxPriority::Normal
+        ))
+    );
+
+    let mut zero_cap_item = replayed;
+    zero_cap_item.fix_attempts = 0;
+    assert_eq!(
+        next(
+            &zero_cap_item,
+            ItemEvent::ReviseRequested {
+                new_request_id: "req-zero".to_string(),
+                max_fix_attempts: 0,
+                reason: None,
+                feedback: None,
+            }
+        ),
+        Err(Rejected::FixAttemptsExhausted {
+            fix_attempts: 0,
+            max_fix_attempts: 0,
+        })
+    );
+
+    let mut bad_limits = FactoryLimits::default();
+    assert_eq!(bad_limits.max_fix_attempts, 2);
+    bad_limits.max_fix_attempts = 3;
+    bad_limits.daily_budget_usd = Some(10.0);
+    assert_eq!(
+        af_factory_core::validate_limits_for_mode(AutonomyMode::SoftwareFactory, &bad_limits),
+        Err(af_factory_core::LimitValidationError::InvalidMaxFixAttempts)
+    );
+    assert_eq!(bad_limits.effective_max_fix_attempts(), 2);
+
+    let rev_with_fb = next(
+        &round2_ci,
+        ItemEvent::ReviseRequested {
+            new_request_id: "req-fb-1".to_string(),
+            max_fix_attempts: 2,
+            reason: Some("changes_requested".to_string()),
+            feedback: Some(af_factory_core::ReviseFeedback {
+                round: 2,
+                pr_number: 201,
+                head_sha: "sha2".to_string(),
+                findings: vec!["[major] src/lib.rs:5 - fix".to_string()],
+            }),
+        },
+    )
+    .expect("revise with feedback");
+    assert!(rev_with_fb.is_revise_queued());
+    let lp = LoopState {
+        mode: AutonomyMode::SoftwareFactory,
+        enabled: true,
+        global_kill_switch: false,
+        project_kill_switch: false,
+        boot_hold: false,
+        estop: false,
+        paused_reason: None,
+        current_day: LocalDay::new("2026-12-27"),
+        spend_today_usd: 0.0,
+        consecutive_failures: 0,
+        active_builds: 0,
+        open_prs: 1,
+    };
+    let max_one_pr = FactoryLimits {
+        daily_budget_usd: Some(10.0),
+        max_open_prs: 1,
+        ..FactoryLimits::default()
+    };
+    assert!(
+        plan(
+            &rev_with_fb,
+            &lp,
+            &max_one_pr,
+            &Observations {
+                own_open_previous_pr: false,
+                ..Observations::default()
+            }
+        )
+        .is_empty(),
+        "closed previous PR must obey maxOpenPrs"
+    );
+    assert!(
+        plan(
+            &rev_with_fb,
+            &lp,
+            &max_one_pr,
+            &Observations {
+                own_open_previous_pr: true,
+                ..Observations::default()
+            }
+        )
+        .iter()
+        .any(|e| matches!(e, Effect::AfStart { .. })),
+        "open own previous PR allows revise slot"
+    );
+    let manual_retry = next(
+        &round2_ci,
+        ItemEvent::Retry {
+            new_request_id: "req-manual-after-pr".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("manual retry records previous run/pr and clears feedback");
+    assert!(!manual_retry.is_revise_queued());
+    assert!(manual_retry.revise_feedback.is_none());
+    assert!(!manual_retry.previous_runs.is_empty());
+    assert!(!manual_retry.previous_prs.is_empty());
+}
+
+#[test]
+fn run_ended_preserves_failed_run_id_for_retry_cumulative_budget() {
+    let base = ItemState::candidate("failed-run-cost", sample_issue(91, "maintainer", 100));
+    let queued = next(
+        &base,
+        ItemEvent::IssueSeen {
+            trusted: true,
+            work_type: WorkType::Bug,
+            request_id: Some("req-fail-1".to_string()),
+        },
+    )
+    .expect("issue seen");
+    let building = next(&queued, ItemEvent::StartInitiated).expect("start initiated");
+    let attached = next(
+        &building,
+        ItemEvent::StartAccepted {
+            run: "run-failed-1".to_string(),
+        },
+    )
+    .expect("start accepted");
+    let failed = next(
+        &attached,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: Some("boom".to_string()),
+        },
+    )
+    .expect("run ended");
+    assert_eq!(failed.previous_runs, vec!["run-failed-1".to_string()]);
+    assert_eq!(failed.all_run_ids(), vec!["run-failed-1".to_string()]);
+    let retried = next(
+        &failed,
+        ItemEvent::Retry {
+            new_request_id: "req-fail-2".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("retry after failed run");
+    assert_eq!(retried.previous_runs, vec!["run-failed-1".to_string()]);
+    assert_eq!(retried.all_run_ids(), vec!["run-failed-1".to_string()]);
+
+    let mut held_building = attached.clone();
+    held_building.data = StageData::Held {
+        reason: HeldReason::NeedsHuman,
+        previous: Box::new(HeldPreviousStage::Building {
+            request_id: "req-fail-1".to_string(),
+            run: Some("run-failed-1".to_string()),
+            run_confirmed_absent: false,
+        }),
+    };
+    let held_failed = next(
+        &held_building,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: None,
+        },
+    )
+    .expect("held run ended");
+    assert_eq!(held_failed.previous_runs, vec!["run-failed-1".to_string()]);
+
+    let ks_aborted = next(
+        &attached,
+        ItemEvent::KillSwitchAborted {
+            next_request_id: "req-ks-2".to_string(),
+        },
+    )
+    .expect("kill switch aborted");
+    assert_eq!(ks_aborted.stage(), ItemStage::Queued);
+    assert_eq!(ks_aborted.previous_runs, vec!["run-failed-1".to_string()]);
+    assert_eq!(ks_aborted.all_run_ids(), vec!["run-failed-1".to_string()]);
+}

@@ -1654,7 +1654,7 @@ impl DeskDb {
     pub fn activity_summary_scoped(
         &self,
         mut project_visible: impl FnMut(Option<&str>) -> bool,
-        mut budget_alert_visible: impl FnMut(Option<&str>) -> bool,
+        mut inbox_project_visible: impl FnMut(Option<&str>) -> bool,
     ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
             let mut starting = 0i64;
@@ -1680,20 +1680,24 @@ impl DeskDb {
                 }
             }
             let mut inbox = 0i64;
-            let mut inbox_stmt = conn.prepare(&format!(
-                "SELECT {}, {BUDGET_ALERT_SQL} FROM inbox_items WHERE status = 'open'",
-                row_or_session_project("inbox_items")
-            ))?;
+            let mut inbox_stmt = conn.prepare(
+                "SELECT inbox_items.project_id, \
+                 (SELECT project_id FROM sessions WHERE sessions.id = inbox_items.session_id) \
+                 FROM inbox_items WHERE status = 'open'",
+            )?;
             let inbox_rows = inbox_stmt.query_map([], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
             })?;
             for row in inbox_rows {
-                let (project_id, budget_alert) = row?;
-                let visible = if budget_alert {
-                    budget_alert_visible(project_id.as_deref())
-                } else {
-                    project_visible(project_id.as_deref())
-                };
+                let (project_id, session_project_id) = row?;
+                let visible = inbox_project_visible(project_id.as_deref())
+                    && (session_project_id
+                        .as_deref()
+                        .is_none_or(|sp| sp.trim().is_empty())
+                        || inbox_project_visible(session_project_id.as_deref()));
                 if visible {
                     inbox += 1;
                 }

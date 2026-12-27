@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectFitsEverywhere } from "./support/layout-fit";
 import { startE2eServer } from "./support/server";
 
 function writeAgyProbe(base: string) {
@@ -191,6 +192,90 @@ test("new session allows writable agy agent drafts while keeping read-only polic
     expect(await roCreateRes.json()).toMatchObject({
       error: { code: "capability_unavailable" },
     });
+  } finally {
+    await server.stop();
+  }
+});
+
+test("orchestrator and PM pickers lock a provider that cannot enforce read-only", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startE2eServer({
+    env: (base, env) => {
+      const next: NodeJS.ProcessEnv = { ...env, AFDESK_TEST_PROVIDER_BIN: writeAgyProbe(base) };
+      delete next.AFDESK_AGY_PM_SANDBOX;
+      return next;
+    },
+  });
+  try {
+    const apiRaw = (method: string, path: string, data?: unknown) =>
+      page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await apiRaw(method, path, data);
+      expect(res.ok(), `${method} ${path} ${res.status()}`).toBe(true);
+      return res.json();
+    };
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "en" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const snapshot = await api("GET", "/snapshot");
+    const locked = (
+      snapshot.runner.providers as Array<{
+        id: string;
+        displayName: string;
+        capabilities: { readOnly?: boolean };
+      }>
+    ).filter((provider) => provider.capabilities.readOnly !== true);
+    expect(locked.length).toBeGreaterThan(0);
+
+    for (const provider of locked) {
+      const refused = await apiRaw("PATCH", "/settings", {
+        providers: { pm: { provider: provider.id, model: null, effort: null } },
+      });
+      expect(refused.ok()).toBe(false);
+      expect(await refused.json()).toMatchObject({ error: { code: "capability_unavailable" } });
+    }
+
+    const popover = page.getByTestId("model-picker");
+    const expectLocked = async (trigger: import("@playwright/test").Locator, name: string) => {
+      await expectFitsEverywhere(page, name, async () => {
+        await page.keyboard.press("Escape");
+        await expect(popover).toHaveCount(0);
+        await trigger.click();
+        return popover;
+      });
+      for (const provider of locked) {
+        const reason = popover.getByTestId("model-picker-blocked");
+        await expect(reason).toContainText(`${provider.displayName}: can't enforce read-only`);
+        await expect(popover.locator(`[data-picker-tab="${provider.id}"]`).first()).toHaveAttribute(
+          "aria-disabled",
+          "true",
+        );
+      }
+      await page.keyboard.press("Escape");
+      await expect(popover).toHaveCount(0);
+    };
+
+    await page.goto(`${server.url}/settings/providers`);
+    const roles = page.getByTestId("settings-default-roles");
+    await expectLocked(
+      roles.getByRole("button", { name: /^Provider and model/ }).first(),
+      "role-settings",
+    );
+
+    await page.goto(`${server.url}/projects/${project.id}`);
+    await expectLocked(
+      page.locator(".message-role-options").getByRole("button", { name: /^Provider and model/ }),
+      "pm-chat",
+    );
   } finally {
     await server.stop();
   }

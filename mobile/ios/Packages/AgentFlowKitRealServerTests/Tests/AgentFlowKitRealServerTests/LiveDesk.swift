@@ -27,7 +27,11 @@ final class LiveDesk {
         self.homeDir = homeDir
     }
 
-    static func run(_ body: @MainActor (LiveDesk) async throws -> Void) async throws {
+    static func run(
+        providerScript: String? = nil,
+        extraEnvironment: [String: String] = [:],
+        _ body: @MainActor (LiveDesk) async throws -> Void
+    ) async throws {
         guard let bin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               FileManager.default.isExecutableFile(atPath: bin) else {
@@ -36,7 +40,9 @@ final class LiveDesk {
         let repoRoot = (0..<7).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
         let server = try RealAfDeskServerHandle.start(
             serverBinPath: bin,
-            migrationsDir: repoRoot.appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+            migrationsDir: repoRoot.appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true),
+            providerScriptOverride: providerScript,
+            extraEnvironment: extraEnvironment
         )
         let desk = LiveDesk(baseURL: server.baseURL, token: server.token, homeDir: server.homeDir)
         do {
@@ -73,16 +79,19 @@ final class LiveDesk {
         return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
     }
 
-    func pair(_ scope: MobileScope, shownAs profileScope: MobileScope? = nil) async throws -> PairedPhone {
-        let issued = try await call("POST", "/api/network/mobile-pair", ["allowLoopback": true, "scope": scope.rawValue])
+    func pair(_ scope: MobileScope, shownAs profileScope: MobileScope? = nil, projectIds: [String] = []) async throws -> PairedPhone {
+        var request: [String: Any] = ["allowLoopback": true, "scope": scope.rawValue]
+        if !projectIds.isEmpty { request["projectIds"] = projectIds }
+        let issued = try await call("POST", "/api/network/mobile-pair", request)
         let exchanged = try await call("POST", "/api/auth/pair/exchange", [
             "code": try XCTUnwrap(issued["code"] as? String), "scope": scope.rawValue,
-            "deviceName": "iOS \(scope.rawValue)", "platform": "ios"
+            "deviceName": "iOS \(scope.rawValue)", "platform": "ios",
+            "env": issued["environmentId"] as? String ?? ""
         ])
         let api = AgentFlowAPIClient()
         let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
         let profile = RemoteHostProfile(
-            id: "\(scope.rawValue)-\(baseURL.absoluteString)", label: "Live", baseURL: baseURL, scope: profileScope ?? scope
+            id: "\(scope.rawValue)-\(projectIds.joined())-\(baseURL.absoluteString)", label: "Live", baseURL: baseURL, scope: profileScope ?? scope
         )
         try await profiles.saveProfile(profile, bearerToken: try XCTUnwrap(exchanged["sessionToken"] as? String))
         _ = try await profiles.selectProfile(id: profile.id)

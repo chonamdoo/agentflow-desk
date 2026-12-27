@@ -65,14 +65,15 @@ describe("keep going until checks pass in the New session draft", () => {
       { ...emptyChoice, untilChecksPass: true, autonomy: "read_only" },
       defaults,
     );
-    expect(buildStartRequest("p1", { text: "Go" }, readOnly, "")).not.toHaveProperty(
-      "untilChecksPass",
-    );
+    const readOnlyRequest = buildStartRequest("p1", { text: "Go" }, readOnly, "");
+    expect(readOnlyRequest).toMatchObject({ untilChecksPass: false });
+    expect(readOnlyRequest).not.toHaveProperty("checkRounds");
     // A draft saved before the setting existed starts with it off, at the default cap.
-    expect(resolveDraftChoice(emptyChoice, defaults)).toMatchObject({
-      untilChecksPass: false,
-      checkRounds: 3,
-    });
+    const off = resolveDraftChoice(emptyChoice, defaults);
+    expect(off).toMatchObject({ untilChecksPass: false, checkRounds: 3 });
+    const offRequest = buildStartRequest("p1", { text: "Go" }, off, "");
+    expect(offRequest).toMatchObject({ untilChecksPass: false });
+    expect(offRequest).not.toHaveProperty("checkRounds");
   });
 });
 

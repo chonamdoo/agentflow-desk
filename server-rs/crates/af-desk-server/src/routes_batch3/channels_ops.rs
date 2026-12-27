@@ -2311,26 +2311,46 @@ pub async fn handle_bot_ticket_route(
                 .map(str::to_string);
 
             if kind == "answer" {
+                let raw_run_id = body
+                    .get("runId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let raw_approval_id = body
+                    .get("approvalId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (run_id, approval_id) = match raw_approval_id
+                    .and_then(|aid| aid.strip_prefix("needs_you:"))
+                {
+                    Some(synthetic_run_id) => {
+                        let eff_run = if raw_run_id.is_empty() || raw_run_id == synthetic_run_id {
+                            synthetic_run_id.to_string()
+                        } else {
+                            return ctx.err(
+                                StatusCode::NOT_FOUND,
+                                "needs_you_run_not_found",
+                                "No matching NEEDS_YOU bot run found",
+                            );
+                        };
+                        (eff_run, None)
+                    }
+                    None => (raw_run_id.to_string(), raw_approval_id.map(str::to_string)),
+                };
                 let input = AnswerNeedsYouRunInput {
                     bot_id: body
                         .get("botId")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    run_id: body
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                    run_id,
                     selected_option: body
                         .get("selectedOption")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    approval_id: body
-                        .get("approvalId")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    approval_id,
                     payload_sha256: body
                         .get("payloadSha256")
                         .and_then(Value::as_str)

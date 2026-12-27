@@ -383,15 +383,25 @@ export function providerTabs(
   providers: readonly ProviderInfo[],
   checks: readonly SetupCheck[] | undefined,
   lockedProvider: string | undefined,
-  opts: { favorites?: boolean; handoff?: HandoffState; switchHint?: string } = {},
+  opts: {
+    favorites?: boolean;
+    handoff?: HandoffState;
+    switchHint?: string;
+    blocked?: (provider: ProviderInfo) => string | null;
+  } = {},
 ): PickerTab[] {
-  const tabs: PickerTab[] = providers.map((provider) => ({
-    kind: "provider" as const,
-    id: provider.id,
-    provider,
-    availability: providerAvailability(provider.id, checks),
-    ...lockedTab(provider, lockedProvider, opts.handoff, opts.switchHint),
-  }));
+  const tabs: PickerTab[] = providers.map((provider) => {
+    const blocked = opts.blocked?.(provider);
+    return {
+      kind: "provider" as const,
+      id: provider.id,
+      provider,
+      availability: providerAvailability(provider.id, checks),
+      ...(blocked
+        ? { lockedReason: blocked }
+        : lockedTab(provider, lockedProvider, opts.handoff, opts.switchHint)),
+    };
+  });
   return opts.favorites
     ? [{ kind: "favorites", id: FAVORITES_TAB, lockedReason: null }, ...tabs]
     : tabs;
