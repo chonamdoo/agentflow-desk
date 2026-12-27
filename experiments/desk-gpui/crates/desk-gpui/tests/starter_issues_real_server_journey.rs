@@ -244,6 +244,18 @@ fn verify_code19_issue_link_persisted(
     let caps_list = env.caps.cloned();
     let caps_reval = env.caps.cloned();
 
+    let allowed_provider = env
+        .db_path
+        .parent()
+        .and_then(|dir| fs::read_to_string(dir.join("settings.json")).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|json| {
+            json["providers"]["allowlist"][0]["provider"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .ok_or_else(|| "read allowed provider from settings.json".to_string())?;
+
     let modal = cx.new(|cx| {
         let mut m = NewSessionModal::new(
             cx,
@@ -270,9 +282,9 @@ fn verify_code19_issue_link_persisted(
                 id: "proj-alpha".to_string(),
                 name: "Alpha Repo".to_string(),
             }],
-            vec!["claude".to_string()],
+            vec![allowed_provider.clone()],
         );
-        m.state.selected_provider_id = Some("claude".to_string());
+        m.state.selected_provider_id = Some(allowed_provider);
         m.state.selected_model_id = Some("allowed".to_string());
         m.state.selected_account_id = Some("default".to_string());
         m.state.needs_reselection = false;

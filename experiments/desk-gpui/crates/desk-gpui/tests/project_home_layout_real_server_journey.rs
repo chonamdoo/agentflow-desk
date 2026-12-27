@@ -723,9 +723,9 @@ async fn click_task_row_by_title(
                 break;
             }
             let dy = if bounds.bottom() > clip.bottom() {
-                px(-120.)
+                gpui::Pixels::from(-120.0)
             } else {
-                px(120.)
+                gpui::Pixels::from(120.0)
             };
             let wheel_pos = clip.center();
             let _ = window.update(cx, |_, win, cx| {
@@ -997,11 +997,14 @@ async fn verify_code14_double_commit_and_session_switch(
     std::fs::create_dir_all(&hooks_dir).expect("create hooks dir");
     let hook_path = hooks_dir.join("pre-commit");
     let entered = root.join("code14-hook-entered");
+    let attempts = root.join("code14-hook-attempts");
     let release = root.join("code14-hook-release");
     let _ = std::fs::remove_file(&entered);
+    let _ = std::fs::remove_file(&attempts);
     let _ = std::fs::remove_file(&release);
     let script = format!(
-        "#!/bin/sh\nprintf 'entered\\n' > '{entered}'\ni=0\nwhile [ ! -f '{release}' ] && [ \"$i\" -lt 2000 ]; do\n  sleep 0.01\n  i=$((i + 1))\ndone\nexit 0\n",
+        "#!/bin/sh\nprintf '1\\n' >> '{attempts}'\nprintf 'entered\\n' > '{entered}'\ni=0\nwhile [ ! -f '{release}' ] && [ \"$i\" -lt 2000 ]; do\n  sleep 0.01\n  i=$((i + 1))\ndone\nexit 0\n",
+        attempts = attempts.display(),
         entered = entered.display(),
         release = release.display(),
     );
@@ -1063,6 +1066,14 @@ async fn verify_code14_double_commit_and_session_switch(
         settle_and_draw(cx, window).await;
     }
     assert_eq!(git_commit_count(repo_dir), commits_before + 1);
+    let attempt_count = std::fs::read_to_string(&attempts)
+        .expect("read code14 hook attempts")
+        .lines()
+        .count();
+    assert_eq!(
+        attempt_count, 1,
+        "double click must trigger pre-commit hook only once"
+    );
     app.read_with(cx, |app, cx| {
         let wb = app.diff_pane.read(cx).workbench_git.read(cx);
         assert_eq!(wb.commit_message_text(), "새 대화 커밋 초안");
@@ -1175,7 +1186,10 @@ async fn verify_i3379_git_and_preview_flows(
             win.observe_dispatch_event(
                 gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
                     position: wheel_pos,
-                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(160.))),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(
+                        px(0.),
+                        gpui::Pixels::from(160.0),
+                    )),
                     modifiers: gpui::Modifiers::default(),
                     touch_phase: gpui::TouchPhase::Moved,
                 }),

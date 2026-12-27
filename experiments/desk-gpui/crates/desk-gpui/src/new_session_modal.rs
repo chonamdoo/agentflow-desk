@@ -177,51 +177,220 @@ pub struct StarterIssueDraftRef {
     pub blocked_reason: Option<String>,
 }
 
-fn starter_issue_url(repo: &str, number: i64) -> Option<String> {
+fn is_valid_issue_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !matches!(seg, "." | "..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn strip_issue_http_scheme(raw: &str) -> Option<(u16, &str)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some((443, &raw[8..]))
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some((80, &raw[7..]))
+    } else {
+        None
+    }
+}
+
+fn parse_issue_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn is_forbidden_issue_host(host_lower: &str) -> bool {
+    if host_lower.is_empty()
+        || host_lower == "issue.invalid"
+        || host_lower.ends_with(".invalid")
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+fn parse_issue_authority_host_key(authority: &str, default_port: Option<u16>) -> Option<String> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (host_raw, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if inside.is_empty() || inside.contains('[') || inside.contains(']') {
+            return None;
+        }
+        inside.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            Some(parse_issue_port(port_str)?)
+        };
+        (inside, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        if authority.bytes().filter(|&b| b == b':').count() > 1 {
+            return None;
+        }
+        if let Some((h, p)) = authority.split_once(':') {
+            (h, Some(parse_issue_port(p)?))
+        } else {
+            (authority, None)
+        }
+    };
+    let host_lower = host_raw.to_ascii_lowercase();
+    if is_forbidden_issue_host(&host_lower) {
+        return None;
+    }
+    let formatted_host = if host_lower.contains(':') {
+        format!("[{host_lower}]")
+    } else {
+        host_lower
+    };
+    let effective_port = port.filter(|p| Some(*p) != default_port);
+    Some(match effective_port {
+        Some(p) => format!("{formatted_host}:{p}"),
+        None => formatted_host,
+    })
+}
+
+pub(crate) fn parse_project_github_host(remote_url: &str) -> Option<String> {
+    if remote_url
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
+        return None;
+    }
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['?', '#'])
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    if let Some((default_port, rest)) = strip_issue_http_scheme(trimmed) {
+        let authority = rest.split_once('/')?.0;
+        return parse_issue_authority_host_key(authority, Some(default_port));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("ssh://")
+        .or_else(|| trimmed.strip_prefix("SSH://"))
+    {
+        let authority = rest.split_once('/')?.0;
+        let host_part = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        return parse_issue_authority_host_key(host_part, Some(22));
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    let after_user = trimmed.split_once('@').map(|(_, rest)| rest)?;
+    let host_part = after_user.split_once(':')?.0;
+    parse_issue_authority_host_key(host_part, None)
+}
+
+fn starter_issue_url_with_host(
+    repo: &str,
+    number: i64,
+    default_host: Option<&str>,
+) -> Option<String> {
     if number <= 0 {
         return None;
     }
-    let mut trimmed = repo.trim();
-    for prefix in ["https://", "http://"] {
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            trimmed = &trimmed[prefix.len()..];
-            break;
-        }
-    }
-    if trimmed.contains(['?', '#']) || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+    if repo
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+    {
         return None;
     }
-    let trimmed = trimmed.trim_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() == 3 && parts[0].contains('.') {
+    let trimmed = repo.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['?', '#'])
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (default_port, rest, had_scheme) =
+        if let Some((def_port, after_scheme)) = strip_issue_http_scheme(trimmed) {
+            (def_port, after_scheme, true)
+        } else if trimmed.contains("://") {
+            return None;
+        } else {
+            (443, trimmed, false)
+        };
+    let rest = rest.trim_end_matches('/');
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    if parts.len() == 3 && had_scheme {
+        let host_key = parse_issue_authority_host_key(parts[0], Some(default_port))?;
+        let owner = parts[1];
         let repo_name = parts[2].strip_suffix(".git").unwrap_or(parts[2]);
-        if repo_name.is_empty() {
+        if !is_valid_issue_repo_segment(owner)
+            || !is_valid_issue_repo_segment(repo_name)
+            || owner.eq_ignore_ascii_case("local")
+        {
             return None;
         }
+        let scheme = if had_scheme && default_port == 80 {
+            "http"
+        } else {
+            "https"
+        };
         Some(format!(
-            "https://{}/{}/{}/issues/{number}",
-            parts[0], parts[1], repo_name
+            "{scheme}://{host_key}/{owner}/{repo_name}/issues/{number}"
         ))
-    } else if parts.len() == 2 && !parts[0].eq_ignore_ascii_case("local") {
+    } else if parts.len() == 2 && !had_scheme {
+        let owner = parts[0];
         let repo_name = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
-        if repo_name.is_empty() {
+        if !is_valid_issue_repo_segment(owner)
+            || !is_valid_issue_repo_segment(repo_name)
+            || owner.eq_ignore_ascii_case("local")
+        {
             return None;
         }
+        let host_key = match default_host {
+            Some(raw_host) => parse_issue_authority_host_key(raw_host, Some(443))?,
+            None => "github.com".to_string(),
+        };
         Some(format!(
-            "https://github.com/{}/{}/issues/{number}",
-            parts[0], repo_name
+            "https://{host_key}/{owner}/{repo_name}/issues/{number}"
         ))
     } else {
         None
     }
 }
 
+#[cfg(test)]
+fn starter_issue_url(repo: &str, number: i64) -> Option<String> {
+    starter_issue_url_with_host(repo, number, None)
+}
+
 fn build_start_session_issue_link(
     repo: &str,
     number: i64,
     title: &str,
+    default_host: Option<&str>,
 ) -> Option<(StartSessionIssueRef, String)> {
-    let url = starter_issue_url(repo, number)?;
+    let url = starter_issue_url_with_host(repo, number, default_host)?;
     Some((
         StartSessionIssueRef {
             number,
@@ -483,6 +652,7 @@ pub struct NewSessionState {
     pub registry: ProviderRegistry,
     pub projects: Vec<ProjectOption>,
     pub project_meta: HashMap<String, StarterProjectMeta>,
+    pub project_github_hosts: HashMap<String, String>,
     pub selected_project_id: Option<String>,
     pub providers: Vec<String>,
     pub available_providers: Vec<String>,
@@ -535,6 +705,7 @@ impl Default for NewSessionState {
             registry: ProviderRegistry::default(),
             projects: Vec::new(),
             project_meta: HashMap::new(),
+            project_github_hosts: HashMap::new(),
             selected_project_id: None,
             providers: Vec::new(),
             available_providers: Vec::new(),
@@ -717,6 +888,16 @@ impl NewSessionState {
 
     pub fn sync_project_meta(&mut self, meta: HashMap<String, StarterProjectMeta>) {
         self.project_meta = meta;
+    }
+
+    pub fn sync_project_github_hosts(&mut self, hosts: HashMap<String, String>) {
+        self.project_github_hosts = hosts;
+    }
+
+    fn project_github_host(&self, project_id: &str) -> Option<&str> {
+        self.project_github_hosts
+            .get(project_id)
+            .map(String::as_str)
     }
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
@@ -1516,12 +1697,22 @@ impl NewSessionState {
                         .as_ref()
                         .map(|item| item.title.as_str())
                         .unwrap_or(&pending.issue_ref.title);
+                    let default_host = self.project_github_host(project_id);
                     let mut submit = pending.submit;
-                    if let Some((issue, work_key)) =
-                        build_start_session_issue_link(verified_repo, resp.number, verified_title)
-                    {
-                        submit.issue = Some(issue);
-                        submit.work_key = Some(work_key);
+                    match build_start_session_issue_link(
+                        verified_repo,
+                        resp.number,
+                        verified_title,
+                        default_host,
+                    ) {
+                        Some((issue, work_key)) => {
+                            submit.issue = Some(issue);
+                            submit.work_key = Some(work_key);
+                        }
+                        None => {
+                            submit.issue = None;
+                            submit.work_key = None;
+                        }
                     }
                     self.starter_send_block_notice = None;
                     StarterPreSendOutcome::Allowed(submit)
@@ -1767,7 +1958,13 @@ impl NewSessionState {
             .as_ref()
             .filter(|issue_ref| issue_ref.blocked_reason.is_none())
             .and_then(|issue_ref| {
-                build_start_session_issue_link(&issue_ref.repo, issue_ref.number, &issue_ref.title)
+                let default_host = self.project_github_host(&issue_ref.project_id);
+                build_start_session_issue_link(
+                    &issue_ref.repo,
+                    issue_ref.number,
+                    &issue_ref.title,
+                    default_host,
+                )
             })
             .map(|(issue, work_key)| (Some(issue), Some(work_key)))
             .unwrap_or((None, None));
@@ -4853,9 +5050,56 @@ mod tests {
             starter_issue_url("https://git.enterprise.example/acme/desk.git", 7).as_deref(),
             Some("https://git.enterprise.example/acme/desk/issues/7")
         );
+        assert_eq!(
+            starter_issue_url_with_host("acme/desk", 7, Some("ghe.corp.example")).as_deref(),
+            Some("https://ghe.corp.example/acme/desk/issues/7")
+        );
+        assert_eq!(
+            parse_project_github_host("git@ghe.corp.example:acme/desk.git").as_deref(),
+            Some("ghe.corp.example")
+        );
+        assert_eq!(
+            parse_project_github_host("https://ghe.corp.example:8443/acme/desk.git").as_deref(),
+            Some("ghe.corp.example:8443")
+        );
+        assert_eq!(
+            starter_issue_url("https://ghe.corp.example:443/acme/desk", 7).as_deref(),
+            Some("https://ghe.corp.example/acme/desk/issues/7")
+        );
         assert_eq!(starter_issue_url("acme/desk/extra", 42), None);
         assert_eq!(starter_issue_url("acme/desk?x=1", 42), None);
         assert_eq!(starter_issue_url("local/desk", 42), None);
+        assert_eq!(
+            starter_issue_url("https://ghe.corp.example/local/desk", 42),
+            None
+        );
+        assert_eq!(
+            starter_issue_url("https://issue.invalid/acme/desk", 42),
+            None
+        );
+        assert_eq!(starter_issue_url("https://foo.invalid/acme/desk", 42), None);
+        assert_eq!(
+            starter_issue_url("https://sub.localhost/acme/desk", 42),
+            None
+        );
+        assert_eq!(starter_issue_url("https://127.0.0.1/acme/desk", 42), None);
+        assert_eq!(starter_issue_url("https://0.0.0.0/acme/desk", 42), None);
+        assert_eq!(
+            starter_issue_url("https://user@github.com/acme/desk", 42),
+            None
+        );
+        assert_eq!(
+            starter_issue_url("https://ghe.corp.example:0/acme/desk", 42),
+            None
+        );
+        assert_eq!(
+            starter_issue_url("https://ghe.corp.example:99999/acme/desk", 42),
+            None
+        );
+        assert_eq!(starter_issue_url("acme/../desk", 42), None);
+        assert_eq!(starter_issue_url("acme/desk\u{00a0}", 42), None);
+        assert_eq!(starter_issue_url("acme/desk\u{0007}", 42), None);
+        assert_eq!(starter_issue_url("acme/de$k", 42), None);
         let outcome =
             state.apply_presend_revalidation(3, "proj-a", 42, request_seq, Ok(closed_resp));
         assert!(state.build_submit().expect("draft kept").issue.is_none());
@@ -5182,5 +5426,92 @@ mod tests {
 
         state.reset_for_connection(1);
         assert!(state.needs_starter_issues_load());
+    }
+
+    #[test]
+    fn presend_revalidation_clears_existing_issue_link_when_verified_repo_is_invalid() {
+        let mut state = NewSessionState::default();
+        state.modal_open = true;
+        state.reset_for_connection(1);
+        state.sync_runtime_status(false, HostMode::Normal, false, false, false);
+        state.sync_project_meta(HashMap::from([(
+            "proj-a".to_string(),
+            StarterProjectMeta {
+                is_github: true,
+                archived: false,
+                kill_switch: false,
+            },
+        )]));
+        state.sync_options(
+            vec![ProjectOption {
+                id: "proj-a".to_string(),
+                name: "Proj A".to_string(),
+            }],
+            vec!["provider-a".to_string()],
+        );
+        state.selected_provider_id = Some("provider-a".to_string());
+        state.selected_model_id = Some("model-1".to_string());
+        state.selected_account_id = Some("acct-1".to_string());
+        state.selected_starter_issue = Some(StarterIssueDraftRef {
+            project_id: "proj-a".to_string(),
+            repo: "https://issue.invalid/acme/desk".to_string(),
+            number: 42,
+            title: "Original".to_string(),
+            host_connection: 1,
+            blocked_reason: None,
+        });
+        state.composer.replace_text_in_range(None, "#42 fix");
+        state.starter_presend_seq = 9;
+        state.pending_starter_send = Some(PendingStarterSend {
+            seq: 9,
+            connection: 1,
+            project_id: "proj-a".to_string(),
+            issue_ref: state.selected_starter_issue.clone().unwrap(),
+            submit: NewSessionSubmit {
+                project_id: Some("proj-a".to_string()),
+                provider: Some("provider-a".to_string()),
+                model: Some("model-1".to_string()),
+                effort: None,
+                account_id: Some("acct-1".to_string()),
+                text: "#42 fix".to_string(),
+                attachments: Vec::new(),
+                work_key: Some("issue:42".to_string()),
+                issue: Some(StartSessionIssueRef {
+                    number: 42,
+                    url: "https://github.com/acme/desk/issues/42".to_string(),
+                    title: "Original".to_string(),
+                }),
+            },
+        });
+        state.submitting = true;
+
+        let bad_resp = StarterIssueRevalidationResponse {
+            valid: true,
+            status: StarterIssueRevalidationStatus::Ok,
+            repo: Some("https://issue.invalid/acme/desk".to_string()),
+            number: 42,
+            synced_at: Some("2026-12-16T12:05:00Z".to_string()),
+            stale_after_sec: 900,
+            item: Some(StarterIssueItem {
+                repo: "https://issue.invalid/acme/desk".to_string(),
+                number: 42,
+                title: "Spoofed".to_string(),
+                state: "open".to_string(),
+                reason_kind: desk_protocol::StarterIssueReasonKind::LinkedOpen,
+                last_activity_at: "2026-12-16T12:00:00Z".to_string(),
+                latest_session_id: None,
+                latest_session_title: None,
+                linked_session_count: 1,
+                link_source: desk_protocol::StarterIssueLinkSource::Session,
+            }),
+        };
+        let outcome = state.apply_presend_revalidation(1, "proj-a", 42, 9, Ok(bad_resp));
+        match outcome {
+            StarterPreSendOutcome::Allowed(submit) => {
+                assert!(submit.issue.is_none());
+                assert!(submit.work_key.is_none());
+            }
+            other => panic!("expected Allowed with cleared issue link, got {other:?}"),
+        }
     }
 }

@@ -1469,7 +1469,8 @@ fn clear_browser_wall_state(
     if !matches_run {
         return false;
     }
-    let changed = entry.active_wall.take().is_some() || entry.wall_resolving || entry.wall_collapsed;
+    let changed =
+        entry.active_wall.take().is_some() || entry.wall_resolving || entry.wall_collapsed;
     if changed {
         entry.wall_updated_at = None;
         entry.wall_collapsed = false;
@@ -6484,24 +6485,6 @@ impl BotsPane {
 
     pub(crate) fn is_busy(&self) -> bool {
         self.busy
-    }
-
-    pub fn collapse_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
-        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id)
-            && entry.active_wall.is_some()
-        {
-            entry.wall_collapsed = true;
-            cx.notify();
-        }
-    }
-
-    pub fn expand_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
-        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id)
-            && entry.active_wall.is_some()
-        {
-            entry.wall_collapsed = false;
-            cx.notify();
-        }
     }
 
     pub fn set_routines(
@@ -18413,9 +18396,6 @@ impl BotsPane {
                             .on_click({
                                 let pane_abort = pane_entity.clone();
                                 move |_, _, cx| {
-                                    if actions_disabled {
-                                        return;
-                                    }
                                     let bid = bot_abort.clone();
                                     let started = pane_abort.update(cx, |this, cx| {
                                         this.begin_browser_wall_resolve(&bid, cx)
