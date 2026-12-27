@@ -2613,6 +2613,8 @@ struct BotUsageFetch {
     settled_replies: HashSet<String>,
 }
 
+pub type QuestionRespondQueues = Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>;
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -2824,7 +2826,7 @@ pub struct DeskApp {
     thread_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     thread_question_notice_session_id: Option<String>,
     pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>>,
-    pending_question_respond_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    pending_question_respond_queues: QuestionRespondQueues,
     shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
@@ -4304,7 +4306,7 @@ impl DeskApp {
         let backend_for_question_respond = backend.clone();
         let pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_question_respond_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>> =
+        let pending_question_respond_queues: QuestionRespondQueues =
             Arc::new(Mutex::new(HashMap::new()));
         let shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>> =
             Arc::new(Mutex::new(HashSet::new()));
@@ -7227,7 +7229,7 @@ impl DeskApp {
             .cloned()
             .collect();
         let notice = (self.thread_question_notice_session_id.as_deref() == Some(active_sid))
-            .then(|| self.thread_question_drafts.status_notice.as_deref())
+            .then_some(self.thread_question_drafts.status_notice.as_deref())
             .flatten();
         if active_questions.is_empty() && notice.is_none() {
             return None;
@@ -11510,18 +11512,6 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::OncallReproPlanCreated(result) => {
-                self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.apply_plan_created(result, cx);
-                });
-                cx.notify();
-            }
-            BackendMsg::OncallReproPlanDecided(result) => {
-                self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.apply_plan_decided(result, cx);
-                });
-                cx.notify();
-            }
             BackendMsg::HillClimbRunStarted(result) => {
                 self.health_studio_pane.update(cx, |pane, cx| {
                     pane.apply_hill_climb_started(result, cx);
@@ -12510,7 +12500,6 @@ impl DeskApp {
                 }
             }
             BackendMsg::SessionQuestionRespondResult {
-                inbox_id: _,
                 session_id,
                 request_id,
                 result,
@@ -12952,10 +12941,6 @@ impl DeskApp {
             BackendMsg::CloseImagePreview => {
                 self.right_panel.close_image_preview();
                 cx.notify();
-            }
-            BackendMsg::QaBrowserUpdated(id, result) => {
-                self.diff_pane
-                    .update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
             }
             BackendMsg::ToggleDiffPane => {
                 let next = self.right_panel.toggle_diff_pane();
@@ -16965,11 +16950,6 @@ impl DeskApp {
                     p.apply_computer_status(res, cx);
                 });
             }
-            BackendMsg::ComputerPermissionsActionDone(res) => {
-                self.settings_pane.update(cx, |p, cx| {
-                    p.apply_computer_action_result(res, cx);
-                });
-            }
             BackendMsg::BotComputerActionDone(result) => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.finish_computer_action(result.err(), cx);
@@ -16998,15 +16978,6 @@ impl DeskApp {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(notes) => p.update_notes = Some(notes),
-                        Err(err) => p.notice = Some((err, true)),
-                    }
-                    cx.notify();
-                });
-            }
-            BackendMsg::UpdateActionDone(res) => {
-                self.settings_pane.update(cx, |p, cx| {
-                    match res {
-                        Ok(msg) => p.notice = Some((msg, false)),
                         Err(err) => p.notice = Some((err, true)),
                     }
                     cx.notify();
@@ -22341,8 +22312,7 @@ impl DeskApp {
                                     &current_project.name,
                                     layout_probe.as_ref(),
                                     workspace_width,
-                                    problem.as_ref().map(|problem| &problem.hint),
-                                    active_undo,
+                                    (problem.as_ref().map(|problem| &problem.hint), active_undo),
                                     palette,
                                     project_home_starters::StarterSurfaceCallbacks {
                                         on_select_starter: Arc::new(move |starter, _, cx| {
@@ -26677,7 +26647,7 @@ impl Render for DeskApp {
                     palette,
                     probe,
                     Arc::new(move |app| {
-                        let _ = settings_for_close.update(app, |this, cx| {
+                        settings_for_close.update(app, |this, cx| {
                             this.close_app_update_guide(cx);
                         });
                     }),
@@ -27132,7 +27102,7 @@ fn filter_session_pending_questions(
 
 fn record_shared_session_question_respond_epoch(
     pending_epochs: &Arc<Mutex<HashMap<(String, String), u64>>>,
-    pending_queues: &Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    pending_queues: &QuestionRespondQueues,
     expected_gen: u64,
     live_gen: u64,
     sid: &str,
@@ -27159,7 +27129,7 @@ fn record_shared_session_question_respond_epoch(
 struct SharedQuestionRespondTargets {
     backend: Arc<BackendController>,
     pending_epochs: Arc<Mutex<HashMap<(String, String), u64>>>,
-    pending_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    pending_queues: QuestionRespondQueues,
 }
 
 impl SharedQuestionRespondTargets {
@@ -28356,8 +28326,7 @@ mod tests {
     fn shared_question_respond_epoch_rejects_stale_connection_and_records_live_generation() {
         let epochs: Arc<Mutex<HashMap<(String, String), u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let queues: QuestionRespondQueues = Arc::new(Mutex::new(HashMap::new()));
 
         assert!(
             record_shared_session_question_respond_epoch(&epochs, &queues, 2, 3, "sess-1", "req-1")
@@ -28470,7 +28439,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            Some(&[meta_other.clone()]),
+            Some(std::slice::from_ref(&meta_other)),
             (
                 meta_active.session_id.as_str(),
                 meta_active.request_id.as_str(),
@@ -28487,7 +28456,7 @@ mod tests {
             &mut drafts,
             &shared,
             false,
-            Some(&[meta_other.clone()]),
+            Some(std::slice::from_ref(&meta_other)),
             ("run-foreign", "act-foreign"),
             false,
             &Err(crate::backend::SwarmDecisionAnswerError::plain(
@@ -33051,7 +33020,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            Some(&[meta_other.clone()]),
+            Some(std::slice::from_ref(&meta_other)),
             (
                 meta_other.session_id.as_str(),
                 meta_other.request_id.as_str(),
@@ -33636,7 +33605,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-active",
@@ -33646,7 +33615,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-standalone",
@@ -33656,7 +33625,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-archived",
@@ -33666,7 +33635,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-in-archived-proj",

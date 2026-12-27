@@ -440,9 +440,20 @@ fn handler_checks_named_owners(path: &str) -> bool {
             .any(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+fn is_static_automation_write_route(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').skip(2).collect();
+    matches!(
+        (method, parts.as_slice()),
+        (&Method::POST, ["automations", "events" | "import"])
+            | (&Method::POST, ["automations", "import", "preview" | "link"])
+            | (&Method::POST, ["automations", "triage", "report"])
+    )
+}
+
 pub(crate) fn foreign_write_refusal(
     db: &DeskDb,
     scope: &RecallProjectScope,
+    method: &Method,
     path: &str,
     query: Value,
     body: &[u8],
@@ -465,11 +476,20 @@ pub(crate) fn foreign_write_refusal(
         fields.remove(field);
     }
     let mut check = WriteCheck::Allowed;
+    let mut missing_path_refusal: Option<Refusal> = None;
     if let Some(named) = NamedItem::from_path(path) {
         check = match writes.named_binding(&named)? {
             Binding::Foreign => return Ok(WriteCheck::Refused(named.refusal)),
-            Binding::Missing if !is_fixed_path_word(&named.id) => {
-                WriteCheck::Missing(named.refusal)
+            Binding::Missing => {
+                let refusal = named.refusal;
+                if !is_static_automation_write_route(method, path) {
+                    missing_path_refusal = Some(refusal.clone());
+                }
+                if !is_fixed_path_word(&named.id) {
+                    WriteCheck::Missing(refusal)
+                } else {
+                    check
+                }
             }
             _ => check,
         };
@@ -478,17 +498,22 @@ pub(crate) fn foreign_write_refusal(
         let binding = writes.named_binding(&named)?;
         let may_be_new = named.item == Item::BotOwned(BotOwned::Watch);
         if binding == Binding::Foreign || (!may_be_new && writes.hides(binding)) {
-            return Ok(WriteCheck::Refused(named.refusal));
+            return Ok(WriteCheck::Refused(
+                missing_path_refusal.unwrap_or(named.refusal),
+            ));
         }
     }
     if let Some(refusal) = writes.shared_automation_refusal(path, &body)? {
-        return Ok(WriteCheck::Refused(refusal));
+        return Ok(WriteCheck::Refused(missing_path_refusal.unwrap_or(refusal)));
     }
     if let Some(refusal) = writes.shared_binding_refusal(path)? {
-        return Ok(WriteCheck::Refused(refusal));
+        return Ok(WriteCheck::Refused(missing_path_refusal.unwrap_or(refusal)));
     }
     for named in [&query, &body] {
         if let Some(refusal) = writes.body_refusal(named, true)? {
+            if let Some(path_refusal) = missing_path_refusal {
+                return Ok(WriteCheck::Refused(path_refusal));
+            }
             return Ok(match writes.foreign_quoted_project(path, &body) {
                 Some(project_id) => WriteCheck::QuotedCreate {
                     project_id,

@@ -420,8 +420,8 @@ public enum FailoverNoticeCopy {
     }
 
     public static func quotaBadgeLabel(remainingPercent: Int?, isLimited: Bool) -> String {
-        if isLimited { return "한도 도달 (0%)" }
-        if let remainingPercent { return "잔여 \(remainingPercent)%" }
+        if isLimited || remainingPercent == 0 { return "0% 남음" }
+        if let remainingPercent { return "\(remainingPercent)% 남음" }
         return "정보 미제공"
     }
 }

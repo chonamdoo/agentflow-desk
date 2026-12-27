@@ -119,6 +119,8 @@ mod history_paging;
 mod host_boot_hold_and_adopt;
 #[path = "../host_cli.rs"]
 mod host_cli;
+#[path = "../suite/human_checks_e2e.rs"]
+mod human_checks_e2e;
 #[path = "../idle_compaction_e2e.rs"]
 mod idle_compaction_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]

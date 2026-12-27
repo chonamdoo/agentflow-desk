@@ -69,7 +69,6 @@ use crate::bot_import_views::BotImportPreviewOutcome;
 use crate::bot_subagent_save::{BotPatch, PatchedBot};
 use crate::cli::Args;
 use crate::completion_check;
-use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
@@ -488,8 +487,6 @@ pub enum BackendMsg {
         request_gen: u64,
         snapshot: desk_protocol::HealthStudioSnapshot,
     },
-    OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
-    OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
     HillClimbRunStarted(Result<desk_protocol::StartHillClimbResponse, String>),
     ScheduleCalendarLoaded {
         request_gen: u64,
@@ -604,7 +601,6 @@ pub enum BackendMsg {
         result: Result<Vec<desk_protocol::InboxItem>, String>,
     },
     SessionQuestionRespondResult {
-        inbox_id: String,
         session_id: String,
         request_id: String,
         result: Result<
@@ -729,7 +725,6 @@ pub enum BackendMsg {
     ImagePreviewNext,
     ImagePreviewSelect(usize),
     CloseImagePreview,
-    QaBrowserUpdated(u64, Box<Result<BrowserUpdate, String>>),
     SessionStarted(Result<StartSessionOutcome, String>),
     DiffLoaded {
         session_id: String,
@@ -1308,7 +1303,6 @@ pub enum BackendMsg {
     },
     AfStateLoaded(Result<AfState, String>),
     ComputerStatusLoaded(Result<ComputerStatusDto, String>),
-    ComputerPermissionsActionDone(Result<String, String>),
     BotComputerActionDone(Result<String, String>),
     BotComputerStreamUpdate(ActiveComputerSessionDto),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
@@ -1318,7 +1312,6 @@ pub enum BackendMsg {
         result: Result<UpdateStatusResponse, String>,
     },
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
-    UpdateActionDone(Result<String, String>),
     ImageEnginesLoaded(Result<ImageEnginesResponse, String>),
     ImageTestDone(Result<ImageTestResponse, String>),
     VoiceLocalLoaded(Result<VoiceInventoryResponse, String>),
@@ -1738,9 +1731,9 @@ impl ScopedTx {
     pub(crate) async fn send(
         &self,
         msg: BackendMsg,
-    ) -> std::result::Result<(), async_channel::SendError<BackendMsg>> {
+    ) -> std::result::Result<(), Box<async_channel::SendError<BackendMsg>>> {
         match self.scope(msg) {
-            Some(msg) => self.tx.send(msg).await,
+            Some(msg) => self.tx.send(msg).await.map_err(Box::new),
             None => Ok(()),
         }
     }
@@ -1748,9 +1741,9 @@ impl ScopedTx {
     pub(crate) fn try_send(
         &self,
         msg: BackendMsg,
-    ) -> std::result::Result<(), async_channel::TrySendError<BackendMsg>> {
+    ) -> std::result::Result<(), Box<async_channel::TrySendError<BackendMsg>>> {
         match self.scope(msg) {
-            Some(msg) => self.tx.try_send(msg),
+            Some(msg) => self.tx.try_send(msg).map_err(Box::new),
             None => Ok(()),
         }
     }
@@ -4345,7 +4338,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4363,7 +4355,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4381,7 +4372,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4396,7 +4386,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4421,7 +4410,6 @@ impl BackendController {
             }
             let _ = tx
                 .send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: res,
@@ -6382,6 +6370,7 @@ impl BackendController {
         });
     }
 
+    #[cfg(test)]
     pub fn refresh_factory_settings(&self) {
         let connection = self.connection_generation();
         let Some((client, request, mut turn)) =
@@ -6433,30 +6422,6 @@ impl BackendController {
                 .await;
         });
         true
-    }
-
-    pub fn refresh_self_improvement_settings(&self) {
-        let connection = self.connection_generation();
-        let Some((client, request, mut turn)) =
-            self.ordered_settings_client(connection, Some(&self.self_improvement_settings_gen))
-        else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            turn.wait().await;
-            let res = client
-                .get_self_improvement_settings()
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx
-                .send(BackendMsg::SelfImprovementSettingsLoaded {
-                    connection,
-                    request,
-                    result: res,
-                })
-                .await;
-        });
     }
 
     pub fn update_self_improvement_settings(

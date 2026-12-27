@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -781,34 +781,7 @@ fn parse_interval_minutes(meta: &Value) -> Option<u32> {
 }
 
 fn resolve_schedule_mode(meta: &Value) -> String {
-    if let Some(mode) = meta
-        .get("scheduleMode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return mode.to_ascii_lowercase();
-    }
-    if meta
-        .get("cron")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return "custom".to_string();
-    }
-    if parse_interval_minutes(meta).is_some() {
-        return "interval".to_string();
-    }
-    if meta.get("dayOfMonth").and_then(Value::as_u64).is_some() {
-        return "monthly".to_string();
-    }
-    if !parse_days_of_week(meta).is_empty() {
-        return "weekly".to_string();
-    }
-    if parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str)).is_some() {
-        return "daily".to_string();
-    }
-    "off".to_string()
+    af_desk_db::workflow_routine_webhook::resolve_routine_schedule_mode(meta)
 }
 
 fn effective_cron_for_preset(mode: &str, meta: &Value) -> Option<String> {
@@ -934,22 +907,7 @@ pub fn latest_routine_occurrence_in_window(
 }
 
 fn routine_schedule_version(meta: &Value) -> i64 {
-    let key = json!({
-        "mode": resolve_schedule_mode(meta),
-        "cron": meta.get("cron"),
-        "timeOfDay": meta.get("timeOfDay"),
-        "daysOfWeek": meta.get("daysOfWeek"),
-        "dayOfMonth": meta.get("dayOfMonth"),
-        "intervalMinutes": meta.get("intervalMinutes"),
-        "timezone": meta.get("timezone"),
-        "missedPolicy": meta.get("missedPolicy"),
-    });
-    let hex = af_desk_db::write::sha256_lower_hex(
-        serde_json::to_string(&key).unwrap_or_default().as_bytes(),
-    );
-    let prefix = &hex[..16];
-    let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;
-    (raw as i64).max(1)
+    af_desk_db::workflow_routine_webhook::routine_schedule_version(meta)
 }
 
 /// Formats a concise human-readable Korean schedule summary from `routineMeta`.
@@ -2113,6 +2071,7 @@ pub struct DueRoutineSlot {
     pub workflow_id: Option<String>,
     pub trigger_source: String,
     pub wake_claim: Option<PendingWakeClaim>,
+    pub cursor_advance: Option<af_desk_db::RoutineCursorAdvance>,
 }
 
 fn routine_queue_notify() -> &'static Notify {
@@ -2174,6 +2133,63 @@ pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
     }
 }
 
+fn collect_window_occurrences_tail(
+    meta: &Value,
+    start_ms: i64,
+    end_ms: i64,
+    fallback_tz_offset_minutes: i32,
+    keep_tail: usize,
+) -> (Vec<i64>, Option<i64>) {
+    if end_ms < start_ms || keep_tail == 0 {
+        return (Vec::new(), None);
+    }
+    let mut tail = Vec::new();
+    let mut last_seen = None;
+    let mut cur_start = start_ms;
+    while cur_start <= end_ms {
+        let batch = expand_routine_occurrences(
+            meta,
+            cur_start,
+            end_ms,
+            fallback_tz_offset_minutes,
+            MAX_OCCURRENCES_PER_ROUTINE,
+        );
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        let batch_last = *batch.last().expect("non-empty");
+        last_seen = Some(batch_last);
+        tail.extend(batch);
+        if tail.len() > keep_tail {
+            let drop_n = tail.len() - keep_tail;
+            tail.drain(0..drop_n);
+        }
+        if batch_len < MAX_OCCURRENCES_PER_ROUTINE || batch_last >= end_ms {
+            break;
+        }
+        match batch_last.checked_add(1) {
+            Some(next) => cur_start = next,
+            None => break,
+        }
+    }
+    (tail, last_seen)
+}
+
+fn is_persisted_missed_policy(missed_policy: &str) -> bool {
+    matches!(
+        missed_policy.trim().to_ascii_lowercase().as_str(),
+        "catch_up" | "run_once"
+    )
+}
+
+fn uses_persistent_routine_cursor(missed_policy: &str) -> bool {
+    missed_policy
+        .trim()
+        .eq_ignore_ascii_case("run_once_on_wake")
+        || is_persisted_missed_policy(missed_policy)
+}
+
 fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
     use af_desk_db::RoutineWakeCursorStore;
     if let Ok(routines) = db.list_all_bot_routines() {
@@ -2187,10 +2203,7 @@ fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
                     .get("missedPolicy")
                     .and_then(Value::as_str)
                     .unwrap_or("skip");
-                if missed_policy
-                    .trim()
-                    .eq_ignore_ascii_case("run_once_on_wake")
-                {
+                if uses_persistent_routine_cursor(missed_policy) {
                     let _ = db.load_or_init_routine_wake_cursor(
                         bot_id,
                         routine_id,
@@ -2296,10 +2309,7 @@ pub fn collect_due_routine_slots(
                     .get("missedPolicy")
                     .and_then(Value::as_str)
                     .unwrap_or("skip");
-                if missed_policy
-                    .trim()
-                    .eq_ignore_ascii_case("run_once_on_wake")
-                {
+                if uses_persistent_routine_cursor(missed_policy) {
                     use af_desk_db::RoutineWakeCursorStore;
                     let _ = db.load_or_init_routine_wake_cursor(
                         bot_id,
@@ -2334,13 +2344,11 @@ pub fn collect_due_routine_slots(
         if !bot_is_active {
             if let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) {
                 let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
-                if meta
+                let missed_policy = meta
                     .get("missedPolicy")
                     .and_then(Value::as_str)
-                    .unwrap_or("skip")
-                    .trim()
-                    .eq_ignore_ascii_case("run_once_on_wake")
-                {
+                    .unwrap_or("skip");
+                if uses_persistent_routine_cursor(missed_policy) {
                     use af_desk_db::RoutineWakeCursorStore;
                     let _ = db.load_or_init_routine_wake_cursor(
                         bot_id,
@@ -2390,6 +2398,7 @@ pub fn collect_due_routine_slots(
                 workflow_id,
                 trigger_source: "first_chat".to_string(),
                 wake_claim: None,
+                cursor_advance: None,
             });
             continue;
         }
@@ -2457,15 +2466,42 @@ pub fn collect_due_routine_slots(
                         candidate_slot_ms,
                         eval_now_ms: now_ms,
                     }),
+                    cursor_advance: None,
                 });
             }
             continue;
         }
-        let since_ms = state
+        let persist_cursor = is_persisted_missed_policy(missed_policy);
+        let sched_ver = if persist_cursor {
+            routine_schedule_version(&meta)
+        } else {
+            0
+        };
+        let mem_since_ms = state
             .last_dispatched_slot_ms
             .get(&cursor_key)
             .copied()
             .unwrap_or(state.last_tick_ms);
+        let (since_ms, db_eval_ms) = if persist_cursor {
+            use af_desk_db::RoutineWakeCursorStore;
+            let cursor = db.load_or_resume_active_routine_cursor(
+                bot_id,
+                routine_id,
+                sched_ver,
+                mem_since_ms.max(0),
+                now_ms.max(0),
+            )?;
+            let effective = cursor.evaluated_through_ms.max(
+                state
+                    .last_dispatched_slot_ms
+                    .get(&cursor_key)
+                    .copied()
+                    .unwrap_or(i64::MIN),
+            );
+            (effective, cursor.evaluated_through_ms)
+        } else {
+            (mem_since_ms, mem_since_ms)
+        };
         if now_ms <= since_ms {
             continue;
         }
@@ -2475,17 +2511,55 @@ pub fn collect_due_routine_slots(
             _ => now_ms.saturating_sub(DEFAULT_MISSED_GRACE_MS),
         };
         let expand_start = since_ms.saturating_add(1).max(lookback_floor);
-        let window_occurrences =
-            expand_routine_occurrences(&meta, expand_start, now_ms, 0, MAX_OCCURRENCES_PER_ROUTINE);
-        if window_occurrences.is_empty() {
+        let (window_occurrences, latest_opt) = if persist_cursor {
+            collect_window_occurrences_tail(
+                &meta,
+                expand_start,
+                now_ms,
+                0,
+                max_catch_up.clamp(1, MAX_CATCH_UP_SLOTS),
+            )
+        } else {
+            let occ = expand_routine_occurrences(
+                &meta,
+                expand_start,
+                now_ms,
+                0,
+                MAX_OCCURRENCES_PER_ROUTINE,
+            );
+            let last = occ.last().copied();
+            (occ, last)
+        };
+        let Some(latest_window_slot) = latest_opt else {
+            if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(bot_id, routine_id, sched_ver, now_ms)?;
+            }
             continue;
-        }
+        };
+        let advance_target = if persist_cursor {
+            now_ms
+        } else {
+            latest_window_slot
+        };
         let due_slots = select_due_slots(&window_occurrences, now_ms, missed_policy, max_catch_up);
-        let latest_window_slot = *window_occurrences.last().expect("non-empty");
         if due_slots.is_empty() {
-            state
-                .last_dispatched_slot_ms
-                .insert(cursor_key, latest_window_slot);
+            let advanced = if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    bot_id,
+                    routine_id,
+                    sched_ver,
+                    advance_target,
+                )?
+            } else {
+                true
+            };
+            if advanced {
+                state
+                    .last_dispatched_slot_ms
+                    .insert(cursor_key, advance_target);
+            }
             continue;
         }
         let due_slots: Vec<i64> = if !critical && let Some(ref qh) = quiet_hours {
@@ -2497,19 +2571,63 @@ pub fn collect_due_routine_slots(
             due_slots
         };
         if due_slots.is_empty() {
-            state
-                .last_dispatched_slot_ms
-                .insert(cursor_key, latest_window_slot);
+            let advanced = if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    bot_id,
+                    routine_id,
+                    sched_ver,
+                    advance_target,
+                )?
+            } else {
+                true
+            };
+            if advanced {
+                state
+                    .last_dispatched_slot_ms
+                    .insert(cursor_key, advance_target);
+            }
             continue;
         }
         if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
-            state
-                .last_dispatched_slot_ms
-                .insert(cursor_key, latest_window_slot);
+            let advanced = if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    bot_id,
+                    routine_id,
+                    sched_ver,
+                    advance_target,
+                )?
+            } else {
+                true
+            };
+            if advanced {
+                state
+                    .last_dispatched_slot_ms
+                    .insert(cursor_key, advance_target);
+            }
             continue;
         }
         let prompt = resolve_routine_prompt(routine_id, &meta);
-        for slot_ms in due_slots {
+        let last_idx = due_slots.len().saturating_sub(1);
+        let mut prev_expected = db_eval_ms;
+        for (idx, slot_ms) in due_slots.into_iter().enumerate() {
+            let cursor_advance = if persist_cursor {
+                let target = if idx == last_idx {
+                    advance_target.max(slot_ms)
+                } else {
+                    slot_ms
+                };
+                let advance = af_desk_db::RoutineCursorAdvance {
+                    schedule_version: sched_ver,
+                    expected_evaluated_through_ms: prev_expected,
+                    evaluated_through_ms: target,
+                };
+                prev_expected = target;
+                Some(advance)
+            } else {
+                None
+            };
             due.push(DueRoutineSlot {
                 bot_id: bot_id.to_string(),
                 routine_id: routine_id.to_string(),
@@ -2519,20 +2637,25 @@ pub fn collect_due_routine_slots(
                 workflow_id: workflow_id.clone(),
                 trigger_source: "schedule".to_string(),
                 wake_claim: None,
+                cursor_advance,
             });
+            if !persist_cursor {
+                state
+                    .last_dispatched_slot_ms
+                    .insert(cursor_key.clone(), slot_ms);
+            }
+        }
+        if !persist_cursor {
             state
                 .last_dispatched_slot_ms
-                .insert(cursor_key.clone(), slot_ms);
+                .entry(cursor_key)
+                .and_modify(|prev| {
+                    if latest_window_slot > *prev {
+                        *prev = latest_window_slot;
+                    }
+                })
+                .or_insert(latest_window_slot);
         }
-        state
-            .last_dispatched_slot_ms
-            .entry(cursor_key)
-            .and_modify(|prev| {
-                if latest_window_slot > *prev {
-                    *prev = latest_window_slot;
-                }
-            })
-            .or_insert(latest_window_slot);
     }
 
     state.last_tick_ms = now_ms;
@@ -2551,7 +2674,12 @@ pub fn run_scheduler_tick_sync(
     }
     let mut started = db.promote_ready_queued_routine_runs()?.len();
     let due_slots = collect_due_routine_slots(db, state, now_ms)?;
+    let mut failed_routine_ids: HashSet<(String, String)> = HashSet::new();
     for slot in due_slots {
+        let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
+        if failed_routine_ids.contains(&slot_key) {
+            continue;
+        }
         if slot.overlap_policy == "skip"
             && db.has_active_bot_routine_run(&slot.bot_id, &slot.routine_id)?
         {
@@ -2588,26 +2716,42 @@ pub fn run_scheduler_tick_sync(
             "workflowId": slot.workflow_id,
             "triggerSource": slot.trigger_source,
         });
-        if db
-            .create_bot_run(&slot.bot_id, &run_input, UsageInitiatorKind::OwnerRoutine)
-            .is_ok()
-        {
-            if let Some((_, slot_ms, _)) = claimed_wake {
-                state
-                    .last_dispatched_slot_ms
-                    .insert((slot.bot_id.clone(), slot.routine_id.clone()), slot_ms);
+        match db.create_bot_run_with_cursor_advance(
+            &slot.bot_id,
+            &run_input,
+            UsageInitiatorKind::OwnerRoutine,
+            slot.cursor_advance,
+        ) {
+            Ok(_) => {
+                if let Some((_, slot_ms, _)) = claimed_wake {
+                    state.last_dispatched_slot_ms.insert(slot_key, slot_ms);
+                } else if slot.cursor_advance.is_some() {
+                    state
+                        .last_dispatched_slot_ms
+                        .entry(slot_key)
+                        .and_modify(|prev| *prev = (*prev).max(slot.slot_ms))
+                        .or_insert(slot.slot_ms);
+                }
+                started += 1;
             }
-            started += 1;
-        } else if let Some((sched_ver, slot_ms, run_id)) = claimed_wake {
-            let _ = restore_pending_run_once_on_wake_slot(
-                db,
-                &slot.bot_id,
-                &slot.routine_id,
-                sched_ver,
-                slot_ms,
-                &run_id,
-                now_ms,
-            )?;
+            Err(err) => {
+                failed_routine_ids.insert(slot_key);
+                eprintln!(
+                    "[schedule] failed to dispatch routine {}:{} (slot={}): {err}",
+                    slot.bot_id, slot.routine_id, slot.slot_ms
+                );
+                if let Some((sched_ver, slot_ms, run_id)) = claimed_wake {
+                    let _ = restore_pending_run_once_on_wake_slot(
+                        db,
+                        &slot.bot_id,
+                        &slot.routine_id,
+                        sched_ver,
+                        slot_ms,
+                        &run_id,
+                        now_ms,
+                    )?;
+                }
+            }
         }
     }
     Ok(started)
@@ -3324,6 +3468,12 @@ pub async fn dispatch_bot_routine_run_inner(
     .await
 }
 
+struct RoutineDispatchContext<'a> {
+    trigger_source: &'a str,
+    initiator_kind: UsageInitiatorKind,
+    cursor_advance: Option<af_desk_db::RoutineCursorAdvance>,
+}
+
 pub(crate) async fn dispatch_bot_routine_run_with_source(
     runtime: BotChatRuntime,
     bot_id: String,
@@ -3333,6 +3483,32 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     trigger_source: &str,
     initiator_kind: UsageInitiatorKind,
 ) -> Result<Value, DbError> {
+    dispatch_bot_routine_run_with_context(
+        runtime,
+        bot_id,
+        routine_id,
+        prompt_override,
+        gate,
+        RoutineDispatchContext {
+            trigger_source,
+            initiator_kind,
+            cursor_advance: None,
+        },
+    )
+    .await
+}
+
+async fn dispatch_bot_routine_run_with_context(
+    runtime: BotChatRuntime,
+    bot_id: String,
+    routine_id: String,
+    prompt_override: Option<String>,
+    gate: Option<BeforeDeliveryGate>,
+    ctx: RoutineDispatchContext<'_>,
+) -> Result<Value, DbError> {
+    let trigger_source = ctx.trigger_source;
+    let initiator_kind = ctx.initiator_kind;
+    let cursor_advance = ctx.cursor_advance;
     let db_ref = Arc::clone(&runtime.db);
     let shadow_data_dir = runtime.data_dir.clone();
     let shadow_host_mode = runtime.state.current_host_mode();
@@ -3437,18 +3613,20 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
-        let run = db.create_bot_run(
+        let run_input = json!({
+            "domain": "custom",
+            "routineId": resolved_rid,
+            "prompt": prompt,
+            "deepDrill": deep_drill,
+            "overlapPolicy": overlap_policy,
+            "workflowId": workflow_id,
+            "triggerSource": source_owned,
+        });
+        let run = db.create_bot_run_with_cursor_advance(
             &bid,
-            &json!({
-                "domain": "custom",
-                "routineId": resolved_rid,
-                "prompt": prompt,
-                "deepDrill": deep_drill,
-                "overlapPolicy": overlap_policy,
-                "workflowId": workflow_id,
-                "triggerSource": source_owned,
-            }),
+            &run_input,
             initiator_kind,
+            cursor_advance,
         )?;
         let wf_run_id = run
             .get("workflowRunId")
@@ -4071,6 +4249,7 @@ pub async fn run_routine_scheduler_tick(
         return;
     }
     let mut interrupted = false;
+    let mut failed_routine_ids: HashSet<(String, String)> = HashSet::new();
     for slot in due_slots {
         if *shutdown_rx.borrow()
             || !current_power.check_full_wake()
@@ -4078,6 +4257,10 @@ pub async fn run_routine_scheduler_tick(
         {
             interrupted = true;
             break;
+        }
+        let pre_slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
+        if failed_routine_ids.contains(&pre_slot_key) {
+            continue;
         }
         let reason = format!("routine:{}:{}", slot.bot_id, slot.routine_id);
         let Ok(lease) = current_power.begin_run(&reason) else {
@@ -4126,6 +4309,7 @@ pub async fn run_routine_scheduler_tick(
             None
         };
         let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
+        let cursor_advance = slot.cursor_advance;
         let slot_ms = claimed_wake
             .as_ref()
             .map(|(_, s, _)| *s)
@@ -4136,46 +4320,58 @@ pub async fn run_routine_scheduler_tick(
             realtime: Arc::clone(&runtime.realtime),
             data_dir: runtime.data_dir.clone(),
         };
-        if dispatch_bot_routine_run_with_source(
+        match dispatch_bot_routine_run_with_context(
             rt,
             slot.bot_id,
             slot.routine_id,
             Some(slot.prompt),
             Some(BeforeDeliveryGate::new(Arc::clone(power_gate), lease)),
-            &slot.trigger_source,
-            UsageInitiatorKind::OwnerRoutine,
+            RoutineDispatchContext {
+                trigger_source: &slot.trigger_source,
+                initiator_kind: UsageInitiatorKind::OwnerRoutine,
+                cursor_advance,
+            },
         )
         .await
-        .is_ok()
         {
-            next_state
-                .last_dispatched_slot_ms
-                .entry(slot_key.clone())
-                .and_modify(|prev| *prev = (*prev).max(slot_ms))
-                .or_insert(slot_ms);
-            scheduler_state
-                .last_dispatched_slot_ms
-                .entry(slot_key)
-                .and_modify(|prev| *prev = (*prev).max(slot_ms))
-                .or_insert(slot_ms);
-        } else if let Some((sched_ver, claimed_slot_ms, run_id)) = claimed_wake {
-            let db_res = Arc::clone(&runtime.db);
-            let bid_r = slot_key.0;
-            let rid_r = slot_key.1;
-            let restore_now = now_millis();
-            let _ = run_db(&db_res, move |db| {
-                let _ = restore_pending_run_once_on_wake_slot(
-                    db,
-                    &bid_r,
-                    &rid_r,
-                    sched_ver,
-                    claimed_slot_ms,
-                    &run_id,
-                    restore_now,
-                )?;
-                Ok(())
-            })
-            .await;
+            Ok(_) => {
+                next_state
+                    .last_dispatched_slot_ms
+                    .entry(slot_key.clone())
+                    .and_modify(|prev| *prev = (*prev).max(slot_ms))
+                    .or_insert(slot_ms);
+                scheduler_state
+                    .last_dispatched_slot_ms
+                    .entry(slot_key)
+                    .and_modify(|prev| *prev = (*prev).max(slot_ms))
+                    .or_insert(slot_ms);
+            }
+            Err(err) => {
+                failed_routine_ids.insert(slot_key.clone());
+                eprintln!(
+                    "[schedule] failed to dispatch routine {}:{} (slot={slot_ms}): {err}",
+                    slot_key.0, slot_key.1
+                );
+                if let Some((sched_ver, claimed_slot_ms, run_id)) = claimed_wake {
+                    let db_res = Arc::clone(&runtime.db);
+                    let bid_r = slot_key.0;
+                    let rid_r = slot_key.1;
+                    let restore_now = now_millis();
+                    let _ = run_db(&db_res, move |db| {
+                        let _ = restore_pending_run_once_on_wake_slot(
+                            db,
+                            &bid_r,
+                            &rid_r,
+                            sched_ver,
+                            claimed_slot_ms,
+                            &run_id,
+                            restore_now,
+                        )?;
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
         }
     }
     if !interrupted {
@@ -7519,5 +7715,952 @@ mod tests {
             super::budget_periods(Some("America/Santiago"), utc("2026-09-06T12:00:00-03:00"))
                 .expect("santiago");
         assert_eq!(no_midnight.day_start, utc("2026-09-06T01:00:00-03:00"));
+    }
+
+    #[test]
+    fn persisted_missed_policy_cursors_survive_restart_and_boot_reconciles_human_wall() {
+        use std::fs;
+
+        use super::{RoutineSchedulerState, run_scheduler_tick_sync};
+
+        let dir = std::env::temp_dir().join(format!("sched-3381-6-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Restart Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-catchup",
+                "title": "Catch Up",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "maxCatchUp": 2,
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create catch_up routine");
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-runonce",
+                "title": "Run Once",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "run_once",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create run_once routine");
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-07T08:00:00Z")
+            .expect("t0")
+            .timestamp_millis();
+        let mut before_restart = RoutineSchedulerState::new(t0 - 10_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut before_restart, t0 + 5_000).expect("initial tick"),
+            2
+        );
+
+        let after_downtime = t0 + 185_000;
+        let mut after_restart = RoutineSchedulerState::new(after_downtime);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut after_restart, after_downtime + 5_000)
+                .expect("post-restart catch_up/run_once tick"),
+            3
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut after_restart, after_downtime + 10_000)
+                .expect("no duplicate dispatch after cursor advance"),
+            0
+        );
+
+        let wall_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": format!("{bot_id}:rt-catchup"),
+                    "overlapPolicy": "run_anyway"
+                }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("create wall run");
+        let wall_run_id = wall_run["runId"].as_str().expect("wall run id").to_string();
+        db.pause_bot_run_for_human_wall(
+            &bot_id,
+            &wall_run_id,
+            af_desk_db::bot_browser_db::BotHumanWallDetails {
+                wall_kind: "captcha",
+                signal: "verify",
+                url: "https://example.com",
+                origin: "https://example.com",
+                site_etld1: "example.com",
+                message: "captcha verification required",
+            },
+        )
+        .expect("pause for human wall");
+        assert_eq!(
+            db.get_bot_run_state(&wall_run_id)
+                .expect("wall state")
+                .as_deref(),
+            Some("WAITING_HUMAN_WALL")
+        );
+        let queued_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": format!("{bot_id}:rt-runonce"),
+                    "overlapPolicy": "queue"
+                }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("create queued run");
+        let queued_run_id = queued_run["runId"]
+            .as_str()
+            .expect("queued run id")
+            .to_string();
+        assert_eq!(queued_run["state"], "QUEUED");
+
+        let reconciled = db
+            .reconcile_orphaned_bot_routine_runs_on_boot()
+            .expect("reconcile on boot");
+        assert!(reconciled >= 1);
+        assert_eq!(
+            db.get_bot_run_state(&wall_run_id)
+                .expect("reconciled wall state")
+                .as_deref(),
+            Some("FAILED")
+        );
+        assert_eq!(
+            db.get_bot_run_state(&queued_run_id)
+                .expect("queued state preserved")
+                .as_deref(),
+            Some("QUEUED")
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paused_routine_reenable_skips_paused_window_and_long_downtime_caps_run_once_and_catch_up() {
+        use std::fs;
+
+        use super::{RoutineSchedulerState, run_scheduler_tick_sync};
+
+        let dir = std::env::temp_dir().join(format!("sched-3381-r2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Downtime Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-long-catchup",
+                "title": "Long Catch Up",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "maxCatchUp": 2,
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create long catchup routine");
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-long-runonce",
+                "title": "Long Run Once",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "run_once",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create long run_once routine");
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
+            .expect("t0")
+            .timestamp_millis();
+        let mut st = RoutineSchedulerState::new(t0 - 10_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut st, t0 + 5_000).unwrap(),
+            2
+        );
+
+        let after_12h = t0 + 12 * 3_600_000;
+        let mut after_restart = RoutineSchedulerState::new(after_12h);
+        let recovered = run_scheduler_tick_sync(&db, &mut after_restart, after_12h).unwrap();
+        assert_eq!(
+            recovered, 3,
+            "catch_up(maxCatchUp=2) + run_once(1) must fire exactly 3 runs across 12h downtime"
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut after_restart, after_12h + 10_000).unwrap(),
+            0,
+            "cursor must advance to now so next tick does not repeat run_once or exceed maxCatchUp"
+        );
+
+        drop(db);
+        let pause_db =
+            DeskDb::open(&dir.join("pause-between-ticks.sqlite"), Some(&migrations)).expect("db2");
+        let pause_bot = pause_db
+            .create_bot(&json!({
+                "displayName": "Pause Between Ticks Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create pause bot");
+        let pause_bot_id = pause_bot["botId"]
+            .as_str()
+            .expect("pause botId")
+            .to_string();
+        pause_db
+            .create_bot_routine(
+                &pause_bot_id,
+                &json!({
+                    "routineId": "rt-pause-between-ticks",
+                    "title": "Pause Between Ticks",
+                    "scheduleMode": "interval",
+                    "intervalMinutes": 1,
+                    "missedPolicy": "catch_up",
+                    "maxCatchUp": 3,
+                    "overlapPolicy": "run_anyway",
+                    "paused": false
+                }),
+            )
+            .expect("create pause-between-ticks routine");
+        let wall_now = now_millis();
+        let before_pause = wall_now - 10 * 60_000;
+        let mut pause_st = RoutineSchedulerState::new(before_pause - 60_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&pause_db, &mut pause_st, before_pause).unwrap(),
+            1
+        );
+        pause_db
+            .patch_bot_routine(
+                &pause_bot_id,
+                "rt-pause-between-ticks",
+                &json!({ "paused": true }),
+            )
+            .expect("pause routine between ticks");
+        pause_db
+            .patch_bot_routine(
+                &pause_bot_id,
+                "rt-pause-between-ticks",
+                &json!({ "paused": false }),
+            )
+            .expect("resume routine between ticks");
+        let scoped_pause_rid = format!("{pause_bot_id}:rt-pause-between-ticks");
+        let resume_eval_ms: i64 = pause_db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT evaluated_through_ms FROM routine_wake_cursors \
+                     WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![pause_bot_id, scoped_pause_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read resumed cursor");
+        let next_tick_before_resume_floor = resume_eval_ms.saturating_sub(5_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&pause_db, &mut pause_st, next_tick_before_resume_floor)
+                .unwrap(),
+            0,
+            "schedules inside paused interval must not fire even when pause+resume happened between ticks"
+        );
+        let after_resume_minute = resume_eval_ms - resume_eval_ms.rem_euclid(60_000) + 65_000;
+        assert_eq!(
+            run_scheduler_tick_sync(&pause_db, &mut pause_st, after_resume_minute).unwrap(),
+            1,
+            "routine must resume firing slots after the resume timestamp"
+        );
+
+        drop(pause_db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repeated_pause_noop_preserves_pending_slot_and_cursor_until_real_transition() {
+        use std::fs;
+
+        use af_desk_db::RoutineWakeCursorStore;
+
+        let dir = std::env::temp_dir().join(format!("sched-3508b-m1-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("noop-pause.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Noop Pause Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-noop-pause",
+                "title": "Noop Pause",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "run_once_on_wake",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let scoped_rid = format!("{bot_id}:rt-noop-pause");
+        let saved_eval_ms = 1_700_000_000_000_i64;
+        let saved_pending_ms = 1_700_000_060_000_i64;
+        let watch_id: String = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO routine_wake_cursors \
+                     (bot_id, routine_id, schedule_version, evaluated_through_ms, \
+                      last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
+                     VALUES (?1, ?2, 1, ?3, NULL, ?4, NULL, 'idle', ?3)",
+                    af_desk_db::rusqlite::params![
+                        bot_id,
+                        scoped_rid,
+                        saved_eval_ms,
+                        saved_pending_ms
+                    ],
+                )?;
+                conn.query_row(
+                    "SELECT watch_id FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("seed cursor and load watch_id");
+
+        db.patch_bot_routine(&bot_id, "rt-noop-pause", &json!({ "paused": false }))
+            .expect("noop patch paused=false");
+        let after_noop_patch = db
+            .load_or_resume_active_routine_cursor(&bot_id, &scoped_rid, 1, 0, now_millis())
+            .expect("cursor after noop patch");
+        assert_eq!(after_noop_patch.status, "idle");
+        assert_eq!(after_noop_patch.evaluated_through_ms, saved_eval_ms);
+        assert_eq!(after_noop_patch.pending_slot_ms, Some(saved_pending_ms));
+
+        db.upsert_bot_watch_cursor(&json!({
+            "action": "set_disabled",
+            "watchId": watch_id,
+            "disabled": false
+        }))
+        .expect("noop watch set_disabled=false");
+        let after_noop_watch = db
+            .load_or_resume_active_routine_cursor(&bot_id, &scoped_rid, 1, 0, now_millis())
+            .expect("cursor after noop watch");
+        assert_eq!(after_noop_watch.status, "idle");
+        assert_eq!(after_noop_watch.evaluated_through_ms, saved_eval_ms);
+        assert_eq!(after_noop_watch.pending_slot_ms, Some(saved_pending_ms));
+
+        db.patch_bot_routine(&bot_id, "rt-noop-pause", &json!({ "paused": true }))
+            .expect("real pause transition");
+        let after_pause = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status, evaluated_through_ms, pending_slot_ms \
+                     FROM routine_wake_cursors WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(Into::into)
+            })
+            .expect("read paused cursor");
+        assert_eq!(after_pause.0, "disabled");
+        assert!(after_pause.1 > saved_eval_ms);
+        assert_eq!(after_pause.2, None);
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE routine_wake_cursors \
+                 SET evaluated_through_ms = ?3, pending_slot_ms = ?4 \
+                 WHERE bot_id = ?1 AND routine_id = ?2",
+                af_desk_db::rusqlite::params![bot_id, scoped_rid, saved_eval_ms, saved_pending_ms],
+            )
+            .map_err(Into::into)
+        })
+        .expect("rewind disabled cursor to check noop paused=true");
+        db.patch_bot_routine(&bot_id, "rt-noop-pause", &json!({ "paused": true }))
+            .expect("noop patch paused=true");
+        let after_noop_pause = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status, evaluated_through_ms, pending_slot_ms \
+                     FROM routine_wake_cursors WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(Into::into)
+            })
+            .expect("read cursor after noop paused=true");
+        assert_eq!(after_noop_pause.0, "disabled");
+        assert_eq!(after_noop_pause.1, saved_eval_ms);
+        assert_eq!(after_noop_pause.2, Some(saved_pending_ms));
+
+        let expected_sched_ver: i64 = db
+            .list_all_bot_routines()
+            .expect("list routines")
+            .into_iter()
+            .find(|r| r.get("routineId").and_then(serde_json::Value::as_str) == Some(&scoped_rid))
+            .and_then(|r| r.get("meta").cloned())
+            .map(|m| super::routine_schedule_version(&m))
+            .expect("expected schedule version");
+        db.upsert_bot_watch_cursor(&json!({
+            "action": "set_disabled",
+            "watchId": watch_id,
+            "disabled": false
+        }))
+        .expect("real resume via watch set_disabled=false");
+        let (raw_status, raw_ver, raw_eval, raw_pending): (String, i64, i64, Option<i64>) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status, schedule_version, evaluated_through_ms, pending_slot_ms \
+                     FROM routine_wake_cursors WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read resumed cursor directly from db");
+        assert_eq!(raw_status, "idle");
+        assert_eq!(raw_ver, expected_sched_ver);
+        assert!(raw_eval > saved_eval_ms);
+        assert_eq!(raw_pending, None);
+        let after_watch_resume = db
+            .load_or_resume_active_routine_cursor(
+                &bot_id,
+                &scoped_rid,
+                expected_sched_ver,
+                0,
+                now_millis(),
+            )
+            .expect("cursor after watch resume");
+        assert_eq!(after_watch_resume.status, "idle");
+        assert_eq!(after_watch_resume.schedule_version, expected_sched_ver);
+        assert!(after_watch_resume.evaluated_through_ms > saved_eval_ms);
+        assert_eq!(after_watch_resume.pending_slot_ms, None);
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pre_first_tick_pause_resume_preserves_schedule_version_and_clamps_catch_up_tail() {
+        use std::fs;
+
+        use super::{RoutineSchedulerState, run_scheduler_tick_sync};
+
+        let dir = std::env::temp_dir().join(format!("sched-3508b-r2-m1-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("pre-tick-pause.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Pre Tick Pause Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-pre-tick",
+                "title": "Pre Tick",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "maxCatchUp": 99,
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let scoped_rid = format!("{bot_id}:rt-pre-tick");
+        let meta = db
+            .list_all_bot_routines()
+            .expect("list routines")
+            .into_iter()
+            .find(|r| r.get("routineId").and_then(serde_json::Value::as_str) == Some(&scoped_rid))
+            .and_then(|r| r.get("meta").cloned())
+            .expect("meta");
+        let expected_ver = super::routine_schedule_version(&meta);
+
+        db.patch_bot_routine(&bot_id, "rt-pre-tick", &json!({ "paused": true }))
+            .expect("pause before first tick");
+        db.patch_bot_routine(&bot_id, "rt-pre-tick", &json!({ "paused": false }))
+            .expect("resume before first tick");
+
+        let (stored_ver, stored_status, resume_eval_ms): (i64, String, i64) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT schedule_version, status, evaluated_through_ms \
+                     FROM routine_wake_cursors WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read cursor created before first tick");
+        assert_eq!(stored_ver, expected_ver);
+        assert_eq!(stored_status, "idle");
+
+        let first_due_after_resume = resume_eval_ms - resume_eval_ms.rem_euclid(60_000) + 65_000;
+        let first_tick_late = first_due_after_resume + 60_000;
+        let mut st = RoutineSchedulerState::new(first_tick_late);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut st, first_tick_late).expect("first tick"),
+            2,
+            "slots between pre-tick resume and first tick must not be dropped by schedule_version mismatch"
+        );
+
+        let after_20m = first_tick_late + 20 * 60_000;
+        let clamped_runs =
+            run_scheduler_tick_sync(&db, &mut st, after_20m).expect("clamped catch_up tick");
+        assert_eq!(clamped_runs, super::MAX_CATCH_UP_SLOTS);
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_persist_failure_aborts_run_and_keeps_memory_cursor_unadvanced() {
+        use std::fs;
+
+        use super::{RoutineSchedulerState, run_scheduler_tick_sync};
+
+        let dir = std::env::temp_dir().join(format!("sched-3508b-r2-m3-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("cursor-fail.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Cursor Fail Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-cursor-fail",
+                "title": "Cursor Fail",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "maxCatchUp": 2,
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let scoped_rid = format!("{bot_id}:rt-cursor-fail");
+        let cursor_key = (bot_id.clone(), scoped_rid.clone());
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-07T08:00:00Z")
+            .expect("t0")
+            .timestamp_millis();
+        let mut st = RoutineSchedulerState::new(t0 - 10_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut st, t0 + 5_000).expect("initial tick"),
+            1
+        );
+        let eval_after_init: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT evaluated_through_ms FROM routine_wake_cursors \
+                     WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("eval after init");
+        let mem_after_init = st.last_dispatched_slot_ms.get(&cursor_key).copied();
+        assert_eq!(eval_after_init, t0 + 5_000);
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_cursor_update \
+                 BEFORE UPDATE ON routine_wake_cursors \
+                 BEGIN SELECT RAISE(ABORT, 'forced_cursor_fail'); END;",
+            )
+            .map_err(Into::into)
+        })
+        .expect("install cursor failure trigger");
+
+        let next_tick = t0 + 65_000;
+        let err_or_zero = run_scheduler_tick_sync(&db, &mut st, next_tick);
+        let total_runs_during_fail: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count runs during fail");
+        let eval_during_fail: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT evaluated_through_ms FROM routine_wake_cursors \
+                     WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("eval during fail");
+        assert!(matches!(err_or_zero, Ok(0) | Err(_)));
+        assert_eq!(total_runs_during_fail, 1);
+        assert_eq!(eval_during_fail, eval_after_init);
+        assert_eq!(
+            st.last_dispatched_slot_ms.get(&cursor_key).copied(),
+            mem_after_init
+        );
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_cursor_update;")
+                .map_err(Into::into)
+        })
+        .expect("drop cursor failure trigger");
+
+        let mut restarted_st = RoutineSchedulerState::new(next_tick);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut restarted_st, next_tick)
+                .expect("recovery tick after restart"),
+            1
+        );
+        let total_runs_after_recover: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count runs after recover");
+        assert_eq!(total_runs_after_recover, 2);
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forged_cursor_advance_in_create_bot_run_json_is_ignored() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("sched-3508b-r3-m1-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("forged-cursor.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Trust Boundary Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-forged",
+                "title": "Forged",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let scoped_rid = format!("{bot_id}:rt-forged");
+        let meta = db
+            .list_all_bot_routines()
+            .expect("list routines")
+            .into_iter()
+            .find(|r| r.get("routineId").and_then(serde_json::Value::as_str) == Some(&scoped_rid))
+            .and_then(|r| r.get("meta").cloned())
+            .expect("meta");
+        let sched_ver = super::routine_schedule_version(&meta);
+        let orig_eval = 1_700_000_000_000_i64;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO routine_wake_cursors \
+                 (bot_id, routine_id, schedule_version, evaluated_through_ms, \
+                  last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, 'idle', ?4)",
+                af_desk_db::rusqlite::params![bot_id, scoped_rid, sched_ver, orig_eval],
+            )
+            .map_err(Into::into)
+        })
+        .expect("seed cursor");
+
+        db.create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": scoped_rid,
+                "overlapPolicy": "run_anyway",
+                "cursorAdvance": {
+                    "scheduleVersion": sched_ver,
+                    "evaluatedThroughMs": i64::MAX
+                }
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create_bot_run ignores forged cursorAdvance");
+
+        let eval_after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT evaluated_through_ms FROM routine_wake_cursors \
+                     WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read cursor");
+        assert_eq!(eval_after, orig_eval);
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_cursor_advance_cas_rejects_duplicate_run_after_concurrent_change() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("sched-3508b-r3-m5-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("cas-cursor.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "CAS Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-cas",
+                "title": "CAS",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let scoped_rid = format!("{bot_id}:rt-cas");
+        let meta = db
+            .list_all_bot_routines()
+            .expect("list routines")
+            .into_iter()
+            .find(|r| r.get("routineId").and_then(serde_json::Value::as_str) == Some(&scoped_rid))
+            .and_then(|r| r.get("meta").cloned())
+            .expect("meta");
+        let sched_ver = super::routine_schedule_version(&meta);
+        let base_eval = 1_700_000_000_000_i64;
+        let concurrent_eval = base_eval + 120_000;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO routine_wake_cursors \
+                 (bot_id, routine_id, schedule_version, evaluated_through_ms, \
+                  last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, 'idle', ?4)",
+                af_desk_db::rusqlite::params![bot_id, scoped_rid, sched_ver, concurrent_eval],
+            )
+            .map_err(Into::into)
+        })
+        .expect("seed concurrently advanced cursor");
+
+        let err = db
+            .create_bot_run_with_cursor_advance(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": scoped_rid,
+                    "overlapPolicy": "run_anyway"
+                }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+                Some(af_desk_db::RoutineCursorAdvance {
+                    schedule_version: sched_ver,
+                    expected_evaluated_through_ms: base_eval,
+                    evaluated_through_ms: base_eval + 60_000,
+                }),
+            )
+            .expect_err("stale expected cursor must fail CAS");
+        assert!(matches!(
+            err,
+            af_desk_db::DbError::Conflict {
+                code: "routine_cursor_changed",
+                ..
+            }
+        ));
+        let count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count runs");
+        assert_eq!(count, 0);
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catch_up_failure_aborts_remaining_slots_for_same_routine_in_tick() {
+        use std::fs;
+
+        use super::{RoutineSchedulerState, run_scheduler_tick_sync};
+
+        let dir = std::env::temp_dir().join(format!("sched-3508b-r3-m4-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("abort-remaining.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "CatchUp Abort Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-abort",
+                "title": "Abort",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "maxCatchUp": 3,
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let scoped_rid = format!("{bot_id}:rt-abort");
+        let cursor_key = (bot_id.clone(), scoped_rid.clone());
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-07T08:00:00Z")
+            .expect("t0")
+            .timestamp_millis();
+        let mut st = RoutineSchedulerState::new(t0 - 10_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut st, t0 + 5_000).expect("initial tick"),
+            1
+        );
+        let init_eval = t0 + 5_000;
+        let first_missed_slot = t0 + 60_000;
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_only_first_slot \
+                 BEFORE UPDATE ON routine_wake_cursors \
+                 WHEN NEW.evaluated_through_ms = {first_missed_slot} \
+                 BEGIN SELECT RAISE(ABORT, 'first_slot_failed'); END;"
+            ))
+            .map_err(Into::into)
+        })
+        .expect("install first-slot-only failure trigger");
+
+        let tick_after_two = t0 + 125_000;
+        let started = run_scheduler_tick_sync(&db, &mut st, tick_after_two).expect("tick");
+        assert_eq!(started, 0);
+        let total_runs: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count runs");
+        let eval_after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT evaluated_through_ms FROM routine_wake_cursors \
+                     WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+                    af_desk_db::rusqlite::params![bot_id, scoped_rid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read cursor");
+        assert_eq!(total_runs, 1);
+        assert_eq!(eval_after, init_eval);
+        assert_eq!(
+            st.last_dispatched_slot_ms.get(&cursor_key).copied(),
+            Some(t0)
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 }

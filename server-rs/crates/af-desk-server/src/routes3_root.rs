@@ -68,6 +68,8 @@ pub use af_desk_bots::host_adopt;
 pub use af_desk_bots::host_resources;
 pub use af_desk_bots::http_primitives;
 pub use af_desk_bots::http1;
+pub mod human_checks;
+pub use af_desk_bots::human_checks_ask;
 pub use af_desk_bots::incident_store;
 pub use af_desk_bots::inline_report_mcp;
 pub use af_desk_bots::isolated_git;

@@ -106,7 +106,7 @@ fn register_turn_results_is_idempotent_and_rejects_unsafe_paths() {
         sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
     };
     let first = db
-        .register_turn_results("s1", "t1", &[ok_entry.clone()])
+        .register_turn_results("s1", "t1", std::slice::from_ref(&ok_entry))
         .expect("first register");
     assert_eq!(first.inserted.len(), 1);
     assert_eq!(first.inserted[0].thread_id.as_deref(), Some("th1"));

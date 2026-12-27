@@ -62,18 +62,6 @@ export function parseGuide(markdown: string): Guide {
   };
 }
 
-/** The anchors a link inside the guide may point at: every `##` and `###` heading. */
-export function guideAnchors(markdown: string): Set<string> {
-  const ids = new Set<string>();
-  let fenced = false;
-  for (const line of markdown.replace(/\r\n/g, "\n").split("\n")) {
-    if (FENCE.test(line)) fenced = !fenced;
-    const h = fenced ? undefined : /^#{2,3} (.+)$/.exec(line)?.[1];
-    if (h) ids.add(headingId(h));
-  }
-  return ids;
-}
-
 /** Where a link to another doc (`software-factory.md#settings-and-limits`) opens: on GitHub. */
 export const DOCS_URL = "https://github.com/chonamdoo/agentflow-desk/blob/main/docs/";
 
@@ -86,9 +74,6 @@ const RELATIVE_LINK = /\]\((?!#|[a-z][a-z0-9+.-]*:)(?:\.\/)?([^)\s]+)\)/gi;
 export function withDocLinks(markdown: string): string {
   return markdown.replace(RELATIVE_LINK, (_, path: string) => `](${DOCS_URL}${path})`);
 }
-
-/** The Markdown source of the guide, as bundled. */
-export const FACTORY_GUIDE_SOURCE: string = source;
 
 /** The guide, parsed once. */
 export const FACTORY_GUIDE: Guide = parseGuide(withDocLinks(source));

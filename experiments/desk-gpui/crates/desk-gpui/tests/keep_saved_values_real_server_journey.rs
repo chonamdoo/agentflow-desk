@@ -355,7 +355,8 @@ async fn reordering_workflow_steps(
         "predicate": {"stateKey": "ready", "op": "equals", "expected": true},
         "thenNextIndex": 2, "elseNextIndex": 3
     });
-    let changes: [(&str, fn(&mut WorkflowModal)); 2] = [
+    type StepChange = (&'static str, fn(&mut WorkflowModal));
+    let changes: [StepChange; 2] = [
         ("branches after moving a step", |modal| {
             modal.state.move_step(2, 1)
         }),

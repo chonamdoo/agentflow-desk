@@ -35,6 +35,7 @@ pub mod factory;
 pub mod factory_duration;
 pub mod held_queue;
 pub mod history_paging;
+pub mod human_checks;
 pub mod idle_compaction;
 pub mod limit_resume;
 pub mod lsp_install_intents;
@@ -289,8 +290,9 @@ pub use settings::{
     is_valid_http_endpoint_host, normalize_autonomy_level, normalize_provider_id,
     parse_session_auto_compact_override, read_account_failover_settings,
     read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
-    read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
-    read_mcp_remote_registry_hosts, read_mobile_allow_conversation_account_switch,
+    read_desktop_keep_awake, read_disabled_providers, read_global_auto_compact_threshold_percent,
+    read_http_endpoint_hosts, read_mcp_remote_registry_hosts, read_mobile_allow_account_management,
+    read_mobile_allow_account_management_from_dir, read_mobile_allow_conversation_account_switch,
     read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
     read_project_settings_entry, read_provider_allowlist, read_provider_cli_auto_update_enabled,
     read_provider_cli_auto_update_map, read_provider_default_model, read_provider_default_models,
@@ -333,7 +335,7 @@ pub use workflow_routine_webhook::{
     ClaimedWorkflowModelHandoff, CompleteWebhookBotWakeInput, FailWebhookBotWakeInput,
     FailWorkflowModelHandoffInput, FinishWorkflowModelHandoffInput,
     FinishWorkflowModelHandoffOutcome, ModelHandoffKind, ModelHandoffReviewVerdict,
-    RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
+    RoutineCursorAdvance, RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
     WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord, WebhookBotWakeStore,
     WebhookDeliveryWakeInput, WorkflowModelHandoffClaimRecord, WorkflowTriggerClaimOutcome,
     WorkflowTriggerFiringRecord, WorkflowTriggerKind,

@@ -1,4 +1,5 @@
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
@@ -656,4 +657,181 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertNil(mixedScreen.element("session-queue-earlier-toggle"))
         #endif
     }
+
+    func testRunningTurnCountsFromItsRealStartNotFromWhenItWasQueued() throws {
+        let json = #"""
+        {
+          "session": { "id": "s-time", "projectId": "p-1", "title": "시간", "status": "running", "role": "agent" },
+          "turns": [
+            { "id": "t-1", "threadId": "th", "status": "completed", "startedAt": "2026-12-27T01:00:00Z", "completedAt": "2026-12-27T03:00:00Z" },
+            { "id": "t-x", "threadId": "th", "status": "cancelled", "startedAt": "2026-12-27T01:05:00Z", "completedAt": "2026-12-27T04:00:00Z" },
+            { "id": "t-other", "threadId": "th-child", "status": "completed", "startedAt": "2026-12-27T03:10:00Z", "completedAt": "2026-12-27T05:00:00Z" },
+            { "id": "t-2", "threadId": "th", "status": "running", "startedAt": "2026-12-27T01:10:00Z", "completedAt": null },
+            { "id": "t-3", "threadId": "th", "status": "queued", "startedAt": "2026-12-27T01:20:00Z", "completedAt": null }
+          ],
+          "items": []
+        }
+        """#
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(json.utf8))
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s-time")
+        let startedAt = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-27T03:00:00Z"))
+        XCTAssertEqual(detail.activeTurnStartedAt, startedAt)
+
+        var state = ProjectSessionState(sessionId: "s-time", session: detail.session, turnStartedAt: Date())
+        state.observedSubagents = [SessionObservedSubagent(id: "i-1", childThreadId: "c-1", status: .running)]
+        let loaded = ProjectSessionReducer().reduce(state: state, intent: .loaded(detail, generation: state.loadGeneration)).state
+        XCTAssertEqual(loaded.turnStartedAt, startedAt)
+
+        state.turnStartedAt = startedAt
+        let run = ProjectSessionView.deckEntries(state: state, isTurnInFlight: true, now: startedAt.addingTimeInterval(20_820)).first
+        XCTAssertEqual(run?.detail, "5시간 47분 · 하위 작업 1")
+
+        state.observedSubagents = [
+            SessionObservedSubagent(id: "old", turnId: "t-1", childThreadId: "c-0", status: .completed),
+            SessionObservedSubagent(id: "done", turnId: "t-2", childThreadId: "c-1", status: .completed),
+            SessionObservedSubagent(id: "live", turnId: "t-2", childThreadId: "c-2", status: .running, startedAt: startedAt)
+        ]
+        let update = SessionObservedSubagent(id: "live", turnId: "t-2", childThreadId: "c-2", status: .running)
+        state = ProjectSessionReducer().reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: "s-time", subagent: update)).state
+        XCTAssertEqual(ProjectSessionView.currentSubagents(state: state).map(\.id), ["done", "live"])
+        XCTAssertEqual(state.observedSubagents.last?.elapsedSeconds(at: startedAt.addingTimeInterval(40)), 40)
+
+        state.observedSubagents = [
+            SessionObservedSubagent(id: "done-1", turnId: "t-2", childThreadId: "c-1", status: .completed, description: "첫 작업"),
+            SessionObservedSubagent(id: "done-2", turnId: "t-2", childThreadId: "c-2", status: .completed, description: "둘째 작업")
+        ]
+        state.activeTurnId = "t-2"
+        let completedDeck = ProjectSessionView.deckEntries(state: state, isTurnInFlight: true, now: startedAt.addingTimeInterval(20_820))
+        XCTAssertEqual(completedDeck.first?.detail, "5시간 47분 · 하위 작업 2")
+        XCTAssertEqual(completedDeck.last?.id, "subagents")
+        XCTAssertEqual(completedDeck.last?.title, "하위 작업 2")
+
+        state.observedSubagents = [
+            SessionObservedSubagent(id: "old-done", turnId: "t-1", childThreadId: "c-old", status: .completed, description: "이전 턴")
+        ]
+        state.activeTurnId = "t-3"
+        XCTAssertTrue(ProjectSessionView.currentSubagents(state: state).isEmpty)
+        let newTurnDeck = ProjectSessionView.deckEntries(state: state, isTurnInFlight: true, now: startedAt.addingTimeInterval(40))
+        XCTAssertEqual(newTurnDeck.count, 1)
+        XCTAssertEqual(newTurnDeck.first?.detail, "40초")
+        state.activeTurnId = nil
+        XCTAssertTrue(ProjectSessionView.currentSubagents(state: state).isEmpty)
+
+        var mixedTurn = ProjectSessionState(sessionId: "s-time", session: detail.session)
+        mixedTurn.activeTurnId = "t-2"
+        mixedTurn.queuedMessages = [QueuedSessionMessage(id: "q-next", sessionId: "s-time", text: "바로 보냄")]
+        mixedTurn.observedSubagents = [
+            SessionObservedSubagent(id: "old-done", turnId: "t-2", childThreadId: "c-1", status: .completed),
+            SessionObservedSubagent(id: "old-run", turnId: "t-2", childThreadId: "c-2", status: .running)
+        ]
+        let afterSendNow = ProjectSessionReducer().reduce(
+            state: mixedTurn,
+            intent: .queuedMessageSentNow(sessionId: "s-time", messageId: "q-next", remaining: [])
+        ).state
+        XCTAssertNil(afterSendNow.activeTurnId)
+        XCTAssertTrue(afterSendNow.observedSubagents.isEmpty)
+        XCTAssertTrue(ProjectSessionView.currentSubagents(state: afterSendNow).isEmpty)
+    }
+
+    func testActiveStartIgnoresQueuedTurnInterruptedAfterRunningStarted() throws {
+        let base = Date(timeIntervalSince1970: 1_766_739_600)
+        func ts(_ offset: TimeInterval) throws -> FlexibleTimestamp {
+            let quoted = "\"\(ISO8601DateFormatter().string(from: base.addingTimeInterval(offset)))\""
+            return try JSONDecoder().decode(FlexibleTimestamp.self, from: Data(quoted.utf8))
+        }
+        let turns = [
+            SessionTurnDTO(id: "t-1", status: "completed", threadId: "th", startedAt: try ts(0), completedAt: try ts(100)),
+            SessionTurnDTO(id: "t-2", status: "running", threadId: "th", startedAt: try ts(50), completedAt: nil),
+            SessionTurnDTO(id: "t-q", status: "interrupted", threadId: "th", startedAt: try ts(60), completedAt: try ts(200))
+        ]
+        XCTAssertEqual(SessionTurnDTO.activeStart(in: turns), base.addingTimeInterval(100), "activeStart expected 100")
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testQueueLineAndSubagentRowOpenSheetsAndRowsActOnTheirOwnMessage() throws {
+        let session = ProjectSessionSummary(id: "s-sheet", projectId: "p-1", title: "시트", status: "running", provider: "claude")
+        var state = ProjectSessionState(sessionId: "s-sheet", projectName: "P", session: session)
+        state.queuedMessages = ["q-1", "q-2"].map { QueuedSessionMessage(id: $0, sessionId: "s-sheet", text: "말 \($0)") }
+        state.observedSubagents = [SessionObservedSubagent(id: "i-1", childThreadId: "c-1", status: .running)]
+        let coordinator = NaraSheetCoordinator()
+        let store = ProjectSessionStore(initialState: state, reducer: ProjectSessionReducer()) { _, _ in }
+        let screen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-sheet",
+                projectName: "P",
+                initialTitle: "시트",
+                store: store,
+                cachedSession: session,
+                sessionScope: .standard
+            )
+            .environment(\.naraSheetCoordinator, coordinator)
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("session-queue-earlier-toggle"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-queue")
+        coordinator.dismissSheet()
+        XCTAssertTrue(screen.press("session-card-deck-summary"))
+        XCTAssertTrue(screen.press("session-card-deck-subagents"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-subagents")
+        coordinator.dismissSheet()
+        XCTAssertTrue(screen.press("session-card-deck-run"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-subagents")
+
+        var sent: [String] = []
+        var cancelled: [String] = []
+        func sheet(showsActions: Bool, canAct: Bool) -> HostedScreen {
+            HostedScreen(
+                SessionQueueSheet(
+                    messages: state.queuedMessages,
+                    showsActions: showsActions,
+                    canAct: canAct,
+                    onSendNow: { sent.append($0) },
+                    onCancel: { cancelled.append($0) },
+                    onClose: {}
+                )
+            )
+        }
+        let writable = sheet(showsActions: true, canAct: true)
+        defer { writable.close() }
+        XCTAssertEqual(writable.texts().filter { $0 == SessionQueueSheet.stopWarning }.count, 1)
+        XCTAssertTrue(writable.press("session-queue-sheet-send-now-q-2"))
+        XCTAssertTrue(writable.press("session-queue-sheet-cancel-q-1"))
+        XCTAssertEqual(sent, ["q-2"])
+        XCTAssertEqual(cancelled, ["q-1"])
+
+        let blocked = sheet(showsActions: true, canAct: false)
+        defer { blocked.close() }
+        XCTAssertFalse(blocked.press("session-queue-sheet-send-now-q-1"))
+        let readonly = sheet(showsActions: false, canAct: false)
+        defer { readonly.close() }
+        XCTAssertTrue(readonly.shows("말 q-1"))
+        XCTAssertNil(readonly.element("session-queue-sheet-send-now-q-1"))
+        XCTAssertNil(readonly.element("session-queue-sheet-cancel-q-1"))
+
+        let pausedStartedAt = Date().addingTimeInterval(-760)
+        var pausedState = state
+        pausedState.turnStartedAt = pausedStartedAt
+        let pausedStore = ProjectSessionStore(initialState: pausedState, reducer: ProjectSessionReducer()) { _, _ in }
+        let paused = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-sheet",
+                projectName: "P",
+                initialTitle: "시트",
+                store: pausedStore,
+                cachedSession: session,
+                sessionScope: .standard
+            )
+            .environment(\.naraMotionPausedAt, pausedStartedAt.addingTimeInterval(40))
+            .environment(\.naraSheetCoordinator, coordinator)
+        )
+        defer { paused.close() }
+        XCTAssertTrue(paused.shows("글은 남겨 두고, 이어지면 보낼 수 있어요"))
+        XCTAssertNil(paused.element("composer-stop-button"))
+        XCTAssertFalse(paused.press("project-composer-send"))
+        XCTAssertNotNil(paused.element("session-card-deck"))
+        XCTAssertTrue(paused.texts().contains { $0.contains("40초 · 하위 작업 1") })
+        XCTAssertFalse(paused.press("session-card-deck-summary"))
+    }
+    #endif
 }

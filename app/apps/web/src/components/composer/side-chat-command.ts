@@ -6,7 +6,6 @@ const SIDE_CHAT_DRAFT_RE = /^\/(side|btw)(?:\s+([\s\S]*))?$/i;
 const SIDE_CHAT_NAMES = new Set(["btw", "side"]);
 
 export const SIDE_CHAT_NEEDS_REPLY_REASON = "Available after the first reply.";
-export const SIDE_CHAT_NESTED_REASON = "Not available inside a side chat.";
 
 export interface ParsedSideChatDraft {
   command: "btw" | "side";

@@ -330,7 +330,8 @@ pub fn render_preflight_banner(
 ) -> Option<AnyElement> {
     let text = if let Some(pf) = preflight {
         preflight_summary_text(pf)
-    } else if let Some(st) = status {
+    } else {
+        let st = status?;
         if !st.supports_review_config {
             "af를 갱신해야 합니다".to_string()
         } else {
@@ -359,8 +360,6 @@ pub fn render_preflight_banner(
                 }
             )
         }
-    } else {
-        return None;
     };
     let degraded = preflight
         .is_some_and(|p| !p.supports_review_config || p.drift == "fewer" || p.usable_count == 0)

@@ -1146,13 +1146,13 @@ fn render_card(
                     0.0
                 };
                 let color = if value < 0.0 {
-                    rgb(p.failed).into()
+                    rgb(p.failed)
                 } else {
                     match card.rows.len() - idx {
-                        1 => rgb(p.done).into(),
-                        2 => rgb(p.running).into(),
+                        1 => rgb(p.done),
+                        2 => rgb(p.running),
                         3 => p.selected_surface(),
-                        _ => rgb(p.s2).into(),
+                        _ => rgb(p.s2),
                     }
                 };
                 bars = bars.child(

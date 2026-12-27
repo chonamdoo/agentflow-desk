@@ -2195,7 +2195,7 @@ fn stage_chat_attachments(
     Ok((sanitized_body, pending))
 }
 
-fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
+pub fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
     let canon_data_dir = fs::canonicalize(data_dir).ok();
     let rel = path.strip_prefix(data_dir).ok().or_else(|| {
         canon_data_dir
@@ -2247,8 +2247,58 @@ pub fn load_room_turn_attachments(
         .collect()
 }
 
-fn sha256_hex_file(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+#[cfg(unix)]
+fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let parent = path.parent()?;
+    let file_name = path.file_name()?;
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file_fd = openat(
+        &dir_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    Some(fs::File::from(file_fd))
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
+    let parent = path.parent()?;
+    let parent_meta = fs::symlink_metadata(parent).ok()?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_SINGLE_ATTACHMENT_BYTES as u64
+    {
+        return None;
+    }
+    fs::OpenOptions::new().read(true).open(path).ok()
+}
+
+pub fn sha256_hex_file(path: &Path) -> Option<String> {
+    let file = open_regular_file_openat(path)?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > MAX_SINGLE_ATTACHMENT_BYTES as u64
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SINGLE_ATTACHMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
+        return None;
+    }
     let digest = Sha256::digest(&bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -2289,7 +2339,7 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     }
 }
 
-fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+pub fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
     let canon_data = fs::canonicalize(data_dir).ok()?;
     let attachments_root = canon_data.join("chat-attachments");
     let meta = fs::symlink_metadata(candidate).ok()?;
@@ -2331,6 +2381,34 @@ pub fn rehydrate_saved_attachments(
         let Some(path) = resolved_path else {
             continue;
         };
+        let expected_sha = item
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                artifact_meta
+                    .as_ref()
+                    .and_then(|a| a.sha256.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(expected_sha) = expected_sha {
+            let expected_size = item.get("sizeBytes").and_then(Value::as_u64).or_else(|| {
+                artifact_meta
+                    .as_ref()
+                    .and_then(|a| u64::try_from(a.size_bytes).ok())
+            });
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file()
+                || expected_size.is_some_and(|exp| meta.len() != exp)
+                || sha256_hex_file(&path).as_deref() != Some(expected_sha)
+            {
+                continue;
+            }
+        }
         let mime_type = item
             .get("mimeType")
             .or_else(|| item.get("mediaType"))

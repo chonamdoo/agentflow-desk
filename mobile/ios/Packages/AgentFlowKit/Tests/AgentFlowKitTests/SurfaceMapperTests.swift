@@ -214,8 +214,8 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertTrue(unknownPresentation.isNeutral)
 
         let knownPresentation = UsageView.limitPresentation(for: usage.limits[1])
-        XCTAssertEqual(knownPresentation.trailing, "88%")
-        XCTAssertEqual(knownPresentation.fraction, 0.88)
+        XCTAssertEqual(knownPresentation.trailing, "12% 남음")
+        XCTAssertEqual(knownPresentation.fraction, 0.12)
         XCTAssertFalse(knownPresentation.isNeutral)
     }
 

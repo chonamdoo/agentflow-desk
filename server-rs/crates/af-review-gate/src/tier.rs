@@ -9,7 +9,7 @@ use crate::manifest::{
 };
 use crate::policy::GatePolicy;
 
-const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 47] = [
+const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 50] = [
     "REVIEW.md",
     "AGENTS.md",
     "CLAUDE.md",
@@ -31,6 +31,9 @@ const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 47] = [
     "design/model/**",
     "app/packages/contracts/**",
     "**/auth/**",
+    "**/auth.*",
+    "**/auth_*",
+    "**/auth-*",
     "**/security/**",
     "**/signing/**",
     "**/keys/**",

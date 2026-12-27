@@ -1488,11 +1488,11 @@ pub(crate) fn render_project_starter_surface(
     project_name: &str,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
     workspace_width: f32,
-    resume_hint: Option<&ResumeSessionHint>,
-    undo_snapshot: Option<&DraftUndoSnapshot>,
+    hints: (Option<&ResumeSessionHint>, Option<&DraftUndoSnapshot>),
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
+    let (resume_hint, undo_snapshot) = hints;
     let layout = resolve_starter_grid_layout(workspace_width);
     let compact_vertical = workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
     let vertical_gap = if compact_vertical {

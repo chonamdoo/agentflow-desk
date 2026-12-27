@@ -915,6 +915,11 @@ pub struct QueuedTurnProvenanceMove<'a> {
     pub resolve_last: &'a dyn Fn(Option<&str>) -> String,
 }
 
+pub struct LastTurnProvenanceWrite<'a> {
+    pub key: &'a str,
+    pub value: &'a str,
+}
+
 pub type SessionTurnPublishHook<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
 
 pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
@@ -1279,11 +1284,11 @@ fn turn_effort_patch_on_conn(
         .unwrap_or(TurnEffortPatch::Unchanged))
 }
 
-struct MutableSessionRow {
-    role: String,
+pub(crate) struct MutableSessionRow {
+    pub(crate) role: String,
     root_thread_id: Option<String>,
     title: Option<String>,
-    status: String,
+    pub(crate) status: String,
     provider: String,
     account_id: Option<String>,
     model: Option<String>,
@@ -1291,7 +1296,7 @@ struct MutableSessionRow {
     autonomy: String,
     progress: Option<String>,
     plan_mode: bool,
-    archived_at: Option<String>,
+    pub(crate) archived_at: Option<String>,
     start_meta: Option<String>,
 }
 
@@ -1299,7 +1304,7 @@ pub(crate) fn is_session_archived_state(archived_at: Option<&str>, status: &str)
     archived_at.is_some() || status.eq_ignore_ascii_case("archived")
 }
 
-fn ensure_session_mutable(
+pub(crate) fn ensure_session_mutable(
     conn: &Connection,
     session_id: &str,
 ) -> Result<MutableSessionRow, DbError> {
@@ -3720,6 +3725,24 @@ impl DeskDb {
         )
     }
 
+    pub fn append_session_turn_message_with_provenance(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        origin: TurnOrigin,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_with_model_and_provenance(
+            session_id,
+            action,
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            origin,
+            last_turn_prov,
+        )
+    }
+
     pub fn turn_subscription_model(
         &self,
         session_id: &str,
@@ -3766,6 +3789,29 @@ impl DeskDb {
         )
     }
 
+    pub fn append_session_turn_with_model_and_provenance(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        origin: TurnOrigin,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (None, None, None, None, None, false, None),
+            (
+                (origin, origin == TurnOrigin::Owner, None),
+                Some(last_turn_prov),
+            ),
+        )
+        .map(|(val, _)| val)
+    }
+
     pub fn append_session_turn_guarded(
         &self,
         session_id: &str,
@@ -3781,7 +3827,7 @@ impl DeskDb {
             body,
             models,
             (role_guard, None, None, None, None, false, None),
-            (origin, origin == TurnOrigin::Owner, None),
+            ((origin, origin == TurnOrigin::Owner, None), None),
         )
         .map(|(val, _)| val)
     }
@@ -3809,7 +3855,35 @@ impl DeskDb {
                 false,
                 None,
             ),
-            (TurnOrigin::Owner, true, None),
+            ((TurnOrigin::Owner, true, None), None),
+        )
+        .map(|(val, _)| val)
+    }
+
+    pub fn append_initial_session_turn_publishing_with_provenance(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        (force, owner): (Option<&conflicts::Force>, Option<&str>),
+        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            (
+                role_guard,
+                None,
+                publish,
+                Some(InitialTurnConflict { force, owner }),
+                None,
+                false,
+                None,
+            ),
+            ((TurnOrigin::Owner, true, None), Some(last_turn_prov)),
         )
         .map(|(val, _)| val)
     }
@@ -3841,7 +3915,7 @@ impl DeskDb {
                 calls_bot,
                 None,
             ),
-            sender,
+            (sender, None),
         )
         .map(|(val, _)| val)
     }
@@ -3879,7 +3953,7 @@ impl DeskDb {
                 calls_bot,
                 Some(message_id),
             ),
-            sender,
+            (sender, None),
         )?;
         let (popped, remaining) = claimed.unwrap_or_default();
         Ok((val, popped, remaining))
@@ -3898,7 +3972,7 @@ impl DeskDb {
             body,
             (None, &TurnEffortPatch::Unchanged),
             (None, None, None, None, Some(failed_turn_id), false, None),
-            (origin, origin == TurnOrigin::Owner, None),
+            ((origin, origin == TurnOrigin::Owner, None), None),
         )
         .map(|(val, _)| val)
     }
@@ -3910,10 +3984,13 @@ impl DeskDb {
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
         context: SessionTurnInnerContext<'_, '_, '_, '_>,
-        (origin, is_owner, sender_device): (
-            TurnOrigin,
-            bool,
-            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ((origin, is_owner, sender_device), last_turn_prov): (
+            (
+                TurnOrigin,
+                bool,
+                Option<&crate::held_queue::VerifiedSenderDevice>,
+            ),
+            Option<&LastTurnProvenanceWrite<'_>>,
         ),
     ) -> Result<(Value, Option<ClaimedQueuedMessage>), DbError> {
         let (
@@ -4304,6 +4381,11 @@ impl DeskDb {
                     };
                     return Ok((dup_resp, claimed));
                 }
+                if let Some(cmid) = client_message_id.as_deref() {
+                    crate::human_checks::ensure_list_request_waiting_for_send_on_conn(
+                        tx, &sid, cmid,
+                    )?;
+                }
 
                 if let Some(initial) = &initial_conflict {
                     conflicts::check_initial_turn(tx, &sid, initial.owner, initial.force)?;
@@ -4565,6 +4647,16 @@ impl DeskDb {
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
+                if !should_queue
+                    && let Some(prov) = last_turn_prov
+                {
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        prov.key,
+                        prov.value,
+                        chrono::Utc::now().timestamp_millis(),
+                    )?;
+                }
                 if !should_queue {
                     let turn_json = json!({
                         "id": turn_id,
@@ -5018,7 +5110,7 @@ impl DeskDb {
         &self,
         input: CompleteSessionTurnParams<'_>,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, None)
+        self.complete_session_turn_inner(input, None, None)
     }
 
     pub fn complete_session_turn_with_focus_delivery(
@@ -5026,13 +5118,23 @@ impl DeskDb {
         input: CompleteSessionTurnParams<'_>,
         compact_focus_delivery: CompactFocusDelivery,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, Some(compact_focus_delivery))
+        self.complete_session_turn_inner(input, Some(compact_focus_delivery), None)
+    }
+
+    pub fn complete_session_turn_with_human_check(
+        &self,
+        input: CompleteSessionTurnParams<'_>,
+        compact_focus_delivery: CompactFocusDelivery,
+        human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
+    ) -> Result<Value, DbError> {
+        self.complete_session_turn_inner(input, Some(compact_focus_delivery), human_check_finalize)
     }
 
     fn complete_session_turn_inner(
         &self,
         input: CompleteSessionTurnParams<'_>,
         compact_focus_delivery: Option<CompactFocusDelivery>,
+        human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
     ) -> Result<Value, DbError> {
         let sid = input.session_id.to_string();
         let tid = input.thread_id.to_string();
@@ -5172,6 +5274,16 @@ impl DeskDb {
                         clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
                     }
                 }
+                let human_check_status = human_check_finalize
+                    .map(|finalize| {
+                        crate::human_checks::finalize_human_check_on_turn_complete(
+                            tx,
+                            &sid,
+                            identity_matches,
+                            finalize,
+                        )
+                    })
+                    .transpose()?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -5211,7 +5323,7 @@ impl DeskDb {
                     "session.updated",
                     &json!({ "session": updated_val }),
                 )?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "identityMatches": identity_matches,
                     "seq": seq,
@@ -5220,7 +5332,11 @@ impl DeskDb {
                     "turnId": trid,
                     "itemId": item_id,
                     "status": updated.status
-                }))
+                });
+                if let Some(hc_status) = human_check_status {
+                    out["humanCheckStatus"] = Value::String(hc_status.to_string());
+                }
+                Ok(out)
             })
         })
     }
@@ -6135,6 +6251,14 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(tid) = turn_id
+            && !self.list_turns(&source.id)?.iter().any(|t| t.id == tid)
+        {
+            return Err(DbError::NotFound {
+                code: "turn_not_found",
+                message: format!("Turn '{tid}' not found in session '{}'", source.id),
+            });
+        }
         let id = new_uuid();
         let src_prefix: String = source.id.chars().take(8).collect();
         let id_prefix: String = id.chars().take(8).collect();
@@ -6261,6 +6385,9 @@ impl DeskDb {
                             return Ok((existing, all));
                         }
                     }
+                    crate::human_checks::ensure_list_request_waiting_for_send_on_conn(
+                        tx, &sid, cmid,
+                    )?;
                 }
                 tx.execute(
                     "INSERT INTO queued_messages (id, session_id, input, sender, created_at, sender_device_id, sender_device_name) \

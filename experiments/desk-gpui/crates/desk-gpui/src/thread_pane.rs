@@ -14418,8 +14418,54 @@ fn thread_now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn should_cancel_queue_edit_after_load(
+    editing_id: Option<&str>,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id.is_some_and(|edit_id| !next_messages.iter().any(|m| m.id == edit_id))
+}
+
+fn should_cancel_queue_edit_after_action(
+    editing_id: Option<&str>,
+    action_message_id: &str,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id == Some(action_message_id)
+        || should_cancel_queue_edit_after_load(editing_id, next_messages)
+}
+
+fn restore_queue_edit_draft(
+    editing_id: &mut Option<String>,
+    saved_text: &mut Option<String>,
+    composer: &mut ComposerBuffer,
+) {
+    *editing_id = None;
+    if let Some(saved) = saved_text.take() {
+        composer.clear();
+        composer.replace_text_in_range(None, &saved);
+    }
+}
+
+pub(crate) fn should_apply_queue_load(
+    current_seq: u64,
+    request_seq: u64,
+    active_session_id: Option<&str>,
+    target_session_id: &str,
+) -> bool {
+    request_seq == current_seq && active_session_id == Some(target_session_id)
+}
+
+pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded: bool) {
+    if succeeded {
+        *current_seq = current_seq.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::genui_view::parse_inline_a2ui_block;
+
     #[test]
     fn context_popup_only_exempts_its_own_toggle_from_outside_clicks() {
         let bounds = Bounds::new(
@@ -14438,9 +14484,6 @@ mod tests {
         }
         assert!(!crate::composer::context_toggle_hit(None, bounds.center()));
     }
-
-    use super::*;
-    use crate::genui_view::parse_inline_a2ui_block;
 
     #[test]
     fn a2ui_submit_marks_done_only_on_success_and_keeps_selection_on_failure() {
@@ -18571,7 +18614,7 @@ mod tests {
 
         let over_limit = format!(
             "{}\n```a2ui\n{{\"kind\":\"choice_list\",\"title\":\"유지\",\"content\":{{\"options\":[{{\"id\":\"a\",\"title\":\"A\"}}]}}}}\n```",
-            vec!["<a2ui>root = Card(Text(\"x\"))</a2ui>"; 9].join("\n")
+            ["<a2ui>root = Card(Text(\"x\"))</a2ui>"; 9].join("\n")
         );
         let over_blocks = parse_message_blocks(&over_limit);
         assert_eq!(
@@ -19271,48 +19314,5 @@ mod tests {
             )
             .contains("[검사 통과]\n검사 통과 — 자동 반환 0/3회 · 자동 턴 0회")
         );
-    }
-}
-
-pub(crate) fn should_apply_queue_load(
-    current_seq: u64,
-    request_seq: u64,
-    active_session_id: Option<&str>,
-    target_session_id: &str,
-) -> bool {
-    request_seq == current_seq && active_session_id == Some(target_session_id)
-}
-
-pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded: bool) {
-    if succeeded {
-        *current_seq = current_seq.wrapping_add(1);
-    }
-}
-
-fn should_cancel_queue_edit_after_load(
-    editing_id: Option<&str>,
-    next_messages: &[QueuedMessageRecord],
-) -> bool {
-    editing_id.is_some_and(|edit_id| !next_messages.iter().any(|m| m.id == edit_id))
-}
-
-fn should_cancel_queue_edit_after_action(
-    editing_id: Option<&str>,
-    action_message_id: &str,
-    next_messages: &[QueuedMessageRecord],
-) -> bool {
-    editing_id == Some(action_message_id)
-        || should_cancel_queue_edit_after_load(editing_id, next_messages)
-}
-
-fn restore_queue_edit_draft(
-    editing_id: &mut Option<String>,
-    saved_text: &mut Option<String>,
-    composer: &mut ComposerBuffer,
-) {
-    *editing_id = None;
-    if let Some(saved) = saved_text.take() {
-        composer.clear();
-        composer.replace_text_in_range(None, &saved);
     }
 }

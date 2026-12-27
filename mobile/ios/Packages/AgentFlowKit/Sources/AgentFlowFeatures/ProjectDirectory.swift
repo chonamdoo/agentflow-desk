@@ -420,9 +420,7 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
                             .fill(palette.needs)
                             .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
                     } else {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(palette.fg2)
+                        NaraProgressMark()
                     }
                 }
                 .accessibilityIdentifier("project-priority-session-\(entry.session.id)")

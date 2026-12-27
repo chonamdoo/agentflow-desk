@@ -844,6 +844,7 @@ impl DiffPane {
         self.sync_workbench_git(cx);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_browser_update(
         &mut self,
         id: u64,
@@ -5500,8 +5501,8 @@ mod tests {
 
     #[test]
     fn git_mutated_refresh_reads_latest_scope_and_turn_id() {
-        let recorded: Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type RecordedRefreshes = Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>>;
+        let recorded: RecordedRefreshes = Arc::new(Mutex::new(Vec::new()));
         let recorded_cb = Arc::clone(&recorded);
         let scope_slot = Arc::new(Mutex::new((DiffScopeChoice::Session, None)));
         let on_git_mutated = build_git_mutated_callback(

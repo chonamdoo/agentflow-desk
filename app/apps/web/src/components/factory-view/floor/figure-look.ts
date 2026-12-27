@@ -19,16 +19,6 @@ export type FigureStatus =
   | "done"
   | "idle";
 
-export const FIGURE_STATUSES: readonly FigureStatus[] = [
-  "working",
-  "thinking",
-  "approval",
-  "blocked",
-  "failed",
-  "done",
-  "idle",
-];
-
 export type Mouth = "smile" | "flat-short" | "o" | "flat" | "frown" | "wide-smile";
 export type PoseName = "type" | "chin" | "raise" | "lean-back" | "slump" | "hop" | "mug";
 /** How the tip light behaves over time. */

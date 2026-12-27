@@ -987,3 +987,19 @@ fn workflow_defaults_provider_and_steps_follow_provider_registry() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn desktop_keep_awake_defaults_true_and_honors_boolean_setting() {
+    assert!(read_desktop_keep_awake(&json!({})));
+    assert!(read_desktop_keep_awake(&json!({ "desktop": {} })));
+    assert!(read_desktop_keep_awake(
+        &json!({ "desktop": { "keepAwake": true } })
+    ));
+    assert!(!read_desktop_keep_awake(
+        &json!({ "desktop": { "keepAwake": false } })
+    ));
+    assert!(read_desktop_keep_awake(
+        &json!({ "desktop": { "keepAwake": "false" } })
+    ));
+    assert!(read_desktop_keep_awake(&json!({ "desktop": null })));
+}

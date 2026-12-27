@@ -625,6 +625,57 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     expect(getHealth.mock.calls.length).toBe(callsAfterStop);
   });
 
+  it("relaxes the heartbeat to 30s only while the socket is open and the tab is hidden, and probes at once on return", async () => {
+    const beat = hiddenTabHeartbeat(false);
+    try {
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+      expect(await beat.probesDuring(beat.visible(false), 25_000)).toBe(0);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+      expect(await beat.probesDuring(beat.socket("closed"), 0)).toBe(1);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+      expect(await beat.probesDuring(beat.socket("open"), 25_000)).toBe(0);
+      expect(await beat.probesDuring(beat.visible(true), 0)).toBe(1);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+    } finally {
+      beat.stop();
+    }
+  });
+
+  it("returns to the 5s heartbeat as soon as a hidden tab with an open socket is marked disconnected, and relaxes again right after recovery", async () => {
+    const beat = hiddenTabHeartbeat(true);
+    try {
+      beat.setHealthy(false);
+      expect(await beat.probesDuring(beat.idle, 30_000)).toBe(1);
+      expect(useConnectionStore.getState().disconnected).toBe(false);
+      expect(await beat.probesDuring(beat.idle, 30_000)).toBe(1);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+      beat.setHealthy(true);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+      expect(useConnectionStore.getState().disconnected).toBe(false);
+      expect(await beat.probesDuring(beat.idle, 25_000)).toBe(0);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+    } finally {
+      beat.stop();
+    }
+  });
+
+  it("probes at once when a disconnected hidden tab comes back to the foreground", async () => {
+    const beat = hiddenTabHeartbeat(true);
+    try {
+      beat.setHealthy(false);
+      await beat.probesDuring(beat.idle, 60_000);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(await beat.probesDuring(beat.idle, 1_000)).toBe(0);
+      beat.setHealthy(true);
+      expect(await beat.probesDuring(beat.visible(true), 0)).toBe(1);
+      expect(useConnectionStore.getState().disconnected).toBe(false);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+    } finally {
+      beat.stop();
+    }
+  });
+
   it("restores StartComposer failed draft only to its originating project draft key after switching project", async () => {
     const deferred = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
     const base = createMockClient();
@@ -661,3 +712,51 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     );
   });
 });
+
+function hiddenTabHeartbeat(startHidden: boolean) {
+  vi.useFakeTimers();
+  useConnectionStore.getState().resetHostConnection();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(startHidden);
+  const base = createMockClient();
+  const listeners = new Set<(state: "connecting" | "open" | "closed") => void>();
+  let healthy = true;
+  const getHealth = vi.fn(async () => {
+    if (!healthy) throw new Error("offline");
+    return base.getHealth();
+  });
+  const client: CodeDenClient = {
+    ...base,
+    getHealth,
+    onConnectionChange: (listener) => {
+      listeners.add(listener);
+      listener("open");
+      return () => listeners.delete(listener);
+    },
+  };
+  const stopHeartbeat = startHostHeartbeat(client, new QueryClient());
+  return {
+    idle: () => undefined,
+    setHealthy: (next: boolean) => {
+      healthy = next;
+    },
+    socket: (state: "open" | "closed") => () => {
+      for (const listener of listeners) listener(state);
+    },
+    visible: (shown: boolean) => () => {
+      hidden.mockReturnValue(!shown);
+      document.dispatchEvent(new Event("visibilitychange"));
+    },
+    probesDuring: async (run: () => void, ms: number) => {
+      const before = getHealth.mock.calls.length;
+      run();
+      await vi.advanceTimersByTimeAsync(ms);
+      await vi.advanceTimersByTimeAsync(0);
+      return getHealth.mock.calls.length - before;
+    },
+    stop: () => {
+      stopHeartbeat();
+      hidden.mockRestore();
+      vi.useRealTimers();
+    },
+  };
+}

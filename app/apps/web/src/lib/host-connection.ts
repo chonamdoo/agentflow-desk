@@ -5,6 +5,7 @@ import type { CodeDenClient } from "./api/client";
 import { snapshotKey } from "./queries";
 
 const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
+const HOST_HEARTBEAT_HIDDEN_INTERVAL_MS = 30_000;
 const HOST_HEARTBEAT_TIMEOUT_MS = 4_500;
 const HOST_HEARTBEAT_MISS_THRESHOLD = 2;
 
@@ -18,6 +19,7 @@ export function formatDisconnectClock(timestampMs: number): string {
 
 export interface HostHeartbeatOptions {
   readonly intervalMs?: number;
+  readonly hiddenIntervalMs?: number;
   readonly timeoutMs?: number;
   readonly missThreshold?: number;
   readonly now?: () => number;
@@ -69,6 +71,7 @@ export function startHostHeartbeat(
   opts: HostHeartbeatOptions = {},
 ): () => void {
   const intervalMs = opts.intervalMs ?? HOST_HEARTBEAT_INTERVAL_MS;
+  const hiddenIntervalMs = opts.hiddenIntervalMs ?? HOST_HEARTBEAT_HIDDEN_INTERVAL_MS;
   const timeoutMs = opts.timeoutMs ?? HOST_HEARTBEAT_TIMEOUT_MS;
   const missThreshold = opts.missThreshold ?? HOST_HEARTBEAT_MISS_THRESHOLD;
   const now = opts.now ?? Date.now;
@@ -95,24 +98,60 @@ export function startHostHeartbeat(
       } else {
         pendingReconnectProbe = false;
       }
+      if (!stopped) reschedule();
     }
   };
 
-  const timer = setInterval(() => {
-    void tick();
-  }, intervalMs);
+  let socketState: "connecting" | "open" | "closed" | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let delay = intervalMs;
+  const nextDelay = () =>
+    socketState === "open" &&
+    typeof document !== "undefined" &&
+    document.hidden &&
+    !useConnectionStore.getState().disconnected
+      ? hiddenIntervalMs
+      : intervalMs;
+  const schedule = () => {
+    clearTimeout(timer);
+    if (stopped) return;
+    delay = nextDelay();
+    timer = setTimeout(() => {
+      void tick();
+      schedule();
+    }, delay);
+  };
+  const reschedule = () => {
+    if (nextDelay() !== delay) schedule();
+  };
+  schedule();
 
-  let prevSocketState: "connecting" | "open" | "closed" | null = null;
   const offSocket = client.onConnectionChange((state) => {
+    const prevSocketState = socketState;
+    socketState = state;
     if (!stopped) {
       if (prevSocketState === "open" && state === "closed") {
         void tick();
       } else if (state === "open" && useConnectionStore.getState().disconnected) {
         void tick();
       }
+      reschedule();
     }
-    prevSocketState = state;
   });
+
+  const onVisibility = () => {
+    if (stopped) return;
+    const relaxed = delay !== intervalMs;
+    if (!document.hidden && (relaxed || useConnectionStore.getState().disconnected)) {
+      void tick();
+      schedule();
+    } else {
+      reschedule();
+    }
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
 
   const onOnline = () => {
     if (!stopped && useConnectionStore.getState().disconnected) {
@@ -125,8 +164,11 @@ export function startHostHeartbeat(
 
   return () => {
     stopped = true;
-    clearInterval(timer);
+    clearTimeout(timer);
     offSocket();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
     if (typeof window !== "undefined") {
       window.removeEventListener("online", onOnline);
     }

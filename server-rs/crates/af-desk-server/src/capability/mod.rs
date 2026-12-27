@@ -159,6 +159,7 @@ pub struct ProbeCtx<'a> {
     cli_auto_update: Option<State>,
     af_cli_capabilities: Option<AfCliCapabilitySummary>,
     completion_checks_override: Option<State>,
+    human_checks_override: Option<State>,
     inline_reports_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
 }
@@ -179,6 +180,7 @@ impl<'a> ProbeCtx<'a> {
             cli_auto_update: None,
             af_cli_capabilities: None,
             completion_checks_override: None,
+            human_checks_override: None,
             inline_reports_override: None,
             direct_api: None,
         }
@@ -295,6 +297,17 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn completion_checks_override(&self) -> Option<State> {
         self.completion_checks_override
+    }
+
+    pub fn with_human_checks_state(self, state: State) -> Self {
+        Self {
+            human_checks_override: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn human_checks_override(&self) -> Option<State> {
+        self.human_checks_override
     }
 
     pub fn with_inline_reports_state(self, state: State) -> Self {

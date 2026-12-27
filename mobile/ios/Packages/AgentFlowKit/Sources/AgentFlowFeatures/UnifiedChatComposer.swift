@@ -1160,7 +1160,7 @@ struct UnifiedChatComposer: View {
             isStopping: isStopping,
             text: text,
             attachments: currentAttachments,
-            hasStopHandler: onStop != nil
+            hasStopHandler: onStop != nil && !isDisconnected
         ), let onStop {
             Button {
                 voiceController.stopListening()
@@ -1186,19 +1186,19 @@ struct UnifiedChatComposer: View {
             Button {
                 submitWithVoiceStop()
             } label: {
-                ComposerCircleFace(fill: canSend ? palette.action : palette.s2) {
+                ComposerCircleFace(fill: (canSend && !isDisconnected) ? palette.action : palette.s2) {
                     if isSending {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(canSend ? palette.actionInk : palette.fg3)
+                            .tint((canSend && !isDisconnected) ? palette.actionInk : palette.fg3)
                     } else {
                         ShellActionSymbol("arrow.up", weight: .semibold)
-                            .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
+                            .foregroundStyle((canSend && !isDisconnected) ? palette.actionInk : palette.fg3)
                     }
                 }
             }
             .buttonStyle(TactilePillButtonStyle())
-            .composerDisabled(!canSend)
+            .composerDisabled(!canSend || isDisconnected)
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -1246,14 +1246,14 @@ struct UnifiedChatComposer: View {
     }
 
     private func submitFinalDictation() {
-        guard canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active,
+        guard canSend, canEditDraft, !isDisconnected, !isRunning, !isStopping, scenePhase == .active,
               voiceController.consumeSend(currentText: text, destination: voiceDestination) else { return }
         isFocused.wrappedValue = false
         onSubmit()
     }
 
     private func submitWithVoiceStop() {
-        guard voiceController.pendingSend == nil else { return }
+        guard voiceController.pendingSend == nil, !isDisconnected else { return }
         if voiceController.state.isListening {
             if !isRunning && !isStopping { voiceController.finishDictation(send: true) }
             return

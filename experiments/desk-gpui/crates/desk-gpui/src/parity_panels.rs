@@ -1290,8 +1290,10 @@ mod tests {
 
     #[test]
     fn memory_normal_refetch_preserves_edit_baseline() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "수정 초안".to_string();
 
@@ -1319,8 +1321,10 @@ mod tests {
 
     #[test]
     fn memory_unrelated_409_does_not_authorize_edit_rebase() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "초안".to_string();
 
@@ -1349,8 +1353,10 @@ mod tests {
 
     #[test]
     fn memory_edit_409_requires_explicit_revision_confirmation() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "사용자 초안".to_string();
 
@@ -1391,8 +1397,10 @@ mod tests {
 
     #[test]
     fn memory_conflict_confirmation_rejects_changed_revision() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "초안".to_string();
         let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
@@ -1429,8 +1437,10 @@ mod tests {
     #[test]
     fn memory_missing_or_inactive_edit_never_becomes_create() {
         for notes in [vec![], vec![sample_note("n1", 5, "비활성", "forgotten", 7)]] {
-            let mut panel = BotMemoryPanelState::default();
-            panel.bot_id = Some("bot-1".to_string());
+            let mut panel = BotMemoryPanelState {
+                bot_id: Some("bot-1".to_string()),
+                ..Default::default()
+            };
             panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
             panel.draft_body = "초안".to_string();
             let s = panel.begin_load("bot-1".to_string());
@@ -1454,8 +1464,10 @@ mod tests {
 
     #[test]
     fn memory_patch_success_uses_receipt_revision() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "저장 내용".to_string();
         let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
@@ -1476,8 +1488,10 @@ mod tests {
 
     #[test]
     fn memory_stale_conflict_response_cannot_change_current_edit() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "초안".to_string();
         let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
@@ -1511,8 +1525,10 @@ mod tests {
 
     #[test]
     fn memory_failed_conflict_refetch_preserves_draft_and_baseline() {
-        let mut panel = BotMemoryPanelState::default();
-        panel.bot_id = Some("bot-1".to_string());
+        let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
         panel.draft_body = "초안".to_string();
         let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
@@ -1537,8 +1553,10 @@ mod tests {
 
     #[test]
     fn memory_non_edit_409_preserves_notice() {
-        let mut non_edit = BotMemoryPanelState::default();
-        non_edit.bot_id = Some("bot-1".to_string());
+        let mut non_edit = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
+            ..Default::default()
+        };
         let err = DeskError::HttpStatus {
             status: 409,
             message: r#"{"error":{"code":"active_limit_exceeded"}}"#.to_string(),
