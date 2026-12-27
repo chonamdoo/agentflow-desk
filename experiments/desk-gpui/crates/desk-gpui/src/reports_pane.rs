@@ -258,19 +258,6 @@ pub fn format_usd(amount: f64) -> String {
     format!("${}", format_grouped_int(rounded))
 }
 
-pub fn format_nullable_cost_ko(
-    cost_usd: Option<f64>,
-    known_cost_usd: f64,
-    unpriced_turns: i64,
-) -> String {
-    format_nullable_cost(
-        cost_usd,
-        known_cost_usd,
-        unpriced_turns,
-        NaraDisplayLang::Ko,
-    )
-}
-
 pub fn format_nullable_cost(
     cost_usd: Option<f64>,
     known_cost_usd: f64,
@@ -281,7 +268,7 @@ pub fn format_nullable_cost(
         if known_cost_usd > 0.0 {
             match lang {
                 NaraDisplayLang::Ko => format!("미책정 (확인 {})", format_usd(known_cost_usd)),
-                NaraDisplayLang::En => format!("Unpriced (est. {})", format_usd(known_cost_usd)),
+                NaraDisplayLang::En => format!("Unpriced (known {})", format_usd(known_cost_usd)),
             }
         } else {
             lang.text("미책정", "Unpriced").to_string()
@@ -1962,11 +1949,28 @@ fn render_daily_bar_chart(
     bars_row
 }
 
+fn format_breakdown_bucket_cost(bucket: &UsageBucket, lang: NaraDisplayLang) -> String {
+    if bucket.totals.unpriced_turns > 0 {
+        format_nullable_cost(
+            None,
+            bucket
+                .totals
+                .known_cost_usd
+                .unwrap_or(bucket.totals.cost_usd),
+            bucket.totals.unpriced_turns,
+            lang,
+        )
+    } else {
+        format_usd(bucket.totals.cost_usd)
+    }
+}
+
 fn render_breakdown_rows(
     buckets: &[UsageBucket],
     total_cost: f64,
     total_tokens: i64,
     metric: ReportChartMetric,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     if buckets.is_empty() {
@@ -2072,20 +2076,10 @@ fn render_breakdown_rows(
                                 .child(format_fraction_percent(share)),
                         ),
                 )
-                .child(render_mono_label_strong(palette).child(
-                    if bucket.totals.unpriced_turns > 0 {
-                        format_nullable_cost_ko(
-                            None,
-                            bucket
-                                .totals
-                                .known_cost_usd
-                                .unwrap_or(bucket.totals.cost_usd),
-                            bucket.totals.unpriced_turns,
-                        )
-                    } else {
-                        format_usd(bucket.totals.cost_usd)
-                    },
-                ))
+                .child(
+                    render_mono_label_strong(palette)
+                        .child(format_breakdown_bucket_cost(bucket, lang)),
+                )
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
@@ -2735,6 +2729,10 @@ pub fn render_reports_inner(
 ) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let pane_entity = live.as_ref().map(|l| l.pane.clone());
+    let lang = live
+        .as_ref()
+        .map(|l| l.display_lang)
+        .unwrap_or(NaraDisplayLang::Ko);
 
     let mut preset_row = div()
         .flex()
@@ -3102,6 +3100,7 @@ pub fn render_reports_inner(
             breakdown_total_cost,
             breakdown_total_tokens,
             snap.metric,
+            lang,
             palette,
         ));
     }
@@ -3887,10 +3886,6 @@ pub fn render_reports_inner(
     let has_report = live.as_ref().is_none_or(|l| l.has_report);
     let calendar_days = inclusive_calendar_days(snap.from_date, snap.to_date)
         .unwrap_or_else(|| usize::try_from(snap.preset.days()).unwrap_or(1));
-    let lang = live
-        .as_ref()
-        .map(|l| l.display_lang)
-        .unwrap_or(NaraDisplayLang::Ko);
     let mut content = root
         .child(render_kpi_row(
             &snap.report.totals,
@@ -4711,16 +4706,25 @@ mod tests {
 
     #[test]
     fn nullable_cost_label_never_shows_zero_dollars_when_unpriced() {
-        assert_eq!(format_nullable_cost_ko(None, 0.0, 1), "미책정");
-        assert_eq!(format_nullable_cost_ko(None, 0.4, 1), "미책정 (확인 $0.40)");
-        assert_eq!(format_nullable_cost_ko(Some(0.4), 0.4, 0), "$0.40");
+        assert_eq!(
+            format_nullable_cost(None, 0.0, 1, NaraDisplayLang::Ko),
+            "미책정"
+        );
+        assert_eq!(
+            format_nullable_cost(None, 0.4, 1, NaraDisplayLang::Ko),
+            "미책정 (확인 $0.40)"
+        );
+        assert_eq!(
+            format_nullable_cost(Some(0.4), 0.4, 0, NaraDisplayLang::Ko),
+            "$0.40"
+        );
         assert_eq!(
             format_nullable_cost(None, 0.0, 1, NaraDisplayLang::En),
             "Unpriced"
         );
         assert_eq!(
             format_nullable_cost(None, 0.4, 1, NaraDisplayLang::En),
-            "Unpriced (est. $0.40)"
+            "Unpriced (known $0.40)"
         );
         assert_eq!(
             format_nullable_cost(Some(0.4), 0.4, 0, NaraDisplayLang::En),
@@ -4730,6 +4734,72 @@ mod tests {
         assert_eq!(UsageBreakdownDimension::AfTask.as_str(), "af_task");
         assert_eq!(UsageBreakdownDimension::AfRun.label_ko(), "실행");
         assert_eq!(UsageBreakdownDimension::AfTask.label_ko(), "작업");
+    }
+
+    #[test]
+    fn breakdown_bucket_cost_follows_display_language_when_unpriced() {
+        let unpriced_only = UsageBucket {
+            key: "anthropic".to_string(),
+            label: "anthropic".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 1_200,
+                cost_usd: 0.0,
+                known_cost_usd: None,
+                unpriced_turns: 2,
+                turns: 2,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            format_breakdown_bucket_cost(&unpriced_only, NaraDisplayLang::Ko),
+            "미책정"
+        );
+        assert_eq!(
+            format_breakdown_bucket_cost(&unpriced_only, NaraDisplayLang::En),
+            "Unpriced"
+        );
+
+        let mixed = UsageBucket {
+            key: "openai".to_string(),
+            label: "openai".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 2_400,
+                cost_usd: 0.4,
+                known_cost_usd: Some(0.4),
+                unpriced_turns: 1,
+                turns: 3,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            format_breakdown_bucket_cost(&mixed, NaraDisplayLang::Ko),
+            "미책정 (확인 $0.40)"
+        );
+        assert_eq!(
+            format_breakdown_bucket_cost(&mixed, NaraDisplayLang::En),
+            "Unpriced (known $0.40)"
+        );
+
+        let priced = UsageBucket {
+            key: "gemini".to_string(),
+            label: "gemini".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 500,
+                cost_usd: 1.25,
+                known_cost_usd: Some(1.25),
+                unpriced_turns: 0,
+                turns: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            format_breakdown_bucket_cost(&priced, NaraDisplayLang::Ko),
+            "$1.25"
+        );
+        assert_eq!(
+            format_breakdown_bucket_cost(&priced, NaraDisplayLang::En),
+            "$1.25"
+        );
     }
 
     #[test]
