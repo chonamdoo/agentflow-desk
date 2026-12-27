@@ -298,6 +298,10 @@ impl ProviderAdapter for CodexAdapter {
             login_args: &["login"],
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            oauth_origins: &[super::OAuthOriginSpec {
+                host: "auth.openai.com",
+                path_prefix: "/oauth/authorize",
+            }],
             sdk_required: false,
         },
         instructions: InstructionPolicy {

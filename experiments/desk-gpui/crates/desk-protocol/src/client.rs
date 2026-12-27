@@ -37,8 +37,9 @@ use crate::transcript::{
 };
 use crate::types::{
     ArchivedSession, DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse,
-    Session, SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
-    SlashCommand, Snapshot, StartSideChatRequest, StartSideChatResponse,
+    RestoreFilesRequest, RestoreFilesResponse, Session, SessionFileContentResponse,
+    SessionFileListResponse, SessionGitStatusResponse, SlashCommand, Snapshot,
+    StartSideChatRequest, StartSideChatResponse,
 };
 
 #[derive(Serialize)]
@@ -52,6 +53,8 @@ struct SendMessageInput<'a> {
 struct SendMessageBody<'a> {
     input: SendMessageInput<'a>,
     when_busy: WhenBusy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_message_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_selection: Option<&'a SendMessageModelSelection>,
     #[serde(flatten)]
@@ -994,6 +997,25 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn post_session_restore(
+        &self,
+        session_id: &str,
+        req: &RestoreFilesRequest,
+    ) -> Result<RestoreFilesResponse, DeskError> {
+        if session_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        if !req.is_valid() {
+            return Err(DeskError::InvalidConfig(
+                "restore request must specify exactly one of turn_id or index".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "restore")?;
+        self.post_url_json(url, req).await
+    }
+
     pub async fn list_session_files(
         &self,
         session_id: &str,
@@ -1220,6 +1242,33 @@ impl DeskClient {
         .await
     }
 
+    pub async fn send_session_message_with_client_id(
+        &self,
+        session_id: &str,
+        text: &str,
+        when_busy: WhenBusy,
+        client_message_id: &str,
+    ) -> Result<SendMessageResponse, DeskError> {
+        let trimmed = client_message_id.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "client_message_id must not be empty".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "messages")?;
+        let body = SendMessageBody {
+            input: SendMessageInput {
+                text,
+                attachments: &[],
+            },
+            when_busy,
+            client_message_id: Some(trimmed),
+            model_selection: None,
+            recall: None,
+        };
+        self.post_url_json(url, &body).await
+    }
+
     pub async fn send_session_message_with_recall(
         &self,
         session_id: &str,
@@ -1233,6 +1282,7 @@ impl DeskClient {
         let body = SendMessageBody {
             input: SendMessageInput { text, attachments },
             when_busy,
+            client_message_id: None,
             model_selection,
             recall,
         };
@@ -1628,8 +1678,12 @@ impl DeskClient {
     pub async fn list_session_slash_commands(
         &self,
         session_id: &str,
+        provider: Option<&str>,
     ) -> Result<Vec<SlashCommand>, DeskError> {
-        let url = self.session_url(session_id, "commands")?;
+        let mut url = self.session_url(session_id, "commands")?;
+        if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("provider", p);
+        }
         let response = self
             .authorized_request(Method::GET, url)?
             .send()
@@ -1643,7 +1697,7 @@ impl DeskClient {
     pub async fn list_project_slash_commands(
         &self,
         project_id: &str,
-        provider: &str,
+        provider: Option<&str>,
     ) -> Result<Vec<SlashCommand>, DeskError> {
         let clean_pid = project_id.trim();
         if clean_pid.is_empty() {
@@ -1656,9 +1710,8 @@ impl DeskClient {
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
             .push(clean_pid)
             .push("commands");
-        if !provider.trim().is_empty() {
-            url.query_pairs_mut()
-                .append_pair("provider", provider.trim());
+        if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("provider", p);
         }
         let response = self
             .authorized_request(Method::GET, url)?

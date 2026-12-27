@@ -229,6 +229,7 @@ fn sample_starter_caps() -> Capabilities {
     Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items,
+        ..Default::default()
     }
 }
 

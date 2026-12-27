@@ -86,6 +86,7 @@ impl TestHarness {
             instance_id: "wf-e2e-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode,
             resume_cmd: None,
         };

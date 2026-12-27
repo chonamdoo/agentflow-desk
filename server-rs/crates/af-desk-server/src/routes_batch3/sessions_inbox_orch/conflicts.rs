@@ -348,6 +348,7 @@ mod tests {
                 live_surface_ticket: None,
                 cds_bearer: None,
                 attach_cookie: Some(&verifier),
+                mobile_account_management: None,
             },
             &IngressMode::SshAttach { attach_port },
         );

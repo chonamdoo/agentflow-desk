@@ -63,6 +63,7 @@ fn make_config(lock_home: PathBuf, data_dir: PathBuf) -> Config {
         instance_id: "test-fix-server".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

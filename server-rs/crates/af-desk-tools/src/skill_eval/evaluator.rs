@@ -867,6 +867,19 @@ pub fn load_json_object(path: &Path) -> Result<Value, String> {
     Ok(data)
 }
 
+pub(super) fn extract_trace_cases_map(traces: &Value) -> BTreeMap<String, Value> {
+    let mut traces_by_case = BTreeMap::new();
+    let raw_cases = traces.get("cases").unwrap_or(traces);
+    if let Some(obj) = raw_cases.as_object() {
+        for (k, v) in obj {
+            if v.is_object() {
+                traces_by_case.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    traces_by_case
+}
+
 pub fn evaluate_skill_bundle(
     skill_path: &Path,
     benchmark: Option<&Value>,
@@ -878,24 +891,32 @@ pub fn evaluate_skill_bundle(
 
     evaluate_static_layer0(&bundle, &mut checks, &mut failures);
 
-    let mut traces_by_case = BTreeMap::new();
-    if let Some(tr_val) = traces {
-        let raw_cases = tr_val.get("cases").unwrap_or(tr_val);
-        if let Some(obj) = raw_cases.as_object() {
-            for (k, v) in obj {
-                if v.is_object() {
-                    traces_by_case.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
+    let traces_by_case = traces.map(extract_trace_cases_map).unwrap_or_default();
 
     if let Some(bench) = benchmark
         && validate_benchmark_rubric(bench, &mut checks, &mut failures)
-        && let Some(cases) = bench.get("cases").and_then(Value::as_array)
     {
-        for case in cases {
-            evaluate_benchmark_case(&bundle, case, &traces_by_case, &mut checks, &mut failures);
+        for entry in &mut checks {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("checkKind".to_string(), json!("meta"));
+            }
+        }
+        let meta_end = checks.len();
+        if let Some(cases) = bench.get("cases").and_then(Value::as_array) {
+            for case in cases {
+                evaluate_benchmark_case(&bundle, case, &traces_by_case, &mut checks, &mut failures);
+            }
+        }
+        for entry in checks.iter_mut().skip(meta_end) {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("checkKind".to_string(), json!("case"));
+            }
+        }
+    } else {
+        for entry in &mut checks {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("checkKind".to_string(), json!("meta"));
+            }
         }
     }
 

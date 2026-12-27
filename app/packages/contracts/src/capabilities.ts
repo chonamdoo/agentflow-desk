@@ -95,6 +95,8 @@ export const CapabilityId = z.enum([
   "sessions.inline_reports",
   "sessions.results",
   "sessions.human_checks",
+  "host.managed_coding_worker",
+  "host.mobile_qa",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 
@@ -117,6 +119,9 @@ const UNKNOWN_CAPABILITY: CapabilityState = { state: "unavailable", reason: "not
 export const Capabilities = z.object({
   schema: z.int().positive(),
   items: z.record(z.string(), CapabilityState.catch(UNKNOWN_CAPABILITY)),
+  os: z.string().optional(),
+  arch: z.string().optional(),
+  sshAttachEnabled: z.boolean().optional(),
 });
 export type Capabilities = z.infer<typeof Capabilities>;
 

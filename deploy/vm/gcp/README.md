@@ -17,7 +17,7 @@ Spec reference: [`design/SPEC/notes/cloud-desk-final.md`](../../../design/SPEC/n
 
 1. **Zero public ingress (`firewall-zero-ingress.sh` + `nftables-afdesk.conf`):**
    - `firewall-zero-ingress.sh` creates a priority-`100` VPC `INGRESS` `DENY` (`rules=all`, `0.0.0.0/0`) targeting network tag `afdesk-vm` (overriding default VPC rules like `default-allow-ssh` at priority `65534`), and `--check` audits that zero unshadowed `ALLOW` ingress rules reach `afdesk-vm`.
-   - Inside the guest, `firewall/nftables-afdesk.conf` drops all inbound packets except `lo`, `established,related`, `tailscale0` TCP `22`/`443`, and WireGuard UDP `41641`.
+   - Inside the guest, `firewall/nftables-afdesk.conf` stays vendor-neutral (`lo`, `established,related`, `tailscale0` TCP `22`/`443`, and WireGuard UDP `41641`). On GCP, pass `--gcp-iap-ssh` to `provision.sh` to add `ip saddr 35.235.240.0/20 tcp dport 22 accept` inside the guest; the VPC priority-`100` `DENY` blocks IAP SSH at all times except during the temporary priority-`90` window in `cloud-host.sh up` and `deploy`.
 2. **Zero GCP credentials on the VM (`--no-service-account --no-scopes`):**
    - `create-vm.sh` attaches no service account and no OAuth scopes to the VM.
    - `snapshot-schedule.sh`, `backup-status.sh`, and `restore-volume.sh` run only from the **operator workstation**, never on the VM as `afdesk`.
@@ -68,7 +68,9 @@ deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --region asia-northea
 # 4. Inside the VM (first boot only when /data is unformatted):
 sudo mkfs.ext4 -L afdesk-data /dev/disk/by-id/google-afdesk-data
 lsblk -ndo SERIAL /dev/disk/by-id/google-afdesk-data
-sudo /opt/afdesk/provision.sh --init-binding --data-device /dev/disk/by-id/google-afdesk-data
+sudo /opt/afdesk/provision.sh --gcp-iap-ssh --init-binding --data-device /dev/disk/by-id/google-afdesk-data
+# Existing GCP VM one-time migration (copy full deploy/vm directory over Tailscale first):
+tar -C deploy/vm -cf - . | ssh <user>@<tailscale-ip> 'rm -rf /tmp/afdesk-vm && mkdir -p /tmp/afdesk-vm && tar -C /tmp/afdesk-vm -xf - && sudo cp -a /tmp/afdesk-vm/. /opt/afdesk/ && sudo chown -R root:root /opt/afdesk && sudo chmod 0755 /opt/afdesk/provision.sh && sudo /opt/afdesk/provision.sh --gcp-iap-ssh && rm -rf /tmp/afdesk-vm'
 sudo /opt/afdesk/gcp/backup-status.sh --check-vm-no-gcp-creds --check-metadata
 sudo /opt/afdesk/provision.sh --check
 sudo /opt/afdesk/check-scope.sh
@@ -82,7 +84,7 @@ deploy/vm/gcp/restore-volume.sh --dry-run --mode new-instance --snapshot <snap-n
 
 ## 5. Updating the server
 
-`cloud-host.sh deploy` builds the checked-out commit on the VM and passes the bundle to `afdesk-hostctl deploy`. Release rules, exit codes, and recovery are in [`../README.md`](../README.md).
+`cloud-host.sh deploy` builds the checked-out commit on the VM and passes the bundle to `afdesk-hostctl deploy`. Release rules, exit codes, and recovery are in [`../README.md`](../README.md). Existing VMs with a custom `--instance` name that still use network tag `afdesk-vm` must pass `--tag afdesk-vm` explicitly to `cloud-host.sh`.
 
 1. Check out a commit that is on the first-parent history of `origin/main`, in a full clone. Any other commit is refused.
 2. Run with `--dry-run` first. It makes no cloud call.

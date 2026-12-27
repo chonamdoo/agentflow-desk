@@ -11,6 +11,7 @@ pub mod bot_browser_db;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
+pub mod bot_knowledge_folders;
 pub mod bot_policy;
 pub mod bot_result_checklists;
 pub mod bot_skill_health;
@@ -153,6 +154,15 @@ pub use bot_approvals::{
     ConsumedLiveSessionQuestion, CreateLiveSessionQuestionInput, DenyBotApprovalInput,
     LiveSessionQuestionCreated,
 };
+pub use bot_knowledge_folders::{
+    BotKnowledgeFolderView, CreateKnowledgeFolderInput, ERR_INVALID_KNOWLEDGE_FOLDER,
+    ERR_INVALID_KNOWLEDGE_FOLDER_ACCESS, ERR_KNOWLEDGE_FOLDER_CONFLICT,
+    ERR_KNOWLEDGE_FOLDER_NOT_FOUND, KNOWLEDGE_ACCESS_NONE, KNOWLEDGE_ACCESS_READ_ONLY,
+    KNOWLEDGE_ACCESS_READ_WRITE, KnowledgeFolderBindingRecord, KnowledgeFolderRecord,
+    RecordKnowledgeFolderWriteEventInput, UpdateKnowledgeFolderInput,
+    UpsertKnowledgeFolderBindingInput, is_valid_binding_access, is_valid_default_access,
+    is_valid_knowledge_folder_id,
+};
 pub use bot_result_checklists::{
     BotResultChecklistItemRecord, BotResultChecklistResponse,
     ERR_CHECKLIST_APPROVAL_BLOCK_CONFLICT, ERR_CHECKLIST_CONVERSATION_MISMATCH,
@@ -290,8 +300,9 @@ pub use settings::{
     is_valid_http_endpoint_host, normalize_autonomy_level, normalize_provider_id,
     parse_session_auto_compact_override, read_account_failover_settings,
     read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
-    read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
-    read_mcp_remote_registry_hosts, read_mobile_allow_conversation_account_switch,
+    read_desktop_keep_awake, read_disabled_providers, read_global_auto_compact_threshold_percent,
+    read_http_endpoint_hosts, read_mcp_remote_registry_hosts, read_mobile_allow_account_management,
+    read_mobile_allow_account_management_from_dir, read_mobile_allow_conversation_account_switch,
     read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
     read_project_settings_entry, read_provider_allowlist, read_provider_cli_auto_update_enabled,
     read_provider_cli_auto_update_map, read_provider_default_model, read_provider_default_models,

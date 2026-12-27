@@ -23,6 +23,7 @@ pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
 pub(crate) mod cloud_targets;
+pub(crate) mod completion_check;
 pub(crate) mod composer;
 pub(crate) mod composer_usage;
 pub(crate) mod connect_wizard_modal;
@@ -65,6 +66,9 @@ pub(crate) mod project_home_confirm;
 pub mod project_home_starters;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod project_home_starters;
+#[cfg(feature = "test-support")]
+pub mod provider_accounts_view;
+#[cfg(not(feature = "test-support"))]
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
@@ -169,8 +173,9 @@ use crate::cli::{
     check_current_process_worktree_guard,
 };
 use crate::cloud_targets::{
-    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry, apply_saved_startup_target,
-    load_registry, resolve_registry_path, save_registry_atomic,
+    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry, EMPTY_REMOTE_HOSTS_MESSAGE,
+    RegistryLoadOutcome, apply_saved_startup_target, load_registry_checked, resolve_registry_path,
+    save_registry_atomic, uses_saved_startup_target,
 };
 use crate::composer::ComposerBuffer;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
@@ -1879,6 +1884,85 @@ impl PendingSessionArchiveRollback {
     }
 }
 
+pub(crate) fn normalize_session_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let norm = normalize_session_provider_id(registry, trimmed);
+    if norm.is_empty() || norm.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    Some(norm)
+}
+
+pub(crate) fn resolve_session_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    disabled_providers: &[String],
+    picker_has_catalog: bool,
+    enabled_provider_ids: &[String],
+    raw: &str,
+) -> Option<String> {
+    let norm = normalize_session_slash_provider(registry, raw)?;
+    if !picker_has_catalog {
+        return Some(norm);
+    }
+    if provider_accounts_view::is_provider_in_disabled_list(registry, &norm, disabled_providers) {
+        return None;
+    }
+    enabled_provider_ids
+        .iter()
+        .any(|id| normalize_session_provider_id(registry, id).eq_ignore_ascii_case(&norm))
+        .then_some(norm)
+}
+
+pub(crate) fn select_draft_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    disabled_providers: &[String],
+    candidates: &[Option<String>],
+) -> Option<String> {
+    for candidate in candidates.iter().flatten() {
+        let Some(norm) = normalize_session_slash_provider(registry, candidate) else {
+            continue;
+        };
+        if !provider_accounts_view::is_provider_in_disabled_list(
+            registry,
+            &norm,
+            disabled_providers,
+        ) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+pub(crate) fn apply_slash_commands_loaded(
+    active_connection: u64,
+    latest_request_seq: u64,
+    active_scope_key: &mut Option<String>,
+    msg_connection: u64,
+    msg_request_seq: u64,
+    msg_scope_key: &str,
+    result: Result<Vec<desk_protocol::SlashCommand>, String>,
+) -> Option<Vec<desk_protocol::SlashCommand>> {
+    if msg_connection != active_connection
+        || msg_request_seq != latest_request_seq
+        || active_scope_key.as_deref() != Some(msg_scope_key)
+    {
+        return None;
+    }
+    match result {
+        Ok(commands) => Some(commands),
+        Err(_) => {
+            *active_scope_key = None;
+            None
+        }
+    }
+}
+
 pub(crate) fn normalize_session_provider_id(
     registry: &desk_protocol::ProviderRegistry,
     id: &str,
@@ -2637,6 +2721,8 @@ pub struct DeskApp {
     connection_mode: ConnectionMode,
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
+    cloud_hosts_load_error: Option<String>,
+    pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
@@ -2727,6 +2813,7 @@ pub struct DeskApp {
     pub(crate) sessions_meta: HashMap<String, SessionModelMeta>,
     side_chat_sessions: HashSet<String>,
     slash_commands_scope_key: Option<String>,
+    slash_commands_request_seq: u64,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
@@ -2851,6 +2938,7 @@ pub struct DeskApp {
     display_lang: ui_components::nara::NaraDisplayLang,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
+    pending_restore_request: Option<(String, u64)>,
     theme_mode: ThemeMode,
     backend: Arc<BackendController>,
     bench: Arc<Mutex<BenchTracker>>,
@@ -2895,6 +2983,14 @@ enum RemoteAttachAttemptEvent {
     Failed(RemoteAttachFailure),
 }
 
+struct StartupWindowState {
+    initial_server_error: Option<String>,
+    initial_connection_mode: ConnectionMode,
+    initial_host_mode: Option<HostMode>,
+    initial_remote_attach_progress: Option<RemoteAttachProgress>,
+    startup_target_resolution_pending: Option<bool>,
+}
+
 impl DeskApp {
     pub fn has_project(&self, id: &str) -> bool {
         self.projects.iter().any(|p| p.id == id)
@@ -2924,14 +3020,107 @@ impl DeskApp {
 
     fn reload_cloud_hosts_registry(&mut self) {
         if let Some(path) = &self.cloud_registry_path {
-            self.cloud_hosts_registry = load_registry(path);
+            match load_registry_checked(path) {
+                RegistryLoadOutcome::Loaded(registry) => {
+                    self.cloud_hosts_registry = registry;
+                    let prev_err = self.cloud_hosts_load_error.take();
+                    if let Some(prev) = prev_err
+                        && self.action_notice.as_ref().is_some_and(|(m, _)| m == &prev)
+                    {
+                        self.action_notice = None;
+                    }
+                }
+                RegistryLoadOutcome::NotFound => {
+                    self.cloud_hosts_registry = CloudHostsRegistry::default();
+                    let prev_err = self.cloud_hosts_load_error.take();
+                    if let Some(prev) = prev_err
+                        && self.action_notice.as_ref().is_some_and(|(m, _)| m == &prev)
+                    {
+                        self.action_notice = None;
+                    }
+                }
+                RegistryLoadOutcome::Failed { path, reason } => {
+                    let msg = format!(
+                        "호스트 목록을 읽지 못했습니다 ({}): {reason}",
+                        path.display()
+                    );
+                    self.cloud_hosts_load_error = Some(msg.clone());
+                    self.action_notice = Some((msg, true));
+                }
+            }
         }
     }
 
-    fn persist_cloud_hosts_registry(&self) {
-        if let Some(path) = &self.cloud_registry_path {
-            let _ = save_registry_atomic(path, &self.cloud_hosts_registry);
+    fn persist_cloud_hosts_registry(&mut self) -> anyhow::Result<()> {
+        let Some(path) = self.cloud_registry_path.clone() else {
+            return Ok(());
+        };
+        if let RegistryLoadOutcome::Failed {
+            path: failed_path,
+            reason,
+        } = load_registry_checked(&path)
+        {
+            let msg = format!(
+                "호스트 목록을 읽지 못해 저장을 거부했습니다 ({}): {reason}",
+                failed_path.display()
+            );
+            self.cloud_hosts_load_error = Some(msg.clone());
+            anyhow::bail!("{msg}");
         }
+        if let Some(prev_err) = self.cloud_hosts_load_error.clone() {
+            anyhow::bail!("호스트 목록을 다시 불러온 뒤 저장해 주세요: {prev_err}");
+        }
+        save_registry_atomic(&path, &self.cloud_hosts_registry)
+    }
+
+    fn retry_from_server_error(&mut self, cx: &mut Context<Self>) {
+        if self.pending_startup_target_resolution {
+            self.reload_cloud_hosts_registry();
+            if let Some(err) = self.cloud_hosts_load_error.clone() {
+                self.server_error = Some(err);
+                cx.notify();
+                return;
+            }
+            if let Some(reg_path) = &self.cloud_registry_path {
+                let mut candidate_args = self.args.clone();
+                match apply_saved_startup_target(&mut candidate_args, &self.cloud_hosts_registry) {
+                    Ok(true) => {
+                        if let Err(err) = candidate_args.validate_mode() {
+                            let msg = format!(
+                                "호스트 목록을 적용하지 못했습니다 ({}): {err}",
+                                reg_path.display()
+                            );
+                            self.server_error = Some(msg);
+                            cx.notify();
+                            return;
+                        }
+                        self.pending_startup_target_resolution = false;
+                        self.server_error = None;
+                        self.args = candidate_args;
+                        self.start_remote_attach_retry(cx);
+                        return;
+                    }
+                    Ok(false) => {
+                        self.pending_startup_target_resolution = false;
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "호스트 목록을 읽지 못했습니다 ({}): {err}",
+                            reg_path.display()
+                        );
+                        self.cloud_hosts_load_error = Some(msg.clone());
+                        self.server_error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                self.pending_startup_target_resolution = false;
+            }
+        }
+        self.server_error = None;
+        self.backend.retry_discovery(self.args.clone());
+        cx.notify();
     }
 
     fn is_cloud_target_selected(&self) -> bool {
@@ -2979,12 +3168,19 @@ impl DeskApp {
                 return;
             }
         }
+        let prev_active_target = self.cloud_hosts_registry.active_target.clone();
+        self.cloud_hosts_registry.set_active_local();
+        if let Err(err) = self.persist_cloud_hosts_registry() {
+            self.cloud_hosts_registry.active_target = prev_active_target;
+            self.action_notice = Some((err.to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.pending_startup_target_resolution = false;
         self.remote_attach_attempt_gen
             .fetch_add(1, Ordering::AcqRel);
         self.remote_attach_progress = None;
         self.args = candidate_args.clone();
-        self.cloud_hosts_registry.set_active_local();
-        self.persist_cloud_hosts_registry();
         self.connection_mode = ConnectionMode::Local {
             is_standalone: false,
             identity: None,
@@ -3018,9 +3214,16 @@ impl DeskApp {
             cx.notify();
             return;
         }
-        self.args = candidate_args;
+        let prev_active_target = self.cloud_hosts_registry.active_target.clone();
         self.cloud_hosts_registry.set_active_cloud(&profile.id);
-        self.persist_cloud_hosts_registry();
+        if let Err(err) = self.persist_cloud_hosts_registry() {
+            self.cloud_hosts_registry.active_target = prev_active_target;
+            self.action_notice = Some((err.to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.pending_startup_target_resolution = false;
+        self.args = candidate_args;
         self.surface_state.forget_host_restart();
         self.action_notice = None;
         let backend = self.backend.clone();
@@ -3261,12 +3464,17 @@ impl DeskApp {
                             attach_port: port_val,
                             provider: None,
                             region: None,
+                            account_or_project: None,
                             gcp_project: None,
                             instance_name: None,
                         };
+                        let prev_registry = this.cloud_hosts_registry.clone();
                         this.cloud_hosts_registry.upsert_profile(profile);
                         this.cloud_hosts_registry.set_active_cloud("cloud-default");
-                        this.persist_cloud_hosts_registry();
+                        if let Err(err) = this.persist_cloud_hosts_registry() {
+                            this.cloud_hosts_registry = prev_registry;
+                            this.action_notice = Some((err.to_string(), true));
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -3303,7 +3511,7 @@ impl DeskApp {
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.text_secondary))
-                            .child("등록된 클라우드 서버가 없습니다. 아래 명령으로 GCP 서울 서버를 생성·등록하세요."),
+                            .child(EMPTY_REMOTE_HOSTS_MESSAGE),
                     )
                     .child(
                         div()
@@ -3327,7 +3535,7 @@ impl DeskApp {
                                 ));
                                 this.show_target_switcher_menu = false;
                                 this.action_notice = Some((
-                                    "클라우드 서버 구축 명령을 클립보드에 복사했습니다.".to_string(),
+                                    "원격 호스트 연결 명령을 클립보드에 복사했습니다.".to_string(),
                                     false,
                                 ));
                                 cx.notify();
@@ -3620,6 +3828,39 @@ impl DeskApp {
         initial_host_mode: Option<HostMode>,
         initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        Self::new_with_startup_state(
+            window,
+            cx,
+            args,
+            backend,
+            bench,
+            ui_rx,
+            StartupWindowState {
+                initial_server_error,
+                initial_connection_mode,
+                initial_host_mode,
+                initial_remote_attach_progress,
+                startup_target_resolution_pending: None,
+            },
+        )
+    }
+
+    fn new_with_startup_state(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        args: &Args,
+        backend: Arc<BackendController>,
+        bench: Arc<Mutex<BenchTracker>>,
+        ui_rx: async_channel::Receiver<BackendMsg>,
+        startup: StartupWindowState,
+    ) -> Self {
+        let StartupWindowState {
+            initial_server_error,
+            initial_connection_mode,
+            initial_host_mode,
+            initial_remote_attach_progress,
+            startup_target_resolution_pending,
+        } = startup;
         backend.adopt_initial_connection_mode(&initial_connection_mode);
         let client_slot = backend.shared_client_slot();
         let initial_is_standalone = matches!(
@@ -3875,6 +4116,23 @@ impl DeskApp {
                                 notice.to_string(),
                             )),
                         });
+                        return;
+                    }
+                    if !home_mode_for_send.load(Ordering::Acquire)
+                        && intent.content.start.is_none()
+                        && intent.content.files.is_empty()
+                        && intent.content.text.trim() == "/restore"
+                        && let thread_pane::chat_send::Chat::Existing(sid) = &intent.origin.chat
+                    {
+                        let _ = backend_for_send.ui_tx.try_send(BackendMsg::ChatSendFinished {
+                            request: intent.id,
+                            result: Ok(None),
+                        });
+                        let _ = backend_for_send
+                            .ui_tx
+                            .try_send(BackendMsg::OpenRestoreConfirm {
+                                session_id: sid.to_string(),
+                            });
                         return;
                     }
                     if home_mode_for_send.load(Ordering::Acquire)
@@ -4278,6 +4536,7 @@ impl DeskApp {
             &thread_pane,
             |this, _, _: &thread_pane::ModelPickerSelectionUpdated, cx| {
                 this.sync_thread_model_picker(cx);
+                this.refresh_thread_slash_commands(cx);
             },
         )
         .detach();
@@ -4293,6 +4552,7 @@ impl DeskApp {
                         .expect("draft_models_by_project")
                         .remove(pid);
                     this.sync_thread_model_picker(cx);
+                    this.refresh_thread_slash_commands(cx);
                 }
             },
         )
@@ -4968,6 +5228,8 @@ impl DeskApp {
         let diff_backend_reload = backend.clone();
         let diff_backend_refresh = backend.clone();
         let diff_backend_read = backend.clone();
+        let diff_backend_review = backend.clone();
+        let diff_backend_restore = backend.clone();
         let sid_for_diff_reload = session_slot.clone();
         let sid_for_diff_refresh = session_slot.clone();
         let diff_gen = Arc::new(AtomicU64::new(0));
@@ -5022,6 +5284,12 @@ impl DeskApp {
             );
             pane.set_browser_backend_context(diff_client_slot, diff_runtime_for_browser, cx);
             pane.set_workbench_client(initial_client, cx);
+            pane.set_on_send_review(Arc::new(move |sid, request_id, client_message_id, text| {
+                diff_backend_review.send_diff_review(sid, request_id, client_message_id, text);
+            }));
+            pane.set_on_restore_files(Arc::new(move |sid, connection_generation, req| {
+                diff_backend_restore.restore_session_files(sid, connection_generation, req);
+            }));
             pane
         });
 
@@ -5748,6 +6016,21 @@ impl DeskApp {
         let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
             this.sync_display_lang(cx);
         });
+        let cloud_registry_path = resolve_registry_path(args.home.as_deref());
+        let (cloud_hosts_registry, cloud_hosts_load_error) =
+            match cloud_registry_path.as_deref().map(load_registry_checked) {
+                Some(RegistryLoadOutcome::Loaded(registry)) => (registry, None),
+                Some(RegistryLoadOutcome::NotFound) | None => (CloudHostsRegistry::default(), None),
+                Some(RegistryLoadOutcome::Failed { path, reason }) => (
+                    CloudHostsRegistry::default(),
+                    Some(format!(
+                        "호스트 목록을 읽지 못했습니다 ({}): {reason}",
+                        path.display()
+                    )),
+                ),
+            };
+        let pending_startup_target_resolution = startup_target_resolution_pending
+            .unwrap_or_else(|| uses_saved_startup_target(args) && cloud_hosts_load_error.is_some());
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5769,11 +6052,10 @@ impl DeskApp {
             latest_gate: ConnectorGateState::default(),
             surface_state,
             connection_mode: initial_connection_mode,
-            cloud_registry_path: resolve_registry_path(args.home.as_deref()),
-            cloud_hosts_registry: resolve_registry_path(args.home.as_deref())
-                .as_deref()
-                .map(load_registry)
-                .unwrap_or_default(),
+            cloud_registry_path,
+            cloud_hosts_registry,
+            cloud_hosts_load_error: cloud_hosts_load_error.clone(),
+            pending_startup_target_resolution,
             show_target_switcher_menu: false,
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
@@ -5868,6 +6150,7 @@ impl DeskApp {
             sessions_meta: HashMap::new(),
             side_chat_sessions: HashSet::new(),
             slash_commands_scope_key: None,
+            slash_commands_request_seq: 0,
             project_defaults: HashMap::new(),
             project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
@@ -5965,7 +6248,7 @@ impl DeskApp {
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
-            action_notice: None,
+            action_notice: cloud_hosts_load_error.map(|msg| (msg, true)),
             pending_bot_composer_prefill: None,
             pending_new_project_starter: None,
             thread_pending_questions: Vec::new(),
@@ -6002,6 +6285,7 @@ impl DeskApp {
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
             diff_manual_override: None,
             diff_file_count: 0,
+            pending_restore_request: None,
             theme_mode: ThemeMode::Dark,
             backend: backend.clone(),
             bench: bench.clone(),
@@ -7447,6 +7731,7 @@ impl DeskApp {
         });
         self.thread_pane
             .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        self.sync_diff_pane_guard_context(cx);
         if let Some(round) = round {
             self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
             let tool_request = self.pending_tool_approvals_seq;
@@ -8691,7 +8976,33 @@ impl DeskApp {
         }
     }
 
+    fn sync_diff_pane_guard_context(&mut self, cx: &mut Context<Self>) {
+        let connection_generation = self.backend.connection_generation();
+        let connected = self.surface_state.connection.connected
+            && self.inbox_pane.read(cx).connection.is_live();
+        let (archived, read_only, turn_running) = {
+            let tp = self.thread_pane.read(cx);
+            (
+                tp.session_archived,
+                tp.session_autonomy == Some(ui_components::nara::NaraAutonomyLevel::ReadOnly),
+                is_active_turn_status(&tp.session_status),
+            )
+        };
+        self.diff_pane.update(cx, |pane, cx| {
+            if pane.set_session_guard_context(
+                connection_generation,
+                connected,
+                archived,
+                read_only,
+                turn_running,
+            ) {
+                cx.notify();
+            }
+        });
+    }
+
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
+        self.pending_restore_request = None;
         self.diff_gen.fetch_add(1, Ordering::Relaxed);
         self.files_gen.fetch_add(1, Ordering::Relaxed);
         self.git_status_gen.fetch_add(1, Ordering::Relaxed);
@@ -8745,6 +9056,7 @@ impl DeskApp {
         }
         self.backend.request_thread(sid.to_string(), t_gen);
         self.reload_session_queue(sid.to_string());
+        self.sync_diff_pane_guard_context(cx);
         self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
             Some(sid),
@@ -8773,13 +9085,42 @@ impl DeskApp {
         });
     }
 
-    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
+        let connection = self.quota_connection_generation.load(Ordering::Acquire);
+        let pane_provider = self.thread_pane.read(cx).selected_provider_id();
+        let disabled = &self.provider_accounts_state.disabled_providers;
         if let Some(sid) = self.active_session_id.clone() {
-            let key = format!("session:{sid}");
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_session_slash_commands(key, sid);
+            let raw_provider = pane_provider.or_else(|| {
+                self.session_providers_slot
+                    .lock()
+                    .expect("session_providers")
+                    .get(&sid)
+                    .cloned()
+            });
+            let picker_has_catalog = !self.picker_providers.is_empty();
+            let enabled_ids: Vec<String> = self
+                .enabled_picker_providers()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            let provider = raw_provider.as_deref().and_then(|p| {
+                resolve_session_slash_provider(
+                    &self.provider_registry,
+                    disabled,
+                    picker_has_catalog,
+                    &enabled_ids,
+                    p,
+                )
+            });
+            let key = format!("session:{sid}:{}", provider.as_deref().unwrap_or("default"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend
+                .load_session_slash_commands(connection, request_seq, key, sid, provider);
         } else if let Some(pid) = self
             .draft_project_slot
             .lock()
@@ -8787,24 +9128,71 @@ impl DeskApp {
             .clone()
             .or_else(|| self.active_project_id.clone())
         {
-            let provider = self
+            let draft_slot = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let draft_project = self
+                .draft_models_by_project
+                .lock()
+                .expect("draft_models_by_project")
+                .get(&pid)
+                .map(|m| m.provider.clone());
+            let project_default = self
                 .project_defaults
                 .get(&pid)
-                .and_then(|d| d.provider.clone())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "claude".to_string());
-            let key = format!("project:{pid}:{provider}");
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_project_slash_commands(key, pid, provider);
+                .and_then(|d| d.provider.clone());
+            let first_enabled = self
+                .enabled_picker_providers()
+                .first()
+                .map(|p| p.id.clone());
+            let provider = select_draft_slash_provider(
+                &self.provider_registry,
+                disabled,
+                &[draft_slot, draft_project, project_default, first_enabled],
+            );
+            let key = format!("project:{pid}:{}", provider.as_deref().unwrap_or("all"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend
+                .load_project_slash_commands(connection, request_seq, key, pid, provider);
         } else {
-            let key = "global".to_string();
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_global_slash_commands(key, None);
+            let draft_slot = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let draft_home = self
+                .draft_home_model
+                .lock()
+                .expect("draft_home_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let provider = select_draft_slash_provider(
+                &self.provider_registry,
+                disabled,
+                &[draft_slot, draft_home],
+            );
+            let key = format!("global:{}", provider.as_deref().unwrap_or("all"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend
+                .load_global_slash_commands(connection, request_seq, key, provider);
         }
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_slash_commands(Vec::new(), cx);
+        });
     }
 
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
@@ -9555,6 +9943,8 @@ impl DeskApp {
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
+                pane.set_completion_checks_available(false, cx);
+                pane.set_session_completion_check_usage(None, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
                 pane.clear_side_chat_submit_lock(None, None, None, cx);
@@ -9771,6 +10161,12 @@ impl DeskApp {
             } => {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
+                self.slash_commands_scope_key = None;
+                self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_slash_commands(Vec::new(), cx);
+                });
+                self.sync_thread_side_chat_context(cx);
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
@@ -10090,6 +10486,7 @@ impl DeskApp {
                 self.surface_state.on_heartbeat_missed();
                 let is_connected = self.surface_state.connection.connected;
                 if !is_connected {
+                    self.pending_restore_request = None;
                     self.factory_stop
                         .update(cx, |control, cx| control.lost_transport(cx));
                     self.settings_pane
@@ -10105,6 +10502,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_diff_pane_guard_context(cx);
                 self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -10205,6 +10603,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_diff_pane_guard_context(cx);
                 self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -10294,8 +10693,7 @@ impl DeskApp {
                 {
                     self.start_remote_attach_retry(cx);
                 } else {
-                    self.backend.retry_discovery(self.args.clone());
-                    cx.notify();
+                    self.retry_from_server_error(cx);
                 }
             }
             BackendMsg::SwitchToLocalTarget => {
@@ -10827,10 +11225,21 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SlashCommandsLoaded {
+                connection,
+                request_seq,
                 scope_key,
-                commands,
+                result,
             } => {
-                if self.slash_commands_scope_key.as_deref() == Some(scope_key.as_str()) {
+                let active_connection = self.quota_connection_generation.load(Ordering::Acquire);
+                if let Some(commands) = apply_slash_commands_loaded(
+                    active_connection,
+                    self.slash_commands_request_seq,
+                    &mut self.slash_commands_scope_key,
+                    connection,
+                    request_seq,
+                    &scope_key,
+                    result,
+                ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.set_slash_commands(commands, cx);
                     });
@@ -11778,6 +12187,12 @@ impl DeskApp {
                 self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
+                self.slash_commands_scope_key = None;
+                self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_slash_commands(Vec::new(), cx);
+                });
+                self.sync_thread_side_chat_context(cx);
                 self.resolved_inbox.clear();
                 self.last_snapshot_inbox.clear();
                 self.last_resolved_inbox_seq = 0;
@@ -11940,6 +12355,7 @@ impl DeskApp {
                     pane.connection.see_server(server);
                     pane.finish_recheck(round, result, apply_tools)
                 });
+                self.sync_diff_pane_guard_context(cx);
                 if changed {
                     self.recalculate_confirm_counts(cx);
                     cx.notify();
@@ -12269,6 +12685,7 @@ impl DeskApp {
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
+                        self.sync_diff_pane_guard_context(cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -13072,6 +13489,61 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::DiffReviewSent {
+                session_id,
+                request_id,
+                result,
+            } => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.finish_review_send(&session_id, request_id, result, cx);
+                });
+            }
+            BackendMsg::SessionFilesRestored {
+                session_id,
+                connection_generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str())
+                    && self.backend.connection_generation() == connection_generation
+                {
+                    self.diff_manual_override = Some(true);
+                    self.right_panel.set_diff_open(true);
+                }
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.finish_restore_files(&session_id, connection_generation, result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenRestoreConfirm { session_id } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                self.diff_manual_override = Some(true);
+                self.right_panel.set_diff_open(true);
+                self.sync_diff_pane_guard_context(cx);
+                let pending_hydration =
+                    self.hydration.pending_diff_session_id.as_deref() == Some(session_id.as_str());
+                let needs_load = self.diff_pane.update(cx, |pane, cx| {
+                    pane.set_tab(InspectorTab::Changes, cx);
+                    pending_hydration
+                        || pane.loading
+                        || pane.displayed_session_id.as_deref() != Some(session_id.as_str())
+                        || pane.files.is_empty()
+                });
+                if needs_load {
+                    self.pending_restore_request =
+                        Some((session_id, self.backend.connection_generation()));
+                    if pending_hydration || !self.diff_pane.read(cx).loading {
+                        self.hydrate_diff_if_needed(cx);
+                    }
+                } else {
+                    self.pending_restore_request = None;
+                    self.diff_pane.update(cx, |pane, cx| {
+                        pane.request_restore_all(cx);
+                    });
+                }
+                cx.notify();
+            }
             BackendMsg::DiffLoaded {
                 session_id,
                 generation,
@@ -13085,7 +13557,7 @@ impl DeskApp {
                 match result {
                     Ok(diff) => {
                         let (changed_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
-                            pane.apply_result(session_id, diff);
+                            pane.apply_result(session_id.clone(), diff);
                             let cc = pane.changed_files().len();
                             let lc = pane.line_count;
                             cx.notify();
@@ -13097,6 +13569,23 @@ impl DeskApp {
                             self.diff_manual_override,
                             changed_count,
                         ));
+                        self.sync_diff_pane_guard_context(cx);
+                        let should_open_restore = self
+                            .pending_restore_request
+                            .as_ref()
+                            .is_some_and(|(pending_sid, pending_gen)| {
+                                pending_sid == &session_id
+                                    && *pending_gen == self.backend.connection_generation()
+                            });
+                        if should_open_restore {
+                            self.pending_restore_request = None;
+                            self.diff_manual_override = Some(true);
+                            self.right_panel.set_diff_open(true);
+                            self.diff_pane.update(cx, |pane, cx| {
+                                pane.set_tab(InspectorTab::Changes, cx);
+                                pane.request_restore_all(cx);
+                            });
+                        }
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
@@ -13104,9 +13593,24 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
+                        let should_open_restore = self
+                            .pending_restore_request
+                            .as_ref()
+                            .is_some_and(|(pending_sid, pending_gen)| {
+                                pending_sid == &session_id
+                                    && *pending_gen == self.backend.connection_generation()
+                            });
+                        if should_open_restore {
+                            self.pending_restore_request = None;
+                        }
                         self.diff_pane.update(cx, |pane, cx| {
                             pane.loading = false;
-                            pane.error_message = Some(err);
+                            pane.error_message = Some(err.clone());
+                            pane.restore.cancel_confirm();
+                            if should_open_restore {
+                                pane.restore.notice =
+                                    Some(diff_pane::restore::RestoreNoticeKind::Error(err));
+                            }
                             cx.notify();
                         });
                     }
@@ -14400,6 +14904,7 @@ impl DeskApp {
                 }
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
                 }
             }
             BackendMsg::SessionModelPatchFailed {
@@ -14430,6 +14935,7 @@ impl DeskApp {
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.error_message = Some(message);
@@ -18059,6 +18565,13 @@ impl DeskApp {
         self.task_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
+        let cc_available = desk_protocol::is_capability_available(
+            caps_for_panes.as_ref(),
+            desk_protocol::CapabilityId::SessionsCompletionChecks,
+        );
+        self.thread_pane.update(cx, |p, cx| {
+            p.set_completion_checks_available(cc_available, cx);
+        });
         self.workflow_modal.update(cx, |m, cx| {
             m.set_capabilities(caps_for_panes.clone(), cx);
         });
@@ -18455,8 +18968,6 @@ impl DeskApp {
         self.project_defaults = project_defaults;
         self.project_paths = project_paths;
         self.sync_pane_workspace_roots(cx);
-        self.sync_thread_side_chat_context(cx);
-        self.refresh_thread_slash_commands(cx);
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
                 self.resolve_workspace_context_for_session(&active_sid);
@@ -18492,6 +19003,7 @@ impl DeskApp {
                     }
                 });
             }
+            self.sync_diff_pane_guard_context(cx);
             if prev_running && !now_running {
                 should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
@@ -18570,6 +19082,8 @@ impl DeskApp {
             self.bench.lock().expect("bench").update_seq(seq);
         }
         self.workflow_records = state.snapshot.map(Into::into).unwrap_or_default();
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         cx.notify();
     }
 }
@@ -18860,26 +19374,26 @@ impl DeskApp {
     }
 
     fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
-        let (tokens, context_usage) = self
+        let (tokens, context_usage, check_usage) = self
             .active_session_id
             .as_deref()
             .map(|sid| {
                 let tokens = self
                     .status_bar_session_usage_cache
                     .latest_context_tokens(sid);
-                let context_usage = self
-                    .status_bar_session_usage_cache
-                    .get(sid)
-                    .and_then(|summary| summary.context_usage.clone());
-                (tokens, context_usage)
+                let summary = self.status_bar_session_usage_cache.get(sid);
+                let context_usage = summary.and_then(|s| s.context_usage.clone());
+                let check_usage = summary.and_then(|s| s.completion_checks.clone());
+                (tokens, context_usage, check_usage)
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
         self.thread_pane.update(cx, |pane, cx| {
             let stale = self
                 .active_session_id
                 .as_ref()
                 .is_some_and(|id| self.status_bar_session_usage_cache.is_stale(id));
             pane.set_session_context_usage(tokens, context_usage, stale, cx);
+            pane.set_session_completion_check_usage(check_usage, cx);
         });
     }
 
@@ -19453,8 +19967,7 @@ impl DeskApp {
                 cx.notify();
             });
             self.thread_pane.update(cx, |pane, cx| {
-                pane.display_lang = resolved;
-                cx.notify();
+                pane.set_display_lang(resolved, cx);
             });
             cx.notify();
         }
@@ -20232,10 +20745,20 @@ impl DeskApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(danger_fg)
-                            .child(format!(
-                                "Nara 서버 연결 오류: {}",
-                                crate::banners::format_connection_error_ko(err)
-                            )),
+                            .child(
+                                if self
+                                    .cloud_hosts_load_error
+                                    .as_deref()
+                                    .is_some_and(|reg_err| reg_err == err)
+                                {
+                                    err.to_string()
+                                } else {
+                                    format!(
+                                        "Nara 서버 연결 오류: {}",
+                                        crate::banners::format_connection_error_ko(err)
+                                    )
+                                },
+                            ),
                     ),
             )
             .child(
@@ -20251,9 +20774,7 @@ impl DeskApp {
                     .flex_shrink_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.server_error = None;
-                        this.backend.retry_discovery(this.args.clone());
-                        cx.notify();
+                        this.retry_from_server_error(cx);
                     }))
                     .child("다시 연결"),
             )
@@ -25991,18 +26512,9 @@ impl Render for DeskApp {
             });
 
         if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
-            let backend = self.backend.clone();
             let ui_tx = self.backend.ui_tx.clone();
-            let args = self.args.clone();
-            let is_remote = self.args.is_remote_mode()
-                || self.args.remote_ssh.is_some()
-                || self.connection_mode.is_remote();
             move || {
-                if is_remote {
-                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-                } else {
-                    backend.retry_discovery(args.clone());
-                }
+                let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
             }
         }) {
             workspace_col = workspace_col.child(banner);
@@ -26841,10 +27353,25 @@ pub fn run() -> Result<()> {
         println!("sent={sent}");
         return Ok(());
     }
-    if let Some(reg_path) = resolve_registry_path(args.home.as_deref()) {
-        let startup_reg = load_registry(&reg_path);
-        if apply_saved_startup_target(&mut args, &startup_reg) {
-            args.validate_mode()?;
+    let mut startup_registry_error: Option<String> = None;
+    let mut startup_target_resolution_pending = false;
+    if uses_saved_startup_target(&args)
+        && let Some(reg_path) = resolve_registry_path(args.home.as_deref())
+    {
+        match load_registry_checked(&reg_path) {
+            RegistryLoadOutcome::Loaded(startup_reg) => {
+                if apply_saved_startup_target(&mut args, &startup_reg)? {
+                    args.validate_mode()?;
+                }
+            }
+            RegistryLoadOutcome::NotFound => {}
+            RegistryLoadOutcome::Failed { path, reason } => {
+                startup_target_resolution_pending = true;
+                startup_registry_error = Some(format!(
+                    "호스트 목록을 읽지 못했습니다 ({}): {reason}",
+                    path.display()
+                ));
+            }
         }
     }
     let runtime = Arc::new(
@@ -26855,13 +27382,6 @@ pub fn run() -> Result<()> {
     );
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
-    let resolved = remote_attach::resolve_startup_with_autostart(
-        &runtime,
-        &args,
-        Some(ui_tx.clone()),
-        |_| {},
-        || resolve_connection_sync(&runtime, &args, Some(ui_tx.clone())),
-    )?;
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         app_started_at,
         args.bench_report.clone(),
@@ -26869,7 +27389,7 @@ pub fn run() -> Result<()> {
     )));
 
     let backend = Arc::new(
-        BackendController::new(runtime, ui_tx)
+        BackendController::new(runtime.clone(), ui_tx.clone())
             .with_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref())),
     );
 
@@ -26886,85 +27406,105 @@ pub fn run() -> Result<()> {
         initial_connection_mode,
         initial_host_mode,
         initial_remote_attach_progress,
-    ) = match resolved {
-        StartupBootstrapOutcome::RemoteConnected(attached) => {
-            bench.lock().expect("bench").mark_auto_discovered(false);
-            backend.set_remote_tunnel(Some(attached.tunnel));
-            let mode = ConnectionMode::Remote {
-                destination: attached.destination,
-                instance_id: attached.instance_id,
-                local_port: attached.local_port,
-            };
-            backend.connect_client_with_mode(attached.client, mode.clone());
-            (None, mode, attached.host_mode, None)
-        }
-        StartupBootstrapOutcome::RemoteFailed(failure) => {
-            if args.bench_report.is_some() {
-                bail!(
-                    "Remote attach failed for {}: {}",
-                    failure.destination,
-                    failure.reason
-                );
+    ) = if let Some(err) = startup_registry_error {
+        (
+            Some(err),
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+            None,
+            None,
+        )
+    } else {
+        let resolved = remote_attach::resolve_startup_with_autostart(
+            &runtime,
+            &args,
+            Some(ui_tx.clone()),
+            |_| {},
+            || resolve_connection_sync(&runtime, &args, Some(ui_tx.clone())),
+        )?;
+        match resolved {
+            StartupBootstrapOutcome::RemoteConnected(attached) => {
+                bench.lock().expect("bench").mark_auto_discovered(false);
+                backend.set_remote_tunnel(Some(attached.tunnel));
+                let mode = ConnectionMode::Remote {
+                    destination: attached.destination,
+                    instance_id: attached.instance_id,
+                    local_port: attached.local_port,
+                };
+                backend.connect_client_with_mode(attached.client, mode.clone());
+                (None, mode, attached.host_mode, None)
             }
-            let destination = failure.destination.clone();
-            let local_port = failure.local_port.unwrap_or(0);
-            let progress = failure.to_progress();
-            (
-                None,
-                ConnectionMode::Remote {
-                    destination,
-                    instance_id: String::new(),
-                    local_port,
-                },
-                None,
-                Some(progress),
-            )
-        }
-        StartupBootstrapOutcome::Local(local_resolved) => match local_resolved {
-            ResolvedConnection::Connected(conn) => {
-                bench
-                    .lock()
-                    .expect("bench")
-                    .mark_auto_discovered(conn.auto_discovered);
-                backend.set_managed_server_supervised(conn.managed_server, args.clone());
-                backend.set_remote_tunnel(conn.remote_tunnel);
-                backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
-                (None, conn.connection_mode, conn.initial_host_mode, None)
-            }
-            ResolvedConnection::DiscoveryFailed { error } => {
+            StartupBootstrapOutcome::RemoteFailed(failure) => {
                 if args.bench_report.is_some() {
-                    bail!("No running Nara server found: {error}");
+                    bail!(
+                        "Remote attach failed for {}: {}",
+                        failure.destination,
+                        failure.reason
+                    );
                 }
-                (
-                    Some(error),
-                    ConnectionMode::Local {
-                        is_standalone: false,
-                        identity: None,
-                    },
-                    None,
-                    None,
-                )
-            }
-            ResolvedConnection::RemoteAttachFailed { destination, error } => {
-                if args.bench_report.is_some() {
-                    bail!("Remote attach failed for {destination}: {error}");
-                }
-                let remote_port = (args.remote_attach_port != 0).then_some(args.remote_attach_port);
-                let progress =
-                    RemoteAttachFailure::from_message(&destination, None, remote_port, error)
-                        .to_progress();
+                let destination = failure.destination.clone();
+                let local_port = failure.local_port.unwrap_or(0);
+                let progress = failure.to_progress();
                 (
                     None,
                     ConnectionMode::Remote {
                         destination,
                         instance_id: String::new(),
-                        local_port: 0,
+                        local_port,
                     },
                     None,
                     Some(progress),
                 )
             }
-        },
+            StartupBootstrapOutcome::Local(local_resolved) => match local_resolved {
+                ResolvedConnection::Connected(conn) => {
+                    bench
+                        .lock()
+                        .expect("bench")
+                        .mark_auto_discovered(conn.auto_discovered);
+                    backend.set_managed_server_supervised(conn.managed_server, args.clone());
+                    backend.set_remote_tunnel(conn.remote_tunnel);
+                    backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
+                    (None, conn.connection_mode, conn.initial_host_mode, None)
+                }
+                ResolvedConnection::DiscoveryFailed { error } => {
+                    if args.bench_report.is_some() {
+                        bail!("No running Nara server found: {error}");
+                    }
+                    (
+                        Some(error),
+                        ConnectionMode::Local {
+                            is_standalone: false,
+                            identity: None,
+                        },
+                        None,
+                        None,
+                    )
+                }
+                ResolvedConnection::RemoteAttachFailed { destination, error } => {
+                    if args.bench_report.is_some() {
+                        bail!("Remote attach failed for {destination}: {error}");
+                    }
+                    let remote_port =
+                        (args.remote_attach_port != 0).then_some(args.remote_attach_port);
+                    let progress =
+                        RemoteAttachFailure::from_message(&destination, None, remote_port, error)
+                            .to_progress();
+                    (
+                        None,
+                        ConnectionMode::Remote {
+                            destination,
+                            instance_id: String::new(),
+                            local_port: 0,
+                        },
+                        None,
+                        Some(progress),
+                    )
+                }
+            },
+        }
     };
 
     let backend_for_quit = backend.clone();
@@ -27020,17 +27560,22 @@ pub fn run() -> Result<()> {
                         bench_for_frame.lock().expect("bench").mark_window_open();
                     });
                     cx.new(|cx| {
-                        DeskApp::new(
+                        DeskApp::new_with_startup_state(
                             window,
                             cx,
                             &args_clone,
                             backend_win,
                             bench_win,
                             ui_rx,
-                            initial_server_error,
-                            initial_connection_mode,
-                            initial_host_mode,
-                            initial_remote_attach_progress,
+                            StartupWindowState {
+                                initial_server_error,
+                                initial_connection_mode,
+                                initial_host_mode,
+                                initial_remote_attach_progress,
+                                startup_target_resolution_pending: Some(
+                                    startup_target_resolution_pending,
+                                ),
+                            },
                         )
                     })
                 },
@@ -30291,6 +30836,7 @@ mod tests {
             turns: 4,
             latest_turn_context_tokens: None,
             context_usage: None,
+            completion_checks: None,
         };
         let today_usage = TokenCountsSummary {
             total_tokens: 1_250_000,
@@ -30541,6 +31087,7 @@ mod tests {
                 turns: 1,
                 latest_turn_context_tokens: None,
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let missing_ctx = ctx_cache.latest_context_tokens("missing-context-large-cumulative");
@@ -30566,6 +31113,7 @@ mod tests {
                 turns: 10,
                 latest_turn_context_tokens: Some(30_000),
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -30591,6 +31139,7 @@ mod tests {
                 turns: 1,
                 latest_turn_context_tokens: Some(165_000),
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
@@ -30616,6 +31165,7 @@ mod tests {
                 turns: 11,
                 latest_turn_context_tokens: None,
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let omitted_after_update = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -30650,6 +31200,7 @@ mod tests {
             turns: 1,
             latest_turn_context_tokens: None,
             context_usage: None,
+            completion_checks: None,
         };
         assert_eq!(estimate_latest_turn_context_tokens(&legacy_or_agy), None);
 
@@ -32002,6 +32553,7 @@ mod tests {
         let caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items,
+            ..Default::default()
         };
 
         let hs_missing = collect_unavailable_capabilities(
@@ -33829,6 +34381,117 @@ mod tests {
                 Some(NaraAutonomyLevel::Full),
             ),
             Some(NaraAutonomyLevel::Full)
+        );
+    }
+
+    #[test]
+    fn slash_commands_loaded_drops_stale_seq_old_connection_and_clears_key_on_error() {
+        let cmd = |name: &str| desk_protocol::SlashCommand {
+            name: name.to_string(),
+            description: String::new(),
+            kind: desk_protocol::SlashCommandKind::Command,
+            provider: None,
+            argument_hint: None,
+        };
+
+        let mut scope = Some("project:p1:alpha".to_string());
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                2,
+                1,
+                "project:p1:alpha",
+                Ok(vec![cmd("stale-a")]),
+            ),
+            None
+        );
+        assert_eq!(scope.as_deref(), Some("project:p1:alpha"));
+
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                1,
+                3,
+                "project:p1:alpha",
+                Ok(vec![cmd("old-conn")]),
+            ),
+            None
+        );
+        assert_eq!(scope.as_deref(), Some("project:p1:alpha"));
+
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                2,
+                3,
+                "project:p1:alpha",
+                Err("network error".to_string()),
+            ),
+            None
+        );
+        assert_eq!(scope, None);
+
+        let mut scope_ok = Some("project:p1:alpha".to_string());
+        let loaded = apply_slash_commands_loaded(
+            2,
+            4,
+            &mut scope_ok,
+            2,
+            4,
+            "project:p1:alpha",
+            Ok(vec![cmd("fresh-a")]),
+        )
+        .expect("latest matching response");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "fresh-a");
+    }
+
+    #[test]
+    fn draft_slash_provider_skips_auto_and_disabled_candidates() {
+        let registry = desk_protocol::ProviderRegistry::default();
+        let disabled = vec!["alpha".to_string()];
+        assert_eq!(
+            select_draft_slash_provider(
+                &registry,
+                &disabled,
+                &[
+                    Some("auto".to_string()),
+                    Some("alpha".to_string()),
+                    Some("beta".to_string()),
+                ],
+            ),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            select_draft_slash_provider(
+                &registry,
+                &disabled,
+                &[Some("AUTO".to_string()), Some("alpha".to_string())],
+            ),
+            None
+        );
+        let enabled_ids = vec!["beta".to_string()];
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &enabled_ids, "alpha"),
+            None
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &enabled_ids, "beta"),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, false, &[], "alpha"),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &[], "alpha"),
+            None
         );
     }
 }

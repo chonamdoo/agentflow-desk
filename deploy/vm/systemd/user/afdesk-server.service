@@ -11,6 +11,7 @@ Type=simple
 UMask=0022
 WorkingDirectory=/home/afdesk
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=AF_BIN=/usr/local/bin/af
 Environment=AFDESK_HEADLESS_HOST=1
 Environment=AFDESK_TAILSCALE_MOBILE=1
 Environment=AFDESK_HOST_MODE_FILE=/run/afdesk/mode

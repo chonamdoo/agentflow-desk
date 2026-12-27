@@ -51,6 +51,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         version: "0.7.10-ts".to_string(),
         host_mode: HostMode::Normal,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-ts-serve".to_string(),
         legacy_upstream: None,
         shadow_log: None,

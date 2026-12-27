@@ -705,6 +705,15 @@ pub async fn handle(
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
         let lsp_patch = body.get("lsp").cloned();
+        let desktop_patch = body.get("desktop").is_some();
+        let power_gate_for_write = desktop_patch
+            .then(|| {
+                ctx.server_state
+                    .as_ref()
+                    .map(|srv| std::sync::Arc::clone(&srv.power_gate))
+                    .or_else(|| ctx.state.power_gate())
+            })
+            .flatten();
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_scope = scope.clone();
         let saves_usage = body.get("usage").is_some();
@@ -731,6 +740,9 @@ pub async fn handle(
                 &body,
                 writer,
             )?;
+            if let Some(pg) = power_gate_for_write {
+                pg.sync_keep_awake_from_settings(&data_dir_for_write);
+            }
             crate::skill_evaluation::notify_settings_changed(
                 &data_dir_for_write,
                 db,

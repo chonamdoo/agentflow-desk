@@ -1382,6 +1382,7 @@ mod wave2_2368_protocol {
         let mut caps = Capabilities {
             schema: 1,
             items: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         assert!(!is_capability_available(
             None,
@@ -2072,4 +2073,59 @@ fn refusal_message_returns_sanitized_server_reason_for_refusal_statuses() {
             "{status}"
         );
     }
+}
+
+#[test]
+fn restore_files_request_validation_and_wire_json() {
+    use desk_protocol::{RestoreFilesRequest, RestoreFilesResponse};
+
+    let baseline = RestoreFilesRequest::for_session_baseline(vec![]);
+    assert!(baseline.is_valid());
+    assert_eq!(
+        serde_json::to_value(&baseline).unwrap(),
+        serde_json::json!({ "index": 0 })
+    );
+    let turn_req = RestoreFilesRequest::for_turn("turn-3".into(), vec!["src/lib.rs".into()]);
+    assert!(turn_req.is_valid());
+    assert_eq!(
+        serde_json::to_value(&turn_req).unwrap(),
+        serde_json::json!({ "turnId": "turn-3", "paths": ["src/lib.rs"] })
+    );
+    assert!(
+        !RestoreFilesRequest {
+            turn_id: Some("t1".into()),
+            index: Some(0),
+            paths: vec![],
+        }
+        .is_valid()
+    );
+    assert!(
+        !RestoreFilesRequest {
+            turn_id: None,
+            index: None,
+            paths: vec![],
+        }
+        .is_valid()
+    );
+    assert!(!RestoreFilesRequest::for_turn("   ".into(), vec!["src/lib.rs".into()]).is_valid());
+    assert!(
+        !RestoreFilesRequest {
+            turn_id: None,
+            index: Some((i64::MAX as u64) + 1),
+            paths: vec!["src/lib.rs".into()],
+        }
+        .is_valid()
+    );
+    assert!(!RestoreFilesRequest::for_session_baseline(vec!["  ".into()]).is_valid());
+    let resp: RestoreFilesResponse = serde_json::from_value(serde_json::json!({
+        "index": 1,
+        "restored": ["src/lib.rs"],
+        "deleted": ["src/new.rs"],
+        "lessonCaptureFailed": false
+    }))
+    .unwrap();
+    assert_eq!(resp.index, 1);
+    assert_eq!(resp.restored, vec!["src/lib.rs"]);
+    assert_eq!(resp.deleted, vec!["src/new.rs"]);
+    assert!(!resp.lesson_capture_failed);
 }

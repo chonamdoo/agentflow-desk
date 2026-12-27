@@ -88,6 +88,7 @@ impl Fixture {
                 instance_id: "login-dirs-e2e".to_string(),
                 attach_port: None,
                 headless_host: true,
+                enable_ssh_attach: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },

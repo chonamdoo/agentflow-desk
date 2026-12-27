@@ -250,6 +250,7 @@ async fn human_checks_ask_differs_photo_ask_fix_dedup_and_bot_forbidden() {
         instance_id: "hc-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -546,6 +547,7 @@ async fn human_checks_disabled_double_slash_mobile_scope_stale_ask_fix_and_tampe
         instance_id: "hc-sec".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

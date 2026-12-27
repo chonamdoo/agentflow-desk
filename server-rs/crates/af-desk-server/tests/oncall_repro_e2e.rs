@@ -125,6 +125,7 @@ async fn spawn_server_with_root_on(
         host_mode,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: format!("inst-oncall-{label}"),
         legacy_upstream: None,
         shadow_log: None,

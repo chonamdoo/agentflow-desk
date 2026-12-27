@@ -55,6 +55,7 @@ fn test_config(data_dir: PathBuf, lock_home: PathBuf) -> Config {
         instance_id: "role-policy-e2e".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

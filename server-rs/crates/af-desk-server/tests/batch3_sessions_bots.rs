@@ -90,6 +90,7 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
         instance_id: "batch3-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -464,6 +465,7 @@ async fn c02_3_archived_worker_rejects_writes_with_409_distinguished_from_pm_409
         instance_id: "c02-archived-worker-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

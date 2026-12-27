@@ -59,6 +59,7 @@ impl TestServer {
             host_mode: HostMode::Normal,
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: format!("inst-direct-binding-{label}"),
             legacy_upstream: None,
             shadow_log: None,
@@ -1093,6 +1094,7 @@ impl TestServer {
             host_mode: HostMode::Normal,
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: format!("inst-direct-e2e-{label}"),
             legacy_upstream: None,
             shadow_log: None,
@@ -3124,9 +3126,7 @@ fn seed_direct_api_http_mcp_install(
             .iter()
             .map(|name| {
                 let desc = if *name == "lookup_ticket" {
-                    af_redact::redact_sensitive_text(&format!(
-                        "Look up a ticket ({TEST_MCP_VAULT_SECRET})"
-                    ))
+                    "Look up a ticket ([REDACTED])".to_string()
                 } else {
                     "approved".to_string()
                 };

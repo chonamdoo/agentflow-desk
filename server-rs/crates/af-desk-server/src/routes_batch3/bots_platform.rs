@@ -4744,6 +4744,10 @@ pub async fn handle(
         return handle_rooms_route(method, sub, ctx, &q).await;
     }
 
+    if let Some(resp) = crate::bot_knowledge_folder::handle_registry_route(method, sub, ctx).await {
+        return Some(resp);
+    }
+
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
             let include_archived = q
@@ -8000,6 +8004,17 @@ async fn handle_bot_subroute(
             ctx,
         )
         .await
+    {
+        return Some(resp);
+    }
+
+    if let Some(resp) = crate::bot_knowledge_folder::handle_bot_knowledge_folder_route(
+        bot_id.clone(),
+        tail,
+        method,
+        ctx,
+    )
+    .await
     {
         return Some(resp);
     }

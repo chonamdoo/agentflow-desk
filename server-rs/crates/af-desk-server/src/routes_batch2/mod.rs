@@ -231,6 +231,9 @@ pub async fn try_handle_batch2(
     if trimmed == "/policy/evaluate" && *method == Method::POST {
         return Some(evaluate_policy(ctx).await);
     }
+    if trimmed == "/diagnostics/harness" && matches!(*method, Method::GET | Method::HEAD) {
+        return Some(crate::turn_budget_diagnostics::handle_http(ctx).await);
+    }
     if trimmed.starts_with("/af/")
         && let Some(refusal) =
             crate::features::af_cli::access::refuse(method, trimmed, &ctx.as_af()).await

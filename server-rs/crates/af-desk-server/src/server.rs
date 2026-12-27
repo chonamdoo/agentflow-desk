@@ -834,6 +834,9 @@ impl ServerState {
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
+        if let Some(dir) = &data_dir {
+            power_gate.sync_keep_awake_from_settings(dir);
+        }
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
@@ -907,9 +910,7 @@ impl ServerState {
         if let Some(bin) = test_tailscale_bin {
             tailscale_serve.set_test_binary(Some(bin));
         }
-        let ssh_attach_enabled = config.headless_host
-            && matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
-            && config.legacy_upstream.is_none();
+        let ssh_attach_enabled = config.ssh_attach_enabled();
         if ssh_attach_enabled {
             if let Some(manager) = &qa_browser {
                 manager.protect_port(config.effective_attach_port());
@@ -1349,6 +1350,7 @@ impl ServerState {
             );
         }
         state.af_cli_probe.spawn_refresh();
+        tokio::task::spawn_blocking(crate::capability::prewarm_host_capability_probes);
         if state.config.host_mode == HostMode::Normal
             && state.config.legacy_upstream.is_none()
             && let (Some(db), Some(data_dir)) = (state.db.clone(), state.data_dir.clone())
@@ -1383,12 +1385,7 @@ impl ServerState {
     }
 
     async fn start_ssh_attach(state: &Arc<Self>) -> Result<(), std::io::Error> {
-        let allow_ssh_attach = state.config.headless_host
-            && matches!(
-                state.config.host_mode,
-                HostMode::Normal | HostMode::BootHold
-            )
-            && state.config.legacy_upstream.is_none();
+        let allow_ssh_attach = state.config.ssh_attach_enabled();
         if !allow_ssh_attach {
             return Ok(());
         }
@@ -4056,6 +4053,12 @@ async fn handle_http_request(
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
     };
+    let mobile_account_mgmt_check = || -> bool {
+        state
+            .data_dir
+            .as_deref()
+            .is_some_and(af_desk_db::read_mobile_allow_account_management_from_dir)
+    };
     let attach_check = |token: &str| state.ssh_attach.verify_cookie_token(token);
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
@@ -4063,6 +4066,7 @@ async fn handle_http_request(
             live_surface_ticket: Some(&live_surface_ticket_check),
             cds_bearer: Some(&cds_check),
             attach_cookie: Some(&attach_check),
+            mobile_account_management: Some(&mobile_account_mgmt_check),
         }
     } else if state.upstream.is_none() {
         AuthVerifiers {
@@ -4070,6 +4074,7 @@ async fn handle_http_request(
             live_surface_ticket: None,
             cds_bearer: None,
             attach_cookie: Some(&attach_check),
+            mobile_account_management: None,
         }
     } else {
         AuthVerifiers::default()
@@ -4808,6 +4813,7 @@ fn qa_artifact_too_large_response(
 }
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
+    let af_cli_caps = state.af_cli_probe.cached_summary();
     ProbeCtx::new(Some(&*state.computer_use))
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(
@@ -4845,7 +4851,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         )
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
-        .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
+        .with_af_cli_capabilities(af_cli_caps)
+        .with_af_available(crate::capability::af_cli_available(af_cli_caps))
+        .with_landlock_abi(crate::capability::cached_linux_landlock_abi())
         .with_completion_checks_state(
             if state.batch3_state.completion_checks.is_capability_enabled() {
                 crate::capability::State::Available
@@ -4853,6 +4861,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
             },
         )
+        .with_ssh_attach_enabled(state.ssh_attach.is_enabled())
         .with_human_checks_state(
             if state
                 .batch3_state
@@ -5756,6 +5765,7 @@ mod tests {
             web_dir: None,
             host_mode: HostMode::BootHold,
             headless_host: false,
+            enable_ssh_attach: false,
         };
         let state = ServerState::from_config_for_addr(
             cfg,
@@ -5844,6 +5854,7 @@ mod tests {
             web_dir: None,
             host_mode: HostMode::Normal,
             headless_host: false,
+            enable_ssh_attach: false,
         };
         let fake_browser = root.join("fake-browser");
         fs::write(&fake_browser, "#!/bin/sh\nexit 1\n").expect("write fake browser");

@@ -1050,6 +1050,8 @@ fun ProjectSessionScreen(
                 },
                 onImeComposingChanged = starterActions.onImeComposingChanged,
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
+                directoryProvider = ComposerDirectoryTarget.normalizeProviderId(state.selectedModel?.provider)
+                    ?: ComposerDirectoryTarget.normalizeProviderId(session?.provider),
             )
             if (showAttachmentSheet) {
                 val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted

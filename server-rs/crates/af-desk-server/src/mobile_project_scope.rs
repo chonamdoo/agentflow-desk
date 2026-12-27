@@ -251,6 +251,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
+        "/api/diagnostics/harness",
+        "/api/diagnostics/harness",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/providers/*/update",
         "/api/providers/codex/update",
         MobileReadScopePolicy::DeniedForMobile,
@@ -278,7 +283,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/provider-accounts/*/impact",
         "/api/provider-accounts/acc-1/impact",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::OwnerOnlyInHandler,
     ),
     route_policy(
         "/api/webhooks",
@@ -458,6 +463,16 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/bots/provider-bindings",
         "/api/bots/provider-bindings",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/knowledge-folders",
+        "/api/bots/knowledge-folders",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/knowledge-folders/*",
+        "/api/bots/knowledge-folders/kf-1",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
@@ -1328,6 +1343,30 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy(
         "bot.dashboard.restored",
         RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.binding_deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.binding_updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.created",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "bot.knowledge_folder.deleted",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "bot.knowledge_folder.note_written",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.updated",
+        RealtimeEventScopePolicy::OwnerOnly,
     ),
     event_policy(
         "bot.dashboard.revoked",

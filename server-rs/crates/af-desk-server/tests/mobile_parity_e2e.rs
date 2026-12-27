@@ -72,6 +72,7 @@ impl TestHarness {
             version: "0.7.10-mobile-parity-e2e".to_string(),
             host_mode: HostMode::Normal,
             headless_host: false,
+            enable_ssh_attach: false,
             instance_id: format!("inst-mobile-parity-{seq}"),
             legacy_upstream: None,
             shadow_log: None,

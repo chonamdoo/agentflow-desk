@@ -316,3 +316,65 @@ fn whitespace_only_fields_and_unsafe_dev_server_cwd_are_rejected() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn setup_files_accepts_relative_paths_and_warns_without_blocking_checks() {
+    let root = temp_dir("setup-files");
+    let codeden_dir = root.join(".codeden");
+    fs::create_dir_all(&codeden_dir).expect("mkdir .codeden");
+    fs::write(
+        codeden_dir.join("project.json"),
+        r#"{ "setupFiles": [".tool-versions", "config/tsconfig.local.json"], "checks": ["cargo test"] }"#,
+    )
+    .expect("write valid setupFiles");
+
+    let valid = diagnose_project_config(&root);
+    assert!(valid.valid, "{:?}", valid.errors);
+    assert!(valid.warnings.is_empty(), "{:?}", valid.warnings);
+    let cfg = valid.config.expect("config");
+    assert_eq!(
+        cfg.setup_files,
+        vec![".tool-versions", "config/tsconfig.local.json"]
+    );
+    assert_eq!(cfg.checks.len(), 1);
+
+    fs::write(
+        codeden_dir.join("project.json"),
+        r#"{ "setupFiles": ["../secret", "/etc/hosts", "a\\b", "   ", "ſecrets.json", 42], "checks": ["cargo test"] }"#,
+    )
+    .expect("write invalid setupFiles");
+    let invalid = diagnose_project_config(&root);
+    assert!(invalid.valid, "{:?}", invalid.errors);
+    assert!(invalid.errors.is_empty());
+    assert_eq!(invalid.warnings.len(), 6, "{:?}", invalid.warnings);
+    assert_eq!(invalid.warnings[0].path, "setupFiles[0]");
+    assert_eq!(invalid.warnings[1].path, "setupFiles[1]");
+    assert_eq!(invalid.warnings[2].path, "setupFiles[2]");
+    assert_eq!(invalid.warnings[3].path, "setupFiles[3]");
+    assert_eq!(invalid.warnings[4].path, "setupFiles[4]");
+    assert_eq!(invalid.warnings[5].path, "setupFiles[5]");
+    let degraded_cfg = invalid.config.expect("checks must remain valid");
+    assert!(degraded_cfg.setup_files.is_empty());
+    assert_eq!(degraded_cfg.checks.len(), 1);
+
+    let too_many: Vec<String> = (0..=crate::project_config::MAX_PROJECT_SETUP_FILES)
+        .map(|i| format!("file-{i}.txt"))
+        .collect();
+    fs::write(
+        codeden_dir.join("project.json"),
+        serde_json::json!({ "setupFiles": too_many, "checks": ["cargo test"] }).to_string(),
+    )
+    .expect("write too many setupFiles");
+    let overflow = diagnose_project_config(&root);
+    assert!(overflow.valid, "{:?}", overflow.errors);
+    assert!(
+        overflow
+            .warnings
+            .iter()
+            .any(|w| w.path == "setupFiles" && w.code == "too_many_items")
+    );
+    assert_eq!(overflow.config.expect("cfg").checks.len(), 1);
+
+    assert!(project_config_schema_summary()["fields"]["setupFiles"].is_object());
+    let _ = fs::remove_dir_all(&root);
+}

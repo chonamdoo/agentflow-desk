@@ -1529,6 +1529,7 @@ async fn device_discovery_rejects_ssh_attach_caller_with_owner_required_no_store
         instance_id: "conn-p3-attach".to_string(),
         attach_port: Some(0),
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: af_desk_server::config::HostMode::Normal,
         resume_cmd: None,
     };

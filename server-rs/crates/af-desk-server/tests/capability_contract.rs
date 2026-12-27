@@ -114,6 +114,8 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.pm_work_tasks",
     "sessions.inline_reports",
     "sessions.results",
+    "host.managed_coding_worker",
+    "host.mobile_qa",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -138,6 +140,8 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
     "providers.anthropic_messages",
     "providers.openai_responses",
     "providers.google_generate_content",
+    "host.managed_coding_worker",
+    "host.mobile_qa",
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
@@ -407,6 +411,7 @@ impl Harness {
             instance_id: "capability-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

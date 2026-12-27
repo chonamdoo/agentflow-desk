@@ -179,6 +179,7 @@ fn test_server_config(root: &Path, token: &str) -> Config {
         instance_id: "inst-audit".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

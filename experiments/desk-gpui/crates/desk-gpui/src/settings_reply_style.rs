@@ -760,6 +760,7 @@ mod tests {
         let mut caps = Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
             items: Default::default(),
+            ..Default::default()
         };
         let id = CapabilityId::PersonalAssistReplyStyle.id();
         let tab = SettingsTab::General;
@@ -1200,6 +1201,7 @@ mod tests {
         let mut caps = Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
             items: Default::default(),
+            ..Default::default()
         };
         caps.items.insert(
             CapabilityId::PersonalAssistReplyStyle.id().into(),
@@ -1256,6 +1258,7 @@ mod tests {
         let mut disabled = Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
             items: Default::default(),
+            ..Default::default()
         };
         disabled.items.insert(
             CapabilityId::PersonalAssistReplyStyle.id().into(),
@@ -1270,6 +1273,7 @@ mod tests {
         let missing = Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
             items: Default::default(),
+            ..Default::default()
         };
         let probe_missing = editor.begin_capability_refetch();
         assert!(editor.finish_capability_refetch(&probe_missing, true, Some(&missing)));

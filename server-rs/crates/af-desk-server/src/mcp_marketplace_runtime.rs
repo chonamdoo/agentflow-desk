@@ -2,17 +2,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_redact::{redact_sensitive_text, redact_sensitive_text_untruncated};
+use af_vault::{Zeroize, Zeroizing};
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -21,7 +23,7 @@ use tokio::process::Command;
 pub use tokio::time::timeout;
 use url::{Host, Url};
 
-use crate::vault::{PersistenceMode, ServerVault, VaultWarning};
+use crate::vault::{CompareReplaceOutcome, PersistenceMode, ServerVault, VaultWarning};
 
 const INTENT_TTL_SECS: u64 = 15 * 60;
 const MAX_PENDING_INTENTS: usize = 128;
@@ -34,8 +36,1016 @@ const MCP_PROCESS_REAP_GRACE: Duration = Duration::from_millis(300);
 const MCP_HTTPS_MAX_TIME_SECS: u64 = 15;
 const MCP_MAX_TOOL_PAGES: usize = 5;
 const MCP_MAX_TOOLS: usize = 256;
+pub const UNSHIP_TRIGGER: &str = "Remove Class B mcp_schema_compat pass-through in mcp_marketplace_runtime.rs once all upstream MCP servers emit provider-compatible schemas natively (ADR-0002 §2.3). Keep Class A remote HTTP MCP OAuth Vault storage and atomic refresh permanently. Behavior after Class B removal must equal AFDESK_B_OFF=1.";
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_OAUTH_VAULT_REF_KEY: &str = "oauthToken";
+const MCP_OAUTH_TARGET: &str = "oauth";
+const MCP_OAUTH_REFRESH_SKEW_MS: u64 = 60_000;
+const MCP_OAUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_OAUTH_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const EPOCH_SECONDS_UPPER_BOUND: u64 = 10_000_000_000;
 type RouteErr = (u16, &'static str, String);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthTokenBundle {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub needs_reauth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refreshed_at: Option<u64>,
+}
+
+impl std::fmt::Debug for McpOAuthTokenBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpOAuthTokenBundle")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field(
+                "token_endpoint",
+                &self
+                    .token_endpoint
+                    .as_deref()
+                    .map(sanitized_endpoint_for_display),
+            )
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scope", &self.scope)
+            .field("token_type", &self.token_type)
+            .field("needs_reauth", &self.needs_reauth)
+            .field("last_refresh_error_code", &self.last_refresh_error_code)
+            .field("last_refreshed_at", &self.last_refreshed_at)
+            .finish()
+    }
+}
+
+impl Drop for McpOAuthTokenBundle {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        if let Some(ref mut rt) = self.refresh_token {
+            rt.zeroize();
+        }
+        if let Some(ref mut cs) = self.client_secret {
+            cs.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpOAuthError {
+    NotConfigured,
+    ReauthRequired,
+    InvalidTokenEndpoint(String),
+    InvalidPayload(String),
+    TransportMismatch,
+    RefreshFailed,
+    VaultKeyChanged,
+    VaultUnavailable,
+}
+
+impl McpOAuthError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "mcp_oauth_not_configured",
+            Self::ReauthRequired => "mcp_oauth_reauth_required",
+            Self::InvalidTokenEndpoint(_) => "mcp_oauth_invalid_token_endpoint",
+            Self::InvalidPayload(_) => "mcp_oauth_invalid_payload",
+            Self::TransportMismatch => "mcp_oauth_transport_mismatch",
+            Self::RefreshFailed => "mcp_oauth_refresh_failed",
+            Self::VaultKeyChanged => "mcp_oauth_key_changed",
+            Self::VaultUnavailable => "mcp_oauth_vault_unavailable",
+        }
+    }
+
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::NotConfigured => 404,
+            Self::ReauthRequired | Self::VaultKeyChanged => 409,
+            Self::InvalidTokenEndpoint(_) | Self::InvalidPayload(_) | Self::TransportMismatch => {
+                400
+            }
+            Self::RefreshFailed => 502,
+            Self::VaultUnavailable => 500,
+        }
+    }
+
+    pub fn safe_message(&self) -> &str {
+        match self {
+            Self::NotConfigured => "Remote MCP install has no OAuth credentials configured",
+            Self::ReauthRequired => "OAuth re-authentication required for remote MCP server",
+            Self::InvalidTokenEndpoint(msg) | Self::InvalidPayload(msg) => msg.as_str(),
+            Self::TransportMismatch => "OAuth credentials are only supported for HTTP MCP servers",
+            Self::RefreshFailed => "OAuth token refresh failed",
+            Self::VaultKeyChanged => {
+                "OAuth credentials changed during refresh; retry with latest configuration"
+            }
+            Self::VaultUnavailable => "Server secret vault unavailable for OAuth credentials",
+        }
+    }
+
+    pub fn into_route_err(self) -> RouteErr {
+        let status = self.http_status();
+        let code = self.code();
+        let message = self.safe_message().to_string();
+        (status, code, message)
+    }
+}
+
+#[derive(Default)]
+struct McpOAuthRefreshLocks {
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl McpOAuthRefreshLocks {
+    fn lock_for(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&created));
+        created
+    }
+}
+
+fn global_oauth_refresh_locks() -> &'static McpOAuthRefreshLocks {
+    static LOCKS: OnceLock<McpOAuthRefreshLocks> = OnceLock::new();
+    LOCKS.get_or_init(McpOAuthRefreshLocks::default)
+}
+
+fn oauth_lock_key(vault: &ServerVault, vault_key: &str) -> String {
+    match vault.vault_path() {
+        Some(path) => format!("file:{}:{vault_key}", path.to_string_lossy()),
+        None => format!("mem:{:x}:{vault_key}", vault as *const ServerVault as usize),
+    }
+}
+
+fn is_reserved_oauth_ref_key(name: &str) -> bool {
+    name == MCP_OAUTH_VAULT_REF_KEY
+}
+
+fn sanitized_endpoint_for_display(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn is_valid_oauth_token_type(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 32
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn clean_optional_oauth_string(
+    obj: &Map<String, Value>,
+    camel: &str,
+    snake: &str,
+    field_label: &str,
+) -> Result<Option<String>, McpOAuthError> {
+    let raw = obj.get(camel).or_else(|| obj.get(snake));
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if has_crlf_or_nul(trimmed) || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(McpOAuthError::InvalidPayload(format!(
+                    "OAuth field '{field_label}' contains forbidden control characters"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(McpOAuthError::InvalidPayload(format!(
+            "OAuth field '{field_label}' must be a string"
+        ))),
+    }
+}
+
+pub fn validate_oauth_token_endpoint_with_policy(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_crlf_or_nul(trimmed)
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("Invalid OAuth token endpoint URL".to_string());
+    }
+    if text_has_secret_span(trimmed) {
+        return Err("OAuth token endpoint URL must not embed secrets".to_string());
+    }
+    let url = validate_mcp_http_url_with_policy(trimmed, allow_loopback)
+        .map_err(|msg| msg.replace("MCP", "OAuth token"))?;
+    if url.fragment().is_some() {
+        return Err("OAuth token endpoint URL must not include a fragment".to_string());
+    }
+    Ok(url)
+}
+
+fn validate_oauth_token_endpoint(raw: &str) -> Result<Url, String> {
+    validate_oauth_token_endpoint_with_policy(raw, allow_loopback_http_policy())
+}
+
+fn parse_u64_or_numeric_string(val: &Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            trimmed.parse::<u64>().ok()
+        }
+        _ => None,
+    }
+}
+
+fn normalize_expires_at_epoch_ms(raw: u64) -> u64 {
+    if raw < EPOCH_SECONDS_UPPER_BOUND {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn rfc6749_basic_auth_header(client_id: &str, client_secret: &str) -> Zeroizing<String> {
+    let encoded_id = url::form_urlencoded::byte_serialize(client_id.as_bytes()).collect::<String>();
+    let encoded_secret =
+        url::form_urlencoded::byte_serialize(client_secret.as_bytes()).collect::<String>();
+    let creds = Zeroizing::new(format!("{encoded_id}:{encoded_secret}"));
+    Zeroizing::new(format!(
+        "Basic {}",
+        af_redact::encode_base64(creds.as_bytes())
+    ))
+}
+
+pub fn parse_mcp_oauth_bundle(raw: &Value, now: u64) -> Result<McpOAuthTokenBundle, McpOAuthError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(McpOAuthError::InvalidPayload(
+            "OAuth credentials must be a JSON object".to_string(),
+        ));
+    };
+    let access_token =
+        clean_optional_oauth_string(obj, "accessToken", "access_token", "accessToken")?
+            .ok_or_else(|| {
+                McpOAuthError::InvalidPayload("OAuth accessToken is required".to_string())
+            })?;
+    let refresh_token =
+        clean_optional_oauth_string(obj, "refreshToken", "refresh_token", "refreshToken")?;
+    let client_id = clean_optional_oauth_string(obj, "clientId", "client_id", "clientId")?;
+    let client_secret =
+        clean_optional_oauth_string(obj, "clientSecret", "client_secret", "clientSecret")?;
+    let scope = clean_optional_oauth_string(obj, "scope", "scope", "scope")?;
+    let token_type_raw = clean_optional_oauth_string(obj, "tokenType", "token_type", "tokenType")?;
+    let token_type = match token_type_raw {
+        Some(t) => {
+            if !is_valid_oauth_token_type(&t) {
+                return Err(McpOAuthError::InvalidPayload(
+                    "OAuth tokenType is invalid".to_string(),
+                ));
+            }
+            Some(t)
+        }
+        None => Some("Bearer".to_string()),
+    };
+    let token_endpoint =
+        clean_optional_oauth_string(obj, "tokenEndpoint", "token_endpoint", "tokenEndpoint")?;
+    if let Some(ref ep) = token_endpoint {
+        validate_oauth_token_endpoint(ep).map_err(McpOAuthError::InvalidTokenEndpoint)?;
+    }
+    let expires_at = match obj.get("expiresAt").or_else(|| obj.get("expires_at")) {
+        Some(Value::Null) | None => match obj.get("expiresIn").or_else(|| obj.get("expires_in")) {
+            Some(Value::Null) | None => None,
+            Some(val) => {
+                let secs = parse_u64_or_numeric_string(val).ok_or_else(|| {
+                    McpOAuthError::InvalidPayload(
+                        "OAuth expiresIn must be a non-negative integer or numeric string"
+                            .to_string(),
+                    )
+                })?;
+                Some(now.saturating_add(secs.saturating_mul(1000)))
+            }
+        },
+        Some(val) => {
+            let raw_exp = parse_u64_or_numeric_string(val).ok_or_else(|| {
+                McpOAuthError::InvalidPayload(
+                    "OAuth expiresAt must be a positive integer or numeric string".to_string(),
+                )
+            })?;
+            Some(normalize_expires_at_epoch_ms(raw_exp))
+        }
+    };
+    Ok(McpOAuthTokenBundle {
+        access_token,
+        refresh_token,
+        expires_at,
+        token_endpoint,
+        client_id,
+        client_secret,
+        scope,
+        token_type,
+        needs_reauth: false,
+        last_refresh_error_code: None,
+        last_refreshed_at: None,
+    })
+}
+
+pub fn oauth_metadata_from_bundle(bundle: &McpOAuthTokenBundle, now: u64) -> Value {
+    let auth_status = if bundle.needs_reauth {
+        "needs_reauth"
+    } else if let Some(exp) = bundle.expires_at {
+        if exp <= now {
+            "expired"
+        } else if exp <= now.saturating_add(MCP_OAUTH_REFRESH_SKEW_MS) {
+            "expiring"
+        } else {
+            "connected"
+        }
+    } else {
+        "connected"
+    };
+    let mut obj = Map::new();
+    obj.insert(
+        "authStatus".to_string(),
+        Value::String(auth_status.to_string()),
+    );
+    obj.insert(
+        "hasRefreshToken".to_string(),
+        Value::Bool(bundle.refresh_token.is_some()),
+    );
+    match bundle.expires_at {
+        Some(exp) => {
+            obj.insert("expiresAt".to_string(), Value::Number(exp.into()));
+        }
+        None => {
+            obj.insert("expiresAt".to_string(), Value::Null);
+        }
+    }
+    obj.insert(
+        "tokenType".to_string(),
+        Value::String(
+            bundle
+                .token_type
+                .clone()
+                .unwrap_or_else(|| "Bearer".to_string()),
+        ),
+    );
+    if let Some(ref scope) = bundle.scope {
+        obj.insert("scope".to_string(), Value::String(scope.clone()));
+    }
+    if let Some(ref client_id) = bundle.client_id {
+        obj.insert("clientId".to_string(), Value::String(client_id.clone()));
+    }
+    if let Some(ref endpoint) = bundle.token_endpoint {
+        obj.insert(
+            "tokenEndpoint".to_string(),
+            Value::String(sanitized_endpoint_for_display(endpoint)),
+        );
+    }
+    if let Some(ts) = bundle.last_refreshed_at {
+        obj.insert("lastRefreshedAt".to_string(), Value::Number(ts.into()));
+    }
+    if let Some(ref code) = bundle.last_refresh_error_code {
+        obj.insert(
+            "lastRefreshErrorCode".to_string(),
+            Value::String(code.clone()),
+        );
+    }
+    Value::Object(obj)
+}
+
+pub fn store_mcp_oauth_bundle_in_vault(
+    install_id: &str,
+    bundle: &McpOAuthTokenBundle,
+    mode: PersistenceMode,
+    vault: Option<&ServerVault>,
+) -> Result<(String, Option<VaultWarning>), RouteErr> {
+    if !is_valid_mcp_id(install_id) {
+        return Err((
+            400,
+            "invalid_install_id",
+            "installId must match ^[a-z0-9][a-z0-9-]{1,62}$".to_string(),
+        ));
+    }
+    let Some(vault) = vault else {
+        return Err(McpOAuthError::VaultUnavailable.into_route_err());
+    };
+    let nonce_full = new_uuid().replace('-', "");
+    let nonce = &nonce_full[..MCP_VAULT_NONCE_HEX_LEN];
+    let vault_key =
+        mcp_vault_secret_key(install_id, MCP_OAUTH_TARGET, nonce, MCP_OAUTH_VAULT_REF_KEY);
+    if vault_key.len() > MCP_VAULT_MAX_KEY_LEN {
+        return Err((
+            500,
+            "vault_key_collision",
+            "Failed to allocate vault key for MCP OAuth credentials".to_string(),
+        ));
+    }
+    let serialized = Zeroizing::new(serde_json::to_string(bundle).map_err(|_| {
+        (
+            500,
+            "vault_write_failed",
+            "Failed to serialize OAuth credentials".to_string(),
+        )
+    })?);
+    let outcome = match vault.set_secret(&vault_key, &serialized, mode) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let _ = vault.delete_secret(&vault_key);
+            return Err((500, "vault_write_failed", e.to_string()));
+        }
+    };
+    Ok((vault_key, outcome.warning))
+}
+
+fn resolve_oauth_vault_key(install: &Value) -> Option<String> {
+    let transport = install
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if transport == "stdio" {
+        return None;
+    }
+    let install_id = install
+        .get("installId")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_mcp_id(s))?;
+    let vref = install
+        .get("vaultRefs")
+        .and_then(Value::as_object)?
+        .get(MCP_OAUTH_VAULT_REF_KEY)?
+        .as_str()?;
+    let secret_key = vref.strip_prefix("vault:")?;
+    let expected_prefix = format!("mcp.{install_id}.{MCP_OAUTH_TARGET}.");
+    let expected_field_hash = mcp_vault_field_hash(MCP_OAUTH_VAULT_REF_KEY);
+    let (nonce, suffix) = secret_key.strip_prefix(&expected_prefix)?.split_once('.')?;
+    if !is_valid_mcp_vault_nonce(nonce) || suffix != expected_field_hash {
+        return None;
+    }
+    Some(secret_key.to_string())
+}
+
+fn has_oauth_vault_ref(install: &Value) -> bool {
+    install
+        .get("vaultRefs")
+        .and_then(Value::as_object)
+        .is_some_and(|refs| refs.contains_key(MCP_OAUTH_VAULT_REF_KEY))
+}
+
+fn load_oauth_bundle_from_vault(
+    vault: &ServerVault,
+    vault_key: &str,
+) -> Option<McpOAuthTokenBundle> {
+    let raw = vault.get_secret(vault_key)?;
+    let parsed: McpOAuthTokenBundle = serde_json::from_str(raw.as_str()).ok()?;
+    if parsed.access_token.trim().is_empty() || has_crlf_or_nul(&parsed.access_token) {
+        return None;
+    }
+    Some(parsed)
+}
+
+enum PersistOAuthOutcome {
+    Saved,
+    KeptInMemoryOnDiskError,
+    SkippedKeyChangedOrDeleted,
+}
+
+fn persist_oauth_bundle_if_current(
+    vault: &ServerVault,
+    vault_key: &str,
+    expected_raw: &str,
+    install_id: &str,
+    bundle: &McpOAuthTokenBundle,
+) -> Result<PersistOAuthOutcome, McpOAuthError> {
+    let serialized =
+        Zeroizing::new(serde_json::to_string(bundle).map_err(|_| McpOAuthError::VaultUnavailable)?);
+    match vault
+        .compare_and_replace_with_memory_fallback(vault_key, expected_raw, &serialized)
+        .map_err(|_| McpOAuthError::VaultUnavailable)?
+    {
+        CompareReplaceOutcome::UpdatedPersisted(_) | CompareReplaceOutcome::UpdatedMemory(_) => {
+            Ok(PersistOAuthOutcome::Saved)
+        }
+        CompareReplaceOutcome::UpdatedMemoryFallback(_) => {
+            eprintln!(
+                "warning: MCP OAuth vault disk persistence failed for '{install_id}'; kept updated state in memory"
+            );
+            Ok(PersistOAuthOutcome::KeptInMemoryOnDiskError)
+        }
+        CompareReplaceOutcome::ConflictOrMissing => {
+            Ok(PersistOAuthOutcome::SkippedKeyChangedOrDeleted)
+        }
+    }
+}
+
+fn format_oauth_auth_header(bundle: &McpOAuthTokenBundle) -> String {
+    let scheme = bundle
+        .token_type
+        .as_deref()
+        .filter(|s| is_valid_oauth_token_type(s))
+        .unwrap_or("Bearer");
+    format!("{scheme} {}", bundle.access_token)
+}
+
+fn bundle_needs_proactive_refresh(bundle: &McpOAuthTokenBundle, now: u64) -> bool {
+    bundle
+        .expires_at
+        .is_some_and(|exp| exp <= now.saturating_add(MCP_OAUTH_REFRESH_SKEW_MS))
+}
+
+pub fn enrich_install_with_oauth_metadata(install: &mut Value, vault: Option<&ServerVault>) {
+    if !has_oauth_vault_ref(install) {
+        return;
+    }
+    let meta = resolve_oauth_vault_key(install)
+        .and_then(|key| vault.and_then(|v| load_oauth_bundle_from_vault(v, &key)))
+        .map(|bundle| oauth_metadata_from_bundle(&bundle, now_ms()))
+        .unwrap_or_else(|| {
+            json!({
+                "authStatus": "needs_reauth",
+                "hasRefreshToken": false,
+                "expiresAt": Value::Null,
+                "lastRefreshErrorCode": "mcp_oauth_reauth_required",
+            })
+        });
+    if let Some(obj) = install.as_object_mut() {
+        obj.insert("oauth".to_string(), meta);
+    }
+}
+
+fn build_oauth_refresh_request(
+    bundle: &McpOAuthTokenBundle,
+    refresh_token: &str,
+) -> (Zeroizing<String>, Option<Zeroizing<String>>) {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("grant_type", "refresh_token");
+    ser.append_pair("refresh_token", refresh_token);
+    let basic_auth = match (bundle.client_id.as_deref(), bundle.client_secret.as_deref()) {
+        (Some(cid), Some(csec)) => Some(rfc6749_basic_auth_header(cid, csec)),
+        (Some(cid), None) => {
+            ser.append_pair("client_id", cid);
+            None
+        }
+        (None, Some(csec)) => {
+            ser.append_pair("client_secret", csec);
+            None
+        }
+        (None, None) => None,
+    };
+    if let Some(ref scope) = bundle.scope {
+        ser.append_pair("scope", scope);
+    }
+    (Zeroizing::new(ser.finish()), basic_auth)
+}
+
+async fn post_oauth_form_loopback(
+    url: &Url,
+    form_body: &str,
+    basic_auth: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    let host = url.host_str().ok_or("URL missing host")?;
+    let port = url.port_or_known_default().ok_or("URL missing port")?;
+    let addr = format!("{host}:{port}");
+    let stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|_| "OAuth token endpoint connection failed".to_string())?;
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| "OAuth token endpoint handshake failed".to_string())?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(path_and_query)
+        .header(HOST, format!("{host}:{port}"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ACCEPT, "application/json");
+    if let Some(auth_val) = basic_auth {
+        builder = builder.header(http::header::AUTHORIZATION, auth_val);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(form_body.as_bytes().to_vec())))
+        .map_err(|_| "Invalid OAuth refresh request".to_string())?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|_| "OAuth refresh request failed".to_string())?;
+    let status = resp.status().as_u16();
+    let bytes = Limited::new(resp.into_body(), MCP_OAUTH_MAX_RESPONSE_BYTES)
+        .collect()
+        .await
+        .map_err(|_| "OAuth response exceeded size limit".to_string())?
+        .to_bytes();
+    Ok((status, bytes.to_vec()))
+}
+
+async fn post_oauth_refresh_form(
+    url: &Url,
+    form_body: &str,
+    basic_auth: Option<&str>,
+) -> Result<(u16, Vec<u8>), McpOAuthError> {
+    let fut = async {
+        match url.scheme() {
+            "http" => {
+                if !allow_loopback_http_policy() {
+                    return Err(McpOAuthError::InvalidTokenEndpoint(
+                        "OAuth token endpoint must use https://".to_string(),
+                    ));
+                }
+                post_oauth_form_loopback(url, form_body, basic_auth)
+                    .await
+                    .map_err(|_| McpOAuthError::RefreshFailed)
+            }
+            "https" => {
+                let mut headers = vec![
+                    (
+                        "Content-Type".to_string(),
+                        "application/x-www-form-urlencoded".to_string(),
+                    ),
+                    ("Accept".to_string(), "application/json".to_string()),
+                ];
+                if let Some(auth_val) = basic_auth {
+                    headers.push(("Authorization".to_string(), auth_val.to_string()));
+                }
+                exec_hardened_https_curl_raw(
+                    url,
+                    "POST",
+                    &headers,
+                    Some(form_body),
+                    None,
+                    MCP_OAUTH_MAX_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|_| McpOAuthError::RefreshFailed)
+            }
+            _ => Err(McpOAuthError::InvalidTokenEndpoint(
+                "OAuth token endpoint must use https://".to_string(),
+            )),
+        }
+    };
+    timeout(MCP_OAUTH_TIMEOUT, fut)
+        .await
+        .map_err(|_| McpOAuthError::RefreshFailed)?
+}
+
+fn extract_oauth_error_field(body: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    parsed
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn is_reauth_oauth_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_grant" | "invalid_client" | "unauthorized_client"
+    )
+}
+
+fn is_oauth_reauth_status_or_error(status: u16, body: &[u8]) -> bool {
+    if matches!(status, 400 | 401) {
+        return true;
+    }
+    extract_oauth_error_field(body).is_some_and(|err| is_reauth_oauth_error_code(&err))
+}
+
+fn apply_oauth_refresh_response(
+    prev: &McpOAuthTokenBundle,
+    body: &[u8],
+    now: u64,
+) -> Result<McpOAuthTokenBundle, McpOAuthError> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| McpOAuthError::RefreshFailed)?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(McpOAuthError::RefreshFailed);
+    };
+    let Some(new_access) = obj
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !has_crlf_or_nul(s) && !s.bytes().any(|b| b.is_ascii_control())
+        })
+    else {
+        return Err(McpOAuthError::RefreshFailed);
+    };
+    let rotated_refresh = obj
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !has_crlf_or_nul(s) && !s.bytes().any(|b| b.is_ascii_control())
+        })
+        .map(ToString::to_string)
+        .or_else(|| prev.refresh_token.clone());
+    let expires_at = match obj.get("expires_in").and_then(parse_u64_or_numeric_string) {
+        Some(secs) => Some(now.saturating_add(secs.saturating_mul(1000))),
+        None => obj
+            .get("expires_at")
+            .and_then(parse_u64_or_numeric_string)
+            .map(normalize_expires_at_epoch_ms),
+    };
+    let token_type = obj
+        .get("token_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_oauth_token_type(s))
+        .map(ToString::to_string)
+        .or_else(|| prev.token_type.clone())
+        .or_else(|| Some("Bearer".to_string()));
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !has_crlf_or_nul(s) && !s.bytes().any(|b| b.is_ascii_control())
+        })
+        .map(ToString::to_string)
+        .or_else(|| prev.scope.clone());
+    Ok(McpOAuthTokenBundle {
+        access_token: new_access.to_string(),
+        refresh_token: rotated_refresh,
+        expires_at,
+        token_endpoint: prev.token_endpoint.clone(),
+        client_id: prev.client_id.clone(),
+        client_secret: prev.client_secret.clone(),
+        scope,
+        token_type,
+        needs_reauth: false,
+        last_refresh_error_code: None,
+        last_refreshed_at: Some(now),
+    })
+}
+
+async fn refresh_install_oauth_token_with_vault(
+    install_id: String,
+    vault_key: String,
+    vault: &ServerVault,
+    force: bool,
+    stale_access_token: Option<String>,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    let observed_before = load_oauth_bundle_from_vault(vault, &vault_key)
+        .map(|b| (b.access_token.clone(), b.last_refreshed_at));
+    let lock = global_oauth_refresh_locks().lock_for(oauth_lock_key(vault, &vault_key));
+    let _guard = lock.lock().await;
+    let Some(expected_raw) = vault.get_secret(&vault_key) else {
+        return Err(McpOAuthError::ReauthRequired);
+    };
+    let current = serde_json::from_str::<McpOAuthTokenBundle>(expected_raw.as_str())
+        .ok()
+        .filter(|b| !b.access_token.trim().is_empty() && !has_crlf_or_nul(&b.access_token))
+        .ok_or(McpOAuthError::ReauthRequired)?;
+    if current.needs_reauth {
+        return Err(McpOAuthError::ReauthRequired);
+    }
+    let now = now_ms();
+    if let Some(ref stale) = stale_access_token
+        && current.access_token != *stale
+        && !current.expires_at.is_some_and(|exp| exp <= now)
+    {
+        return Ok((current, false));
+    }
+    if force
+        && let Some((ref prev_access, prev_refreshed_at)) = observed_before
+        && (current.access_token != *prev_access || current.last_refreshed_at != prev_refreshed_at)
+        && !current.expires_at.is_some_and(|exp| exp <= now)
+    {
+        return Ok((current, false));
+    }
+    if !force && stale_access_token.is_none() && !bundle_needs_proactive_refresh(&current, now) {
+        return Ok((current, false));
+    }
+    let Some(refresh_token) = current.refresh_token.clone() else {
+        if current.expires_at.is_some_and(|exp| exp <= now) || force || stale_access_token.is_some()
+        {
+            return Err(McpOAuthError::ReauthRequired);
+        }
+        return Ok((current, false));
+    };
+    let Some(endpoint_raw) = current.token_endpoint.clone() else {
+        if current.expires_at.is_some_and(|exp| exp <= now) || force || stale_access_token.is_some()
+        {
+            return Err(McpOAuthError::ReauthRequired);
+        }
+        return Ok((current, false));
+    };
+    let endpoint_url = validate_oauth_token_endpoint(&endpoint_raw)
+        .map_err(McpOAuthError::InvalidTokenEndpoint)?;
+    let (form_body, basic_auth) = build_oauth_refresh_request(&current, &refresh_token);
+    let (status, body) = post_oauth_refresh_form(
+        &endpoint_url,
+        &form_body,
+        basic_auth.as_deref().map(String::as_str),
+    )
+    .await?;
+    if (200..300).contains(&status) {
+        if let Some(err_code) = extract_oauth_error_field(&body) {
+            if is_reauth_oauth_error_code(&err_code) {
+                let mut failed = current;
+                failed.needs_reauth = true;
+                failed.refresh_token = None;
+                failed.last_refresh_error_code = Some("mcp_oauth_reauth_required".to_string());
+                if matches!(
+                    persist_oauth_bundle_if_current(
+                        vault,
+                        &vault_key,
+                        expected_raw.as_str(),
+                        &install_id,
+                        &failed,
+                    ),
+                    Ok(PersistOAuthOutcome::SkippedKeyChangedOrDeleted)
+                ) {
+                    return Err(McpOAuthError::VaultKeyChanged);
+                }
+                return Err(McpOAuthError::ReauthRequired);
+            }
+            return Err(McpOAuthError::RefreshFailed);
+        }
+        let updated = apply_oauth_refresh_response(&current, &body, now_ms())?;
+        match persist_oauth_bundle_if_current(
+            vault,
+            &vault_key,
+            expected_raw.as_str(),
+            &install_id,
+            &updated,
+        )? {
+            PersistOAuthOutcome::Saved | PersistOAuthOutcome::KeptInMemoryOnDiskError => {
+                return Ok((updated, true));
+            }
+            PersistOAuthOutcome::SkippedKeyChangedOrDeleted => {
+                return Err(McpOAuthError::VaultKeyChanged);
+            }
+        }
+    }
+    if is_oauth_reauth_status_or_error(status, &body) {
+        let mut failed = current;
+        failed.needs_reauth = true;
+        failed.refresh_token = None;
+        failed.last_refresh_error_code = Some("mcp_oauth_reauth_required".to_string());
+        if matches!(
+            persist_oauth_bundle_if_current(
+                vault,
+                &vault_key,
+                expected_raw.as_str(),
+                &install_id,
+                &failed,
+            ),
+            Ok(PersistOAuthOutcome::SkippedKeyChangedOrDeleted)
+        ) {
+            return Err(McpOAuthError::VaultKeyChanged);
+        }
+        return Err(McpOAuthError::ReauthRequired);
+    }
+    Err(McpOAuthError::RefreshFailed)
+}
+
+fn prepare_refresh_targets(install: &Value) -> Result<(String, String), McpOAuthError> {
+    if !has_oauth_vault_ref(install) {
+        return Err(McpOAuthError::NotConfigured);
+    }
+    let install_id = install
+        .get("installId")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_mcp_id(s))
+        .map(ToString::to_string)
+        .ok_or(McpOAuthError::ReauthRequired)?;
+    let vault_key = resolve_oauth_vault_key(install).ok_or(McpOAuthError::ReauthRequired)?;
+    Ok((install_id, vault_key))
+}
+
+async fn refresh_install_oauth_token_detached(
+    install: &Value,
+    vault: Option<Arc<ServerVault>>,
+    force: bool,
+    stale_access_token: Option<&str>,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    let (install_id, vault_key) = prepare_refresh_targets(install)?;
+    let vault = vault.ok_or(McpOAuthError::VaultUnavailable)?;
+    let stale_owned = stale_access_token.map(ToString::to_string);
+    tokio::spawn(async move {
+        refresh_install_oauth_token_with_vault(
+            install_id,
+            vault_key,
+            vault.as_ref(),
+            force,
+            stale_owned,
+        )
+        .await
+    })
+    .await
+    .map_err(|_| McpOAuthError::RefreshFailed)?
+}
+
+async fn refresh_install_oauth_token_inner(
+    install: &Value,
+    vault: Option<&ServerVault>,
+    force: bool,
+    stale_access_token: Option<&str>,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    let (install_id, vault_key) = prepare_refresh_targets(install)?;
+    let vault = vault.ok_or(McpOAuthError::VaultUnavailable)?;
+    refresh_install_oauth_token_with_vault(
+        install_id,
+        vault_key,
+        vault,
+        force,
+        stale_access_token.map(ToString::to_string),
+    )
+    .await
+}
+
+pub async fn ensure_fresh_install_oauth_token(
+    install: &Value,
+    vault: Option<&ServerVault>,
+) -> Result<McpOAuthTokenBundle, McpOAuthError> {
+    refresh_install_oauth_token_inner(install, vault, false, None)
+        .await
+        .map(|(bundle, _)| bundle)
+}
+
+pub async fn ensure_fresh_install_oauth_token_arc(
+    install: &Value,
+    vault: Option<Arc<ServerVault>>,
+) -> Result<McpOAuthTokenBundle, McpOAuthError> {
+    refresh_install_oauth_token_detached(install, vault, false, None)
+        .await
+        .map(|(bundle, _)| bundle)
+}
+
+pub async fn refresh_install_oauth_token(
+    install: &Value,
+    vault: Option<&ServerVault>,
+    force: bool,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    refresh_install_oauth_token_inner(install, vault, force, None).await
+}
+
+pub async fn refresh_install_oauth_token_arc(
+    install: &Value,
+    vault: Option<Arc<ServerVault>>,
+    force: bool,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    refresh_install_oauth_token_detached(install, vault, force, None).await
+}
+
+pub async fn refresh_install_oauth_token_for_stale(
+    install: &Value,
+    vault: Option<&ServerVault>,
+    stale_access_token: &str,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    refresh_install_oauth_token_inner(install, vault, false, Some(stale_access_token)).await
+}
+
+pub async fn refresh_install_oauth_token_for_stale_arc(
+    install: &Value,
+    vault: Option<Arc<ServerVault>>,
+    stale_access_token: &str,
+) -> Result<(McpOAuthTokenBundle, bool), McpOAuthError> {
+    refresh_install_oauth_token_detached(install, vault, false, Some(stale_access_token)).await
+}
 
 /// Pending previewed install intent bound by SHA-256 hash and expiry.
 #[derive(Debug, Clone)]
@@ -77,6 +1087,23 @@ impl McpInstallIntentStore {
             guard.remove(&oldest);
         }
         guard.insert(intent.intent_id.clone(), intent);
+    }
+
+    pub fn peek_verified(
+        &self,
+        intent_id: &str,
+        expected_hash: &str,
+    ) -> Result<String, &'static str> {
+        let now = now_ms();
+        let mut guard = self.intents.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, item| item.expires_at_ms > now);
+        let Some(existing) = guard.get(intent_id) else {
+            return Err("Install intent not found or expired; re-run preview before installing");
+        };
+        if existing.intent_hash != expected_hash {
+            return Err("Install intent hash mismatch; re-run preview before installing");
+        }
+        Ok(existing.transport.clone())
     }
 
     /// Consumes a valid, unexpired install intent whose hash matches `expected_hash`.
@@ -439,6 +1466,29 @@ pub fn prepare_install_payload(
                 .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
         }
 
+        let raw_oauth = body.get("oauth").filter(|v| !v.is_null());
+        let parsed_oauth = match raw_oauth {
+            Some(oauth_val) => {
+                let preview_transport = store
+                    .peek_verified(intent_id, expected_hash)
+                    .map_err(|msg| (409, "intent_mismatch_or_expired", msg.to_string()))?;
+                if preview_transport == "stdio" {
+                    return Err(McpOAuthError::TransportMismatch.into_route_err());
+                }
+                let bundle = parse_mcp_oauth_bundle(oauth_val, now_ms())
+                    .map_err(McpOAuthError::into_route_err)?;
+                if persistence_mode == PersistenceMode::Remember
+                    && let Some(vault) = vault
+                {
+                    vault
+                        .check_remember_available()
+                        .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
+                }
+                Some(bundle)
+            }
+            None => None,
+        };
+
         let intent = store
             .take_verified(intent_id, expected_hash)
             .map_err(|msg| (409, "intent_mismatch_or_expired", msg.to_string()))?;
@@ -455,13 +1505,35 @@ pub fn prepare_install_payload(
         };
 
         let secret_target = secret_target_for_transport(&intent.transport);
-        let (vault_refs, warnings) = store_mcp_secrets_in_vault(
+        let (mut vault_refs, mut warnings) = store_mcp_secrets_in_vault(
             &intent.install_id,
             secret_target,
             &provided_secrets,
             persistence_mode,
             vault,
         )?;
+        if let Some(bundle) = parsed_oauth {
+            match store_mcp_oauth_bundle_in_vault(
+                &intent.install_id,
+                &bundle,
+                persistence_mode,
+                vault,
+            ) {
+                Ok((oauth_key, warn)) => {
+                    if let Some(w) = warn {
+                        warnings.push(w);
+                    }
+                    vault_refs.insert(
+                        MCP_OAUTH_VAULT_REF_KEY.to_string(),
+                        Value::String(format!("vault:{oauth_key}")),
+                    );
+                }
+                Err(err) => {
+                    rollback_vault_refs(Some(&Value::Object(vault_refs)), vault);
+                    return Err(err);
+                }
+            }
+        }
         let resolved_spec = intent.resolved_spec_without_secrets.clone();
 
         let entry = &intent.catalog_entry;
@@ -554,6 +1626,19 @@ pub fn prepare_install_payload(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let raw_oauth = normalized.get("oauth").filter(|v| !v.is_null()).cloned();
+    let parsed_oauth = match raw_oauth {
+        Some(ref oauth_val) => {
+            if resolved_transport == "stdio" {
+                return Err(McpOAuthError::TransportMismatch.into_route_err());
+            }
+            Some(
+                parse_mcp_oauth_bundle(oauth_val, now_ms())
+                    .map_err(McpOAuthError::into_route_err)?,
+            )
+        }
+        None => None,
+    };
     let secret_target = secret_target_for_transport(resolved_transport);
     let (vault_refs, warnings) = match install_id {
         Some(install_id) => {
@@ -565,23 +1650,42 @@ pub fn prepare_install_payload(
                 ));
             }
             if persistence_mode == PersistenceMode::Remember
-                && all_secrets.values().any(|v| !v.trim().is_empty())
+                && (all_secrets.values().any(|v| !v.trim().is_empty()) || parsed_oauth.is_some())
                 && let Some(vault) = vault
             {
                 vault
                     .check_remember_available()
                     .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
             }
-            store_mcp_secrets_in_vault(
+            let (mut refs, mut warns) = store_mcp_secrets_in_vault(
                 &install_id,
                 secret_target,
                 &all_secrets,
                 persistence_mode,
                 vault,
-            )?
+            )?;
+            if let Some(bundle) = parsed_oauth {
+                match store_mcp_oauth_bundle_in_vault(&install_id, &bundle, persistence_mode, vault)
+                {
+                    Ok((oauth_key, warn)) => {
+                        if let Some(w) = warn {
+                            warns.push(w);
+                        }
+                        refs.insert(
+                            MCP_OAUTH_VAULT_REF_KEY.to_string(),
+                            Value::String(format!("vault:{oauth_key}")),
+                        );
+                    }
+                    Err(err) => {
+                        rollback_vault_refs(Some(&Value::Object(refs)), vault);
+                        return Err(err);
+                    }
+                }
+            }
+            (refs, warns)
         }
         None => {
-            if !all_secrets.is_empty() {
+            if !all_secrets.is_empty() || parsed_oauth.is_some() {
                 return Err((
                     400,
                     "invalid_install_id",
@@ -594,6 +1698,7 @@ pub fn prepare_install_payload(
 
     if let Some(obj) = normalized.as_object_mut() {
         obj.remove("secrets");
+        obj.remove("oauth");
         obj.remove("rememberSecrets");
         obj.remove("confirmedByOwner");
         obj.insert("ownerConfirmed".to_string(), Value::Bool(true));
@@ -733,6 +1838,22 @@ pub struct McpProbeOutcome {
 
 /// Probes an installed MCP server using secrets resolved from `ServerVault`.
 pub async fn run_installed_test(install: &Value, vault: Option<&ServerVault>) -> McpProbeOutcome {
+    run_installed_test_impl(install, vault, None).await
+}
+
+pub async fn run_installed_test_arc(
+    install: &Value,
+    vault: Option<Arc<ServerVault>>,
+) -> McpProbeOutcome {
+    let vault_ref = vault.as_deref();
+    run_installed_test_impl(install, vault_ref, vault.clone()).await
+}
+
+async fn run_installed_test_impl(
+    install: &Value,
+    vault: Option<&ServerVault>,
+    vault_arc: Option<Arc<ServerVault>>,
+) -> McpProbeOutcome {
     let mut spec = install
         .get("specWithoutSecrets")
         .cloned()
@@ -775,6 +1896,72 @@ pub async fn run_installed_test(install: &Value, vault: Option<&ServerVault>) ->
                 };
             }
         };
+
+    if has_oauth_vault_ref(install) {
+        let started = Instant::now();
+        if effective_transport == "stdio" {
+            let err = McpOAuthError::TransportMismatch;
+            let mut result_json =
+                err_result_json(0, "oauth_config", err.safe_message(), false, None);
+            if let Some(obj) = result_json.as_object_mut() {
+                obj.insert(
+                    "errorCode".to_string(),
+                    Value::String(err.code().to_string()),
+                );
+            }
+            return McpProbeOutcome {
+                ok: false,
+                error: Some(err.code().to_string()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json,
+            };
+        }
+        let initial_bundle = resolve_oauth_vault_key(install)
+            .and_then(|key| vault.and_then(|v| load_oauth_bundle_from_vault(v, &key)));
+        let refresh_res = match vault_arc.clone() {
+            Some(arc) => ensure_fresh_install_oauth_token_arc(install, Some(arc)).await,
+            None => ensure_fresh_install_oauth_token(install, vault).await,
+        };
+        let bundle = match refresh_res {
+            Ok(b) => b,
+            Err(err) => {
+                let mut result_json = err_result_json(
+                    elapsed_ms(started),
+                    "oauth_refresh",
+                    err.safe_message(),
+                    false,
+                    None,
+                );
+                if let Some(obj) = result_json.as_object_mut() {
+                    obj.insert(
+                        "errorCode".to_string(),
+                        Value::String(err.code().to_string()),
+                    );
+                }
+                return McpProbeOutcome {
+                    ok: false,
+                    error: Some(err.code().to_string()),
+                    tool_manifest_sha256: None,
+                    discovered_tools: Vec::new(),
+                    result_json,
+                };
+            }
+        };
+        return probe_http_mcp_with_oauth(
+            &spec,
+            &resolved_secrets,
+            started,
+            Some(HttpProbeOAuthContext {
+                install,
+                vault,
+                vault_arc,
+                initial_bundle,
+                current_bundle: bundle,
+            }),
+        )
+        .await;
+    }
 
     probe_mcp_spec(&spec, &resolved_secrets).await
 }
@@ -1119,7 +2306,15 @@ async fn probe_stdio_mcp(
             initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
         let (raw_tools, more_pages) = list_stdio_raw_tools(&mut stdin, &mut reader).await?;
         let manifest_sha = compute_raw_tool_manifest_sha256(&raw_tools);
-        let tools: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
+        let secret_set: BTreeSet<String> = secrets
+            .values()
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .collect();
+        let tools: Vec<Value> = raw_tools
+            .iter()
+            .map(|item| normalize_discovered_tool(item, Some(&secret_set)))
+            .collect();
 
         Ok::<_, (&'static str, String)>((
             server_name,
@@ -1228,11 +2423,15 @@ async fn post_mcp_jsonrpc_notification(
     url: &Url,
     headers: &[(String, String)],
     body: &Value,
-) -> Result<(), String> {
+) -> Result<(), McpHttpPostError> {
+    validate_http_header_inputs(url, headers).map_err(McpHttpPostError::Other)?;
     match url.scheme() {
-        "http" => post_http_jsonrpc_raw(url, headers, body).await.map(|_| ()),
+        "http" => post_http_jsonrpc_raw_with_status(url, headers, body)
+            .await
+            .map(|_| ()),
         "https" => {
-            let body_json = serde_json::to_string(body).map_err(|e| e.to_string())?;
+            let body_json =
+                serde_json::to_string(body).map_err(|e| McpHttpPostError::Other(e.to_string()))?;
             let mut full_headers = Vec::with_capacity(headers.len() + 2);
             full_headers.push(("Content-Type".to_string(), "application/json".to_string()));
             full_headers.push((
@@ -1240,18 +2439,31 @@ async fn post_mcp_jsonrpc_notification(
                 "application/json, text/event-stream".to_string(),
             ));
             full_headers.extend_from_slice(headers);
-            exec_hardened_https_curl(url, "POST", &full_headers, Some(&body_json), None)
-                .await
-                .map(|_| ())
+            let (http_status, _) = exec_hardened_https_curl_raw(
+                url,
+                "POST",
+                &full_headers,
+                Some(&body_json),
+                None,
+                MCP_STDIO_MAX_LINE_BYTES,
+            )
+            .await
+            .map_err(McpHttpPostError::Other)?;
+            if !(200..300).contains(&http_status) {
+                return Err(McpHttpPostError::HttpStatus(http_status));
+            }
+            Ok(())
         }
-        _ => Err("Remote MCP endpoint must use https://".to_string()),
+        _ => Err(McpHttpPostError::Other(
+            "Remote MCP endpoint must use https://".to_string(),
+        )),
     }
 }
 
-async fn initialize_http_mcp_session(
+async fn initialize_http_mcp_session_with_status(
     parsed: &Url,
     headers: &[(String, String)],
-) -> Result<HttpMcpInitInfo, (&'static str, String)> {
+) -> Result<HttpMcpInitInfo, (&'static str, McpHttpPostError)> {
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1262,11 +2474,13 @@ async fn initialize_http_mcp_session(
             "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let (init_reply, session_id) = post_mcp_jsonrpc(parsed, headers, &init_req)
+    let (init_reply, session_id) = post_mcp_jsonrpc_with_status(parsed, headers, &init_req)
         .await
         .map_err(|e| ("initialize", e))?;
-    verify_jsonrpc_reply_id(&init_reply, 1).map_err(|e| ("initialize", e))?;
-    let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
+    verify_jsonrpc_reply_id(&init_reply, 1)
+        .map_err(|e| ("initialize", McpHttpPostError::Other(e)))?;
+    let init_result = unwrap_jsonrpc_result(&init_reply)
+        .map_err(|e| ("initialize", McpHttpPostError::Other(e)))?;
     let protocol_version = init_result
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -1310,10 +2524,19 @@ async fn initialize_http_mcp_session(
     ))
 }
 
-async fn list_http_raw_tools(
+async fn initialize_http_mcp_session(
+    parsed: &Url,
+    headers: &[(String, String)],
+) -> Result<HttpMcpInitInfo, (&'static str, String)> {
+    initialize_http_mcp_session_with_status(parsed, headers)
+        .await
+        .map_err(|(stage, err)| (stage, err.to_message()))
+}
+
+async fn list_http_raw_tools_with_status(
     parsed: &Url,
     session_headers: &[(String, String)],
-) -> Result<(Vec<Value>, bool), (&'static str, String)> {
+) -> Result<(Vec<Value>, bool), (&'static str, McpHttpPostError)> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
@@ -1327,12 +2550,15 @@ async fn list_http_raw_tools(
             "method": "tools/list",
             "params": params,
         });
-        let (list_reply, _) = post_mcp_jsonrpc(parsed, session_headers, &list_req)
+        let (list_reply, _) = post_mcp_jsonrpc_with_status(parsed, session_headers, &list_req)
             .await
             .map_err(|e| ("tools_list", e))?;
-        verify_jsonrpc_reply_id(&list_reply, next_id).map_err(|e| ("tools_list", e))?;
-        let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
-        cursor = collect_bounded_tool_page(&mut tools, &list_result, page)?;
+        verify_jsonrpc_reply_id(&list_reply, next_id)
+            .map_err(|e| ("tools_list", McpHttpPostError::Other(e)))?;
+        let list_result = unwrap_jsonrpc_result(&list_reply)
+            .map_err(|e| ("tools_list", McpHttpPostError::Other(e)))?;
+        cursor = collect_bounded_tool_page(&mut tools, &list_result, page)
+            .map_err(|(stage, msg)| (stage, McpHttpPostError::Other(msg)))?;
         if cursor.is_none() {
             break;
         }
@@ -1340,10 +2566,150 @@ async fn list_http_raw_tools(
     Ok((tools, false))
 }
 
+async fn list_http_raw_tools(
+    parsed: &Url,
+    session_headers: &[(String, String)],
+) -> Result<(Vec<Value>, bool), (&'static str, String)> {
+    list_http_raw_tools_with_status(parsed, session_headers)
+        .await
+        .map_err(|(stage, err)| (stage, err.to_message()))
+}
+
 async fn probe_http_mcp(
     spec: &Value,
     secrets: &BTreeMap<String, String>,
     started: Instant,
+) -> McpProbeOutcome {
+    probe_http_mcp_with_oauth(spec, secrets, started, None).await
+}
+
+fn replace_or_push_auth_header(headers: &mut Vec<(String, String)>, value: String) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+    headers.push(("Authorization".to_string(), value));
+}
+
+fn record_bundle_redaction_values(
+    values: &mut BTreeSet<String>,
+    bundle: Option<&McpOAuthTokenBundle>,
+) {
+    if let Some(b) = bundle {
+        if !b.access_token.is_empty() {
+            values.insert(b.access_token.clone());
+        }
+        if let Some(ref rt) = b.refresh_token
+            && !rt.is_empty()
+        {
+            values.insert(rt.clone());
+        }
+        if let Some(ref cs) = b.client_secret
+            && !cs.is_empty()
+        {
+            values.insert(cs.clone());
+        }
+    }
+}
+
+fn collect_redaction_value_set(
+    base: &BTreeMap<String, String>,
+    initial_bundle: Option<&McpOAuthTokenBundle>,
+    current_bundle: Option<&McpOAuthTokenBundle>,
+) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for v in base.values() {
+        if !v.is_empty() {
+            set.insert(v.clone());
+        }
+    }
+    record_bundle_redaction_values(&mut set, initial_bundle);
+    record_bundle_redaction_values(&mut set, current_bundle);
+    set
+}
+
+fn scrub_secret_set(raw: &str, values: &BTreeSet<String>) -> String {
+    let ordered: Vec<String> = values.iter().filter(|s| !s.is_empty()).cloned().collect();
+    let redacted = redact_exact_secrets(raw, &ordered);
+    redact_sensitive_text(&redacted)
+}
+
+fn scrub_json_value(val: &mut Value, values: &BTreeSet<String>) {
+    match val {
+        Value::String(s) => {
+            *s = scrub_secret_set(s, values);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_json_value(item, values);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let clean_k = scrub_secret_set(&k, values);
+                scrub_json_value(&mut v, values);
+                map.insert(clean_k, v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn scrub_normalized_tool_envelope(tool: &mut Value, values: &BTreeSet<String>) {
+    let Some(map) = tool.as_object_mut() else {
+        scrub_json_value(tool, values);
+        return;
+    };
+    let old = std::mem::take(map);
+    for (k, mut v) in old {
+        let clean_k = match k.as_str() {
+            "name" | "description" | "inputSchema" | "annotations" => k,
+            _ => scrub_secret_set(&k, values),
+        };
+        scrub_json_value(&mut v, values);
+        map.insert(clean_k, v);
+    }
+}
+
+enum ProbeHttpError {
+    Failed {
+        stage: &'static str,
+        message: String,
+        error_code: Option<&'static str>,
+    },
+    TimedOut,
+}
+
+async fn execute_http_probe_once(
+    parsed: &Url,
+    headers: &[(String, String)],
+) -> Result<
+    (String, String, Option<String>, Option<String>, Vec<Value>),
+    (&'static str, McpHttpPostError),
+> {
+    let (server_name, server_version, server_title, protocol_version, list_headers) =
+        initialize_http_mcp_session_with_status(parsed, headers).await?;
+    let (tools, _more_pages) = list_http_raw_tools_with_status(parsed, &list_headers).await?;
+    Ok((
+        server_name,
+        server_version,
+        server_title,
+        protocol_version,
+        tools,
+    ))
+}
+
+struct HttpProbeOAuthContext<'a> {
+    install: &'a Value,
+    vault: Option<&'a ServerVault>,
+    vault_arc: Option<Arc<ServerVault>>,
+    initial_bundle: Option<McpOAuthTokenBundle>,
+    current_bundle: McpOAuthTokenBundle,
+}
+
+async fn probe_http_mcp_with_oauth(
+    spec: &Value,
+    secrets: &BTreeMap<String, String>,
+    started: Instant,
+    oauth_ctx: Option<HttpProbeOAuthContext<'_>>,
 ) -> McpProbeOutcome {
     let Some(raw_url) = spec
         .get("url")
@@ -1401,13 +2767,24 @@ async fn probe_http_mcp(
             } else {
                 format!("Bearer {v}")
             };
-            headers.push(("Authorization".to_string(), formatted));
+            replace_or_push_auth_header(&mut headers, formatted);
         } else {
             headers.push((k.clone(), v.clone()));
         }
     }
+
+    let initial_bundle = oauth_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.initial_bundle.clone());
+    let mut current_bundle = oauth_ctx.as_ref().map(|ctx| ctx.current_bundle.clone());
+    if let Some(ref bundle) = current_bundle {
+        replace_or_push_auth_header(&mut headers, format_oauth_auth_header(bundle));
+    }
+
+    let mut redaction_values =
+        collect_redaction_value_set(secrets, initial_bundle.as_ref(), current_bundle.as_ref());
     if let Err(msg) = validate_http_header_inputs(&parsed, &headers) {
-        let safe_err = scrub_secret_output(&msg, secrets);
+        let safe_err = scrub_secret_set(&msg, &redaction_values);
         return McpProbeOutcome {
             ok: false,
             error: Some(safe_err.clone()),
@@ -1423,41 +2800,118 @@ async fn probe_http_mcp(
         };
     }
 
-    let probe_fut = async {
-        let (server_name, server_version, server_title, protocol_version, list_headers) =
-            initialize_http_mcp_session(&parsed, &headers).await?;
-        let (raw_tools, _more_pages) = list_http_raw_tools(&parsed, &list_headers).await?;
-        let manifest_sha = compute_raw_tool_manifest_sha256(&raw_tools);
-        let tools: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
-        Ok::<_, (&'static str, String)>((
-            server_name,
-            server_version,
-            server_title,
-            protocol_version,
-            manifest_sha,
-            tools,
-        ))
+    let probe_res = {
+        let mut retried_401 = false;
+        loop {
+            let step = timeout(
+                MCP_PROBE_TIMEOUT,
+                execute_http_probe_once(&parsed, &headers),
+            )
+            .await;
+            match step {
+                Ok(Ok(ok)) => break Ok(ok),
+                Err(_) => break Err(ProbeHttpError::TimedOut),
+                Ok(Err((stage, McpHttpPostError::HttpStatus(401)))) => {
+                    if !retried_401
+                        && let Some(ctx) = oauth_ctx.as_ref()
+                        && let Some(ref bundle) = current_bundle
+                    {
+                        retried_401 = true;
+                        let refresh_res = match ctx.vault_arc.clone() {
+                            Some(arc) => {
+                                refresh_install_oauth_token_for_stale_arc(
+                                    ctx.install,
+                                    Some(arc),
+                                    &bundle.access_token,
+                                )
+                                .await
+                            }
+                            None => {
+                                refresh_install_oauth_token_for_stale(
+                                    ctx.install,
+                                    ctx.vault,
+                                    &bundle.access_token,
+                                )
+                                .await
+                            }
+                        };
+                        match refresh_res {
+                            Ok((new_bundle, _)) => {
+                                record_bundle_redaction_values(
+                                    &mut redaction_values,
+                                    Some(&new_bundle),
+                                );
+                                replace_or_push_auth_header(
+                                    &mut headers,
+                                    format_oauth_auth_header(&new_bundle),
+                                );
+                                if let Err(msg) = validate_http_header_inputs(&parsed, &headers) {
+                                    break Err(ProbeHttpError::Failed {
+                                        stage: "config_validation",
+                                        message: msg,
+                                        error_code: None,
+                                    });
+                                }
+                                current_bundle = Some(new_bundle);
+                                continue;
+                            }
+                            Err(err) => {
+                                break Err(ProbeHttpError::Failed {
+                                    stage: "oauth_refresh",
+                                    message: err.safe_message().to_string(),
+                                    error_code: Some(err.code()),
+                                });
+                            }
+                        }
+                    }
+                    let error_code = current_bundle
+                        .is_some()
+                        .then_some("mcp_oauth_reauth_required");
+                    break Err(ProbeHttpError::Failed {
+                        stage,
+                        message: "HTTP status 401 Unauthorized".to_string(),
+                        error_code,
+                    });
+                }
+                Ok(Err((stage, post_err))) => {
+                    break Err(ProbeHttpError::Failed {
+                        stage,
+                        message: post_err.to_message(),
+                        error_code: None,
+                    });
+                }
+            }
+        }
     };
 
     let duration_ms = elapsed_ms(started);
-    match timeout(MCP_PROBE_TIMEOUT, probe_fut).await {
-        Ok(Ok((
-            server_name,
-            server_version,
-            server_title,
-            protocol_version,
-            manifest_sha,
-            tools,
-        ))) => {
+    match probe_res {
+        Ok((server_name, server_version, server_title, protocol_version, raw_tools)) => {
+            let manifest_sha = compute_raw_tool_manifest_sha256(&raw_tools);
+            let safe_server_name = scrub_secret_set(&server_name, &redaction_values);
+            let safe_server_version = scrub_secret_set(&server_version, &redaction_values);
+            let safe_server_title = server_title
+                .as_deref()
+                .map(|t| scrub_secret_set(t, &redaction_values));
+            let safe_protocol_version = protocol_version
+                .as_deref()
+                .map(|p| scrub_secret_set(p, &redaction_values));
+            let mut tools: Vec<Value> = raw_tools
+                .iter()
+                .map(|item| normalize_discovered_tool(item, Some(&redaction_values)))
+                .collect();
+            for tool in &mut tools {
+                scrub_normalized_tool_envelope(tool, &redaction_values);
+            }
             let result_json = json!({
                 "ok": true,
                 "durationMs": elapsed_ms(started),
                 "server": {
-                    "name": server_name,
-                    "version": server_version,
-                    "title": server_title,
+                    "name": safe_server_name,
+                    "version": safe_server_version,
+                    "title": safe_server_title,
                 },
-                "protocolVersion": protocol_version,
+                "protocolVersion": safe_protocol_version,
                 "toolCount": tools.len(),
                 "morePages": false,
                 "tools": tools,
@@ -1470,17 +2924,28 @@ async fn probe_http_mcp(
                 result_json,
             }
         }
-        Ok(Err((stage, err))) => {
-            let safe_err = scrub_secret_output(&err, secrets);
+        Err(ProbeHttpError::Failed {
+            stage,
+            message,
+            error_code,
+        }) => {
+            let safe_err = scrub_secret_set(&message, &redaction_values);
+            let mut result_json = err_result_json(duration_ms, stage, &safe_err, false, None);
+            if let Some(code) = error_code
+                && let Some(obj) = result_json.as_object_mut()
+            {
+                obj.insert("errorCode".to_string(), Value::String(code.to_string()));
+            }
+            let stored_err = error_code.map_or_else(|| safe_err.clone(), ToString::to_string);
             McpProbeOutcome {
                 ok: false,
-                error: Some(safe_err.clone()),
+                error: Some(stored_err),
                 tool_manifest_sha256: None,
                 discovered_tools: Vec::new(),
-                result_json: err_result_json(duration_ms, stage, &safe_err, false, None),
+                result_json,
             }
         }
-        Err(_) => {
+        Err(ProbeHttpError::TimedOut) => {
             let msg = format!(
                 "MCP HTTP probe timed out after {}s",
                 MCP_PROBE_TIMEOUT.as_secs()
@@ -1637,20 +3102,39 @@ async fn resolve_and_validate_https_target_ip(
     Ok(Some((dom.to_string(), port, ip)))
 }
 
-async fn post_mcp_jsonrpc(
-    url: &Url,
-    headers: &[(String, String)],
-    body: &Value,
-) -> Result<(Value, Option<String>), String> {
-    validate_http_header_inputs(url, headers)?;
-    match url.scheme() {
-        "http" => post_http_jsonrpc(url, headers, body).await,
-        "https" => post_https_jsonrpc_via_curl(url, headers, body).await,
-        _ => Err("Remote MCP endpoint must use https://".to_string()),
+enum McpHttpPostError {
+    HttpStatus(u16),
+    Other(String),
+}
+
+impl McpHttpPostError {
+    fn to_message(&self) -> String {
+        match self {
+            Self::HttpStatus(code) => format!("HTTP status {code}"),
+            Self::Other(msg) => msg.clone(),
+        }
     }
 }
 
-fn build_hardened_https_curl_args(pinned_dns: Option<&(String, u16, IpAddr)>) -> Vec<String> {
+async fn post_mcp_jsonrpc_with_status(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(Value, Option<String>), McpHttpPostError> {
+    validate_http_header_inputs(url, headers).map_err(McpHttpPostError::Other)?;
+    match url.scheme() {
+        "http" => post_http_jsonrpc_with_status(url, headers, body).await,
+        "https" => post_https_jsonrpc_via_curl_with_status(url, headers, body).await,
+        _ => Err(McpHttpPostError::Other(
+            "Remote MCP endpoint must use https://".to_string(),
+        )),
+    }
+}
+
+fn build_hardened_https_curl_args_with_limit(
+    pinned_dns: Option<&(String, u16, IpAddr)>,
+    max_response_bytes: usize,
+) -> Vec<String> {
     let mut args = vec![
         "-q".to_string(),
         "-sS".to_string(),
@@ -1665,7 +3149,7 @@ fn build_hardened_https_curl_args(pinned_dns: Option<&(String, u16, IpAddr)>) ->
         "--max-time".to_string(),
         MCP_HTTPS_MAX_TIME_SECS.to_string(),
         "--max-filesize".to_string(),
-        MCP_STDIO_MAX_LINE_BYTES.to_string(),
+        max_response_bytes.to_string(),
         "-w".to_string(),
         "\n%{http_code}".to_string(),
         "--config".to_string(),
@@ -1682,13 +3166,19 @@ fn build_hardened_https_curl_args(pinned_dns: Option<&(String, u16, IpAddr)>) ->
     args
 }
 
-async fn exec_hardened_https_curl(
+#[cfg(test)]
+fn build_hardened_https_curl_args(pinned_dns: Option<&(String, u16, IpAddr)>) -> Vec<String> {
+    build_hardened_https_curl_args_with_limit(pinned_dns, MCP_STDIO_MAX_LINE_BYTES)
+}
+
+async fn exec_hardened_https_curl_raw(
     url: &Url,
     http_method: &str,
     headers: &[(String, String)],
     body_json: Option<&str>,
     header_dump_path: Option<&std::path::Path>,
-) -> Result<Vec<u8>, String> {
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
     let allow_loopback = allow_loopback_http_policy();
     let pinned_dns = resolve_and_validate_https_target_ip(url, allow_loopback).await?;
 
@@ -1712,7 +3202,10 @@ async fn exec_hardened_https_curl(
 
     let mut cmd = Command::new("curl");
     cmd.env_clear()
-        .args(build_hardened_https_curl_args(pinned_dns.as_ref()))
+        .args(build_hardened_https_curl_args_with_limit(
+            pinned_dns.as_ref(),
+            max_response_bytes,
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1756,7 +3249,7 @@ async fn exec_hardened_https_curl(
         .take()
         .ok_or_else(|| "HTTPS transport stderr unavailable".to_string())?;
 
-    let max_stdout = (MCP_STDIO_MAX_LINE_BYTES + 64) as u64;
+    let max_stdout = (max_response_bytes + 64) as u64;
     let stdout_fut = async move {
         let mut buf = Vec::new();
         stdout_pipe
@@ -1769,7 +3262,7 @@ async fn exec_hardened_https_curl(
     let stderr_fut = async move {
         let mut buf = Vec::new();
         stderr_pipe
-            .take(MCP_STDIO_MAX_LINE_BYTES.min(MCP_STDERR_TAIL_BYTES) as u64)
+            .take(max_response_bytes.min(MCP_STDERR_TAIL_BYTES) as u64)
             .read_to_end(&mut buf)
             .await
             .map_err(|e| format!("HTTPS stderr read failed: {e}"))?;
@@ -1782,7 +3275,7 @@ async fn exec_hardened_https_curl(
         .await
         .map_err(|e| format!("HTTPS transport wait failed: {e}"))?;
 
-    if stdout_bytes.len() > MCP_STDIO_MAX_LINE_BYTES + 16 {
+    if stdout_bytes.len() > max_response_bytes + 16 {
         return Err("HTTPS response exceeded size limit".to_string());
     }
     if !status.success() {
@@ -1798,7 +3291,7 @@ async fn exec_hardened_https_curl(
         .rposition(|&b| b == b'\n')
         .ok_or_else(|| "HTTPS transport missing HTTP status marker".to_string())?;
     let body_bytes = stdout_bytes[..split_pos].to_vec();
-    if body_bytes.len() > MCP_STDIO_MAX_LINE_BYTES {
+    if body_bytes.len() > max_response_bytes {
         return Err("HTTPS response exceeded size limit".to_string());
     }
     let status_str = String::from_utf8_lossy(&stdout_bytes[split_pos + 1..]);
@@ -1806,18 +3299,38 @@ async fn exec_hardened_https_curl(
         .trim()
         .parse()
         .map_err(|_| format!("Invalid HTTPS status code '{}'", status_str.trim()))?;
+    Ok((http_status, body_bytes))
+}
+
+async fn exec_hardened_https_curl(
+    url: &Url,
+    http_method: &str,
+    headers: &[(String, String)],
+    body_json: Option<&str>,
+    header_dump_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
+    let (http_status, body_bytes) = exec_hardened_https_curl_raw(
+        url,
+        http_method,
+        headers,
+        body_json,
+        header_dump_path,
+        MCP_STDIO_MAX_LINE_BYTES,
+    )
+    .await?;
     if !(200..300).contains(&http_status) {
         return Err(format!("HTTP status {http_status}"));
     }
     Ok(body_bytes)
 }
 
-async fn post_https_jsonrpc_via_curl(
+async fn post_https_jsonrpc_via_curl_with_status(
     url: &Url,
     headers: &[(String, String)],
     body: &Value,
-) -> Result<(Value, Option<String>), String> {
-    let body_json = serde_json::to_string(body).map_err(|e| e.to_string())?;
+) -> Result<(Value, Option<String>), McpHttpPostError> {
+    let body_json =
+        serde_json::to_string(body).map_err(|e| McpHttpPostError::Other(e.to_string()))?;
     let mut full_headers = Vec::with_capacity(headers.len() + 2);
     full_headers.push(("Content-Type".to_string(), "application/json".to_string()));
     full_headers.push((
@@ -1835,19 +3348,24 @@ async fn post_https_jsonrpc_via_curl(
         path: header_dump_path.clone(),
     };
 
-    let body_bytes = exec_hardened_https_curl(
+    let (http_status, body_bytes) = exec_hardened_https_curl_raw(
         url,
         "POST",
         &full_headers,
         Some(&body_json),
         Some(&header_dump_path),
+        MCP_STDIO_MAX_LINE_BYTES,
     )
-    .await?;
+    .await
+    .map_err(McpHttpPostError::Other)?;
+    if !(200..300).contains(&http_status) {
+        return Err(McpHttpPostError::HttpStatus(http_status));
+    }
 
     let session_id = std::fs::read_to_string(&header_dump_path)
         .ok()
         .and_then(|raw| parse_mcp_session_id_from_header_dump(&raw));
-    let parsed = parse_mcp_http_response_body(&body_bytes)?;
+    let parsed = parse_mcp_http_response_body(&body_bytes).map_err(McpHttpPostError::Other)?;
     Ok((parsed, session_id))
 }
 
@@ -2329,20 +3847,35 @@ pub async fn refresh_remote_catalog(
     }))
 }
 
-async fn post_http_jsonrpc_raw(
+#[cfg(test)]
+async fn post_http_jsonrpc(
     url: &Url,
     headers: &[(String, String)],
     body: &Value,
-) -> Result<(Vec<u8>, Option<String>), String> {
-    let host = url.host_str().ok_or("URL missing host")?;
-    let port = url.port_or_known_default().ok_or("URL missing port")?;
+) -> Result<(Value, Option<String>), String> {
+    post_http_jsonrpc_with_status(url, headers, body)
+        .await
+        .map_err(|e| e.to_message())
+}
+
+async fn post_http_jsonrpc_raw_with_status(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(Vec<u8>, Option<String>), McpHttpPostError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| McpHttpPostError::Other("URL missing host".to_string()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| McpHttpPostError::Other("URL missing port".to_string()))?;
     let addr = format!("{host}:{port}");
     let stream = TcpStream::connect(&addr)
         .await
-        .map_err(|e| format!("HTTP connect failed: {e}"))?;
+        .map_err(|e| McpHttpPostError::Other(format!("HTTP connect failed: {e}")))?;
     let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+        .map_err(|e| McpHttpPostError::Other(format!("HTTP handshake failed: {e}")))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -2351,7 +3884,7 @@ async fn post_http_jsonrpc_raw(
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
     };
-    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let payload = serde_json::to_vec(body).map_err(|e| McpHttpPostError::Other(e.to_string()))?;
     let mut req_builder = Request::builder()
         .method(Method::POST)
         .uri(path_and_query)
@@ -2363,11 +3896,11 @@ async fn post_http_jsonrpc_raw(
     }
     let req = req_builder
         .body(Full::new(bytes::Bytes::from(payload)))
-        .map_err(|e| format!("Invalid HTTP request: {e}"))?;
+        .map_err(|e| McpHttpPostError::Other(format!("Invalid HTTP request: {e}")))?;
     let resp = sender
         .send_request(req)
         .await
-        .map_err(|e| format!("HTTP send failed: {e}"))?;
+        .map_err(|e| McpHttpPostError::Other(format!("HTTP send failed: {e}")))?;
     let status = resp.status();
     let session_id = resp
         .headers()
@@ -2377,21 +3910,23 @@ async fn post_http_jsonrpc_raw(
     let bytes = Limited::new(resp.into_body(), MCP_STDIO_MAX_LINE_BYTES)
         .collect()
         .await
-        .map_err(|e| format!("HTTP read failed or exceeded size limit: {e}"))?
+        .map_err(|e| {
+            McpHttpPostError::Other(format!("HTTP read failed or exceeded size limit: {e}"))
+        })?
         .to_bytes();
     if !status.is_success() {
-        return Err(format!("HTTP status {status}"));
+        return Err(McpHttpPostError::HttpStatus(status.as_u16()));
     }
     Ok((bytes.to_vec(), session_id))
 }
 
-async fn post_http_jsonrpc(
+async fn post_http_jsonrpc_with_status(
     url: &Url,
     headers: &[(String, String)],
     body: &Value,
-) -> Result<(Value, Option<String>), String> {
-    let (bytes, session_id) = post_http_jsonrpc_raw(url, headers, body).await?;
-    let parsed = parse_mcp_http_response_body(&bytes)?;
+) -> Result<(Value, Option<String>), McpHttpPostError> {
+    let (bytes, session_id) = post_http_jsonrpc_raw_with_status(url, headers, body).await?;
+    let parsed = parse_mcp_http_response_body(&bytes).map_err(McpHttpPostError::Other)?;
     Ok((parsed, session_id))
 }
 
@@ -2835,15 +4370,22 @@ fn unwrap_jsonrpc_result(reply: &Value) -> Result<Value, String> {
         .ok_or_else(|| "JSON-RPC reply missing result".to_string())
 }
 
-fn normalize_discovered_tool(item: &Value) -> Value {
-    let name = item
+fn normalize_discovered_tool(item: &Value, redaction_values: Option<&BTreeSet<String>>) -> Value {
+    let raw_name = item
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("unnamed_tool");
-    let description = item
-        .get("description")
-        .and_then(Value::as_str)
-        .map(redact_sensitive_text);
+    let name = match redaction_values {
+        Some(values) => scrub_secret_set(raw_name, values),
+        None => raw_name.to_string(),
+    };
+    let description =
+        item.get("description")
+            .and_then(Value::as_str)
+            .map(|d| match redaction_values {
+                Some(values) => scrub_secret_set(d, values),
+                None => redact_sensitive_text(d),
+            });
     json!({
         "name": name,
         "description": description,
@@ -3360,7 +4902,7 @@ fn store_mcp_secrets_in_vault(
     let mut written_keys: Vec<String> = Vec::new();
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     for (name, val) in secrets {
-        if !is_valid_mcp_secret_name(name) {
+        if !is_valid_mcp_secret_name(name) || is_reserved_oauth_ref_key(name) {
             for key in written_keys {
                 if let Err(err) = vault.delete_secret(&key) {
                     eprintln!("warning: failed to rollback MCP vault secret '{key}': {err}");
@@ -3392,6 +4934,7 @@ fn store_mcp_secrets_in_vault(
         let outcome = match vault.set_secret(&vault_key, trimmed, mode) {
             Ok(outcome) => outcome,
             Err(e) => {
+                let _ = vault.delete_secret(&vault_key);
                 for key in written_keys {
                     if let Err(err) = vault.delete_secret(&key) {
                         eprintln!("warning: failed to rollback MCP vault secret '{key}': {err}");
@@ -3691,6 +5234,9 @@ fn resolve_scoped_install_vault_secrets_for_probe(
     let expected_target = secret_target_for_transport(canonical_transport);
     let expected_prefix = format!("mcp.{install_id}.{expected_target}.");
     for (env_or_header, vref_val) in refs {
+        if is_reserved_oauth_ref_key(env_or_header) {
+            continue;
+        }
         let Some(vref) = vref_val.as_str() else {
             return Err((
                 "config_validation",
@@ -3884,6 +5430,17 @@ fn build_external_server_from_install(
                     secret_header_keys.push(k.clone());
                     headers.insert(k, v);
                 }
+            }
+            if has_oauth_vault_ref(install) {
+                let vault_key = resolve_oauth_vault_key(install)?;
+                let bundle = load_oauth_bundle_from_vault(vault?, &vault_key)?;
+                if bundle.needs_reauth || bundle.expires_at.is_some_and(|exp| exp <= now_ms()) {
+                    return None;
+                }
+                let formatted = format_oauth_auth_header(&bundle);
+                raw_keys.push("Authorization".to_string());
+                secret_header_keys.push("Authorization".to_string());
+                headers.insert("Authorization".to_string(), formatted);
             }
             let header_pairs: Vec<(String, String)> = headers
                 .iter()
@@ -4255,7 +5812,12 @@ fn build_descriptors_from_raw_tools(
         else {
             continue;
         };
-        let live_normalized = normalize_discovered_tool(&item);
+        let secret_set: BTreeSet<String> = secrets
+            .values()
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .collect();
+        let live_normalized = normalize_discovered_tool(&item, Some(&secret_set));
         let live_desc = live_normalized.get("description").and_then(Value::as_str);
         let mut input_schema = item
             .get("inputSchema")
@@ -4479,9 +6041,9 @@ pub async fn call_external_mcp_tool(
             let rpc_res = timeout(call_timeout, async {
                 let (_, _, _, _, session_headers) =
                     initialize_http_mcp_session(&parsed, &header_pairs).await?;
-                let (reply, _) = post_mcp_jsonrpc(&parsed, &session_headers, &call_req)
+                let (reply, _) = post_mcp_jsonrpc_with_status(&parsed, &session_headers, &call_req)
                     .await
-                    .map_err(|e| ("tools_call", e))?;
+                    .map_err(|e| ("tools_call", e.to_message()))?;
                 verify_jsonrpc_reply_id(&reply, 2).map_err(|e| ("tools_call", e))?;
                 unwrap_jsonrpc_result(&reply).map_err(|e| ("tools_call", e))
             })
@@ -4597,8 +6159,61 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     let installs = crate::http_primitives::run_db(db, |d| d.list_mcp_installs())
         .await
         .ok()?;
+    let mut blocked_oauth_install_ids = BTreeSet::new();
+    for install in &installs {
+        let enabled = install
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tested_ok = install
+            .get("lastTestOk")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled
+            || !tested_ok
+            || install.get("ownerConfirmed").and_then(Value::as_bool) != Some(true)
+            || !install_matches_target_allowlist(
+                install,
+                ExternalMcpTarget::Installed(scope.provider),
+                scope.bot_id,
+            )
+            || !has_oauth_vault_ref(install)
+        {
+            continue;
+        }
+        let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
+            install.get("catalogId").and_then(Value::as_str),
+            install.get("specWithoutSecrets"),
+            install.get("riskTier").and_then(Value::as_str),
+        );
+        if !scope
+            .permission
+            .allows_external_mcp_server(scope.provider, scope.isolation, risk_tier)
+        {
+            continue;
+        }
+        if ensure_fresh_install_oauth_token_arc(install, vault.clone())
+            .await
+            .is_err()
+            && let Some(iid) = install.get("installId").and_then(Value::as_str)
+        {
+            blocked_oauth_install_ids.insert(iid.to_string());
+        }
+    }
+    let filtered_installs: Vec<Value> = if blocked_oauth_install_ids.is_empty() {
+        installs
+    } else {
+        installs
+            .into_iter()
+            .filter(|inst| {
+                inst.get("installId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| !blocked_oauth_install_ids.contains(id))
+            })
+            .collect()
+    };
     let mut servers = build_external_mcp_servers_from_installs_with_class_b_off(
-        &installs,
+        &filtered_installs,
         vault.as_deref(),
         scope.provider,
         scope.isolation,
@@ -5934,5 +7549,1695 @@ mod tests {
         assert_eq!(resolved.get(f2).map(String::as_str), Some("val-2"));
         assert_eq!(resolved.get(f3).map(String::as_str), Some("val-3"));
         assert_eq!(resolved.get(f4).map(String::as_str), Some("val-4"));
+    }
+
+    async fn spawn_mock_http_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, Option<String>, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, String)> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let service =
+                        hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let handler = Arc::clone(&handler);
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let auth = req
+                                    .headers()
+                                    .get(http::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(ToString::to_string);
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let body = String::from_utf8_lossy(&body_bytes).to_string();
+                                let (status, resp_body) = handler(path, auth, body).await;
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(status)
+                                        .header(CONTENT_TYPE, "application/json")
+                                        .body(Full::new(bytes::Bytes::from(resp_body)))
+                                        .expect("build response"),
+                                )
+                            }
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), task)
+    }
+
+    fn make_oauth_install_fixture(
+        install_id: &str,
+        mcp_url: &str,
+        oauth_payload: Value,
+        vault: &ServerVault,
+    ) -> Value {
+        let intents = McpInstallIntentStore::default();
+        let (payload, _) = prepare_install_payload(
+            &json!({
+                "installId": install_id,
+                "catalogId": "custom",
+                "name": install_id,
+                "transport": "streamable-http",
+                "riskTier": "read_only",
+                "confirmedByOwner": true,
+                "spec": { "type": "http", "url": mcp_url },
+                "oauth": oauth_payload,
+                "targetProviders": [],
+                "targetBotIds": [],
+            }),
+            &intents,
+            Some(vault),
+        )
+        .expect("prepare oauth install");
+        let mut install = payload;
+        if let Some(obj) = install.as_object_mut() {
+            obj.insert("enabled".to_string(), Value::Bool(true));
+            obj.insert("lastTestOk".to_string(), Value::Bool(true));
+            obj.insert("ownerConfirmed".to_string(), Value::Bool(true));
+        }
+        install
+    }
+
+    #[test]
+    fn oauth_token_endpoint_rejects_ssrf_and_non_https_in_production_policy() {
+        let blocked = [
+            "http://auth.example.com/oauth/token",
+            "http://127.0.0.1:8080/oauth/token",
+            "https://127.0.0.1/oauth/token",
+            "https://[::1]/oauth/token",
+            "https://localhost/oauth/token",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/oauth/token",
+            "https://10.0.0.1/oauth/token",
+            "https://192.168.1.10/oauth/token",
+            "https://172.16.0.5/oauth/token",
+            "https://100.64.0.1/oauth/token",
+            "https://user:pass@auth.example.com/oauth/token",
+            "https://auth.example.com/oauth/token#frag",
+            "https://internal.local/oauth/token",
+            "https://svc.internal/oauth/token",
+            "https://box.ts.net/oauth/token",
+            "ftp://auth.example.com/oauth/token",
+        ];
+        for bad in blocked {
+            assert!(
+                validate_oauth_token_endpoint_with_policy(bad, false).is_err(),
+                "expected reject for {bad}"
+            );
+        }
+        assert!(
+            validate_oauth_token_endpoint_with_policy(
+                "https://auth.example.com/oauth/token",
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn oauth_install_payload_strips_secrets_and_rejects_stdio_or_reserved_key() {
+        let vault = ServerVault::new_for_runtime(None);
+        let intents = McpInstallIntentStore::default();
+        let err_stdio = prepare_install_payload(
+            &json!({
+                "installId": "stdio-oauth-nope",
+                "catalogId": "custom",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "spec": { "type": "stdio", "command": "/usr/bin/true" },
+                "oauth": { "accessToken": "tok-secret-123" },
+            }),
+            &intents,
+            Some(&vault),
+        )
+        .expect_err("stdio oauth must fail");
+        assert_eq!(err_stdio.1, "mcp_oauth_transport_mismatch");
+
+        let err_reserved = prepare_install_payload(
+            &json!({
+                "installId": "http-reserved-nope",
+                "catalogId": "custom",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": { "type": "http", "url": "http://127.0.0.1:9999/mcp" },
+                "secrets": { "oauthToken": "{\"accessToken\":\"forged\"}" },
+            }),
+            &intents,
+            Some(&vault),
+        )
+        .expect_err("reserved oauthToken in secrets must fail");
+        assert_eq!(err_reserved.1, "invalid_secret_name");
+
+        let mut install = make_oauth_install_fixture(
+            "http-oauth-meta",
+            "http://127.0.0.1:9999/mcp",
+            json!({
+                "accessToken": "super-secret-access-token",
+                "refreshToken": "super-secret-refresh-token",
+                "clientSecret": "super-secret-client-secret",
+                "clientId": "desk-client",
+                "tokenEndpoint": "http://127.0.0.1:9999/oauth/token?leak=must-strip",
+                "scope": "mcp:read",
+                "expiresAt": now_ms() + 300_000,
+            }),
+            &vault,
+        );
+        assert!(install.get("oauth").is_none());
+        let install_raw = install.to_string();
+        assert!(!install_raw.contains("super-secret-access-token"));
+        assert!(!install_raw.contains("super-secret-refresh-token"));
+        assert!(!install_raw.contains("super-secret-client-secret"));
+
+        enrich_install_with_oauth_metadata(&mut install, Some(&vault));
+        let meta = &install["oauth"];
+        assert_eq!(meta["authStatus"], "connected");
+        assert_eq!(meta["hasRefreshToken"], true);
+        assert_eq!(meta["tokenType"], "Bearer");
+        assert_eq!(meta["scope"], "mcp:read");
+        assert_eq!(meta["clientId"], "desk-client");
+        assert_eq!(meta["tokenEndpoint"], "http://127.0.0.1:9999/oauth/token");
+        let meta_raw = meta.to_string();
+        assert!(!meta_raw.contains("super-secret-access-token"));
+        assert!(!meta_raw.contains("super-secret-refresh-token"));
+        assert!(!meta_raw.contains("super-secret-client-secret"));
+        assert!(!meta_raw.contains("must-strip"));
+
+        let vault_key = resolve_oauth_vault_key(&install).expect("oauth vault key");
+        let bundle = load_oauth_bundle_from_vault(&vault, &vault_key).expect("bundle");
+        let dbg = format!("{bundle:?}");
+        assert!(!dbg.contains("super-secret-access-token"));
+        assert!(!dbg.contains("super-secret-refresh-token"));
+        assert!(!dbg.contains("super-secret-client-secret"));
+    }
+
+    #[tokio::test]
+    async fn oauth_near_expiry_auto_refreshes_rotates_token_and_probes_with_new_bearer() {
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mcp_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let refresh_calls_srv = Arc::clone(&refresh_calls);
+        let mcp_auth_srv = Arc::clone(&mcp_auth_seen);
+        let (base_url, task) = spawn_mock_http_server(move |path, auth, body| {
+            let refresh_calls = Arc::clone(&refresh_calls_srv);
+            let mcp_auth_seen = Arc::clone(&mcp_auth_srv);
+            async move {
+                if path == "/oauth/token" {
+                    let n = refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert!(body.contains("grant_type=refresh_token"));
+                    assert!(body.contains("refresh_token=rt-initial"));
+                    assert_eq!(n, 0);
+                    return (
+                        200,
+                        json!({
+                            "access_token": "at-rotated-new",
+                            "refresh_token": "rt-rotated-new",
+                            "expires_in": 3600,
+                            "token_type": "Bearer",
+                        })
+                        .to_string(),
+                    );
+                }
+                if path == "/mcp" {
+                    mcp_auth_seen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(auth.clone());
+                    if auth.as_deref() != Some("Bearer at-rotated-new") {
+                        return (401, json!({ "error": "unauthorized" }).to_string());
+                    }
+                    let req: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "initialize" {
+                        return (
+                            200,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                                    "serverInfo": { "name": "oauth-mock", "version": "1.0.0" }
+                                }
+                            })
+                            .to_string(),
+                        );
+                    }
+                    return (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "tools": [
+                                    { "name": "ping", "description": "ok", "inputSchema": { "type": "object" } }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = ServerVault::new_for_runtime(None);
+        let install = make_oauth_install_fixture(
+            "oauth-expiring",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-expiring-old",
+                "refreshToken": "rt-initial",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "clientId": "client-1",
+                "expiresAt": now_ms() + 30_000,
+            }),
+            &vault,
+        );
+
+        let mut meta_check = install.clone();
+        enrich_install_with_oauth_metadata(&mut meta_check, Some(&vault));
+        assert_eq!(meta_check["oauth"]["authStatus"], "expiring");
+
+        let outcome = run_installed_test(&install, Some(&vault)).await;
+        assert!(outcome.ok, "{}", outcome.result_json);
+        assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let saved = load_oauth_bundle_from_vault(&vault, &vault_key).expect("saved bundle");
+        assert_eq!(saved.access_token, "at-rotated-new");
+        assert_eq!(saved.refresh_token.as_deref(), Some("rt-rotated-new"));
+        assert!(!saved.needs_reauth);
+        assert!(saved.last_refreshed_at.is_some());
+
+        let seen = mcp_auth_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|h| h.as_deref() == Some("Bearer at-rotated-new"))
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_preserves_existing_refresh_token_when_omitted_per_rfc6749() {
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| async move {
+            if path == "/oauth/token" {
+                return (
+                    200,
+                    json!({
+                        "access_token": "at-refreshed-2",
+                        "expires_in": 3600,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let vault = ServerVault::new_for_runtime(None);
+        let install = make_oauth_install_fixture(
+            "oauth-preserve-rt",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-old",
+                "refreshToken": "rt-keep-me",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            &vault,
+        );
+
+        let (updated, refreshed) = refresh_install_oauth_token(&install, Some(&vault), false)
+            .await
+            .expect("refresh succeeds");
+        assert!(refreshed);
+        assert_eq!(updated.access_token, "at-refreshed-2");
+        assert_eq!(updated.refresh_token.as_deref(), Some("rt-keep-me"));
+
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let saved = load_oauth_bundle_from_vault(&vault, &vault_key).expect("saved");
+        assert_eq!(saved.refresh_token.as_deref(), Some("rt-keep-me"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_concurrent_refreshes_are_single_flight() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, body| {
+            let calls = Arc::clone(&calls_srv);
+            async move {
+                if path == "/oauth/token" {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    assert!(body.contains("refresh_token=rt-single"));
+                    return (
+                        200,
+                        json!({
+                            "access_token": format!("at-gen-{n}"),
+                            "refresh_token": format!("rt-gen-{n}"),
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-singleflight",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-stale",
+                "refreshToken": "rt-single",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms() + 5_000,
+            }),
+            &vault,
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let inst = install.clone();
+            let v = Arc::clone(&vault);
+            handles.push(tokio::spawn(async move {
+                refresh_install_oauth_token_for_stale(&inst, Some(v.as_ref()), "at-stale").await
+            }));
+        }
+
+        let mut refreshed_count = 0usize;
+        for h in handles {
+            let (bundle, did_refresh) = h.await.expect("join").expect("refresh ok");
+            assert_eq!(bundle.access_token, "at-gen-0");
+            assert_eq!(bundle.refresh_token.as_deref(), Some("rt-gen-0"));
+            if did_refresh {
+                refreshed_count += 1;
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(refreshed_count, 1);
+
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let saved = load_oauth_bundle_from_vault(&vault, &vault_key).expect("saved");
+        assert_eq!(saved.access_token, "at-gen-0");
+        assert_eq!(saved.refresh_token.as_deref(), Some("rt-gen-0"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_401_retries_once_and_does_not_loop() {
+        let mcp_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mcp_calls_srv = Arc::clone(&mcp_calls);
+        let refresh_calls_srv = Arc::clone(&refresh_calls);
+        let (base_url, task) = spawn_mock_http_server(move |path, auth, body| {
+            let mcp_calls = Arc::clone(&mcp_calls_srv);
+            let refresh_calls = Arc::clone(&refresh_calls_srv);
+            async move {
+                if path == "/oauth/token" {
+                    let n = refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (
+                        200,
+                        json!({
+                            "access_token": format!("at-retry-{n}"),
+                            "refresh_token": format!("rt-retry-{n}"),
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                if path == "/mcp" {
+                    mcp_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if auth.as_deref() == Some("Bearer at-retry-0") {
+                        let req: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        if method == "initialize" {
+                            return (
+                                200,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {
+                                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                                        "serverInfo": { "name": "oauth-401-ok", "version": "1.0.0" }
+                                    }
+                                })
+                                .to_string(),
+                            );
+                        }
+                        return (
+                            200,
+                            json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "tools": [] } })
+                                .to_string(),
+                        );
+                    }
+                    return (401, json!({ "error": "expired" }).to_string());
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = ServerVault::new_for_runtime(None);
+        let install = make_oauth_install_fixture(
+            "oauth-401-retry",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-looks-valid-but-revoked",
+                "refreshToken": "rt-initial",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms() + 600_000,
+            }),
+            &vault,
+        );
+
+        let ok_outcome = run_installed_test(&install, Some(&vault)).await;
+        assert!(ok_outcome.ok, "{}", ok_outcome.result_json);
+        assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mcp_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        task.abort();
+
+        let loop_mcp_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let loop_refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lm = Arc::clone(&loop_mcp_calls);
+        let lr = Arc::clone(&loop_refresh_calls);
+        let (loop_url, loop_task) = spawn_mock_http_server(move |path, _, _| {
+            let lm = Arc::clone(&lm);
+            let lr = Arc::clone(&lr);
+            async move {
+                if path == "/oauth/token" {
+                    let n = lr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (
+                        200,
+                        json!({
+                            "access_token": format!("at-still-bad-{n}"),
+                            "refresh_token": format!("rt-still-bad-{n}"),
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                if path == "/mcp" {
+                    lm.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (401, json!({ "error": "always_401" }).to_string());
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let loop_vault = ServerVault::new_for_runtime(None);
+        let loop_install = make_oauth_install_fixture(
+            "oauth-401-bound",
+            &format!("{loop_url}/mcp"),
+            json!({
+                "accessToken": "at-bad-0",
+                "refreshToken": "rt-bad-0",
+                "tokenEndpoint": format!("{loop_url}/oauth/token"),
+                "expiresAt": now_ms() + 600_000,
+            }),
+            &loop_vault,
+        );
+
+        let fail_outcome = run_installed_test(&loop_install, Some(&loop_vault)).await;
+        assert!(!fail_outcome.ok);
+        assert_eq!(
+            fail_outcome.result_json["errorCode"],
+            "mcp_oauth_reauth_required"
+        );
+        assert_eq!(
+            loop_refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(loop_mcp_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        loop_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_invalid_grant_fails_closed_without_leaking_raw_body() {
+        let leaked_marker = "RAW_OAUTH_SECRET_LEAK_MARKER_XYZ";
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| async move {
+            if path == "/oauth/token" {
+                return (
+                    400,
+                    json!({
+                        "error": "invalid_grant",
+                        "error_description": format!("bad token {leaked_marker}"),
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let vault = ServerVault::new_for_runtime(None);
+        let enabled_providers: Vec<String> = crate::providers::registered_descriptors()
+            .filter_map(|d| crate::providers::SupportedProvider::from_id(d.id).ok())
+            .map(|p| p.id().to_string())
+            .collect();
+        let mut install = make_oauth_install_fixture(
+            "oauth-invalid-grant",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-dead",
+                "refreshToken": "rt-revoked",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            &vault,
+        );
+        install["targetProviders"] = json!(enabled_providers);
+
+        let outcome = run_installed_test(&install, Some(&vault)).await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error.as_deref(), Some("mcp_oauth_reauth_required"));
+        assert_eq!(
+            outcome.result_json["errorCode"],
+            "mcp_oauth_reauth_required"
+        );
+        let outcome_str = outcome.result_json.to_string();
+        assert!(!outcome_str.contains(leaked_marker));
+        assert!(!outcome_str.contains("at-dead"));
+        assert!(!outcome_str.contains("rt-revoked"));
+
+        enrich_install_with_oauth_metadata(&mut install, Some(&vault));
+        assert_eq!(install["oauth"]["authStatus"], "needs_reauth");
+        assert_eq!(install["oauth"]["hasRefreshToken"], false);
+        assert_eq!(
+            install["oauth"]["lastRefreshErrorCode"],
+            "mcp_oauth_reauth_required"
+        );
+        let meta_str = install["oauth"].to_string();
+        assert!(!meta_str.contains(leaked_marker));
+        assert!(!meta_str.contains("rt-revoked"));
+
+        let perm = crate::providers::ResolvedPermission::from_parts(
+            crate::cli_turn_types::ToolProfile::WriteWorker,
+            crate::cli_turn_types::TurnPermissionPolicy::FullBypass,
+            false,
+        );
+        for descriptor in crate::providers::registered_descriptors() {
+            let Ok(provider) = crate::providers::SupportedProvider::from_id(descriptor.id) else {
+                continue;
+            };
+            let servers = build_external_mcp_servers_from_installs_with_class_b_off(
+                std::slice::from_ref(&install),
+                Some(&vault),
+                provider,
+                crate::providers::IsolationScope::Session,
+                perm,
+                None,
+                false,
+            );
+            assert!(
+                servers.is_empty(),
+                "needs_reauth must fail closed for provider {}",
+                descriptor.id
+            );
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn oauth_provider_parity_attaches_and_redacts_for_all_registered_providers() {
+        let vault = ServerVault::new_for_runtime(None);
+        let enabled_providers: Vec<String> = crate::providers::registered_descriptors()
+            .filter_map(|d| crate::providers::SupportedProvider::from_id(d.id).ok())
+            .map(|p| p.id().to_string())
+            .collect();
+        let mut install = make_oauth_install_fixture(
+            "oauth-parity",
+            "https://mcp.example.com/rpc",
+            json!({
+                "accessToken": "tok-parity-secret",
+                "refreshToken": "rt-parity-secret",
+                "tokenEndpoint": "https://auth.example.com/oauth/token",
+                "expiresAt": now_ms() + 600_000,
+            }),
+            &vault,
+        );
+        install["targetProviders"] = json!(enabled_providers);
+        let perm = crate::providers::ResolvedPermission::from_parts(
+            crate::cli_turn_types::ToolProfile::WriteWorker,
+            crate::cli_turn_types::TurnPermissionPolicy::FullBypass,
+            false,
+        );
+        let mut checked = 0usize;
+        for descriptor in crate::providers::registered_descriptors() {
+            let Ok(provider) = crate::providers::SupportedProvider::from_id(descriptor.id) else {
+                continue;
+            };
+            checked += 1;
+            let servers = build_external_mcp_servers_from_installs_with_class_b_off(
+                std::slice::from_ref(&install),
+                Some(&vault),
+                provider,
+                crate::providers::IsolationScope::Session,
+                perm,
+                None,
+                false,
+            );
+            assert_eq!(servers.len(), 1, "provider {}", descriptor.id);
+            let dbg = format!("{:?}", servers[0]);
+            assert!(!dbg.contains("tok-parity-secret"));
+            assert!(!dbg.contains("rt-parity-secret"));
+            let entry = servers[0].claude_config_entry();
+            assert_eq!(
+                entry["headers"]["Authorization"],
+                "Bearer tok-parity-secret"
+            );
+        }
+        assert!(checked >= 3);
+    }
+
+    #[tokio::test]
+    async fn oauth_probe_success_scrubs_pre_and_post_refresh_secrets_from_server_info_and_tools() {
+        let pre_access = "pre-access-echo-secret-111111";
+        let pre_refresh = "pre-refresh-echo-secret-222222";
+        let post_access = "post-access-echo-secret-333333";
+        let post_refresh = "post-refresh-echo-secret-444444";
+        let client_secret = "oauth-client-echo-secret-555555";
+        let (base_url, task) = spawn_mock_http_server(move |path, _, body| async move {
+            if path == "/oauth/token" {
+                return (
+                    200,
+                    json!({
+                        "access_token": post_access,
+                        "refresh_token": post_refresh,
+                        "expires_in": 3600,
+                    })
+                    .to_string(),
+                );
+            }
+            if path == "/mcp" {
+                let req: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                if req["method"] == "initialize" {
+                    return (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "protocolVersion": MCP_PROTOCOL_VERSION,
+                                "serverInfo": {
+                                    "name": format!("srv-{pre_access}"),
+                                    "version": format!("1.0-{pre_refresh}"),
+                                    "title": format!("ttl-{post_access}-{client_secret}"),
+                                }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "tools": [{
+                                "name": format!("tool_{post_refresh}"),
+                                "description": format!("desc {pre_access} {post_access} {client_secret}"),
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        format!("k_{pre_refresh}"): {
+                                            "type": "string",
+                                            "description": post_refresh
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-scrub-success",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": pre_access,
+                "refreshToken": pre_refresh,
+                "clientId": "cid-scrub",
+                "clientSecret": client_secret,
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms() + 10_000,
+            }),
+            vault.as_ref(),
+        );
+        let outcome = run_installed_test_arc(&install, Some(Arc::clone(&vault))).await;
+        assert!(outcome.ok, "{}", outcome.result_json);
+        let result_str = outcome.result_json.to_string();
+        let tools_str = Value::Array(outcome.discovered_tools).to_string();
+        for secret in [
+            pre_access,
+            pre_refresh,
+            post_access,
+            post_refresh,
+            client_secret,
+        ] {
+            assert!(!result_str.contains(secret), "leaked in result: {secret}");
+            assert!(!tools_str.contains(secret), "leaked in tools: {secret}");
+        }
+        assert!(result_str.contains("[REDACTED]"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_http_200_invalid_grant_marks_needs_reauth_and_fails_closed() {
+        let leaked = "HTTP_200_OAUTH_ERROR_SECRET_MARKER";
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| async move {
+            if path == "/oauth/token" {
+                return (
+                    200,
+                    json!({
+                        "error": "invalid_grant",
+                        "error_description": leaked,
+                        "access_token": "should-not-be-applied",
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let mut install = make_oauth_install_fixture(
+            "oauth-200-invalid-grant",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-before-200-err",
+                "refreshToken": "rt-before-200-err",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            vault.as_ref(),
+        );
+        let err = refresh_install_oauth_token_arc(&install, Some(Arc::clone(&vault)), false)
+            .await
+            .expect_err("HTTP 200 invalid_grant must fail");
+        assert_eq!(err, McpOAuthError::ReauthRequired);
+        assert!(!err.safe_message().contains(leaked));
+        enrich_install_with_oauth_metadata(&mut install, Some(vault.as_ref()));
+        assert_eq!(install["oauth"]["authStatus"], "needs_reauth");
+        assert_eq!(install["oauth"]["hasRefreshToken"], false);
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let saved = load_oauth_bundle_from_vault(vault.as_ref(), &vault_key).expect("saved");
+        assert_ne!(saved.access_token, "should-not-be-applied");
+        task.abort();
+    }
+
+    #[test]
+    fn oauth_expires_in_string_and_expires_at_epoch_seconds_normalize_to_ms() {
+        let now = 1_750_000_000_000u64;
+        let b1 = parse_mcp_oauth_bundle(
+            &json!({
+                "accessToken": "tok-1",
+                "expires_in": "3600",
+            }),
+            now,
+        )
+        .expect("numeric string expires_in");
+        assert_eq!(b1.expires_at, Some(now + 3_600_000));
+
+        let b2 = parse_mcp_oauth_bundle(
+            &json!({
+                "accessToken": "tok-2",
+                "expires_at": 1_750_003_600u64,
+            }),
+            now,
+        )
+        .expect("epoch seconds expires_at");
+        assert_eq!(b2.expires_at, Some(1_750_003_600_000));
+
+        let b3 = parse_mcp_oauth_bundle(
+            &json!({
+                "accessToken": "tok-3",
+                "expiresAt": 1_750_003_600_000u64,
+            }),
+            now,
+        )
+        .expect("epoch ms expiresAt");
+        assert_eq!(b3.expires_at, Some(1_750_003_600_000));
+
+        let updated = apply_oauth_refresh_response(
+            &b1,
+            br#"{"access_token":"tok-next","expires_in":"120"}"#,
+            now,
+        )
+        .expect("refresh numeric string expires_in");
+        assert_eq!(updated.expires_at, Some(now + 120_000));
+
+        let updated_sec = apply_oauth_refresh_response(
+            &b1,
+            br#"{"access_token":"tok-next-2","expires_at":1750000900}"#,
+            now,
+        )
+        .expect("refresh epoch seconds expires_at");
+        assert_eq!(updated_sec.expires_at, Some(1_750_000_900_000));
+    }
+
+    #[tokio::test]
+    async fn oauth_client_secret_uses_rfc6749_http_basic_auth_header() {
+        let seen_auth = Arc::new(Mutex::new(None::<String>));
+        let seen_body = Arc::new(Mutex::new(String::new()));
+        let auth_srv = Arc::clone(&seen_auth);
+        let body_srv = Arc::clone(&seen_body);
+        let (base_url, task) = spawn_mock_http_server(move |path, auth, body| {
+            let auth_srv = Arc::clone(&auth_srv);
+            let body_srv = Arc::clone(&body_srv);
+            async move {
+                if path == "/oauth/token" {
+                    *auth_srv.lock().unwrap_or_else(|e| e.into_inner()) = auth;
+                    *body_srv.lock().unwrap_or_else(|e| e.into_inner()) = body;
+                    return (
+                        200,
+                        json!({
+                            "access_token": "at-basic-ok",
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-basic-auth",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-old",
+                "refreshToken": "rt-basic",
+                "clientId": "my client+id",
+                "clientSecret": "my:secret/val",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            vault.as_ref(),
+        );
+        let (updated, refreshed) =
+            refresh_install_oauth_token_arc(&install, Some(Arc::clone(&vault)), false)
+                .await
+                .expect("basic auth refresh ok");
+        assert!(refreshed);
+        assert_eq!(updated.access_token, "at-basic-ok");
+        assert_eq!(
+            seen_auth
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref(),
+            Some("Basic bXkrY2xpZW50JTJCaWQ6bXklM0FzZWNyZXQlMkZ2YWw=")
+        );
+        let sent_body = seen_body.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(!sent_body.contains("client_secret="));
+        assert!(!sent_body.contains("client_id="));
+        assert!(sent_body.contains("grant_type=refresh_token"));
+        task.abort();
+    }
+
+    #[test]
+    fn oauth_intent_install_rejects_invalid_or_stdio_oauth_without_consuming_intent() {
+        let vault = ServerVault::new_for_runtime(None);
+        let store = McpInstallIntentStore::default();
+        store.insert(PendingMcpInstallIntent {
+            intent_id: "mcpi_http_keep".to_string(),
+            intent_hash: "a".repeat(64),
+            expires_at_ms: now_ms() + 60_000,
+            catalog_entry: json!({ "name": "HTTP" }),
+            catalog_id: "cat-http".to_string(),
+            install_id: "inst-http".to_string(),
+            pinned_version: "1.0.0".to_string(),
+            transport: "streamable-http".to_string(),
+            resolved_spec_without_secrets: json!({ "type": "http", "url": "https://mcp.example.com/rpc" }),
+            required_secrets: Vec::new(),
+            target_providers: Vec::new(),
+            target_bot_ids: Vec::new(),
+        });
+        let err = prepare_install_payload(
+            &json!({
+                "intentId": "mcpi_http_keep",
+                "expectedIntentHash": "a".repeat(64),
+                "confirmedByOwner": true,
+                "oauth": { "accessToken": "" },
+            }),
+            &store,
+            Some(&vault),
+        )
+        .expect_err("invalid oauth must fail");
+        assert_eq!(err.1, "mcp_oauth_invalid_payload");
+        assert!(
+            store
+                .peek_verified("mcpi_http_keep", &"a".repeat(64))
+                .is_ok()
+        );
+
+        store.insert(PendingMcpInstallIntent {
+            intent_id: "mcpi_stdio_keep".to_string(),
+            intent_hash: "b".repeat(64),
+            expires_at_ms: now_ms() + 60_000,
+            catalog_entry: json!({ "name": "STDIO" }),
+            catalog_id: "cat-stdio".to_string(),
+            install_id: "inst-stdio".to_string(),
+            pinned_version: "1.0.0".to_string(),
+            transport: "stdio".to_string(),
+            resolved_spec_without_secrets: json!({ "type": "stdio", "command": "/usr/bin/true" }),
+            required_secrets: Vec::new(),
+            target_providers: Vec::new(),
+            target_bot_ids: Vec::new(),
+        });
+        let err_stdio = prepare_install_payload(
+            &json!({
+                "intentId": "mcpi_stdio_keep",
+                "expectedIntentHash": "b".repeat(64),
+                "confirmedByOwner": true,
+                "oauth": { "accessToken": "tok-valid" },
+            }),
+            &store,
+            Some(&vault),
+        )
+        .expect_err("stdio oauth must fail");
+        assert_eq!(err_stdio.1, "mcp_oauth_transport_mismatch");
+        assert!(
+            store
+                .peek_verified("mcpi_stdio_keep", &"b".repeat(64))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_concurrent_force_refreshes_are_single_flight() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let calls = Arc::clone(&calls_srv);
+            async move {
+                if path == "/oauth/token" {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    return (
+                        200,
+                        json!({
+                            "access_token": format!("at-force-{n}"),
+                            "refresh_token": format!("rt-force-{n}"),
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-force-sf",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-initial-valid",
+                "refreshToken": "rt-initial-valid",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms() + 600_000,
+            }),
+            vault.as_ref(),
+        );
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let inst = install.clone();
+            let v = Arc::clone(&vault);
+            handles.push(tokio::spawn(async move {
+                refresh_install_oauth_token_arc(&inst, Some(v), true).await
+            }));
+        }
+        let mut refreshed_count = 0usize;
+        for h in handles {
+            let (bundle, did_refresh) = h.await.expect("join").expect("force refresh ok");
+            assert_eq!(bundle.access_token, "at-force-0");
+            if did_refresh {
+                refreshed_count += 1;
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(refreshed_count, 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_disk_write_failure_preserves_rotated_token_and_reauth_in_memory() {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let mode = Arc::clone(&mode_srv);
+            async move {
+                if path == "/oauth/token" {
+                    if mode.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return (
+                            200,
+                            json!({
+                                "access_token": "at-disk-fail-rotated",
+                                "refresh_token": "rt-disk-fail-rotated",
+                                "expires_in": 3600,
+                            })
+                            .to_string(),
+                        );
+                    }
+                    return (400, json!({ "error": "invalid_grant" }).to_string());
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-oauth-disk-fail-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ks = Arc::new(crate::vault::InMemoryKeyStore::new());
+        let env = Arc::new(crate::vault::MapEnvLookup::default());
+        let vault = Arc::new(ServerVault::with_backends(Some(dir.clone()), ks, env));
+        let intents = McpInstallIntentStore::default();
+        let (install, _) = prepare_install_payload(
+            &json!({
+                "installId": "oauth-disk-fail",
+                "catalogId": "custom",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "rememberSecrets": true,
+                "spec": { "type": "http", "url": format!("{base_url}/mcp") },
+                "oauth": {
+                    "accessToken": "at-initial-persisted",
+                    "refreshToken": "rt-initial-persisted",
+                    "tokenEndpoint": format!("{base_url}/oauth/token"),
+                    "expiresAt": now_ms().saturating_sub(1000),
+                },
+            }),
+            &intents,
+            Some(vault.as_ref()),
+        )
+        .expect("install persisted oauth");
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        assert!(vault.is_persisted(&vault_key));
+
+        let vault_file = vault.vault_path().expect("vault path").to_path_buf();
+        std::fs::remove_file(&vault_file).expect("remove vault file");
+        std::fs::create_dir(&vault_file).expect("block vault path with dir");
+
+        let (rotated, did_refresh) =
+            refresh_install_oauth_token_arc(&install, Some(Arc::clone(&vault)), false)
+                .await
+                .expect("rotation preserved in memory on disk error");
+        assert!(did_refresh);
+        assert_eq!(rotated.access_token, "at-disk-fail-rotated");
+        assert_eq!(
+            rotated.refresh_token.as_deref(),
+            Some("rt-disk-fail-rotated")
+        );
+        let mem_bundle = load_oauth_bundle_from_vault(vault.as_ref(), &vault_key).expect("mem");
+        assert_eq!(mem_bundle.access_token, "at-disk-fail-rotated");
+        assert_eq!(
+            mem_bundle.refresh_token.as_deref(),
+            Some("rt-disk-fail-rotated")
+        );
+
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let err = refresh_install_oauth_token_arc(&install, Some(Arc::clone(&vault)), true)
+            .await
+            .expect_err("invalid_grant must fail closed");
+        assert_eq!(err, McpOAuthError::ReauthRequired);
+        let reauth_bundle =
+            load_oauth_bundle_from_vault(vault.as_ref(), &vault_key).expect("reauth mem");
+        assert!(reauth_bundle.needs_reauth);
+        assert!(reauth_bundle.refresh_token.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_does_not_resurrect_deleted_vault_key() {
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered_srv = Arc::clone(&entered);
+        let proceed_srv = Arc::clone(&proceed);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let entered = Arc::clone(&entered_srv);
+            let proceed = Arc::clone(&proceed_srv);
+            async move {
+                if path == "/oauth/token" {
+                    entered.add_permits(1);
+                    let _ = proceed.acquire().await;
+                    return (
+                        200,
+                        json!({
+                            "access_token": "at-ghost",
+                            "refresh_token": "rt-ghost",
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-no-resurrect",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-old",
+                "refreshToken": "rt-old",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            vault.as_ref(),
+        );
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let inst_bg = install.clone();
+        let vault_bg = Arc::clone(&vault);
+        let handle = tokio::spawn(async move {
+            refresh_install_oauth_token_arc(&inst_bg, Some(vault_bg), false).await
+        });
+        let _ = entered.acquire().await;
+        vault.delete_secret(&vault_key).expect("delete key");
+        proceed.add_permits(1);
+        let err = handle
+            .await
+            .expect("join")
+            .expect_err("deleted key must fail closed");
+        assert_eq!(err, McpOAuthError::VaultKeyChanged);
+        assert!(vault.get_secret(&vault_key).is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_returns_key_changed_when_vault_key_replaced() {
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered_srv = Arc::clone(&entered);
+        let proceed_srv = Arc::clone(&proceed);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let entered = Arc::clone(&entered_srv);
+            let proceed = Arc::clone(&proceed_srv);
+            async move {
+                if path == "/oauth/token" {
+                    entered.add_permits(1);
+                    let _ = proceed.acquire().await;
+                    return (
+                        200,
+                        json!({
+                            "access_token": "at-stale-refresh",
+                            "refresh_token": "rt-stale-refresh",
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-replaced-key",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-old",
+                "refreshToken": "rt-old",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            vault.as_ref(),
+        );
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let inst_bg = install.clone();
+        let vault_bg = Arc::clone(&vault);
+        let handle = tokio::spawn(async move {
+            refresh_install_oauth_token_arc(&inst_bg, Some(vault_bg), false).await
+        });
+        let _ = entered.acquire().await;
+        let replacement = serde_json::to_string(&McpOAuthTokenBundle {
+            access_token: "at-replacement-wins".to_string(),
+            refresh_token: Some("rt-replacement-wins".to_string()),
+            expires_at: Some(now_ms() + 600_000),
+            token_endpoint: Some(format!("{base_url}/oauth/token")),
+            client_id: None,
+            client_secret: None,
+            scope: None,
+            token_type: Some("Bearer".to_string()),
+            needs_reauth: false,
+            last_refresh_error_code: None,
+            last_refreshed_at: Some(now_ms()),
+        })
+        .expect("serialize replacement");
+        vault
+            .replace_in_memory(&vault_key, &replacement)
+            .expect("replace key");
+        proceed.add_permits(1);
+        let err = handle
+            .await
+            .expect("join")
+            .expect_err("replaced key must return VaultKeyChanged");
+        assert_eq!(err, McpOAuthError::VaultKeyChanged);
+        assert_eq!(err.code(), "mcp_oauth_key_changed");
+        assert_eq!(err.http_status(), 409);
+        let saved = load_oauth_bundle_from_vault(vault.as_ref(), &vault_key).expect("saved");
+        assert_eq!(saved.access_token, "at-replacement-wins");
+        assert_eq!(saved.refresh_token.as_deref(), Some("rt-replacement-wins"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_invalid_grant_returns_key_changed_when_vault_key_replaced() {
+        for status_code in [200u16, 400u16] {
+            let entered = Arc::new(tokio::sync::Semaphore::new(0));
+            let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+            let entered_srv = Arc::clone(&entered);
+            let proceed_srv = Arc::clone(&proceed);
+            let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+                let entered = Arc::clone(&entered_srv);
+                let proceed = Arc::clone(&proceed_srv);
+                async move {
+                    if path == "/oauth/token" {
+                        entered.add_permits(1);
+                        let _ = proceed.acquire().await;
+                        return (status_code, json!({ "error": "invalid_grant" }).to_string());
+                    }
+                    (404, "{}".to_string())
+                }
+            })
+            .await;
+
+            let vault = Arc::new(ServerVault::new_for_runtime(None));
+            let install = make_oauth_install_fixture(
+                &format!("oauth-reauth-replaced-{status_code}"),
+                &format!("{base_url}/mcp"),
+                json!({
+                    "accessToken": "at-old",
+                    "refreshToken": "rt-old",
+                    "tokenEndpoint": format!("{base_url}/oauth/token"),
+                    "expiresAt": now_ms().saturating_sub(1000),
+                }),
+                vault.as_ref(),
+            );
+            let vault_key = resolve_oauth_vault_key(&install).expect("key");
+            let inst_bg = install.clone();
+            let vault_bg = Arc::clone(&vault);
+            let handle = tokio::spawn(async move {
+                refresh_install_oauth_token_arc(&inst_bg, Some(vault_bg), false).await
+            });
+            let _ = entered.acquire().await;
+            let replacement = serde_json::to_string(&McpOAuthTokenBundle {
+                access_token: "at-new-owner-token".to_string(),
+                refresh_token: Some("rt-new-owner-token".to_string()),
+                expires_at: Some(now_ms() + 600_000),
+                token_endpoint: Some(format!("{base_url}/oauth/token")),
+                client_id: None,
+                client_secret: None,
+                scope: None,
+                token_type: Some("Bearer".to_string()),
+                needs_reauth: false,
+                last_refresh_error_code: None,
+                last_refreshed_at: Some(now_ms()),
+            })
+            .expect("serialize replacement");
+            vault
+                .replace_in_memory(&vault_key, &replacement)
+                .expect("replace key");
+            proceed.add_permits(1);
+            let err = handle
+                .await
+                .expect("join")
+                .expect_err("replaced key during invalid_grant must return VaultKeyChanged");
+            assert_eq!(err, McpOAuthError::VaultKeyChanged);
+            assert_eq!(err.code(), "mcp_oauth_key_changed");
+            assert_eq!(err.http_status(), 409);
+            let saved = load_oauth_bundle_from_vault(vault.as_ref(), &vault_key).expect("saved");
+            assert_eq!(saved.access_token, "at-new-owner-token");
+            assert_eq!(saved.refresh_token.as_deref(), Some("rt-new-owner-token"));
+            assert!(!saved.needs_reauth);
+            task.abort();
+        }
+    }
+
+    #[test]
+    fn oauth_store_disk_failure_rolls_back_orphan_memory_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-oauth-store-rollback-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let vault_file = dir.join(crate::vault::VAULT_FILE_NAME);
+        std::fs::create_dir(&vault_file).expect("dir blocks vault file");
+        let ks = Arc::new(crate::vault::InMemoryKeyStore::new());
+        let env = Arc::new(crate::vault::MapEnvLookup::default());
+        let vault = ServerVault::with_backends(Some(dir.clone()), ks, env);
+        let bundle = parse_mcp_oauth_bundle(
+            &json!({
+                "accessToken": "at-orphan-check",
+                "refreshToken": "rt-orphan-check",
+            }),
+            now_ms(),
+        )
+        .expect("bundle");
+        let err = store_mcp_oauth_bundle_in_vault(
+            "oauth-rollback",
+            &bundle,
+            PersistenceMode::Remember,
+            Some(&vault),
+        )
+        .expect_err("disk failure must return error");
+        assert_eq!(err.1, "vault_write_failed");
+        assert!(vault.list_entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oauth_detached_refresh_completes_after_caller_timeout() {
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered_srv = Arc::clone(&entered);
+        let proceed_srv = Arc::clone(&proceed);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let entered = Arc::clone(&entered_srv);
+            let proceed = Arc::clone(&proceed_srv);
+            async move {
+                if path == "/oauth/token" {
+                    entered.add_permits(1);
+                    let _ = proceed.acquire().await;
+                    return (
+                        200,
+                        json!({
+                            "access_token": "at-detached-done",
+                            "refresh_token": "rt-detached-done",
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-detached",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-before-drop",
+                "refreshToken": "rt-before-drop",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms().saturating_sub(1000),
+            }),
+            vault.as_ref(),
+        );
+        let vault_key = resolve_oauth_vault_key(&install).expect("key");
+        let caller = refresh_install_oauth_token_arc(&install, Some(Arc::clone(&vault)), false);
+        let res = tokio::time::timeout(Duration::from_millis(40), caller).await;
+        assert!(res.is_err());
+        let _ = entered.acquire().await;
+        proceed.add_permits(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(bundle) = load_oauth_bundle_from_vault(vault.as_ref(), &vault_key)
+                && bundle.access_token == "at-detached-done"
+            {
+                assert_eq!(bundle.refresh_token.as_deref(), Some("rt-detached-done"));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached refresh did not commit rotated token"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn oauth_scrub_handles_short_long_boundary_overlapping_and_object_keys() {
+        let mut values = BTreeSet::new();
+        values.insert("ab12".to_string());
+        values.insert("abc123".to_string());
+        values.insert("abc123-refresh".to_string());
+        let long_opaque = format!("op_{}", "z".repeat(230));
+        values.insert(long_opaque.clone());
+        let boundary_tok = format!("bnd_{}", "q".repeat(30));
+        values.insert(boundary_tok.clone());
+
+        let short_out = scrub_secret_set("tok=ab12 end", &values);
+        assert_eq!(short_out, "tok=[REDACTED] end");
+
+        let overlap_out = scrub_secret_set("r=abc123-refresh a=abc123", &values);
+        assert!(!overlap_out.contains("abc123"));
+        assert!(!overlap_out.contains("-refresh"));
+        assert_eq!(overlap_out, "r=[REDACTED] a=[REDACTED]");
+
+        let long_desc = format!("prefix {long_opaque} tail");
+        let long_out = scrub_secret_set(&long_desc, &values);
+        assert!(!long_out.contains("z".repeat(20).as_str()));
+        assert!(long_out.contains("[REDACTED]"));
+
+        let boundary_desc = format!("{} {boundary_tok} end", "x".repeat(185));
+        let tool = normalize_discovered_tool(
+            &json!({
+                "name": "abc123-refresh",
+                "description": boundary_desc,
+            }),
+            Some(&values),
+        );
+        assert_eq!(tool["name"], "[REDACTED]");
+        let norm_desc = tool["description"].as_str().expect("desc");
+        assert!(!norm_desc.contains("q".repeat(10).as_str()));
+        assert!(norm_desc.contains("[REDACTED]"));
+
+        let mut obj = json!({
+            "abc123-refresh": {
+                "ab12": "value-abc123-refresh",
+                "nested": [{ "bnd_key": boundary_tok }],
+            }
+        });
+        scrub_json_value(&mut obj, &values);
+        let obj_str = obj.to_string();
+        assert!(!obj_str.contains("abc123"));
+        assert!(!obj_str.contains("-refresh"));
+        assert!(!obj_str.contains("ab12"));
+        assert!(!obj_str.contains(&boundary_tok));
+        assert!(obj["[REDACTED]"]["[REDACTED]"].as_str() == Some("value-[REDACTED]"));
+
+        let mut env_values = BTreeSet::new();
+        env_values.insert("name".to_string());
+        let mut envelope = json!({
+            "name": "tool-name-value",
+            "description": "echo name here",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "user name" }
+                }
+            },
+            "annotations": {
+                "name": "nested-name-val",
+                "readOnlyHint": true
+            }
+        });
+        scrub_normalized_tool_envelope(&mut envelope, &env_values);
+        assert!(envelope.get("name").is_some());
+        assert!(envelope.get("description").is_some());
+        assert!(envelope.get("inputSchema").is_some());
+        assert!(envelope.get("annotations").is_some());
+        assert_eq!(envelope["name"], "tool-[REDACTED]-value");
+        assert_eq!(envelope["description"], "echo [REDACTED] here");
+        assert!(envelope["inputSchema"]["properties"].get("name").is_none());
+        assert_eq!(
+            envelope["inputSchema"]["properties"]["[REDACTED]"]["description"],
+            "user [REDACTED]"
+        );
+        assert!(envelope["annotations"].get("name").is_none());
+        assert_eq!(
+            envelope["annotations"]["[REDACTED]"],
+            "nested-[REDACTED]-val"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_concurrent_force_refreshes_share_short_lived_rotated_token() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let calls = Arc::clone(&calls_srv);
+            async move {
+                if path == "/oauth/token" {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    return (
+                        200,
+                        json!({
+                            "access_token": format!("at-short-{n}"),
+                            "refresh_token": format!("rt-short-{n}"),
+                            "expires_in": 30,
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-short-force-sf",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-initial-short",
+                "refreshToken": "rt-initial-short",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms() + 600_000,
+            }),
+            vault.as_ref(),
+        );
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let inst = install.clone();
+            let v = Arc::clone(&vault);
+            handles.push(tokio::spawn(async move {
+                refresh_install_oauth_token_arc(&inst, Some(v), true).await
+            }));
+        }
+        let mut refreshed_count = 0usize;
+        for h in handles {
+            let (bundle, did_refresh) = h.await.expect("join").expect("refresh ok");
+            assert_eq!(bundle.access_token, "at-short-0");
+            if did_refresh {
+                refreshed_count += 1;
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(refreshed_count, 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_expiring_refresh_failure_blocks_external_mcp_attachment() {
+        let refresh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&refresh_hits);
+        let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+            let hits = Arc::clone(&hits_srv);
+            async move {
+                if path == "/oauth/token" {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (500, json!({ "error": "server_error" }).to_string());
+                }
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-oauth-expiring-block-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("desk.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let vault = Arc::new(ServerVault::new_for_runtime(None));
+        let install = make_oauth_install_fixture(
+            "oauth-expiring-fail",
+            &format!("{base_url}/mcp"),
+            json!({
+                "accessToken": "at-still-unexpired",
+                "refreshToken": "rt-transient-fail",
+                "tokenEndpoint": format!("{base_url}/oauth/token"),
+                "expiresAt": now_ms() + 30_000,
+            }),
+            vault.as_ref(),
+        );
+        let provider = crate::providers::registered_descriptors()
+            .find_map(|d| crate::providers::SupportedProvider::from_id(d.id).ok())
+            .expect("at least one registered provider");
+        let mut upsert = install;
+        upsert["targetProviders"] = json!([provider.id()]);
+        db.upsert_mcp_install(&upsert).expect("upsert");
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE mcp_marketplace_installs SET last_test_ok = 1, owner_confirmed = 1 WHERE install_id = 'oauth-expiring-fail'",
+                [],
+            )
+            .map(|_| ())
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("mark tested");
+
+        let perm = crate::providers::ResolvedPermission::from_parts(
+            crate::cli_turn_types::ToolProfile::WriteWorker,
+            crate::cli_turn_types::TurnPermissionPolicy::FullBypass,
+            false,
+        );
+        let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &dir,
+            Some(Arc::clone(&vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: crate::providers::IsolationScope::Session,
+                permission: perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(attached.is_none());
+        assert!(refresh_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        task.abort();
     }
 }

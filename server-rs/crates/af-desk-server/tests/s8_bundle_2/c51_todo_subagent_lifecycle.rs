@@ -148,6 +148,7 @@ async fn spawn_test_server_with_token(
         instance_id: format!("c51-inst-{}", std::process::id()),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

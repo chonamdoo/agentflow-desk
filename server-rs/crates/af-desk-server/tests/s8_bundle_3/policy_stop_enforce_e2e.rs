@@ -66,6 +66,7 @@ impl StopFx {
             instance_id: "policy-stop-enforce-e2e".into(),
             attach_port: None,
             headless_host: host_mode != HostMode::Normal,
+            enable_ssh_attach: false,
             host_mode,
             resume_cmd: None,
         };
@@ -1436,6 +1437,7 @@ mod c19_estop_hold_resume {
                 host_mode,
                 attach_port: None,
                 headless_host: true,
+                enable_ssh_attach: false,
                 instance_id: format!("inst-c19-{label}"),
                 legacy_upstream: None,
                 shadow_log: None,

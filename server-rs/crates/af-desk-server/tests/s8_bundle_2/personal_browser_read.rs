@@ -345,6 +345,7 @@ impl Harness {
             instance_id: format!("pa11-{label}"),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

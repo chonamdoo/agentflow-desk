@@ -2630,6 +2630,7 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 desk_protocol::CapabilityState::Available,
             )]),
+            ..Default::default()
         }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
@@ -2664,6 +2665,7 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 desk_protocol::CapabilityState::Available,
             )]),
+            ..Default::default()
         }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
@@ -2879,6 +2881,7 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 desk_protocol::CapabilityState::Available,
             )]),
+            ..Default::default()
         }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
@@ -3014,6 +3017,7 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 desk_protocol::CapabilityState::Available,
             )]),
+            ..Default::default()
         }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
@@ -3206,6 +3210,7 @@ mod tests {
                     desk_protocol::CapabilityState::Available,
                 ),
             ]),
+            ..Default::default()
         }));
         state.set_registry(sample_af_start_registry(true));
         state.reset_for_project(
@@ -3392,6 +3397,7 @@ mod tests {
                     },
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(disabled_caps));
 
@@ -3435,6 +3441,7 @@ mod tests {
                     CapabilityState::Available,
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(enabled_caps));
         assert!(state.stage_models_available());
@@ -3540,6 +3547,7 @@ mod tests {
                     },
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(stage_only_caps));
 

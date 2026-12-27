@@ -54,6 +54,7 @@ use session_tool_approvals::{
     is_tool_approval_item,
 };
 
+use crate::completion_check;
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
     ComposerSendButton, ComposerToolHost, CursorBlink, add_composer_attachments,
@@ -146,12 +147,13 @@ pub fn find_jump_anchor_row_index(
     item_thread_ids: &HashMap<String, String>,
     target_thread_id: &str,
     target_item_id: &str,
+    show_completion_checks: bool,
 ) -> Option<(usize, String)> {
     let tid = target_thread_id.trim();
     let iid = target_item_id.trim();
     let visible: Vec<(usize, &ThreadItemView)> = items
         .iter()
-        .filter(|item| is_visible_thread_item(item))
+        .filter(|item| is_visible_thread_item_for(item, show_completion_checks))
         .enumerate()
         .collect();
     if !iid.is_empty() {
@@ -201,6 +203,7 @@ pub enum ThreadRoleKind {
     HookSummary,
     Error,
     TodoList(Arc<TodoList>),
+    CompletionCheck(Arc<desk_protocol::CompletionCheckItem>),
     Other,
 }
 
@@ -1681,6 +1684,37 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposerSpecialRoute {
+    SideChat(slash_commands::ParsedSideChatDraft),
+    InspectWorkflow,
+    Compact,
+}
+
+fn resolve_composer_special_route(
+    text: &str,
+    workflow_btw_priority: bool,
+    has_side_chat_handler: bool,
+    has_session: bool,
+) -> Option<ComposerSpecialRoute> {
+    if let Some(parsed) = parse_side_chat_draft(text) {
+        if parsed.command == SideChatVerb::Btw && (workflow_btw_priority || !has_side_chat_handler)
+        {
+            return Some(ComposerSpecialRoute::InspectWorkflow);
+        }
+        if has_side_chat_handler {
+            return Some(ComposerSpecialRoute::SideChat(parsed));
+        }
+    }
+    if is_workflow_lookup(text) && (workflow_btw_priority || !has_side_chat_handler) {
+        return Some(ComposerSpecialRoute::InspectWorkflow);
+    }
+    if is_compact_draft(text) && has_session {
+        return Some(ComposerSpecialRoute::Compact);
+    }
+    None
+}
+
 pub struct WorkItemOpError {
     pub message: String,
     pub code: Option<String>,
@@ -2465,6 +2499,8 @@ pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub display_lang: crate::ui_components::nara::NaraDisplayLang,
+    pub completion_checks_available: bool,
+    pub session_completion_check_usage: Option<desk_protocol::SessionCheckUsageSummary>,
     pub show_header: bool,
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
@@ -2713,6 +2749,8 @@ impl ThreadPane {
             focus_handle: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+            completion_checks_available: false,
+            session_completion_check_usage: None,
             show_header: false,
             new_task_draft: false,
             new_task_project_name: None,
@@ -4400,6 +4438,41 @@ impl ThreadPane {
         }
     }
 
+    pub fn set_display_lang(
+        &mut self,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) {
+        if self.display_lang == lang {
+            return;
+        }
+        self.display_lang = lang;
+        self.sync_search_list();
+        cx.notify();
+    }
+
+    pub fn set_completion_checks_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.completion_checks_available == available {
+            return;
+        }
+        self.completion_checks_available = available;
+        let count = visible_thread_item_count_for(&self.items, available);
+        self.list_state.reset(count);
+        self.sync_search_list();
+        cx.notify();
+    }
+
+    pub fn set_session_completion_check_usage(
+        &mut self,
+        usage: Option<desk_protocol::SessionCheckUsageSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_completion_check_usage != usage {
+            self.session_completion_check_usage = usage;
+            cx.notify();
+        }
+    }
+
     pub fn apply_compaction_policy_result(
         &mut self,
         result: Result<Option<SessionContextUsageSummary>, String>,
@@ -5396,6 +5469,7 @@ impl ThreadPane {
             self.side_chat_disabled_reason(),
             compact_disabled,
             self.session_id.is_some(),
+            self.workflow_btw_priority,
         );
         let active_ix = if items.is_empty() {
             0
@@ -5513,6 +5587,22 @@ impl ThreadPane {
             self.model_picker.resolved_model = resolved;
             cx.notify();
         }
+    }
+
+    pub fn selected_provider_id(&self) -> Option<String> {
+        self.model_picker
+            .model_selection
+            .as_ref()
+            .map(|sel| sel.provider.as_str())
+            .or_else(|| {
+                self.model_picker
+                    .resolved_model
+                    .as_ref()
+                    .and_then(|res| res.selection.as_ref().map(|sel| sel.provider.as_str()))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     }
 
     pub fn effective_resolved_model(&self) -> Option<ResolvedModelSelection> {
@@ -5904,6 +5994,7 @@ impl ThreadPane {
         self.session_provider = None;
         self.session_autonomy = None;
         self.session_context_usage = None;
+        self.session_completion_check_usage = None;
         self.close_composer_tools();
         self.context_panel_expanded = false;
         self.compaction_policy_pending = false;
@@ -6429,6 +6520,7 @@ impl ThreadPane {
             self.work_items_session_id = None;
             self.reset_work_items_session_ui_state();
             self.session_context_usage = None;
+            self.session_completion_check_usage = None;
             self.context_panel_expanded = false;
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
@@ -6582,10 +6674,11 @@ impl ThreadPane {
         let Some(id) = self.unread_message_id.take() else {
             return false;
         };
+        let show_cc = self.completion_checks_available;
         if let Some(ix) = self
             .items
             .iter()
-            .filter(|item| is_visible_thread_item(item))
+            .filter(|item| is_visible_thread_item_for(item, show_cc))
             .position(|item| item.id == id)
         {
             self.list_state.splice(ix..ix + 1, 1);
@@ -6628,7 +6721,12 @@ impl ThreadPane {
                 });
             }
             if items_changed && let Some(state) = &self.search_list_state {
-                let matches = search_matching_thread_indices(&items, self.search_composer.text());
+                let matches = search_matching_thread_indices_for(
+                    &items,
+                    self.search_composer.text(),
+                    self.completion_checks_available,
+                    self.display_lang,
+                );
                 update_thread_list(
                     state,
                     self.search_match_indices.iter().map(|&ix| &self.items[ix]),
@@ -6661,12 +6759,15 @@ impl ThreadPane {
                     .map(|item| item.id.clone());
             }
             if items_changed {
+                let show_cc = self.completion_checks_available;
                 update_thread_list(
                     &self.list_state,
                     self.items
                         .iter()
-                        .filter(|item| is_visible_thread_item(item)),
-                    items.iter().filter(|item| is_visible_thread_item(item)),
+                        .filter(|item| is_visible_thread_item_for(item, show_cc)),
+                    items
+                        .iter()
+                        .filter(|item| is_visible_thread_item_for(item, show_cc)),
                 );
             }
         }
@@ -6753,6 +6854,7 @@ impl ThreadPane {
             &self.item_thread_ids,
             &anchor.thread_id,
             &anchor.anchor_item_id,
+            self.completion_checks_available,
         )?;
         if self.search_open {
             self.reset_transcript_search();
@@ -6786,8 +6888,10 @@ impl ThreadPane {
             self.expanded_file_records.insert(id.to_owned());
         }
         if self.is_search_filtering() {
-            // The full transcript shares expansion state, not the search viewport's indices.
-            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let ix = visible_thread_item_count_for(
+                &self.items[..orig_ix],
+                self.completion_checks_available,
+            );
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
             if anchor.item_ix == ix {
@@ -6824,7 +6928,10 @@ impl ThreadPane {
             self.collapsed_inline_reports.insert(id.to_owned());
         }
         if self.is_search_filtering() {
-            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let ix = visible_thread_item_count_for(
+                &self.items[..orig_ix],
+                self.completion_checks_available,
+            );
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
             if anchor.item_ix == ix {
@@ -6857,7 +6964,7 @@ impl ThreadPane {
         if self.is_search_filtering() {
             self.search_match_indices.len()
         } else {
-            visible_thread_item_count(&self.items)
+            visible_thread_item_count_for(&self.items, self.completion_checks_available)
         }
     }
 
@@ -6865,9 +6972,10 @@ impl ThreadPane {
         if self.is_search_filtering() {
             let orig_ix = *self.search_match_indices.get(visible_ix)?;
             let item = self.items.get(orig_ix)?;
-            is_visible_thread_item(item).then_some((orig_ix, item))
+            is_visible_thread_item_for(item, self.completion_checks_available)
+                .then_some((orig_ix, item))
         } else {
-            visible_thread_item_at(&self.items, visible_ix)
+            visible_thread_item_at_for(&self.items, visible_ix, self.completion_checks_available)
         }
     }
 
@@ -6878,7 +6986,12 @@ impl ThreadPane {
             self.search_list_state = None;
             return;
         }
-        self.search_match_indices = search_matching_thread_indices(&self.items, query);
+        self.search_match_indices = search_matching_thread_indices_for(
+            &self.items,
+            query,
+            self.completion_checks_available,
+            self.display_lang,
+        );
         let count = self.search_match_indices.len();
         if let Some(state) = &self.search_list_state {
             state.reset(count);
@@ -7011,23 +7124,11 @@ impl ThreadPane {
     }
 
     fn format_transcript(&self) -> String {
-        let mut lines = Vec::new();
-        for item in &self.items {
-            if item.role_kind == ThreadRoleKind::HookSummary {
-                continue;
-            }
-            let body = item.body.trim();
-            if body.is_empty() {
-                continue;
-            }
-            let speaker = match item.role_kind {
-                ThreadRoleKind::User => "나",
-                ThreadRoleKind::Assistant => "에이전트",
-                _ => item.badge.as_str(),
-            };
-            lines.push(format!("[{speaker}]\n{body}"));
-        }
-        lines.join("\n\n")
+        format_transcript_items(
+            &self.items,
+            self.completion_checks_available,
+            self.display_lang,
+        )
     }
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7190,78 +7291,81 @@ impl ThreadPane {
             self.submit_queue_edit(cx);
             return;
         }
-        if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
-            if parsed.command == SideChatVerb::Btw
-                && (self.workflow_btw_priority || self.on_side_chat.is_none())
-            {
+        match resolve_composer_special_route(
+            self.composer.text(),
+            self.workflow_btw_priority,
+            self.on_side_chat.is_some(),
+            self.session_id.is_some(),
+        ) {
+            Some(ComposerSpecialRoute::InspectWorkflow) => {
                 cx.emit(InspectWorkflow(self.session_id.clone()));
                 return;
             }
-            if let Some(handler) = self.on_side_chat.clone() {
-                if let Some(reason) = self.side_chat_disabled_reason() {
-                    self.error_message = Some(reason.to_string());
-                    cx.notify();
-                    return;
-                }
-                if self.side_chat_submitting {
-                    return;
-                }
-                if let Some(sid) = self.session_id.clone() {
-                    let question = (!parsed.question.is_empty()).then_some(parsed.question);
-                    if self.pending_attachments.is_empty() {
-                        self.composer.clear();
-                        self.composer_scroll_y = px(0.0);
-                        self.reset_slash_nav();
-                        self.pending_side_chat_child = None;
-                        self.side_chat_submitting = true;
-                        self.error_message = None;
-                        handler(sid, question, Vec::new(), None);
+            Some(ComposerSpecialRoute::SideChat(parsed)) => {
+                if let Some(handler) = self.on_side_chat.clone() {
+                    if let Some(reason) = self.side_chat_disabled_reason() {
+                        self.error_message = Some(reason.to_string());
                         cx.notify();
                         return;
                     }
-                    let encoded = match crate::composer::build_protocol_attachments(
-                        &self.pending_attachments,
-                    ) {
-                        Ok(items) => items,
-                        Err(err) => {
-                            self.error_message = Some(err);
+                    if self.side_chat_submitting {
+                        return;
+                    }
+                    if let Some(sid) = self.session_id.clone() {
+                        let question = (!parsed.question.is_empty()).then_some(parsed.question);
+                        if self.pending_attachments.is_empty() {
+                            self.composer.clear();
+                            self.composer_scroll_y = px(0.0);
+                            self.reset_slash_nav();
+                            self.pending_side_chat_child = None;
+                            self.side_chat_submitting = true;
+                            self.error_message = None;
+                            handler(sid, question, Vec::new(), None);
                             cx.notify();
                             return;
                         }
-                    };
-                    let existing_child_id = self
-                        .pending_side_chat_child
-                        .as_ref()
-                        .filter(|(parent, _)| parent == &sid)
-                        .map(|(_, child)| child.clone());
-                    self.side_chat_submitting = true;
+                        let encoded = match crate::composer::build_protocol_attachments(
+                            &self.pending_attachments,
+                        ) {
+                            Ok(items) => items,
+                            Err(err) => {
+                                self.error_message = Some(err);
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        let existing_child_id = self
+                            .pending_side_chat_child
+                            .as_ref()
+                            .filter(|(parent, _)| parent == &sid)
+                            .map(|(_, child)| child.clone());
+                        self.side_chat_submitting = true;
+                        self.error_message = None;
+                        handler(sid, question, encoded, existing_child_id);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            Some(ComposerSpecialRoute::Compact) => {
+                if let (Some(sid), Some(handler)) =
+                    (self.session_id.clone(), self.on_compact_session.clone())
+                {
+                    if self.is_turn_active() || self.sending() {
+                        self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    self.composer.clear();
+                    self.composer_scroll_y = px(0.0);
+                    self.reset_slash_nav();
                     self.error_message = None;
-                    handler(sid, question, encoded, existing_child_id);
+                    handler(sid);
                     cx.notify();
                     return;
                 }
             }
-        }
-        if is_workflow_lookup(self.composer.text()) {
-            cx.emit(InspectWorkflow(self.session_id.clone()));
-            return;
-        }
-        if is_compact_draft(self.composer.text())
-            && let (Some(sid), Some(handler)) =
-                (self.session_id.clone(), self.on_compact_session.clone())
-        {
-            if self.is_turn_active() || self.sending() {
-                self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
-                cx.notify();
-                return;
-            }
-            self.composer.clear();
-            self.composer_scroll_y = px(0.0);
-            self.reset_slash_nav();
-            self.error_message = None;
-            handler(sid);
-            cx.notify();
-            return;
+            None => {}
         }
         if can_interrupt_session(&self.session_status) || !self.can_send() {
             return;
@@ -9462,9 +9566,13 @@ impl Render for ThreadPane {
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let turn_active = self.is_turn_active();
-        let lookup = is_workflow_lookup(self.composer.text())
-            || parse_side_chat_draft(self.composer.text()).is_some()
-            || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
+        let lookup = resolve_composer_special_route(
+            self.composer.text(),
+            self.workflow_btw_priority,
+            self.on_side_chat.is_some(),
+            self.session_id.is_some(),
+        )
+        .is_some();
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
@@ -9600,7 +9708,8 @@ impl Render for ThreadPane {
         if self.search_open {
             let query = self.search_composer.text().to_string();
             let has_query = !query.trim().is_empty();
-            let visible_total = visible_thread_item_count(&self.items);
+            let visible_total =
+                visible_thread_item_count_for(&self.items, self.completion_checks_available);
             let match_label = if has_query {
                 format!("{}건 일치", self.search_match_indices.len())
             } else {
@@ -9923,6 +10032,8 @@ impl Render for ThreadPane {
                                 workspace_root,
                                 streaming_md_cache,
                                 layout_probe,
+                                display_lang,
+                                completion_check_usage,
                             ) = {
                                 let pane = pane_entity.read(cx);
                                 let pair = pane.visible_item_at(visible_ix);
@@ -9985,6 +10096,8 @@ impl Render for ThreadPane {
                                     pane.workspace_root.clone(),
                                     pane.streaming_md_cache.clone(),
                                     pane.layout_probe.clone(),
+                                    pane.display_lang,
+                                    pane.session_completion_check_usage.clone(),
                                 )
                             };
                             let Some(item) = item_opt else {
@@ -10074,6 +10187,8 @@ impl Render for ThreadPane {
                                 evidence_row,
                                 report_group,
                                 layout_probe.as_ref(),
+                                display_lang,
+                                completion_check_usage.as_ref(),
                             );
                             if show_unread {
                                 div()
@@ -11668,6 +11783,8 @@ fn render_thread_item(
     evidence_row: Option<Div>,
     report_group: Option<Div>,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
+    display_lang: crate::ui_components::nara::NaraDisplayLang,
+    completion_check_usage: Option<&desk_protocol::SessionCheckUsageSummary>,
 ) -> AnyElement {
     match &item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -11715,6 +11832,15 @@ fn render_thread_item(
         ThreadRoleKind::TodoList(list) => {
             render_todo_row(ix, item, list, palette, pane, layout_probe)
         }
+        ThreadRoleKind::CompletionCheck(check) => render_completion_check_row(
+            ix,
+            item,
+            check,
+            completion_check_usage,
+            display_lang,
+            palette,
+            pane,
+        ),
         ThreadRoleKind::Other => render_other_row(
             ix,
             item,
@@ -11741,6 +11867,39 @@ fn render_todo_row(
         div().w_full().py(px(space::S1U)).child(
             todo_list::render_card(list, palette, layout_probe)
                 .id(("thread-todo", ix))
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let target = ContextMenuTarget {
+                        position: event.position,
+                        message_text: message_text.clone(),
+                        item_id: item_id.clone(),
+                    };
+                    pane.update(cx, |this, cx| {
+                        this.focus_handle.focus(window);
+                        this.context_menu = Some(target);
+                        cx.notify();
+                    });
+                }),
+        ),
+    )
+    .into_any_element()
+}
+
+fn render_completion_check_row(
+    ix: usize,
+    item: &ThreadItemView,
+    check: &desk_protocol::CompletionCheckItem,
+    usage: Option<&desk_protocol::SessionCheckUsageSummary>,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+    palette: &'static ThemePalette,
+    pane: Entity<ThreadPane>,
+) -> AnyElement {
+    let message_text = completion_check::plain_text(check, lang);
+    let item_id = item.id.clone();
+    centered_reading_row(
+        div().w_full().py(px(space::S1U)).child(
+            completion_check::render_card(check, usage, lang, palette)
+                .id(("thread-completion-check", ix))
                 .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();
                     let target = ContextMenuTarget {
@@ -12568,32 +12727,102 @@ fn render_assistant_message(
     .into_any_element()
 }
 
-fn is_visible_thread_item(item: &ThreadItemView) -> bool {
-    !matches!(
-        item.role_kind,
-        ThreadRoleKind::HookSummary | ThreadRoleKind::Tool
-    )
+pub(crate) fn format_transcript_items(
+    items: &[ThreadItemView],
+    completion_checks_available: bool,
+    display_lang: crate::ui_components::nara::NaraDisplayLang,
+) -> String {
+    let mut lines = Vec::new();
+    for item in items {
+        if item.role_kind == ThreadRoleKind::HookSummary {
+            continue;
+        }
+        if let ThreadRoleKind::CompletionCheck(check) = &item.role_kind {
+            if !completion_checks_available {
+                continue;
+            }
+            let speaker = completion_check::title(check, display_lang);
+            let body = completion_check::plain_text(check, display_lang);
+            lines.push(format!("[{speaker}]\n{body}"));
+            continue;
+        }
+        let body = item.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let speaker = match item.role_kind {
+            ThreadRoleKind::User => "나",
+            ThreadRoleKind::Assistant => "에이전트",
+            _ => item.badge.as_str(),
+        };
+        lines.push(format!("[{speaker}]\n{body}"));
+    }
+    lines.join("\n\n")
 }
 
+fn is_visible_thread_item(item: &ThreadItemView) -> bool {
+    is_visible_thread_item_for(item, false)
+}
+
+fn is_visible_thread_item_for(item: &ThreadItemView, show_completion_checks: bool) -> bool {
+    match item.role_kind {
+        ThreadRoleKind::HookSummary | ThreadRoleKind::Tool => false,
+        ThreadRoleKind::CompletionCheck(_) => show_completion_checks,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
 fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
+    visible_thread_item_count_for(items, false)
+}
+
+pub(crate) fn visible_thread_item_count_for(
+    items: &[ThreadItemView],
+    show_completion_checks: bool,
+) -> usize {
     items
         .iter()
-        .filter(|item| is_visible_thread_item(item))
+        .filter(|item| is_visible_thread_item_for(item, show_completion_checks))
         .count()
 }
 
+#[cfg(test)]
 fn visible_thread_item_at(
     items: &[ThreadItemView],
     visible_ix: usize,
 ) -> Option<(usize, &ThreadItemView)> {
+    visible_thread_item_at_for(items, visible_ix, false)
+}
+
+fn visible_thread_item_at_for(
+    items: &[ThreadItemView],
+    visible_ix: usize,
+    show_completion_checks: bool,
+) -> Option<(usize, &ThreadItemView)> {
     items
         .iter()
         .enumerate()
-        .filter(|(_, item)| is_visible_thread_item(item))
+        .filter(|(_, item)| is_visible_thread_item_for(item, show_completion_checks))
         .nth(visible_ix)
 }
 
+#[cfg(test)]
 fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<usize> {
+    search_matching_thread_indices_for(
+        items,
+        query,
+        false,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+    )
+}
+
+fn search_matching_thread_indices_for(
+    items: &[ThreadItemView],
+    query: &str,
+    show_completion_checks: bool,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Vec<usize> {
     if query.trim().is_empty() {
         return Vec::new();
     }
@@ -12601,9 +12830,19 @@ fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            is_visible_thread_item(item)
-                && (matches_chat_search(query, &item.body)
-                    || matches_chat_search(query, &item.badge))
+            if !is_visible_thread_item_for(item, show_completion_checks) {
+                return false;
+            }
+            match &item.role_kind {
+                ThreadRoleKind::CompletionCheck(check) => {
+                    matches_chat_search(query, completion_check::title(check, lang))
+                        || matches_chat_search(query, &completion_check::plain_text(check, lang))
+                }
+                _ => {
+                    matches_chat_search(query, &item.body)
+                        || matches_chat_search(query, &item.badge)
+                }
+            }
         })
         .map(|(ix, _)| ix)
         .collect()
@@ -13581,6 +13820,7 @@ pub(crate) fn build_thread_working_card_data(
             ThreadRoleKind::User
             | ThreadRoleKind::HookSummary
             | ThreadRoleKind::TodoList(_)
+            | ThreadRoleKind::CompletionCheck(_)
             | ThreadRoleKind::Other => {}
         }
     }
@@ -17779,20 +18019,51 @@ mod tests {
         thread_ids.insert("item-3".to_string(), "thr-b".to_string());
 
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "item-3"),
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "item-3", false),
             Some((2, "item-3".to_string()))
         );
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "", "item-2"),
+            find_jump_anchor_row_index(&items, &thread_ids, "", "item-2", false),
             Some((1, "item-2".to_string()))
         );
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "hidden-item"),
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "hidden-item", false),
             Some((2, "item-3".to_string()))
         );
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing"),
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing", false),
             None
+        );
+
+        let check = completion_check::from_item(&serde_json::json!({
+            "kind": "completion_check",
+            "chainId": "cc-above",
+            "state": "reported",
+            "status": "passed",
+            "returnedCount": 0,
+            "maxReturns": 3
+        }))
+        .expect("check above target");
+        let mut with_check = vec![ThreadItemView {
+            id: "cc-above".to_string(),
+            badge: "검사 통과".to_string(),
+            role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
+            body: "검사 통과 — 자동 반환 0/3회".to_string(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        }];
+        with_check.extend(items);
+        thread_ids.insert("cc-above".to_string(), "thr-a".to_string());
+
+        assert_eq!(
+            find_jump_anchor_row_index(&with_check, &thread_ids, "thr-b", "item-3", false),
+            Some((2, "item-3".to_string()))
+        );
+        assert_eq!(
+            find_jump_anchor_row_index(&with_check, &thread_ids, "thr-b", "item-3", true),
+            Some((3, "item-3".to_string()))
         );
     }
 
@@ -17822,6 +18093,7 @@ mod tests {
             "",
             Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
+            false,
             false,
         );
         assert!(
@@ -17854,6 +18126,7 @@ mod tests {
             None,
             Some(slash_commands::COMPACT_RUNNING_REASON_KO),
             true,
+            false,
         );
         assert!(
             running_session_items
@@ -17876,6 +18149,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
             None,
             true,
+            false,
         );
         assert_eq!(
             nested_items
@@ -17885,11 +18159,57 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO)
         );
 
+        let workflow_items = slash_commands::build_slash_suggestions(
+            &remote_cmds,
+            "",
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
+            None,
+            true,
+            true,
+        );
+        let wf_btw = workflow_items
+            .iter()
+            .find(|s| s.name == "btw")
+            .expect("workflow btw item");
+        assert!(wf_btw.disabled_reason.is_none());
+        assert_eq!(
+            wf_btw.description,
+            "현재 워크플로우 진행 상태와 막힌 지점을 조회합니다"
+        );
+        assert_eq!(
+            workflow_items
+                .iter()
+                .find(|s| s.name == "side")
+                .and_then(|s| s.disabled_reason.as_deref()),
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO)
+        );
+
         assert!(is_workflow_lookup("/btw current blocker?"));
         let parsed =
             slash_commands::parse_side_chat_draft("/btw current blocker?").expect("btw draft");
         assert_eq!(parsed.command, slash_commands::SideChatVerb::Btw);
         assert_eq!(parsed.question, "current blocker?");
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", false, true, true),
+            Some(ComposerSpecialRoute::SideChat(
+                slash_commands::ParsedSideChatDraft {
+                    command: slash_commands::SideChatVerb::Btw,
+                    question: "q".to_string(),
+                }
+            ))
+        );
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", true, true, true),
+            Some(ComposerSpecialRoute::InspectWorkflow)
+        );
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", false, false, true),
+            Some(ComposerSpecialRoute::InspectWorkflow)
+        );
+        assert_eq!(
+            resolve_composer_special_route("hello /btw q", false, true, true),
+            None
+        );
     }
 
     #[test]
@@ -19006,5 +19326,100 @@ mod tests {
         ));
         assert!(should_apply_queue_load(seq, seq, Some("s-1"), "s-1"));
         assert!(!should_apply_queue_load(seq, seq, Some("s-2"), "s-1"));
+    }
+
+    #[test]
+    fn completion_checks_stay_hidden_until_capability_is_available() {
+        let check = completion_check::from_item(&serde_json::json!({
+            "kind": "completion_check",
+            "chainId": "cc-gate",
+            "state": "reported",
+            "status": "passed",
+            "returnedCount": 0,
+            "maxReturns": 3
+        }))
+        .expect("check");
+        let items = vec![
+            ThreadItemView {
+                id: "u-1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "hello".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "cc-gate".to_string(),
+                badge: "검사 통과".to_string(),
+                role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
+                body: "검사 통과 — 자동 반환 0/3회".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+
+        assert_eq!(visible_thread_item_count(&items), 1);
+        assert_eq!(visible_thread_item_count_for(&items, false), 1);
+        assert_eq!(visible_thread_item_count_for(&items, true), 2);
+        assert!(visible_thread_item_at_for(&items, 1, false).is_none());
+        assert_eq!(
+            visible_thread_item_at_for(&items, 1, true).map(|(_, it)| it.id.as_str()),
+            Some("cc-gate")
+        );
+        assert!(
+            search_matching_thread_indices_for(
+                &items,
+                "검사",
+                false,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            search_matching_thread_indices_for(
+                &items,
+                "검사",
+                true,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            search_matching_thread_indices_for(
+                &items,
+                "Checks passed",
+                true,
+                crate::ui_components::nara::NaraDisplayLang::En
+            ),
+            vec![1]
+        );
+        assert!(
+            !format_transcript_items(
+                &items,
+                false,
+                crate::ui_components::nara::NaraDisplayLang::En
+            )
+            .contains("Checks passed")
+        );
+        assert!(
+            format_transcript_items(
+                &items,
+                true,
+                crate::ui_components::nara::NaraDisplayLang::En
+            )
+            .contains("[Checks passed]\nChecks passed — Auto-returns 0/3 · Auto-turns 0")
+        );
+        assert!(
+            format_transcript_items(
+                &items,
+                true,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .contains("[검사 통과]\n검사 통과 — 자동 반환 0/3회 · 자동 턴 0회")
+        );
     }
 }

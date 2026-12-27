@@ -2127,6 +2127,11 @@ async fn run_room_cli_pass(
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
     let room_settings = af_desk_db::read_settings_json(&params.runtime.data_dir);
+    let _awake_guard = params
+        .runtime
+        .state
+        .power_gate()
+        .map(|pg| pg.hold_for_active_turn_with_settings("room-turn", &params.runtime.data_dir));
     let RoomTurnPolicy {
         turn,
         input: room_autonomy_input,
@@ -4040,6 +4045,11 @@ async fn execute_room_chain(
     ) {
         return;
     }
+
+    let _awake_guard = runtime
+        .state
+        .power_gate()
+        .map(|pg| pg.hold_for_active_turn_with_settings("room-chain", &runtime.data_dir));
 
     let mut expected_chain_id = req
         .chain_id
