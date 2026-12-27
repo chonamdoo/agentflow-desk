@@ -1472,6 +1472,36 @@ impl DeskDb {
         })
     }
 
+    pub fn get_latest_completion_check_chain_for_session(
+        &self,
+        session_id: &str,
+        origin_turn_id: Option<&str>,
+    ) -> Result<Option<CompletionCheckChainRecord>, DbError> {
+        self.with_conn(|conn| {
+            if !table_ready(conn)? {
+                return Ok(None);
+            }
+            match origin_turn_id {
+                Some(turn_id) => {
+                    let sql = format!(
+                        "{CHAIN_SELECT} WHERE session_id = ?1 AND origin_turn_id = ?2 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                    );
+                    conn.query_row(&sql, params![session_id, turn_id], row_to_chain)
+                        .optional()
+                        .map_err(DbError::from)
+                }
+                None => {
+                    let sql = format!(
+                        "{CHAIN_SELECT} WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                    );
+                    conn.query_row(&sql, [session_id], row_to_chain)
+                        .optional()
+                        .map_err(DbError::from)
+                }
+            }
+        })
+    }
+
     pub fn get_open_completion_check_chain_for_auto_turn(
         &self,
         session_id: &str,
