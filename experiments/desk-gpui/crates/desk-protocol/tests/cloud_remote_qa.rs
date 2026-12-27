@@ -192,7 +192,7 @@ async fn qa_client_create_and_approve_hit_contract_routes() {
             request_id: "req-qa-1".to_string(),
             project_id: "proj-1".to_string(),
             af_run: "run-1".to_string(),
-            commit_sha: "deadbeef".to_string(),
+            commit_sha: None,
             suite_id: "smoke".to_string(),
             required_platforms: vec![QaPlatform::Android, QaPlatform::Ios],
         })
@@ -206,7 +206,26 @@ async fn qa_client_create_and_approve_hit_contract_routes() {
     let raw_req = req_rx.await.expect("captured request");
     assert!(raw_req.starts_with("POST /api/qa/requests "));
     assert!(raw_req.contains("\"afRun\":\"run-1\""));
-    assert!(raw_req.contains("\"commitSha\":\"deadbeef\""));
+    assert!(!raw_req.contains("\"commitSha\""));
+
+    let (base_url_sha, hits_sha, req_rx_sha) =
+        spawn_one_shot_http("HTTP/1.1 200 OK", "", body).await;
+    let client_sha =
+        DeskClient::new(DeskConfig::new(&base_url_sha, "local-tok").expect("cfg")).expect("client");
+    client_sha
+        .create_qa_request(&CreateQaRequestBody {
+            request_id: "req-qa-2".to_string(),
+            project_id: "proj-1".to_string(),
+            af_run: "run-1".to_string(),
+            commit_sha: Some("deadbeef".to_string()),
+            suite_id: "smoke".to_string(),
+            required_platforms: vec![QaPlatform::Android],
+        })
+        .await
+        .expect("create qa with explicit commit_sha");
+    assert_eq!(hits_sha.load(Ordering::SeqCst), 1);
+    let raw_req_sha = req_rx_sha.await.expect("captured request with sha");
+    assert!(raw_req_sha.contains("\"commitSha\":\"deadbeef\""));
 }
 
 #[test]
