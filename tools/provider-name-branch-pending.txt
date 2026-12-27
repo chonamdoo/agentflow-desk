@@ -59,7 +59,7 @@ server-rs/crates/af-desk-server/src/routes_batch2/network_mobile_config.rs 2
 server-rs/crates/af-desk-server/src/routes_batch2/providers_secrets.rs 16
 server-rs/crates/af-desk-server/src/routes_batch3/mod.rs 3
 server-rs/crates/af-desk-server/src/server.rs 1
-server-rs/crates/af-desk-server/src/session_runner.rs 7
+server-rs/crates/af-desk-server/src/session_runner.rs 6
 server-rs/crates/af-desk-server/src/setup_status.rs 3
 server-rs/crates/af-desk-tools/src/mobile_real_server_ui_e2e/fixture_server.rs 1
 server-rs/crates/af-journey-runner/src/fake_cli.rs 30

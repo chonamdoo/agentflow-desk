@@ -6924,6 +6924,95 @@ mod tests {
         .expect("invalid question type side-chat route matched");
         assert_eq!(bad_type_resp.status(), StatusCode::BAD_REQUEST);
 
+        let (other_parent, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create other session");
+        let other_turn = db
+            .append_session_turn_message(
+                &other_parent.id,
+                "messages",
+                &json!({ "text": "other session secret" }),
+                TurnOrigin::Host,
+            )
+            .expect("append other turn");
+        let other_turn_id = other_turn["turnId"]
+            .as_str()
+            .expect("other turn id")
+            .to_string();
+        let parent_turn_id = db.list_turns(&parent.id).expect("parent turns")[0]
+            .id
+            .clone();
+        let before_count = db
+            .list_visible_sessions(None, None, None, true)
+            .expect("list")
+            .len();
+
+        for bad_tid in ["nonexistent-turn-id", other_turn_id.as_str()] {
+            let bad_vec = serde_json::to_vec(&json!({
+                "question": "should fail closed",
+                "turnId": bad_tid,
+            }))
+            .expect("bad turn body");
+            let bad_ctx = Batch3Context {
+                body: &bad_vec,
+                ..make_ctx(valid_body)
+            };
+            let bad_resp = super::handle(
+                &Method::POST,
+                &format!("/sessions/{}/side-chat", parent.id),
+                &bad_ctx,
+            )
+            .await
+            .expect("bad turnId side-chat route matched");
+            assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND, "{bad_tid}");
+            let bad_bytes = bad_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let bad_json: Value = serde_json::from_slice(&bad_bytes).expect("json");
+            assert_eq!(bad_json["error"]["code"], "turn_not_found", "{bad_tid}");
+        }
+        assert_eq!(
+            db.list_visible_sessions(None, None, None, true)
+                .expect("list after")
+                .len(),
+            before_count
+        );
+
+        let valid_tid_vec = serde_json::to_vec(&json!({
+            "question": "anchored question",
+            "turnId": parent_turn_id,
+        }))
+        .expect("valid turn body");
+        let valid_tid_ctx = Batch3Context {
+            body: &valid_tid_vec,
+            ..make_ctx(valid_body)
+        };
+        let valid_tid_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", parent.id),
+            &valid_tid_ctx,
+        )
+        .await
+        .expect("valid turnId side-chat route matched");
+        assert_eq!(valid_tid_resp.status(), StatusCode::CREATED);
+        let valid_tid_bytes = valid_tid_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let valid_tid_json: Value = serde_json::from_slice(&valid_tid_bytes).expect("json");
+        assert_eq!(
+            valid_tid_json["session"]["forkedFrom"]["turnId"],
+            parent_turn_id
+        );
+
         let oversized_vec =
             serde_json::to_vec(&json!({ "question": "x".repeat(16_385) })).expect("oversized body");
         let oversized_ctx = Batch3Context {

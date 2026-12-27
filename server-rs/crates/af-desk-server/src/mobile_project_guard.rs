@@ -9,7 +9,7 @@ use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::request::Parts;
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::approved_recall::{
     RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_unverified,
@@ -17,7 +17,7 @@ use crate::approved_recall::{
 use crate::auth::try_decode_uri_component;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::VerifiedMobileSession;
-use crate::http_primitives::{parse_query_map, run_db};
+use crate::http_primitives::run_db;
 use crate::http1::{BoxBody, boxed_response};
 use crate::mobile_project_scope::{
     Binding, ForeignOwners, MobileReadScopePolicy, bot_binding, classify_mobile_read_route,
@@ -174,6 +174,28 @@ fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
             "/api/projects" | "/api/projects/clone" | "/api/projects/empty"
         )
 }
+fn query_values_json(raw_query: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    let Some(q) = raw_query else {
+        return Value::Object(map);
+    };
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        let key = k.into_owned();
+        let val = Value::String(v.into_owned());
+        match map.get_mut(&key) {
+            Some(Value::Array(items)) => items.push(val),
+            Some(existing) => {
+                let prev = std::mem::replace(existing, Value::Null);
+                *existing = Value::Array(vec![prev, val]);
+            }
+            None => {
+                map.insert(key, val);
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 async fn refuse_foreign_write(
     req: &GuardedRequest<'_>,
     scope: &RecallProjectScope,
@@ -184,7 +206,7 @@ async fn refuse_foreign_write(
     let starts_held = req.starts_held;
     let quote_scope = scope.clone();
     let (scope, path, body) = (scope.clone(), req.path.to_string(), req.body.clone());
-    let query = json!(parse_query_map(req.parts.uri.query()));
+    let query = query_values_json(req.parts.uri.query());
     let check = run_db(db, move |db| {
         foreign_write_refusal(db, &scope, &path, query, &body, starts_held)
     })
@@ -446,6 +468,7 @@ impl BoundResource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn bound_resource_covers_every_project_scoped_id_path() {
@@ -566,6 +589,174 @@ mod tests {
                 "{allowed}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct StubDeviceTokens {
+        allowed: Vec<String>,
+    }
+
+    impl DeviceTokens for StubDeviceTokens {
+        fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession> {
+            (token == "cds_scoped").then(|| VerifiedMobileSession {
+                session_id: "dev-1".to_string(),
+                label: "Phone".to_string(),
+                scope: crate::http_primitives::SCOPE_MOBILE_STANDARD.to_string(),
+                bound_host: "127.0.0.1:0".to_string(),
+                node_id: None,
+                allowed_project_ids: self.allowed.clone(),
+                project_scope_restricted: true,
+                allowed_platforms: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_refuses_foreign_and_missing_query_project_ids_identically() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("in-memory db"),
+        );
+        let root = std::env::temp_dir().join(format!("af-query-oracle-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("bravo");
+        std::fs::create_dir_all(&dir_a).expect("mkdir alpha");
+        std::fs::create_dir_all(&dir_b).expect("mkdir bravo");
+        db.create_project(&json!({"id": "proj-alpha", "name": "Alpha", "path": dir_a}))
+            .expect("create alpha");
+        db.create_project(&json!({"id": "proj-bravo", "name": "Bravo", "path": dir_b}))
+            .expect("create bravo");
+        let tokens = StubDeviceTokens {
+            allowed: vec!["proj-alpha".to_string()],
+        };
+        let empty = Bytes::new();
+        let run_req = |method: Method, uri: &'static str, path: &'static str| {
+            let db = Arc::clone(&db);
+            let tokens = &tokens;
+            let empty = &empty;
+            async move {
+                let (parts, ()) = http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(http::header::AUTHORIZATION, "Bearer cds_scoped")
+                    .body(())
+                    .expect("request")
+                    .into_parts();
+                authorize(GuardedRequest {
+                    parts: &parts,
+                    path,
+                    body: empty,
+                    actor: "mobile:standard",
+                    handler_bearer: Some("cds_scoped"),
+                    db: Some(&db),
+                    b2: tokens,
+                    data_dir: None,
+                    starts_held: false,
+                    csp_host: None,
+                    skip_csp: true,
+                })
+                .await
+            }
+        };
+
+        let parse_err = |res: Result<Authorized, Box<Response<Full<Bytes>>>>| async {
+            let resp = res.expect_err("expected refusal");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            (status, body)
+        };
+
+        let (foreign_st, foreign_body) = parse_err(
+            run_req(
+                Method::POST,
+                "/api/sessions?projectId=proj-bravo",
+                "/api/sessions",
+            )
+            .await,
+        )
+        .await;
+        let (missing_st, missing_body) = parse_err(
+            run_req(
+                Method::POST,
+                "/api/sessions?projectId=proj-nonexistent",
+                "/api/sessions",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(foreign_st, StatusCode::NOT_FOUND);
+        assert_eq!(foreign_st, missing_st);
+        assert_eq!(foreign_body["error"]["code"], "project_not_found");
+        assert_eq!(foreign_body["error"]["code"], missing_body["error"]["code"]);
+        assert_eq!(
+            foreign_body["error"]["message"]
+                .as_str()
+                .expect("msg")
+                .replace("proj-bravo", "<id>"),
+            missing_body["error"]["message"]
+                .as_str()
+                .expect("msg")
+                .replace("proj-nonexistent", "<id>")
+        );
+
+        let (polluted_st, polluted_body) = parse_err(
+            run_req(
+                Method::POST,
+                "/api/sessions?projectId=proj-bravo&projectId=proj-alpha",
+                "/api/sessions",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(polluted_st, StatusCode::NOT_FOUND);
+        assert_eq!(polluted_body["error"]["code"], "project_not_found");
+
+        assert!(
+            run_req(
+                Method::POST,
+                "/api/sessions?projectId=proj-alpha",
+                "/api/sessions",
+            )
+            .await
+            .is_ok()
+        );
+
+        let (read_foreign_st, read_foreign_body) = parse_err(
+            run_req(
+                Method::GET,
+                "/api/projects/proj-bravo",
+                "/api/projects/proj-bravo",
+            )
+            .await,
+        )
+        .await;
+        let (read_missing_st, read_missing_body) = parse_err(
+            run_req(
+                Method::GET,
+                "/api/projects/proj-nonexistent",
+                "/api/projects/proj-nonexistent",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read_foreign_st, StatusCode::NOT_FOUND);
+        assert_eq!(read_foreign_st, read_missing_st);
+        assert_eq!(read_foreign_body["error"]["code"], "project_not_found");
+        assert_eq!(
+            read_foreign_body["error"]["code"],
+            read_missing_body["error"]["code"]
+        );
+        assert!(
+            run_req(
+                Method::GET,
+                "/api/projects/proj-alpha",
+                "/api/projects/proj-alpha"
+            )
+            .await
+            .is_ok()
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
