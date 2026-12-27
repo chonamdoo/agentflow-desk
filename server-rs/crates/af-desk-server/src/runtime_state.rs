@@ -47,6 +47,7 @@ pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Send
 #[derive(Default)]
 pub struct ExecEnvState {
     pub test_provider_bin: Mutex<Option<PathBuf>>,
+    pub isolated_home: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,

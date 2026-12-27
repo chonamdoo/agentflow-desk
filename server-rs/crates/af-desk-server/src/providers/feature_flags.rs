@@ -21,10 +21,33 @@ pub enum SkillOverrideStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkillSpec {
     pub user_dir: Option<&'static str>,
+    pub extra_user_dirs: &'static [&'static str],
     pub project_dir: Option<&'static str>,
+    pub user_command_dirs: &'static [&'static str],
+    pub project_command_dirs: &'static [&'static str],
     pub subagent_dir: Option<&'static str>,
     pub subagent_format: SubagentFormat,
     pub override_store: Option<SkillOverrideStore>,
+}
+
+impl SkillSpec {
+    pub fn user_skill_dirs(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.user_dir
+            .into_iter()
+            .chain(self.extra_user_dirs.iter().copied())
+    }
+
+    pub fn reads_user_skill_dir(&self, dir: &str) -> bool {
+        self.user_skill_dirs().any(|known| known == dir)
+    }
+
+    pub fn reads_user_command_dir(&self, dir: &str) -> bool {
+        self.user_command_dirs.contains(&dir)
+    }
+
+    pub fn reads_project_command_dir(&self, dir: &str) -> bool {
+        self.project_command_dirs.contains(&dir)
+    }
 }
 
 pub fn capabilities_of(raw: &str) -> Option<&'static Capabilities> {
@@ -45,9 +68,16 @@ pub fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
     SupportedProvider::from_id(raw).is_ok_and(|provider| provider.stream_dialect().is_none())
 }
 
+pub const SHARED_PROJECT_SKILLS_DIR: &str = ".agent-flow/skills";
+
 pub fn reads_project_skill_dir(raw: &str, dir: &str) -> bool {
     SupportedProvider::from_id(raw)
         .is_ok_and(|provider| provider.descriptor().skills.project_dir == Some(dir))
+}
+
+pub fn reads_user_skill_dir(raw: &str, dir: &str) -> bool {
+    SupportedProvider::from_id(raw)
+        .is_ok_and(|provider| provider.descriptor().skills.reads_user_skill_dir(dir))
 }
 
 pub fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {
@@ -66,6 +96,66 @@ pub fn sole_reader_of_project_skill_dir(dir: &str) -> Option<&'static str> {
     let mut readers = SupportedProvider::ALL
         .into_iter()
         .filter(|provider| provider.descriptor().skills.project_dir == Some(dir));
+    let first = readers.next()?;
+    readers.next().is_none().then(|| first.id())
+}
+
+pub fn user_skill_dirs() -> Vec<(&'static str, &'static str)> {
+    let mut dirs: Vec<(&'static str, &'static str)> = Vec::new();
+    for provider in SupportedProvider::ALL {
+        for dir in provider.descriptor().skills.user_skill_dirs() {
+            if dirs.iter().all(|(known, _)| *known != dir) {
+                dirs.push((dir, provider.id()));
+            }
+        }
+    }
+    dirs
+}
+
+pub fn sole_reader_of_user_skill_dir(dir: &str) -> Option<&'static str> {
+    let mut readers = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().skills.reads_user_skill_dir(dir));
+    let first = readers.next()?;
+    readers.next().is_none().then(|| first.id())
+}
+
+pub fn user_command_dirs() -> Vec<(&'static str, &'static str)> {
+    let mut dirs: Vec<(&'static str, &'static str)> = Vec::new();
+    for provider in SupportedProvider::ALL {
+        for &dir in provider.descriptor().skills.user_command_dirs {
+            if dirs.iter().all(|(known, _)| *known != dir) {
+                dirs.push((dir, provider.id()));
+            }
+        }
+    }
+    dirs
+}
+
+pub fn sole_reader_of_user_command_dir(dir: &str) -> Option<&'static str> {
+    let mut readers = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().skills.reads_user_command_dir(dir));
+    let first = readers.next()?;
+    readers.next().is_none().then(|| first.id())
+}
+
+pub fn project_command_dirs() -> Vec<(&'static str, &'static str)> {
+    let mut dirs: Vec<(&'static str, &'static str)> = Vec::new();
+    for provider in SupportedProvider::ALL {
+        for &dir in provider.descriptor().skills.project_command_dirs {
+            if dirs.iter().all(|(known, _)| *known != dir) {
+                dirs.push((dir, provider.id()));
+            }
+        }
+    }
+    dirs
+}
+
+pub fn sole_reader_of_project_command_dir(dir: &str) -> Option<&'static str> {
+    let mut readers = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().skills.reads_project_command_dir(dir));
     let first = readers.next()?;
     readers.next().is_none().then(|| first.id())
 }
@@ -121,7 +211,65 @@ mod tests {
             if let Some(dir) = descriptor.skills.project_dir {
                 assert!(reads_project_skill_dir(provider.id(), dir));
             }
+            for dir in descriptor.skills.user_skill_dirs() {
+                assert!(descriptor.skills.reads_user_skill_dir(dir));
+                assert_eq!(
+                    user_skill_dirs()
+                        .iter()
+                        .filter(|(known, _)| *known == dir)
+                        .count(),
+                    1,
+                    "{dir}"
+                );
+            }
+            for &dir in descriptor.skills.user_command_dirs {
+                assert!(descriptor.skills.reads_user_command_dir(dir));
+                assert_eq!(
+                    user_command_dirs()
+                        .iter()
+                        .filter(|(known, _)| *known == dir)
+                        .count(),
+                    1,
+                    "{dir}"
+                );
+            }
+            for &dir in descriptor.skills.project_command_dirs {
+                assert!(descriptor.skills.reads_project_command_dir(dir));
+                assert_eq!(
+                    project_command_dirs()
+                        .iter()
+                        .filter(|(known, _)| *known == dir)
+                        .count(),
+                    1,
+                    "{dir}"
+                );
+            }
         }
+        assert_eq!(sole_reader_of_user_skill_dir(".agents/skills"), None);
+        assert_eq!(
+            sole_reader_of_user_skill_dir(".claude/skills"),
+            Some("claude")
+        );
+        assert_eq!(
+            sole_reader_of_user_skill_dir(".codex/skills"),
+            Some("codex")
+        );
+        assert_eq!(
+            sole_reader_of_user_skill_dir(".gemini/antigravity-cli/skills"),
+            Some("agy")
+        );
+        assert_eq!(
+            sole_reader_of_user_skill_dir(".gemini/config/skills"),
+            Some("agy")
+        );
+        assert_eq!(
+            sole_reader_of_user_command_dir(".claude/commands"),
+            Some("claude")
+        );
+        assert_eq!(
+            sole_reader_of_project_command_dir(".claude/commands"),
+            Some("claude")
+        );
         for provider in SupportedProvider::ALL {
             let descriptor = provider.descriptor();
             assert_eq!(

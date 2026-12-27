@@ -20,9 +20,54 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 const MAX_LISTED_FILES: usize = 5_000;
 const MAX_SLASH_COMMANDS: usize = 500;
 const MAX_SLASH_COMMAND_DEPTH: usize = 8;
-const MAX_COMMAND_HEAD_BYTES: u64 = 8_192;
 const MAX_SLASH_DESCRIPTION_CHARS: usize = 200;
 const MAX_ARGUMENT_HINT_CHARS: usize = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandProviderFilter {
+    All,
+    Only(SupportedProvider),
+    SharedOnly,
+}
+
+impl CommandProviderFilter {
+    pub(super) fn from_session_provider(raw: &str) -> Self {
+        match SupportedProvider::from_id(raw.trim()) {
+            Ok(provider) => Self::Only(provider),
+            Err(_) => Self::SharedOnly,
+        }
+    }
+
+    fn allows_dir(self, predicate: impl FnOnce(SupportedProvider) -> bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(provider) => predicate(provider),
+            Self::SharedOnly => false,
+        }
+    }
+}
+
+pub(super) fn resolve_command_home_dir(ctx: &Batch1Context<'_>) -> PathBuf {
+    ctx.model_discovery
+        .and_then(|cache| cache.isolated_probe_env(ctx.data_dir))
+        .map(|env| env.home)
+        .unwrap_or_else(|| crate::agy_account::resolve_user_home_dir(ctx.data_dir))
+}
+
+fn parse_provider_filter_query(raw_query: Option<&str>) -> Result<CommandProviderFilter, String> {
+    let q = parse_query_map(raw_query);
+    let Some(raw) = q
+        .get("provider")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(CommandProviderFilter::All);
+    };
+    SupportedProvider::from_id(raw)
+        .map(CommandProviderFilter::Only)
+        .map_err(|_| format!("Unsupported provider `{raw}`"))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +101,7 @@ pub struct FolderFilesResponse {
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+    let is_restricted = scope.is_restricted();
     if path == "/projects" {
         let q = parse_query_map(ctx.raw_query);
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
@@ -253,15 +299,34 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         Some("commands") => {
+            let provider_filter = match parse_provider_filter_query(ctx.raw_query) {
+                Ok(filter) => filter,
+                Err(msg) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
             let res = run_db(ctx.db, move |db| Registry::project(db, &id)).await;
             let project = match res {
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
             let project_path = PathBuf::from(&project.path);
+            let home_dir = (!is_restricted).then(|| resolve_command_home_dir(ctx));
             let data_dir = ctx.data_dir.to_path_buf();
             let cmds = tokio::task::spawn_blocking(move || {
-                read_slash_commands_for_context(Some(&project_path), Some(&data_dir), false)
+                read_slash_commands_for_context(
+                    Some(&project_path),
+                    home_dir.as_deref(),
+                    Some(&data_dir),
+                    provider_filter,
+                    false,
+                )
             })
             .await
             .unwrap_or_default();
@@ -278,6 +343,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 
 pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+    let is_restricted = scope.is_restricted();
+    let provider_filter = match parse_provider_filter_query(ctx.raw_query) {
+        Ok(filter) => filter,
+        Err(msg) => {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
         .get("projectId")
@@ -304,9 +382,16 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
     } else {
         None
     };
+    let home_dir = (!is_restricted).then(|| resolve_command_home_dir(ctx));
     let data_dir = ctx.data_dir.to_path_buf();
     let cmds = tokio::task::spawn_blocking(move || {
-        read_slash_commands_for_context(project_path.as_deref(), Some(&data_dir), true)
+        read_slash_commands_for_context(
+            project_path.as_deref(),
+            home_dir.as_deref(),
+            Some(&data_dir),
+            provider_filter,
+            true,
+        )
     })
     .await
     .unwrap_or_default();
@@ -444,29 +529,90 @@ fn read_project_checks(project_path: &Path) -> Vec<Value> {
 
 pub(super) fn read_slash_commands_for_context(
     root: Option<&Path>,
+    home_dir: Option<&Path>,
     data_dir: Option<&Path>,
+    provider_filter: CommandProviderFilter,
     include_bundled: bool,
 ) -> Vec<SlashCommandEntry> {
     let mut out = Vec::new();
+    let mut blocked_commands = std::collections::HashSet::new();
     if let Some(root) = root {
-        let claude_dir = root.join(".claude");
-        if !is_missing_or_symlink_dir(&claude_dir) {
-            let commands_dir = claude_dir.join("commands");
-            if !is_missing_or_symlink_dir(&commands_dir) {
-                scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
+        for (dir, _) in crate::providers::feature_flags::project_command_dirs() {
+            if !provider_filter
+                .allows_dir(|provider| provider.descriptor().skills.reads_project_command_dir(dir))
+            {
+                continue;
+            }
+            let commands_dir = root.join(dir);
+            if !has_symlinked_provider_root(root, dir) && !is_missing_or_symlink_dir(&commands_dir)
+            {
+                scan_provider_commands_dir(
+                    &commands_dir,
+                    crate::providers::feature_flags::sole_reader_of_project_command_dir(dir),
+                    Some(&mut blocked_commands),
+                    &mut out,
+                );
             }
         }
         for (dir, _) in crate::providers::feature_flags::project_skill_dirs() {
-            let under_linked_claude =
-                Path::new(dir).starts_with(".claude") && is_missing_or_symlink_dir(&claude_dir);
-            if !under_linked_claude && !is_missing_or_symlink_dir(&root.join(dir)) {
+            if !provider_filter
+                .allows_dir(|provider| provider.descriptor().skills.project_dir == Some(dir))
+            {
+                continue;
+            }
+            let skills_dir = root.join(dir);
+            if !has_symlinked_provider_root(root, dir) && !is_missing_or_symlink_dir(&skills_dir) {
                 scan_skills_dir(
-                    &root.join(dir),
+                    &skills_dir,
                     crate::providers::feature_flags::sole_reader_of_project_skill_dir(dir),
                     &mut out,
                 );
             }
         }
+    }
+    if let Some(home) = home_dir {
+        for (dir, _) in crate::providers::feature_flags::user_command_dirs() {
+            if !provider_filter
+                .allows_dir(|provider| provider.descriptor().skills.reads_user_command_dir(dir))
+            {
+                continue;
+            }
+            if !has_symlinked_ancestor_under(home, dir) {
+                scan_provider_commands_dir(
+                    &home.join(dir),
+                    crate::providers::feature_flags::sole_reader_of_user_command_dir(dir),
+                    None,
+                    &mut out,
+                );
+            }
+        }
+        match provider_filter {
+            CommandProviderFilter::Only(provider) => {
+                for dir in provider.descriptor().skills.user_skill_dirs() {
+                    if !has_symlinked_ancestor_under(home, dir) {
+                        scan_skills_dir(
+                            &home.join(dir),
+                            crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            CommandProviderFilter::All => {
+                for (dir, _) in crate::providers::feature_flags::user_skill_dirs() {
+                    if !has_symlinked_ancestor_under(home, dir) {
+                        scan_skills_dir(
+                            &home.join(dir),
+                            crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            CommandProviderFilter::SharedOnly => {}
+        }
+    }
+    if let Some(root) = root {
         let af_dir = root.join(".agent-flow");
         if !is_missing_or_symlink_dir(&af_dir) {
             let af_skills = af_dir.join("skills");
@@ -477,6 +623,9 @@ pub(super) fn read_slash_commands_for_context(
     }
     if let Some(dir) = data_dir {
         scan_data_dir_skills(dir, &mut out);
+    }
+    if !blocked_commands.is_empty() {
+        out.retain(|entry| entry.kind != "command" || !blocked_commands.contains(&entry.name));
     }
     if include_bundled && let Ok(releases) = reviewed_releases() {
         for release in releases {
@@ -502,57 +651,25 @@ pub(super) fn read_slash_commands_for_context(
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kind.cmp(b.kind)));
-    out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
-    out
+    let mut deduped: Vec<SlashCommandEntry> = Vec::with_capacity(out.len());
+    for entry in out {
+        if let Some(last) = deduped.last_mut()
+            && last.name == entry.name
+            && last.kind == entry.kind
+        {
+            if matches!(provider_filter, CommandProviderFilter::All)
+                && last.provider != entry.provider
+            {
+                last.provider = None;
+            }
+            continue;
+        }
+        deduped.push(entry);
+    }
+    deduped
 }
 
 fn scan_data_dir_skills(data_dir: &Path, out: &mut Vec<SlashCommandEntry>) {
-    let releases_dir = data_dir.join("skills-cache").join("releases");
-    if !is_missing_or_symlink_dir(&releases_dir)
-        && let Ok(read_dir) = fs::read_dir(&releases_dir)
-    {
-        let mut skill_dirs: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-        skill_dirs.sort();
-        for skill_dir in skill_dirs {
-            if out.len() >= MAX_SLASH_COMMANDS {
-                break;
-            }
-            if is_missing_or_symlink_dir(&skill_dir) {
-                continue;
-            }
-            let Some(name) = skill_dir.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.')
-                || name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                || name.chars().any(char::is_whitespace)
-            {
-                continue;
-            }
-            let Ok(versions) = fs::read_dir(&skill_dir) else {
-                continue;
-            };
-            let mut version_paths: Vec<PathBuf> = versions.flatten().map(|e| e.path()).collect();
-            version_paths.sort();
-            if let Some(latest) = version_paths
-                .into_iter()
-                .rev()
-                .find(|p| !is_missing_or_symlink_dir(p))
-            {
-                let skill_md = latest.join("SKILL.md");
-                if is_regular_non_symlink_file(&skill_md) {
-                    let (description, argument_hint) = read_command_metadata(&skill_md);
-                    out.push(SlashCommandEntry {
-                        name: name.to_string(),
-                        description,
-                        kind: "skill",
-                        provider: None,
-                        argument_hint,
-                    });
-                }
-            }
-        }
-    }
     let user_skills = data_dir.join("skills");
     if !is_missing_or_symlink_dir(&user_skills) {
         scan_skills_dir(&user_skills, None, out);
@@ -565,6 +682,21 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn read_validated_markdown(path: &Path, max_bytes: u64) -> Option<String> {
+    let (file, meta) = af_skill_bundle::fs_no_follow::open_regular_no_follow(path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > max_bytes {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let (_, body) = split_front_matter(&text);
+    (!body.trim().is_empty()).then_some(text)
+}
+
 fn scan_skills_dir(
     skills_dir: &Path,
     provider: Option<&'static str>,
@@ -573,6 +705,8 @@ fn scan_skills_dir(
     let Ok(read_dir) = fs::read_dir(skills_dir) else {
         return;
     };
+    let max_skill_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
+        + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
     let mut entries: Vec<_> = read_dir.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -582,49 +716,24 @@ fn scan_skills_dir(
         let Ok(ftype) = entry.file_type() else {
             continue;
         };
-        if ftype.is_symlink() {
+        if ftype.is_symlink() || !ftype.is_dir() {
             continue;
         }
-        let path = entry.path();
-        if ftype.is_dir() {
-            let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
-                continue;
-            };
-            if name.is_empty()
-                || name.starts_with('.')
-                || name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                || name.chars().any(char::is_whitespace)
-            {
-                continue;
-            }
-            let skill_md = path.join("SKILL.md");
-            if is_regular_non_symlink_file(&skill_md) {
-                let (description, argument_hint) = read_command_metadata(&skill_md);
-                out.push(SlashCommandEntry {
-                    name,
-                    description,
-                    kind: "skill",
-                    provider,
-                    argument_hint,
-                });
-            }
-        } else if ftype.is_file()
-            && path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+            continue;
+        };
+        if !af_desk_routes::slash_skill::is_safe_skill_slug(&name)
+            || name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
         {
-            if stem.is_empty()
-                || stem.starts_with('.')
-                || stem == MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                || stem.chars().any(char::is_whitespace)
-            {
-                continue;
-            }
-            let (description, argument_hint) = read_command_metadata(&path);
+            continue;
+        }
+        let skill_md = entry.path().join("SKILL.md");
+        if is_regular_non_symlink_file(&skill_md)
+            && let Some(text) = read_validated_markdown(&skill_md, max_skill_bytes)
+        {
+            let (description, argument_hint) = parse_command_metadata(&text);
             out.push(SlashCommandEntry {
-                name: stem.to_string(),
+                name,
                 description,
                 kind: "skill",
                 provider,
@@ -636,10 +745,12 @@ fn scan_skills_dir(
 
 fn scan_provider_commands_dir(
     commands_dir: &Path,
-    provider: &'static str,
+    provider: Option<&'static str>,
+    mut blocked: Option<&mut std::collections::HashSet<String>>,
     out: &mut Vec<SlashCommandEntry>,
 ) {
     let mut stack = vec![(commands_dir.to_path_buf(), String::new(), 0usize)];
+    let max_command_bytes = af_desk_routes::agent_instructions::MAX_AUTO_SKILLS_PROMPT_BYTES as u64;
 
     while let Some((dir, prefix, depth)) = stack.pop() {
         let Ok(read_dir) = fs::read_dir(&dir) else {
@@ -651,10 +762,24 @@ fn scan_provider_commands_dir(
             let Ok(ftype) = entry.file_type() else {
                 continue;
             };
+            let path = entry.path();
             if ftype.is_symlink() {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && path.extension().and_then(|s| s.to_str()) == Some("md")
+                {
+                    let name = if prefix.is_empty() {
+                        stem.to_string()
+                    } else {
+                        format!("{prefix}:{stem}")
+                    };
+                    if let Some(set) = blocked.as_deref_mut()
+                        && af_desk_routes::slash_skill::is_safe_slash_command_name(&name)
+                    {
+                        set.insert(name);
+                    }
+                }
                 continue;
             }
-            let path = entry.path();
             if ftype.is_dir() {
                 if depth < MAX_SLASH_COMMAND_DEPTH
                     && let Some(seg) = entry.file_name().to_str()
@@ -668,10 +793,7 @@ fn scan_provider_commands_dir(
                     subdirs.push((path, next_prefix, depth + 1));
                 }
             } else if ftype.is_file()
-                && path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                && path.extension().and_then(|s| s.to_str()) == Some("md")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
                 let name = if prefix.is_empty() {
@@ -679,7 +801,7 @@ fn scan_provider_commands_dir(
                 } else {
                     format!("{prefix}:{stem}")
                 };
-                if !name.is_empty() && !name.chars().any(char::is_whitespace) {
+                if af_desk_routes::slash_skill::is_safe_slash_command_name(&name) {
                     files.push((name, path));
                 }
             }
@@ -691,12 +813,18 @@ fn scan_provider_commands_dir(
             if out.len() >= MAX_SLASH_COMMANDS {
                 break;
             }
-            let (description, argument_hint) = read_command_metadata(&path);
+            let Some(text) = read_validated_markdown(&path, max_command_bytes) else {
+                if let Some(set) = blocked.as_deref_mut() {
+                    set.insert(name);
+                }
+                continue;
+            };
+            let (description, argument_hint) = parse_command_metadata(&text);
             out.push(SlashCommandEntry {
                 name,
                 description,
                 kind: "command",
-                provider: Some(provider),
+                provider,
                 argument_hint,
             });
         }
@@ -715,14 +843,39 @@ fn is_missing_or_symlink_dir(path: &Path) -> bool {
         .unwrap_or(true)
 }
 
-fn read_command_metadata(path: &Path) -> (String, Option<String>) {
-    let Ok(file) = fs::File::open(path) else {
-        return (String::new(), None);
-    };
-    let mut buf = Vec::new();
-    let _ = file.take(MAX_COMMAND_HEAD_BYTES).read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    parse_command_metadata(&text)
+fn has_symlinked_provider_root(base: &Path, rel_dir: &str) -> bool {
+    let rel = Path::new(rel_dir);
+    for provider in SupportedProvider::ALL {
+        for root_dir in provider.descriptor().settings_dirs() {
+            if let Ok(rest) = rel.strip_prefix(root_dir) {
+                let mut current = base.join(root_dir);
+                if is_missing_or_symlink_dir(&current) {
+                    return true;
+                }
+                for component in rest.components() {
+                    current.push(component);
+                    if is_missing_or_symlink_dir(&current) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_symlinked_ancestor_under(base: &Path, rel_dir: &str) -> bool {
+    if is_missing_or_symlink_dir(base) {
+        return true;
+    }
+    let mut current = base.to_path_buf();
+    for component in Path::new(rel_dir).components() {
+        current.push(component);
+        if is_missing_or_symlink_dir(&current) {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_command_metadata(text: &str) -> (String, Option<String>) {
@@ -848,12 +1001,97 @@ mod tests {
         }
         std::os::unix::fs::symlink(root.join("shared-agents"), repo.join(".agents")).unwrap();
         std::os::unix::fs::symlink(root.join("shared-claude"), repo.join(".claude")).unwrap();
-        let names: Vec<String> = super::read_slash_commands_for_context(Some(&repo), None, false)
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
+        let names: Vec<String> = super::read_slash_commands_for_context(
+            Some(&repo),
+            None,
+            None,
+            super::CommandProviderFilter::All,
+            false,
+        )
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
         assert_eq!(names, ["from-agents"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restricted_mobile_scope_hides_user_home_commands() {
+        let root = temp_root("restricted-mobile-cmds");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let proj_dir = root.join("proj");
+        fs::create_dir_all(home_dir.join(".claude/skills/private-home-skill")).unwrap();
+        fs::write(
+            home_dir.join(".claude/skills/private-home-skill/SKILL.md"),
+            "---\nname: private-home-skill\ndescription: secret home skill\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home_dir.join(".claude/commands")).unwrap();
+        fs::write(
+            home_dir.join(".claude/commands/private-home-cmd.md"),
+            "---\ndescription: secret home cmd\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj_dir.join(".claude/commands")).unwrap();
+        fs::write(
+            proj_dir.join(".claude/commands/allowed-proj-cmd.md"),
+            "---\ndescription: allowed project cmd\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&data_dir.join("desk.db"), Some(&migrations_dir())).unwrap(),
+        );
+        let proj_str = proj_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-allowed', 'local', 'Allowed', 'allowed', ?1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [&proj_str],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let discovery = std::sync::Arc::new(
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                Some(&data_dir),
+                Some(home_dir),
+                None,
+                true,
+            ),
+        );
+        let host_state = crate::routes_wave0::HostRuntimeState::new(HostMode::Normal);
+        let ctx = crate::routes_batch1::Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "mobile:dev-1",
+            db: &db,
+            af_attach: None,
+            data_dir: &data_dir,
+            version: "0.1.0",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: Some(&discovery),
+            usage_cache: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: HostMode::Normal,
+            raw_query: Some("projectId=p-allowed"),
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Projects(vec![
+                "p-allowed".to_string(),
+            ])),
+            subagent_control: None,
+            work_tasks: None,
+        };
+        let resp = super::handle_global_commands(&ctx).await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let arr: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert!(arr.iter().any(|v| v["name"] == "allowed-proj-cmd"));
+        assert!(!arr.iter().any(|v| v["name"] == "private-home-skill"));
+        assert!(!arr.iter().any(|v| v["name"] == "private-home-cmd"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     use std::fs;

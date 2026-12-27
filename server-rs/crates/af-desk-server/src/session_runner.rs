@@ -42,7 +42,8 @@ use crate::agent_instructions::{
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
-    resolve_workspace_auto_skills_injection_with_mode, skill_receipt_set_fingerprint,
+    resolve_local_slash_command_for_provider, resolve_workspace_auto_skills_injection_for_provider,
+    skill_receipt_set_fingerprint,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -4131,6 +4132,42 @@ async fn session_host_counter(
     }
 }
 
+fn resolve_turn_home_dir(state: &crate::runtime_state::ExecEnvState, data_dir: &Path) -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(exec_env) = state
+        .test_provider_exec_env
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        return exec_env.home_dir.clone();
+    }
+    if let Some(isolated) = state
+        .isolated_home
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        return isolated.clone();
+    }
+    crate::agy_account::resolve_user_home_dir(data_dir)
+}
+
+fn permission_turn_options(
+    permission: ResolvedPermission,
+    host_counter: Option<String>,
+    home_dir: Option<PathBuf>,
+) -> TurnContextResolveOptions {
+    TurnContextResolveOptions {
+        auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
+        skill_mcp_permission: Some(permission),
+        skill_mcp_af_bin_override: None,
+        skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
+        host_counter,
+        home_dir,
+    }
+}
+
 /// Prepares per-turn instructions, prompt reinforcement, and optional read-only `af skill mcp` attachment gated by `permission`.
 pub async fn prepare_session_turn_context_for_permission(
     db: &Arc<DeskDb>,
@@ -4148,13 +4185,7 @@ pub async fn prepare_session_turn_context_for_permission(
         cwd,
         prompt,
         chrono::Utc::now().date_naive(),
-        TurnContextResolveOptions {
-            auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
-            skill_mcp_permission: Some(permission),
-            skill_mcp_af_bin_override: None,
-            skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
-            host_counter,
-        },
+        permission_turn_options(permission, host_counter, None),
     )
     .await
 }
@@ -4190,6 +4221,7 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
             skill_mcp_af_bin_override: skill_mcp.af_bin_override,
             skill_mcp_class_b_off: skill_mcp.afdesk_b_off || skill_mcp.af_b_off,
             host_counter: None,
+            home_dir: None,
         },
     )
     .await
@@ -4202,6 +4234,7 @@ struct TurnContextResolveOptions {
     skill_mcp_af_bin_override: Option<PathBuf>,
     skill_mcp_class_b_off: bool,
     host_counter: Option<String>,
+    home_dir: Option<PathBuf>,
 }
 
 async fn prepare_session_turn_context_inner(
@@ -4225,6 +4258,7 @@ async fn prepare_session_turn_context_inner(
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
             host_counter: None,
+            home_dir: None,
         },
     )
     .await
@@ -4233,13 +4267,17 @@ async fn prepare_session_turn_context_inner(
 fn resolve_turn_auto_skills_injection(
     data_dir: &Path,
     workspace_dir: &Path,
+    home_dir: Option<&Path>,
+    provider: Option<SupportedProvider>,
     policy: &AutoSkillsPolicy,
     delivery_mode: &SkillDeliveryMode,
     reserve_behavior_qa_inline: bool,
 ) -> Option<crate::agent_instructions::AutoSkillsInjection> {
-    let initial = resolve_workspace_auto_skills_injection_with_mode(
+    let initial = resolve_workspace_auto_skills_injection_for_provider(
         data_dir,
         workspace_dir,
+        home_dir,
+        provider,
         policy,
         false,
         delivery_mode,
@@ -4256,9 +4294,11 @@ fn resolve_turn_auto_skills_injection(
     for reduced_budget in candidate_budgets {
         let mut reserved_policy = policy.clone();
         reserved_policy.byte_budget = reduced_budget;
-        let Some(mut reserved) = resolve_workspace_auto_skills_injection_with_mode(
+        let Some(mut reserved) = resolve_workspace_auto_skills_injection_for_provider(
             data_dir,
             workspace_dir,
+            home_dir,
+            provider,
             &reserved_policy,
             false,
             delivery_mode,
@@ -4379,6 +4419,41 @@ async fn prepare_session_turn_context_with_options(
     };
 
     let explicit_slash_skill = crate::slash_skill::parse_leading_slash_skill(prompt);
+    let explicit_slash_command = if explicit_slash_skill.is_none() {
+        crate::slash_skill::parse_leading_slash_command(prompt)
+    } else {
+        None
+    };
+    let slash_command_section = if !options.auto_skills_class_b_off
+        && let Some(cmd_name) = explicit_slash_command
+    {
+        let ws = project_meta
+            .skill_scan_dir
+            .clone()
+            .or_else(|| project_meta.project_path.clone())
+            .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)));
+        let home_for_cmd = options.home_dir.clone();
+        let cmd_owned = cmd_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            resolve_local_slash_command_for_provider(
+                ws.as_deref(),
+                home_for_cmd.as_deref(),
+                official,
+                &cmd_owned,
+            )
+            .map(|resolved| {
+                format!(
+                    "[Slash Command: /{cmd_owned}]\n\n{}",
+                    resolved.instructions_md
+                )
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
         explicit_slash_skill.map(|_| {
             project_meta
@@ -4394,6 +4469,7 @@ async fn prepare_session_turn_context_with_options(
             perm.profile() != ToolProfile::NoTools
                 && perm.policy() != TurnPermissionPolicy::UnattendedReject
         });
+    let home_for_skills = options.home_dir.clone();
     let (auto_injection, mut staged_skills_dir, policy_byte_budget) =
         if options.auto_skills_class_b_off {
             (None, None, MAX_AUTO_SKILLS_PROMPT_BYTES)
@@ -4421,6 +4497,8 @@ async fn prepare_session_turn_context_with_options(
                 let injection = resolve_turn_auto_skills_injection(
                     &data_dir_owned,
                     &dir,
+                    home_for_skills.as_deref(),
+                    Some(official),
                     &turn_policy,
                     &delivery_mode,
                     reserve_behavior_qa_inline,
@@ -4694,7 +4772,7 @@ async fn prepare_session_turn_context_with_options(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                None,
+                slash_command_section.as_deref(),
             ),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
@@ -4804,13 +4882,17 @@ async fn prepare_session_turn_context_with_options(
                 prior_fp.as_deref(),
             );
         let skill_prefix = resumed_skill_prefix(&injection, needs_full_injection);
+        let combined_prefix = match slash_command_section.as_deref() {
+            Some(cmd) => format!("{skill_prefix}\n\n{cmd}"),
+            None => skill_prefix,
+        };
         return PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                Some(skill_prefix.as_str()),
+                Some(combined_prefix.as_str()),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -4830,7 +4912,7 @@ async fn prepare_session_turn_context_with_options(
                 prompt,
                 turn_context.as_deref(),
                 None,
-                None,
+                slash_command_section.as_deref(),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -4848,13 +4930,17 @@ async fn prepare_session_turn_context_with_options(
             prior_fp.as_deref(),
         );
         let skill_prefix = resumed_skill_prefix(&injection, needs_full_reinjection);
+        let combined_prefix = match slash_command_section.as_deref() {
+            Some(cmd) => format!("{skill_prefix}\n\n{cmd}"),
+            None => skill_prefix,
+        };
         PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                Some(skill_prefix.as_str()),
+                Some(combined_prefix.as_str()),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -9599,14 +9685,19 @@ pub fn spawn_session_turn_with_provenance(
             emit_native_provider_limit: true,
         };
 
-        let prepared_turn = prepare_session_turn_context_for_permission(
+        let turn_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
+        let prepared_turn = prepare_session_turn_context_with_options(
             &db,
             &data_dir,
             &session,
             &preferred_cwd,
             &prompt,
-            permission,
-            session_host_counter(&state, &db, &data_dir, &session).await,
+            chrono::Utc::now().date_naive(),
+            permission_turn_options(
+                permission,
+                session_host_counter(&state, &db, &data_dir, &session).await,
+                turn_home_dir,
+            ),
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
@@ -10412,14 +10503,19 @@ pub fn spawn_session_turn_with_provenance(
                 prev_last_context_tokens = None;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
-                let reseed_prepared = prepare_session_turn_context_for_permission(
+                let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
+                let reseed_prepared = prepare_session_turn_context_with_options(
                     &db,
                     &data_dir,
                     &reseed_session,
                     &preferred_cwd,
                     &prompt,
-                    permission,
-                    session_host_counter(&state, &db, &data_dir, &session).await,
+                    chrono::Utc::now().date_naive(),
+                    permission_turn_options(
+                        permission,
+                        session_host_counter(&state, &db, &data_dir, &session).await,
+                        reseed_home_dir,
+                    ),
                 )
                 .await;
                 instructions = reseed_prepared.instructions;
@@ -19041,6 +19137,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: false,
                     host_counter: None,
+                    home_dir: None,
                 },
             )
             .await;
@@ -19072,6 +19169,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: true,
                     host_counter: None,
+                    home_dir: None,
                 },
             )
             .await;
@@ -21760,6 +21858,7 @@ sys.stdout.flush()
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: mcp_off,
             host_counter: None,
+            home_dir: None,
         };
 
         for provider in ["claude", "codex", "agy"] {
@@ -21888,6 +21987,7 @@ sys.stdout.flush()
             skill_mcp_af_bin_override: Some(fake_af.clone()),
             skill_mcp_class_b_off: false,
             host_counter: None,
+            home_dir: None,
         };
         let mandatory_header = "### Skill: coding-and-review-principles@sha256:";
 
@@ -21997,6 +22097,7 @@ sys.stdout.flush()
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: false,
             host_counter: None,
+            home_dir: None,
         };
         let (followup, followup_text) = fx.turn(&session, "문구를 다듬어줘", opts.clone()).await;
         assert!(
@@ -22074,6 +22175,8 @@ sys.stdout.flush()
         let mut tight = super::resolve_turn_auto_skills_injection(
             &fx.data_dir,
             &fx.workspace,
+            None,
+            None,
             &tight_policy,
             &crate::agent_instructions::SkillDeliveryMode::InlineBody,
             true,
@@ -22120,6 +22223,8 @@ sys.stdout.flush()
         let no_qa = super::resolve_turn_auto_skills_injection(
             &fx.data_dir,
             &fx.workspace,
+            None,
+            None,
             &no_qa_policy,
             &crate::agent_instructions::SkillDeliveryMode::InlineBody,
             true,
@@ -22147,6 +22252,8 @@ sys.stdout.flush()
         let mut with_room = super::resolve_turn_auto_skills_injection(
             &fx.data_dir,
             &fx.workspace,
+            None,
+            None,
             &room_policy,
             &crate::agent_instructions::SkillDeliveryMode::InlineBody,
             true,

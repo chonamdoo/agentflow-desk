@@ -12,7 +12,10 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use super::projects::{list_folder_tree, read_slash_commands_for_context};
+use super::projects::{
+    CommandProviderFilter, list_folder_tree, read_slash_commands_for_context,
+    resolve_command_home_dir,
+};
 #[cfg(windows)]
 use crate::routes_batch1::resolve_contained_path;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -429,10 +432,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             };
             let is_projectless_role = session.role.trim().eq_ignore_ascii_case("orchestrator")
                 || session.session_mode.is_some();
+            let provider_filter = CommandProviderFilter::from_session_provider(&session.provider);
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+            let home_dir = (!scope.is_restricted()).then(|| resolve_command_home_dir(ctx));
             let data_dir = ctx.data_dir.to_path_buf();
             let cmds = if is_projectless_role {
                 tokio::task::spawn_blocking(move || {
-                    read_slash_commands_for_context(None, Some(&data_dir), true)
+                    read_slash_commands_for_context(
+                        None,
+                        home_dir.as_deref(),
+                        Some(&data_dir),
+                        provider_filter,
+                        true,
+                    )
                 })
                 .await
                 .unwrap_or_default()
@@ -457,7 +469,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 };
                 let folder_path = PathBuf::from(&folder);
                 tokio::task::spawn_blocking(move || {
-                    read_slash_commands_for_context(Some(&folder_path), Some(&data_dir), false)
+                    read_slash_commands_for_context(
+                        Some(&folder_path),
+                        home_dir.as_deref(),
+                        Some(&data_dir),
+                        provider_filter,
+                        false,
+                    )
                 })
                 .await
                 .unwrap_or_default()

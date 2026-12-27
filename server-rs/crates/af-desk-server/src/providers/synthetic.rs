@@ -216,7 +216,10 @@ impl ProviderAdapter for SyntheticAdapter {
         },
         skills: SkillSpec {
             user_dir: None,
+            extra_user_dirs: &[],
             project_dir: None,
+            user_command_dirs: &[],
+            project_command_dirs: &[],
             subagent_dir: None,
             subagent_format: super::SubagentFormat::None,
             override_store: None,

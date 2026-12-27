@@ -394,7 +394,10 @@ impl ProviderAdapter for CodexAdapter {
         },
         skills: super::SkillSpec {
             user_dir: Some(".codex/skills"),
+            extra_user_dirs: &[".agents/skills"],
             project_dir: Some(".agents/skills"),
+            user_command_dirs: &[],
+            project_command_dirs: &[],
             subagent_dir: Some(".codex/agents"),
             subagent_format: super::SubagentFormat::Toml,
             override_store: Some(super::SkillOverrideStore::ConfigToml),

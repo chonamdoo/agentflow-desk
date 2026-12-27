@@ -27,7 +27,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::providers::feature_flags::{
-    capabilities_of, project_skill_dirs, reads_project_skill_dir,
+    SHARED_PROJECT_SKILLS_DIR, capabilities_of, project_skill_dirs, reads_project_skill_dir,
+    reads_user_skill_dir, user_skill_dirs,
 };
 use crate::providers::{SkillOverrideStore, SupportedProvider};
 
@@ -957,83 +958,201 @@ pub fn resolve_workspace_auto_skills_injection(
     )
 }
 
+fn parse_local_markdown_entry(
+    raw: &str,
+    default_name: &str,
+    reason: &str,
+) -> Option<ResolvedAutoSkill> {
+    let normalized = raw.replace("\r\n", "\n");
+    let (frontmatter, body) = if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---\n") {
+            (&rest[..end], rest[end + 5..].trim().to_string())
+        } else {
+            ("", normalized.trim().to_string())
+        }
+    } else {
+        ("", normalized.trim().to_string())
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let mut name = default_name.to_string();
+    let mut description = String::new();
+    for line in frontmatter.lines() {
+        if let Some(v) = line.trim().strip_prefix("name:") {
+            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                name = cleaned.to_string();
+            }
+        } else if let Some(v) = line.trim().strip_prefix("description:") {
+            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                description = cleaned.to_string();
+            }
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    let sha256 = format!(
+        "sha256:{}",
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    Some(ResolvedAutoSkill {
+        id: default_name.to_string(),
+        version: "local".to_string(),
+        name,
+        description,
+        sha256,
+        score: u32::MAX,
+        reasons: vec![reason.to_string()],
+        matched_stacks: Vec::new(),
+        body_bytes: body.len(),
+        instructions_md: body,
+    })
+}
+
 fn resolve_local_pinned_skill(
     data_dir: &Path,
     workspace_dir: &Path,
+    home_dir: Option<&Path>,
+    provider: Option<SupportedProvider>,
     pin: &str,
 ) -> Option<ResolvedAutoSkill> {
-    if pin.is_empty()
-        || pin.len() > 64
-        || !pin
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !crate::slash_skill::is_safe_skill_slug(pin) {
         return None;
     }
-    let roots = [
-        workspace_dir.join(".claude").join("skills"),
-        workspace_dir.join(".agents").join("skills"),
-        workspace_dir.join(".agent-flow").join("skills"),
-        data_dir.join("skills"),
-        data_dir.join("skills-cache"),
-    ];
+    let mut candidate_paths = Vec::new();
+    match provider {
+        Some(p) => {
+            if let Some(dir) = p.descriptor().skills.project_dir {
+                candidate_paths.push(workspace_dir.join(dir).join(pin).join("SKILL.md"));
+            }
+            if let Some(home) = home_dir {
+                for dir in p.descriptor().skills.user_skill_dirs() {
+                    candidate_paths.push(home.join(dir).join(pin).join("SKILL.md"));
+                }
+            }
+        }
+        None => {
+            for (dir, _) in project_skill_dirs() {
+                candidate_paths.push(workspace_dir.join(dir).join(pin).join("SKILL.md"));
+            }
+            if let Some(home) = home_dir {
+                for (dir, _) in user_skill_dirs() {
+                    candidate_paths.push(home.join(dir).join(pin).join("SKILL.md"));
+                }
+            }
+        }
+    }
+    candidate_paths.push(
+        workspace_dir
+            .join(SHARED_PROJECT_SKILLS_DIR)
+            .join(pin)
+            .join("SKILL.md"),
+    );
+    candidate_paths.push(data_dir.join("skills").join(pin).join("SKILL.md"));
+    if let Some(p) = provider {
+        let primary_dir = p.descriptor().skills.project_dir;
+        for (dir, _) in project_skill_dirs() {
+            if Some(dir) != primary_dir {
+                candidate_paths.push(workspace_dir.join(dir).join(pin).join("SKILL.md"));
+            }
+        }
+    }
+
     let max_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
         + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
-    for root in roots {
-        let path = root.join(pin).join("SKILL.md");
+    for path in candidate_paths {
         let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
             continue;
         };
-        let normalized = raw.replace("\r\n", "\n");
-        let (frontmatter, body) = if let Some(rest) = normalized.strip_prefix("---\n") {
-            if let Some(end) = rest.find("\n---\n") {
-                (&rest[..end], rest[end + 5..].trim().to_string())
-            } else {
-                ("", normalized.trim().to_string())
+        if let Some(parsed) = parse_local_markdown_entry(&raw, pin, "owner_pin") {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn has_existing_symlinked_provider_root(base: &Path, rel_dir: &str) -> bool {
+    let rel = Path::new(rel_dir);
+    for provider in SupportedProvider::ALL {
+        for root_dir in provider.descriptor().settings_dirs() {
+            if let Ok(rest) = rel.strip_prefix(root_dir) {
+                let mut current = base.join(root_dir);
+                if let Ok(meta) = fs::symlink_metadata(&current)
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    return true;
+                }
+                for component in rest.components() {
+                    current.push(component);
+                    if let Ok(meta) = fs::symlink_metadata(&current)
+                        && (meta.file_type().is_symlink() || !meta.is_dir())
+                    {
+                        return true;
+                    }
+                }
             }
+        }
+    }
+    false
+}
+
+pub fn resolve_local_slash_command_for_provider(
+    workspace_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    provider: SupportedProvider,
+    command_name: &str,
+) -> Option<ResolvedAutoSkill> {
+    if !crate::slash_skill::is_safe_slash_command_name(command_name) {
+        return None;
+    }
+    let mut rel_path = PathBuf::new();
+    let segments: Vec<&str> = command_name.split(':').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx + 1 == segments.len() {
+            rel_path.push(format!("{seg}.md"));
         } else {
-            ("", normalized.trim().to_string())
-        };
-        if body.is_empty() {
-            continue;
+            rel_path.push(seg);
         }
-        let mut name = pin.to_string();
-        let mut description = String::new();
-        for line in frontmatter.lines() {
-            if let Some(v) = line.trim().strip_prefix("name:") {
-                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-                if !cleaned.is_empty() {
-                    name = cleaned.to_string();
+    }
+    let max_bytes = MAX_AUTO_SKILLS_PROMPT_BYTES as u64;
+    if let Some(ws) = workspace_dir {
+        for dir in provider.descriptor().skills.project_command_dirs {
+            if has_existing_symlinked_provider_root(ws, dir) {
+                continue;
+            }
+            let path = ws.join(dir).join(&rel_path);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+                        return None;
+                    };
+                    return parse_local_markdown_entry(&raw, command_name, "slash_command");
                 }
-            } else if let Some(v) = line.trim().strip_prefix("description:") {
-                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-                if !cleaned.is_empty() {
-                    description = cleaned.to_string();
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
             }
         }
-        let mut hasher = Sha256::new();
-        hasher.update(raw.as_bytes());
-        let sha256 = format!(
-            "sha256:{}",
-            hasher
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        return Some(ResolvedAutoSkill {
-            id: pin.to_string(),
-            version: "local".to_string(),
-            name,
-            description,
-            sha256,
-            score: u32::MAX,
-            reasons: vec!["owner_pin".to_string()],
-            matched_stacks: Vec::new(),
-            body_bytes: body.len(),
-            instructions_md: body,
-        });
+    }
+    if let Some(home) = home_dir {
+        for dir in provider.descriptor().skills.user_command_dirs {
+            let path = home.join(dir).join(&rel_path);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+                        return None;
+                    };
+                    return parse_local_markdown_entry(&raw, command_name, "slash_command");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
     }
     None
 }
@@ -1058,6 +1177,26 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
 pub fn resolve_workspace_auto_skills_injection_with_mode(
     data_dir: &Path,
     workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+    delivery_mode: &SkillDeliveryMode,
+) -> Option<AutoSkillsInjection> {
+    resolve_workspace_auto_skills_injection_for_provider(
+        data_dir,
+        workspace_dir,
+        None,
+        None,
+        policy,
+        class_b_off,
+        delivery_mode,
+    )
+}
+
+pub fn resolve_workspace_auto_skills_injection_for_provider(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    home_dir: Option<&Path>,
+    provider: Option<SupportedProvider>,
     policy: &AutoSkillsPolicy,
     class_b_off: bool,
     delivery_mode: &SkillDeliveryMode,
@@ -1100,7 +1239,9 @@ pub fn resolve_workspace_auto_skills_injection_with_mode(
                 body_bytes: found.parsed.body_bytes,
                 instructions_md: found.parsed.instructions_md.clone(),
             }
-        } else if let Some(local) = resolve_local_pinned_skill(data_dir, workspace_dir, pin) {
+        } else if let Some(local) =
+            resolve_local_pinned_skill(data_dir, workspace_dir, home_dir, provider, pin)
+        {
             local
         } else {
             continue;
@@ -2941,51 +3082,15 @@ fn discover_native_skill_file_entries(
 ) -> Vec<Value> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    let user_claude_skills = home.join(".claude").join("skills");
-    let user_codex_skills = home.join(".codex").join("skills");
-    let user_agy_skills = home.join(".gemini").join("antigravity-cli").join("skills");
-    let user_agy_config_skills = home.join(".gemini").join("config").join("skills");
-    for (dir, root, provider, scope, pid, rel_prefix) in [
-        (
-            user_claude_skills.as_path(),
-            "home",
-            SupportedProvider::Claude.id(),
-            "user",
-            None,
-            ".claude/skills",
-        ),
-        (
-            user_codex_skills.as_path(),
-            "home",
-            SupportedProvider::Codex.id(),
-            "user",
-            None,
-            ".codex/skills",
-        ),
-        (
-            user_agy_skills.as_path(),
-            "home",
-            SupportedProvider::Agy.id(),
-            "user",
-            None,
-            ".gemini/antigravity-cli/skills",
-        ),
-        (
-            user_agy_config_skills.as_path(),
-            "home",
-            SupportedProvider::Agy.id(),
-            "user",
-            None,
-            ".gemini/config/skills",
-        ),
-    ] {
+    for (rel_prefix, provider) in user_skill_dirs() {
+        let dir = home.join(rel_prefix);
         collect_native_skill_files(
             NativeScanSpec {
-                dir,
-                root,
+                dir: &dir,
+                root: "home",
                 provider,
-                scope,
-                project_id: pid,
+                scope: "user",
+                project_id: None,
                 rel_prefix,
             },
             &mut seen,
@@ -3584,12 +3689,15 @@ fn as_seen_by_session_provider(
         return Some(skill);
     }
     let file = skill.get("file")?;
-    if file.get("root").and_then(Value::as_str) != Some("project") {
-        return None;
-    }
+    let root = file.get("root").and_then(Value::as_str)?;
     let (skill_dir, _) = file.get("path")?.as_str()?.rsplit_once("/SKILL.md")?;
     let (folder, _) = skill_dir.rsplit_once('/')?;
-    if !reads_project_skill_dir(session_provider, folder) {
+    let visible = match root {
+        "project" => reads_project_skill_dir(session_provider, folder),
+        "home" => reads_user_skill_dir(session_provider, folder),
+        _ => false,
+    };
+    if !visible {
         return None;
     }
     let abs_path = file
@@ -5243,6 +5351,370 @@ mod tests {
             }
         }
         assert!(listed("newcli").is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn descriptor_driven_local_skill_and_command_resolution_parity() {
+        assert_eq!(
+            crate::slash_skill::parse_leading_slash_skill("/skill:my-skill extra"),
+            Some("my-skill")
+        );
+        assert_eq!(
+            crate::slash_skill::parse_leading_slash_command("/skill:my-skill extra"),
+            None
+        );
+        assert_eq!(
+            crate::slash_skill::parse_leading_slash_command("/frontend:fix-issue 42"),
+            Some("frontend:fix-issue")
+        );
+        assert_eq!(
+            crate::slash_skill::parse_leading_slash_command("/../secret"),
+            None
+        );
+        assert_eq!(
+            crate::slash_skill::parse_leading_slash_command("/bad::cmd"),
+            None
+        );
+
+        let root = std::env::temp_dir().join(format!("af-slash-parity-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let rel_skill = data_dir
+            .join("skills-cache")
+            .join("releases")
+            .join("cached-pin")
+            .join("9.0.0");
+        fs::create_dir_all(&rel_skill).unwrap();
+        fs::write(
+            rel_skill.join("SKILL.md"),
+            "---\nname: cached-pin\ndescription: cached\n---\nCACHED_BODY_MARKER\n",
+        )
+        .unwrap();
+
+        let shared_user_skill = home_dir.join(".agents").join("skills").join("shared-user");
+        fs::create_dir_all(&shared_user_skill).unwrap();
+        fs::write(
+            shared_user_skill.join("SKILL.md"),
+            "---\nname: shared-user\ndescription: shared user skill\n---\nSHARED_USER_BODY\n",
+        )
+        .unwrap();
+
+        let cross_proj_skill = ws_dir.join(".claude").join("skills").join("cross-fallback");
+        fs::create_dir_all(&cross_proj_skill).unwrap();
+        fs::write(
+            cross_proj_skill.join("SKILL.md"),
+            "---\nname: cross-fallback\ndescription: cross\n---\nCROSS_FALLBACK_BODY\n",
+        )
+        .unwrap();
+
+        for provider in SupportedProvider::ALL {
+            let desc = provider.descriptor();
+            assert!(
+                resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    "cached-pin",
+                )
+                .is_none(),
+                "unverified skills-cache release must not execute for {}",
+                provider.id()
+            );
+
+            let cross = resolve_local_pinned_skill(
+                &data_dir,
+                &ws_dir,
+                Some(&home_dir),
+                Some(provider),
+                "cross-fallback",
+            )
+            .expect("cross-provider project skill fallback must resolve");
+            assert_eq!(cross.instructions_md, "CROSS_FALLBACK_BODY");
+
+            let loaded = discover_loaded_session_config_with_context(
+                &data_dir,
+                &home_dir,
+                Some(&ws_dir),
+                Some("p1"),
+                "s1",
+                Some(&ws_dir.display().to_string()),
+                provider.id(),
+            );
+            let has_shared_user = loaded["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "shared-user");
+            assert_eq!(
+                has_shared_user,
+                desc.skills.reads_user_skill_dir(".agents/skills"),
+                "shared user skill visibility mismatch for {}",
+                provider.id()
+            );
+
+            if let Some(user_dir) = desc.skills.user_dir {
+                let pin_name = format!("user-pin-{}", provider.id());
+                let skill_dir = home_dir.join(user_dir).join(&pin_name);
+                fs::create_dir_all(&skill_dir).unwrap();
+                let marker = format!("USER_MARKER_{}", provider.id());
+                fs::write(
+                    skill_dir.join("SKILL.md"),
+                    format!("---\nname: {pin_name}\ndescription: user\n---\n{marker}\n"),
+                )
+                .unwrap();
+                let found = resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    &pin_name,
+                )
+                .expect("user skill resolves");
+                assert_eq!(found.instructions_md, marker);
+
+                let prec_skill_user = home_dir.join(user_dir).join("prec-skill");
+                fs::create_dir_all(&prec_skill_user).unwrap();
+                fs::write(
+                    prec_skill_user.join("SKILL.md"),
+                    "---\nname: prec-skill\ndescription: user prec\n---\nUSER_PREC_BODY\n",
+                )
+                .unwrap();
+                let prec_skill_af = ws_dir.join(".agent-flow").join("skills").join("prec-skill");
+                fs::create_dir_all(&prec_skill_af).unwrap();
+                fs::write(
+                    prec_skill_af.join("SKILL.md"),
+                    "---\nname: prec-skill\ndescription: af prec\n---\nAF_PREC_BODY\n",
+                )
+                .unwrap();
+                let prec = resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    "prec-skill",
+                )
+                .expect("precedence skill resolves");
+                assert_eq!(prec.instructions_md, "USER_PREC_BODY");
+            }
+
+            if let Some(cmd_dir) = desc.skills.project_command_dirs.first() {
+                let cmd_file = ws_dir.join(cmd_dir).join("frontend").join("check.md");
+                fs::create_dir_all(cmd_file.parent().unwrap()).unwrap();
+                fs::write(
+                    &cmd_file,
+                    "---\ndescription: run frontend check\n---\nCMD_BODY_MARKER\n",
+                )
+                .unwrap();
+                let resolved_cmd = resolve_local_slash_command_for_provider(
+                    Some(&ws_dir),
+                    Some(&home_dir),
+                    provider,
+                    "frontend:check",
+                )
+                .expect("nested command resolves");
+                assert_eq!(resolved_cmd.instructions_md, "CMD_BODY_MARKER");
+                for reserved in ["compact", "restore", "btw", "side", "side-chat", "skill"] {
+                    let res_file = ws_dir.join(cmd_dir).join(format!("{reserved}.md"));
+                    fs::write(&res_file, "---\ndescription: bad\n---\nHIJACK\n").unwrap();
+                    assert!(
+                        crate::slash_skill::parse_leading_slash_command(&format!("/{reserved}"))
+                            .is_none()
+                    );
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            reserved,
+                        )
+                        .is_none()
+                    );
+                }
+                if let Some(user_cmd_dir) = desc.skills.user_command_dirs.first() {
+                    let user_override = home_dir.join(user_cmd_dir).join("no-fallback.md");
+                    fs::create_dir_all(user_override.parent().unwrap()).unwrap();
+                    fs::write(&user_override, "---\ndescription: user\n---\nUSER_CMD\n").unwrap();
+                    let proj_empty = ws_dir.join(cmd_dir).join("no-fallback.md");
+                    fs::write(&proj_empty, "---\ndescription: empty\n---\n   \n").unwrap();
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            "no-fallback",
+                        )
+                        .is_none(),
+                        "invalid project command must not fall back to user command"
+                    );
+                    let user_big = home_dir.join(user_cmd_dir).join("too-big.md");
+                    fs::write(&user_big, "---\ndescription: user\n---\nUSER_CMD\n").unwrap();
+                    let proj_big = ws_dir.join(cmd_dir).join("too-big.md");
+                    fs::write(&proj_big, "x".repeat(MAX_AUTO_SKILLS_PROMPT_BYTES + 10)).unwrap();
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            "too-big",
+                        )
+                        .is_none(),
+                        "oversized project command must be rejected without fallback"
+                    );
+                }
+                assert!(
+                    resolve_local_slash_command_for_provider(
+                        Some(&ws_dir),
+                        Some(&home_dir),
+                        provider,
+                        "../escape",
+                    )
+                    .is_none()
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.md");
+            fs::write(&outside, "---\ndescription: x\n---\nLEAKED\n").unwrap();
+            for provider in SupportedProvider::ALL {
+                if let Some(cmd_dir) = provider.descriptor().skills.project_command_dirs.first() {
+                    let sym_cmd = ws_dir.join(cmd_dir).join("sym-cmd.md");
+                    fs::create_dir_all(sym_cmd.parent().unwrap()).unwrap();
+                    std::os::unix::fs::symlink(&outside, &sym_cmd).unwrap();
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            "sym-cmd",
+                        )
+                        .is_none()
+                    );
+                }
+            }
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn round2_user_dir_order_symlink_root_skip_and_access_error_fail_closed() {
+        let root = std::env::temp_dir().join(format!("af-slash-r2-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        for provider in SupportedProvider::ALL {
+            let desc = provider.descriptor();
+            if let Some(primary_user) = desc.skills.user_dir
+                && let Some(extra_user) = desc.skills.extra_user_dirs.first()
+            {
+                let slug = format!("dup-user-{}", provider.id());
+                let primary_dir = home_dir.join(primary_user).join(&slug);
+                let extra_dir = home_dir.join(extra_user).join(&slug);
+                fs::create_dir_all(&primary_dir).unwrap();
+                fs::create_dir_all(&extra_dir).unwrap();
+                fs::write(
+                    primary_dir.join("SKILL.md"),
+                    format!("---\nname: {slug}\ndescription: primary\n---\nPRIMARY_BODY\n"),
+                )
+                .unwrap();
+                fs::write(
+                    extra_dir.join("SKILL.md"),
+                    format!("---\nname: {slug}\ndescription: extra\n---\nEXTRA_BODY\n"),
+                )
+                .unwrap();
+                let resolved = resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    &slug,
+                )
+                .expect("primary user skill wins");
+                assert_eq!(
+                    resolved.instructions_md,
+                    "PRIMARY_BODY",
+                    "{}",
+                    provider.id()
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let outside = root.join("outside-cmds");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(
+                outside.join("shared-cmd.md"),
+                "---\ndescription: outside\n---\nOUTSIDE\n",
+            )
+            .unwrap();
+            for provider in SupportedProvider::ALL {
+                let Some(proj_cmd_dir) = provider.descriptor().skills.project_command_dirs.first()
+                else {
+                    continue;
+                };
+                let Some(user_cmd_dir) = provider.descriptor().skills.user_command_dirs.first()
+                else {
+                    continue;
+                };
+                let user_cmd_file = home_dir.join(user_cmd_dir).join("shared-cmd.md");
+                fs::create_dir_all(user_cmd_file.parent().unwrap()).unwrap();
+                fs::write(&user_cmd_file, "---\ndescription: user\n---\nUSER_OK\n").unwrap();
+
+                let sym_ws = root.join(format!("ws-sym-{}", provider.id()));
+                let proj_cmd_path = sym_ws.join(proj_cmd_dir);
+                fs::create_dir_all(proj_cmd_path.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&outside, &proj_cmd_path).unwrap();
+                let resolved = resolve_local_slash_command_for_provider(
+                    Some(&sym_ws),
+                    Some(&home_dir),
+                    provider,
+                    "shared-cmd",
+                )
+                .expect("symlinked project command root skips project layer and runs user command");
+                assert_eq!(resolved.instructions_md, "USER_OK");
+
+                let denied_ws = root.join(format!("ws-denied-{}", provider.id()));
+                let denied_dir = denied_ws.join(proj_cmd_dir);
+                fs::create_dir_all(&denied_dir).unwrap();
+                fs::write(
+                    denied_dir.join("shared-cmd.md"),
+                    "---\ndescription: proj\n---\nPROJ_SECRET\n",
+                )
+                .unwrap();
+                let is_root = fs::metadata(&denied_dir).is_ok()
+                    && std::env::var("EUID").as_deref() == Ok("0");
+                if !is_root {
+                    fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o000)).unwrap();
+                    let denied = resolve_local_slash_command_for_provider(
+                        Some(&denied_ws),
+                        Some(&home_dir),
+                        provider,
+                        "shared-cmd",
+                    );
+                    fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                    assert!(
+                        denied.is_none(),
+                        "non-NotFound metadata error must fail closed without falling back to user command"
+                    );
+                }
+            }
+        }
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

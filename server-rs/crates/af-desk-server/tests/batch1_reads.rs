@@ -1316,13 +1316,13 @@ async fn session_commands_reads_session_working_directory_and_worktree() {
     )
     .expect("symlink outside");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let home_dir = root.join("home");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port,
+        port: 0,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-sc".to_string(),
         host_mode: HostMode::Normal,
@@ -1339,11 +1339,12 @@ async fn session_commands_reads_session_working_directory_and_worktree() {
         migrations_dir: Some(migrations_dir()),
     };
 
-    let state = Arc::new(
-        ServerState::from_config(cfg, port, None)
+    let server =
+        af_desk_server::server::spawn_server_with_isolated_discovery(cfg, home_dir, bin_dir, true)
             .await
-            .expect("from_config"),
-    );
+            .expect("spawn isolated sc server");
+    let port = server.port();
+    let state = server.state();
 
     if let Some(db) = state.db.as_ref() {
         let proj_str = proj_dir.display().to_string();
@@ -1381,12 +1382,6 @@ async fn session_commands_reads_session_working_directory_and_worktree() {
         })
         .expect("seed session commands db");
     }
-
-    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
-    let srv_state = Arc::clone(&state);
-    let srv_task = tokio::spawn(async move {
-        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
-    });
 
     let (st, _, raw_sub) = send_get(port, "/api/sessions/s-sub/commands", true).await;
     assert_eq!(st, StatusCode::OK);
@@ -1449,8 +1444,7 @@ async fn session_commands_reads_session_working_directory_and_worktree() {
     let (st, _, _) = send_get(port, "/api/sessions/s-sub/commands", false).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    srv_task.abort();
-    state.release_lock();
+    server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1517,13 +1511,13 @@ async fn session_commands_provider_quotes_and_one_line_description() {
     )
     .expect("write multiline-body-long");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let home_dir = root.join("home");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port,
+        port: 0,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-sc-r1".to_string(),
         host_mode: HostMode::Normal,
@@ -1540,11 +1534,12 @@ async fn session_commands_provider_quotes_and_one_line_description() {
         migrations_dir: Some(migrations_dir()),
     };
 
-    let state = Arc::new(
-        ServerState::from_config(cfg, port, None)
+    let server =
+        af_desk_server::server::spawn_server_with_isolated_discovery(cfg, home_dir, bin_dir, true)
             .await
-            .expect("from_config"),
-    );
+            .expect("spawn isolated sc-r1 server");
+    let port = server.port();
+    let state = server.state();
 
     if let Some(db) = state.db.as_ref() {
         let proj_str = proj_dir.display().to_string();
@@ -1569,16 +1564,24 @@ async fn session_commands_provider_quotes_and_one_line_description() {
         .expect("seed r1 session commands db");
     }
 
-    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
-    let srv_state = Arc::clone(&state);
-    let srv_task = tokio::spawn(async move {
-        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
-    });
-
     for path in [
         "/api/sessions/s-codex/commands",
         "/api/sessions/s-agy/commands",
         "/api/projects/p-r1/commands?provider=codex",
+    ] {
+        let (st, _, raw) = send_get(port, path, true).await;
+        assert_eq!(st, StatusCode::OK, "path={path}");
+        let parsed: Value = serde_json::from_slice(&raw).expect("commands json");
+        let arr = parsed.as_array().expect("SlashCommandList array");
+        assert!(
+            arr.is_empty(),
+            "path={path} must not leak other providers' commands: {parsed}"
+        );
+    }
+
+    for path in [
+        "/api/projects/p-r1/commands?provider=claude",
+        "/api/projects/p-r1/commands",
     ] {
         let (st, _, raw) = send_get(port, path, true).await;
         assert_eq!(st, StatusCode::OK, "path={path}");
@@ -1627,8 +1630,409 @@ async fn session_commands_provider_quotes_and_one_line_description() {
         );
     }
 
-    srv_task.abort();
-    state.release_lock();
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() {
+    let root = temp_dir("slash-provider-parity");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    let bin_dir = root.join("bin");
+    let proj_dir = root.join("proj");
+    let outside_dir = root.join("outside");
+    for dir in [
+        &data_dir,
+        &lock_dir,
+        &home_dir,
+        &bin_dir,
+        &proj_dir,
+        &outside_dir,
+    ] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let write_skill = |base: &std::path::Path, rel: &str, name: &str, desc: &str| {
+        let dir = base.join(rel).join(name);
+        fs::create_dir_all(&dir).expect("mkdir skill");
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nBody of {name}\n"),
+        )
+        .expect("write SKILL.md");
+    };
+    let write_cmd = |base: &std::path::Path, rel: &str, name: &str, desc: &str| {
+        let file = base.join(rel).join(format!("{name}.md"));
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("mkdir cmd");
+        }
+        fs::write(
+            file,
+            format!("---\ndescription: {desc}\n---\nBody of {name}\n"),
+        )
+        .expect("write cmd");
+    };
+
+    write_skill(&home_dir, ".claude/skills", "u-claude-skill", "user claude");
+    write_cmd(
+        &home_dir,
+        ".claude/commands",
+        "u-claude-cmd",
+        "user claude cmd",
+    );
+    write_skill(&home_dir, ".codex/skills", "u-codex-skill", "user codex");
+    write_skill(
+        &home_dir,
+        ".agents/skills",
+        "u-agents-skill",
+        "user shared agents",
+    );
+    write_skill(
+        &home_dir,
+        ".gemini/antigravity-cli/skills",
+        "u-agy-cli-skill",
+        "user agy cli",
+    );
+    write_skill(
+        &home_dir,
+        ".gemini/config/skills",
+        "u-agy-cfg-skill",
+        "user agy cfg",
+    );
+    write_skill(&home_dir, ".claude/skills", "dual-skill", "claude dual");
+    write_skill(&home_dir, ".codex/skills", "dual-skill", "codex dual");
+    write_skill(
+        &proj_dir,
+        ".claude/skills",
+        "p-claude-skill",
+        "project claude",
+    );
+    write_skill(
+        &proj_dir,
+        ".agents/skills",
+        "p-agents-skill",
+        "project shared agents",
+    );
+    write_skill(
+        &proj_dir,
+        ".agent-flow/skills",
+        "p-af-skill",
+        "project af shared",
+    );
+    write_skill(&home_dir, ".claude/skills", "override-skill", "user desc");
+    write_skill(
+        &proj_dir,
+        ".claude/skills",
+        "override-skill",
+        "project desc",
+    );
+    write_skill(&data_dir, "skills", "data-shared-skill", "data shared");
+    write_skill(
+        &data_dir,
+        "skills-cache/releases/cached-release",
+        "9.0.0",
+        "unverified cached release",
+    );
+    write_cmd(&proj_dir, ".claude/commands", "compact", "hijack compact");
+    write_cmd(&proj_dir, ".claude/commands", "btw", "hijack btw");
+    write_cmd(
+        &home_dir,
+        ".claude/commands",
+        "empty-override",
+        "user valid",
+    );
+    fs::create_dir_all(proj_dir.join(".claude/commands")).expect("mkdir proj commands");
+    fs::write(
+        proj_dir.join(".claude/commands/empty-override.md"),
+        "---\ndescription: empty\n---\n   \n",
+    )
+    .expect("write empty override cmd");
+    fs::write(
+        proj_dir.join(".claude/skills/single-file.md"),
+        "---\ndescription: single file skill\n---\nbody\n",
+    )
+    .expect("write single file skill");
+    write_skill(&home_dir, ".claude/skills", "prec-user-vs-af", "user desc");
+    write_skill(
+        &proj_dir,
+        ".agent-flow/skills",
+        "prec-user-vs-af",
+        "af desc",
+    );
+    write_skill(
+        &home_dir,
+        ".gemini/antigravity-cli/skills",
+        "agy-user-dup",
+        "agy primary desc",
+    );
+    write_skill(
+        &home_dir,
+        ".agents/skills",
+        "agy-user-dup",
+        "agents extra desc",
+    );
+    fs::write(
+        proj_dir.join(".claude/commands/bad-utf8-cmd.md"),
+        [0xff, 0xfe, 0x61],
+    )
+    .expect("write bad utf8 cmd");
+    let empty_skill_dir = proj_dir.join(".claude/skills/empty-body-skill");
+    fs::create_dir_all(&empty_skill_dir).expect("mkdir empty skill");
+    fs::write(
+        empty_skill_dir.join("SKILL.md"),
+        "---\ndescription: empty body\n---\n   \n",
+    )
+    .expect("write empty skill");
+    let bad_utf8_skill_dir = proj_dir.join(".claude/skills/bad-utf8-skill");
+    fs::create_dir_all(&bad_utf8_skill_dir).expect("mkdir bad utf8 skill");
+    fs::write(bad_utf8_skill_dir.join("SKILL.md"), [0xff, 0xfe, 0x62])
+        .expect("write bad utf8 skill");
+
+    write_skill(
+        &outside_dir,
+        "skills",
+        "escaped-user-skill",
+        "must not leak",
+    );
+    write_cmd(
+        &outside_dir,
+        "commands",
+        "escaped-user-cmd",
+        "must not leak",
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside_dir.join("skills/escaped-user-skill"),
+            home_dir.join(".codex/skills/escaped-user-skill"),
+        )
+        .expect("symlink codex skill");
+        std::os::unix::fs::symlink(
+            outside_dir.join("commands/escaped-user-cmd.md"),
+            home_dir.join(".claude/commands/escaped-user-cmd.md"),
+        )
+        .expect("symlink claude cmd");
+        let link_skill_dir = home_dir.join(".gemini/config/skills/linked-leaf");
+        fs::create_dir_all(&link_skill_dir).expect("mkdir linked leaf");
+        fs::write(
+            outside_dir.join("evil.md"),
+            "---\ndescription: leak\n---\nbody\n",
+        )
+        .expect("write evil");
+        std::os::unix::fs::symlink(outside_dir.join("evil.md"), link_skill_dir.join("SKILL.md"))
+            .expect("symlink SKILL.md");
+    }
+
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-parity".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-parity".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        home_dir.clone(),
+        bin_dir,
+        true,
+    )
+    .await
+    .expect("spawn parity server");
+    let port = server.port();
+    let state = server.state();
+    let proj_str = proj_dir.display().to_string();
+    state
+        .db
+        .as_ref()
+        .expect("db")
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-par', 'local', 'Parity', 'parity', ?1, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+                [&proj_str],
+            )?;
+            for provider in af_desk_server::providers::SupportedProvider::ALL {
+                let id = provider.id();
+                conn.execute(
+                    "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                     VALUES (?1, 'p-par', 'agent', '{\"kind\":\"human\"}', 'Parity', ?2, '{\"kind\":\"repo\"}', ?3, 'assisted', 'idle', ?4, '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
+                    af_desk_db::rusqlite::params![format!("s-{id}"), format!("wk-{id}"), id, &proj_str],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-unknown', 'p-par', 'agent', '{\"kind\":\"human\"}', 'Unknown', 'wk-unk', '{\"kind\":\"repo\"}', 'future-unknown', 'assisted', 'idle', ?1, '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
+                [&proj_str],
+            )?;
+            Ok(())
+        })
+        .expect("seed parity db");
+
+    let fetch = |path: String| async move {
+        let (st, _, raw) = send_get(port, &path, true).await;
+        (
+            st,
+            serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null),
+        )
+    };
+    let find = |arr: &[Value], name: &str| -> Option<Value> {
+        arr.iter().find(|v| v["name"] == name).cloned()
+    };
+
+    for provider in af_desk_server::providers::SupportedProvider::ALL {
+        let id = provider.id();
+        let desc = provider.descriptor();
+        for url in [
+            format!("/api/projects/p-par/commands?provider={id}"),
+            format!("/api/sessions/s-{id}/commands"),
+            format!("/api/commands?projectId=p-par&provider={id}"),
+        ] {
+            let (st, body) = fetch(url.clone()).await;
+            assert_eq!(st, StatusCode::OK, "url={url}");
+            let arr = body.as_array().expect("array");
+            assert!(find(arr, "p-af-skill").is_some(), "url={url}");
+            assert!(find(arr, "data-shared-skill").is_some(), "url={url}");
+            assert!(find(arr, "cached-release").is_none(), "url={url}");
+            assert!(find(arr, "compact").is_none(), "url={url}");
+            assert!(find(arr, "btw").is_none(), "url={url}");
+            assert!(find(arr, "single-file").is_none(), "url={url}");
+            assert!(find(arr, "empty-override").is_none(), "url={url}");
+            assert!(find(arr, "bad-utf8-cmd").is_none(), "url={url}");
+            assert!(find(arr, "empty-body-skill").is_none(), "url={url}");
+            assert!(find(arr, "bad-utf8-skill").is_none(), "url={url}");
+            assert!(find(arr, "escaped-user-skill").is_none(), "url={url}");
+            assert!(find(arr, "escaped-user-cmd").is_none(), "url={url}");
+            assert!(find(arr, "linked-leaf").is_none(), "url={url}");
+
+            let has_claude_cmd = desc.skills.reads_project_command_dir(".claude/commands");
+            assert_eq!(
+                find(arr, "u-claude-cmd").is_some(),
+                has_claude_cmd,
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-claude-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".claude/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-codex-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".codex/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-agents-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".agents/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-agy-cli-skill").is_some(),
+                desc.skills
+                    .reads_user_skill_dir(".gemini/antigravity-cli/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-agy-cfg-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".gemini/config/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "p-agents-skill").is_some(),
+                desc.skills.project_dir == Some(".agents/skills"),
+                "url={url}"
+            );
+            if desc.skills.reads_user_skill_dir(".claude/skills") {
+                assert_eq!(
+                    find(arr, "override-skill").expect("override")["description"],
+                    "project desc",
+                    "url={url}"
+                );
+                assert_eq!(
+                    find(arr, "prec-user-vs-af").expect("prec")["description"],
+                    "user desc",
+                    "url={url}"
+                );
+            }
+            if desc.skills.user_dir == Some(".gemini/antigravity-cli/skills") {
+                assert_eq!(
+                    find(arr, "agy-user-dup").expect("agy dup")["description"],
+                    "agy primary desc",
+                    "url={url}"
+                );
+            }
+        }
+    }
+
+    let (st, union_body) = fetch("/api/projects/p-par/commands".to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    let union_arr = union_body.as_array().expect("union array");
+    for name in [
+        "u-claude-skill",
+        "u-claude-cmd",
+        "u-codex-skill",
+        "u-agents-skill",
+        "u-agy-cli-skill",
+        "u-agy-cfg-skill",
+        "p-claude-skill",
+        "p-agents-skill",
+        "p-af-skill",
+    ] {
+        assert!(find(union_arr, name).is_some(), "missing {name} in union");
+    }
+    let dual_matches: Vec<&Value> = union_arr
+        .iter()
+        .filter(|v| v["name"] == "dual-skill")
+        .collect();
+    assert_eq!(dual_matches.len(), 1);
+    assert!(dual_matches[0].get("provider").is_none());
+
+    let (st, unk_body) = fetch("/api/sessions/s-unknown/commands".to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    let unk_arr = unk_body.as_array().expect("unknown array");
+    assert!(find(unk_arr, "p-af-skill").is_some());
+    assert!(find(unk_arr, "data-shared-skill").is_some());
+    assert!(find(unk_arr, "u-claude-skill").is_none());
+    assert!(find(unk_arr, "u-codex-skill").is_none());
+    assert!(find(unk_arr, "u-agy-cli-skill").is_none());
+
+    for bad_url in [
+        "/api/commands?provider=not-a-provider",
+        "/api/projects/p-par/commands?provider=not-a-provider",
+    ] {
+        let (st, err_body) = fetch(bad_url.to_string()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "url={bad_url}");
+        assert_eq!(err_body["error"]["code"], "invalid_request");
+    }
+
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(home_dir.join(".gemini/antigravity-cli")).expect("rm agy cli dir");
+        std::os::unix::fs::symlink(
+            outside_dir.join("skills"),
+            home_dir.join(".gemini/antigravity-cli"),
+        )
+        .expect("symlink agy root");
+        let (st, after_sym) = fetch("/api/commands?provider=agy".to_string()).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = after_sym.as_array().expect("array");
+        assert!(find(arr, "u-agy-cli-skill").is_none());
+    }
+
+    server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
