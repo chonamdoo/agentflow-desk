@@ -1760,6 +1760,8 @@ pub struct FactoryIncidentsPane {
     draft_detail_error: Option<String>,
     draft_detail_gen: u64,
     incident_action_gen: u64,
+    #[cfg(feature = "test-support")]
+    stale_incident_responses_dropped: usize,
     confirm_delete_lesson_id: Option<String>,
     lesson_deleting: bool,
     lesson_delete_gen: u64,
@@ -1853,6 +1855,8 @@ impl FactoryIncidentsPane {
             draft_detail_error: None,
             draft_detail_gen: 0,
             incident_action_gen: 0,
+            #[cfg(feature = "test-support")]
+            stale_incident_responses_dropped: 0,
             confirm_delete_lesson_id: None,
             lesson_deleting: false,
             lesson_delete_gen: 0,
@@ -1915,6 +1919,11 @@ impl FactoryIncidentsPane {
 
     pub fn has_client(&self) -> bool {
         self.client.is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn stale_incident_responses_dropped(&self) -> usize {
+        self.stale_incident_responses_dropped
     }
 
     fn clear_incident_connection_state(&mut self) {
@@ -3415,6 +3424,10 @@ impl FactoryIncidentsPane {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
                     if !should_apply_incident_action_response(pane.incident_action_gen, asked) {
+                        #[cfg(feature = "test-support")]
+                        {
+                            pane.stale_incident_responses_dropped += 1;
+                        }
                         return;
                     }
                     pane.busy = false;

@@ -302,20 +302,33 @@ fn send_http_response(
     Ok(())
 }
 
-async fn drain_client_and_ui_turns(cx: &mut gpui::AsyncApp, runtime: &tokio::runtime::Runtime) {
-    let (tx, rx) = async_channel::bounded::<()>(1);
-    runtime.spawn(async move {
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
+async fn wait_for_stale_incident_drop(
+    cx: &mut gpui::AsyncApp,
+    pane: gpui::WindowHandle<FactoryIncidentsPane>,
+    before: usize,
+    what: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let dropped = pane
+            .read_with(cx, |p, _| p.stale_incident_responses_dropped())
+            .expect("read stale_incident_responses_dropped");
+        if dropped > before {
+            assert_eq!(
+                dropped,
+                before + 1,
+                "{what}: expected exactly one dropped stale response"
+            );
+            return;
         }
-        let _ = tx.send(()).await;
-    });
-    rx.recv()
-        .await
-        .expect("runtime fence task must finish after response EOF");
-    cx.background_executor()
-        .timer(Duration::from_millis(150))
-        .await;
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what} UI callback to drop stale response"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
 }
 
 fn spawn_stalling_server() -> StallingServer {
@@ -399,7 +412,6 @@ fn spawn_stalling_server() -> StallingServer {
 async fn verify_connection_reset_and_server_switch(
     cx: &mut gpui::AsyncApp,
     pane: gpui::WindowHandle<FactoryIncidentsPane>,
-    runtime: Arc<tokio::runtime::Runtime>,
     real_client: DeskClient,
     live_caps: Option<Capabilities>,
 ) {
@@ -445,10 +457,21 @@ async fn verify_connection_reset_and_server_switch(
         .recv_timeout(Duration::from_secs(5))
         .expect("server 1 must receive POST /api/af/incidents/report")
         .expect("server 1 failed reading POST /api/af/incidents/report");
-    assert!(
-        seen1.contains("stale in-flight report"),
-        "server 1 received unexpected report payload: {seen1}"
+    let seen1_json: Value =
+        serde_json::from_str(&seen1).expect("server 1 report payload must be valid JSON");
+    assert_eq!(
+        seen1_json.get("summary").and_then(Value::as_str),
+        Some("stale in-flight report"),
+        "server 1 received unexpected report payload: {seen1_json}"
     );
+    assert_eq!(
+        seen1_json.get("projectId").and_then(Value::as_str),
+        Some("proj-nav-1"),
+        "server 1 received unexpected projectId: {seen1_json}"
+    );
+    let dropped_before1 = pane
+        .read_with(cx, |p, _| p.stale_incident_responses_dropped())
+        .expect("read stale drop counter before reset");
 
     pane.update(cx, |p, _, cx| {
         p.reset_for_connection_change(cx);
@@ -487,7 +510,7 @@ async fn verify_connection_reset_and_server_switch(
         Ok(()),
         "server 1 delayed report response failed to deliver cleanly"
     );
-    drain_client_and_ui_turns(cx, &runtime).await;
+    wait_for_stale_incident_drop(cx, pane, dropped_before1, "reset").await;
     pane.read_with(cx, |p, _| {
         assert!(!p.is_busy(), "late reset response must not leave busy=true");
         assert!(
@@ -539,10 +562,21 @@ async fn verify_connection_reset_and_server_switch(
         .recv_timeout(Duration::from_secs(5))
         .expect("server 2 must receive POST /api/af/incidents/report")
         .expect("server 2 failed reading POST /api/af/incidents/report");
-    assert!(
-        seen2.contains("old server report"),
-        "server 2 received unexpected report payload: {seen2}"
+    let seen2_json: Value =
+        serde_json::from_str(&seen2).expect("server 2 report payload must be valid JSON");
+    assert_eq!(
+        seen2_json.get("summary").and_then(Value::as_str),
+        Some("old server report"),
+        "server 2 received unexpected report payload: {seen2_json}"
     );
+    assert_eq!(
+        seen2_json.get("projectId").and_then(Value::as_str),
+        Some("proj-nav-1"),
+        "server 2 received unexpected projectId: {seen2_json}"
+    );
+    let dropped_before2 = pane
+        .read_with(cx, |p, _| p.stale_incident_responses_dropped())
+        .expect("read stale drop counter before server switch");
 
     pane.update(cx, |p, _, cx| {
         p.set_context(
@@ -585,7 +619,7 @@ async fn verify_connection_reset_and_server_switch(
         Ok(()),
         "server 2 delayed report response failed to deliver cleanly"
     );
-    drain_client_and_ui_turns(cx, &runtime).await;
+    wait_for_stale_incident_drop(cx, pane, dropped_before2, "server switch").await;
     pane.read_with(cx, |p, _| {
         assert!(!p.is_busy(), "late stale response must not leave busy=true");
         assert!(
@@ -758,7 +792,6 @@ pub fn run() {
     Application::new().with_assets(DeskAssets).run(move |cx| {
         cx.bind_keys(build_app_keybindings());
         let bounds = test_window_bounds();
-        let rt_for_verify = Arc::clone(&runtime);
         let pane_win = cx
             .open_window(
                 WindowOptions {
@@ -824,14 +857,7 @@ pub fn run() {
             .take()
             .expect("DeskApp entity");
         cx.spawn(async move |cx| {
-            verify_connection_reset_and_server_switch(
-                cx,
-                pane_win,
-                rt_for_verify,
-                client,
-                live_caps,
-            )
-            .await;
+            verify_connection_reset_and_server_switch(cx, pane_win, client, live_caps).await;
             verify_desk_app_rebinds_without_resync(cx, app_entity, ui_tx).await;
             incident_values::verify(cx, pane_win, &server_for_app).await;
             cleanup_guards(&app_server_guard, &app_tmp_guard);
