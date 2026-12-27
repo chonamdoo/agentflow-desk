@@ -17,7 +17,7 @@ const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedS
 const o={con:[],hit:[],cut:[],left:[]},f=document.querySelector('.f'),ph=(f||(()=>{throw Error('빈 화면 '+location.search+' '+document.body.innerText.slice(0,80))})()).classList.contains('phone'),fr=f.getBoundingClientRect();
 for(const e of f.querySelectorAll('*')){const s=getComputedStyle(e),q=e.getBoundingClientRect();if(!q.width||!q.height||s.visibility=='hidden')continue;const txt=[...e.childNodes].filter(x=>x.nodeType==3).map(x=>x.data.trim()).join('');
 if(txt&&!e.closest('svg')){let op=1;for(let x=e;x&&x!=f;x=x.parentElement)op*=+getComputedStyle(x).opacity;const c=P(s.color),g=bg(e),a=c[3]*op,m=[0,1,2].map(i=>c[i]*a+g[i]*(1-a)),A=L(m),B=L(g),r=(Math.max(A,B)+.05)/(Math.min(A,B)+.05);if(r<4.5&&!e.closest('[disabled]'))o.con.push([(e.className&&e.className.baseVal==null?e.className:e.tagName)+'<'+(e.parentElement.className||e.parentElement.tagName),r.toFixed(2),txt.slice(0,14)]);
-if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small)')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
+if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
 if(e.tagName=='BUTTON'){const w=q.width,h=q.height;if(ph?(h<43.5||w<43.5):(h<28||w<28))o.hit.push([e.className+'<'+e.parentElement.className,Math.round(w)+'x'+Math.round(h),(e.textContent||e.getAttribute('aria-label')||'').slice(0,12)]);if(!e.textContent.trim()&&!e.getAttribute('aria-label')&&!e.querySelector('[aria-label],img[alt]'))o.hit.push(['이름없음 '+e.className,'',''])}
 if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nums>*:first-child')))o.left.push([e.className||e.tagName,Math.round(q.left-fr.left)])}
 return o};
@@ -91,7 +91,7 @@ const screens = async ([device, light, shard]) => {
       if (last && S.at === "chat" && !S.pan && last.getBoundingClientRect().bottom > log.getBoundingClientRect().bottom) bad.push(`${where} 입력창에 가린 버튼 ${last.textContent}`);
       if (frame.querySelector('path[d="undefined"]')) bad.push(`${where} 없는 아이콘`);
       if (frame.querySelectorAll("[role=dialog],[role=alertdialog]").length > 1) bad.push(`${where} 창 겹침`);
-      for (const e of frame.querySelectorAll(".run time")) if (/^\d+(초|분|시간)(?!.*남음)/.test(e.textContent) && !/^(\d+초|\d+분 \d+초|\d+시간 \d+분)( · |$)/.test(e.textContent)) bad.push(`${where} 경과 시간 표기 ${e.textContent}`);
+      for (const e of frame.querySelectorAll(".run time")) for (const part of e.textContent.split(" · ")) if (/^\d+(초|분|시간)/.test(part) && !/남음$/.test(part) && !/^(\d+초|\d+분 \d+초|\d+시간 \d+분)$/.test(part)) bad.push(`${where} 경과 시간 표기 ${e.textContent}`);
       if (/\d% 사용|채워짐|에 풀림/.test(frame.innerText)) bad.push(`${where} 한도가 남음 기준이 아님`);
       for (const e of frame.querySelectorAll(".nums > div")) {
         const left = e.querySelector("b").textContent.match(/^(\d+)% 남음$/);
@@ -99,8 +99,16 @@ const screens = async ([device, light, shard]) => {
         if (e.querySelector(".br i").style.width !== `${left[1]}%` || !/뒤 초기화\d\d:\d\d에 잼$/.test(e.textContent)) bad.push(`${where} 한도 막대나 시각이 다름 ${e.textContent}`);
         if (!!e.querySelector("b.wn") !== (left[1] === "0")) bad.push(`${where} 한도 색이 다름 ${e.textContent}`);
       }
-      const lines = frame.querySelectorAll(".mid > .cnl").length;
-      if (lines !== +(dis() && !X[S.at].st)) bad.push(`${where} 끊김 한 줄이 ${lines}개`);
+      const cnlEls = frame.querySelectorAll(".mid > .cnl");
+      if (cnlEls.length !== +(dis() && !X[S.at].st)) bad.push(`${where} 끊김 한 줄이 ${cnlEls.length}개`);
+      for (const line of cnlEls) {
+        const s = getComputedStyle(line);
+        const pad = parseFloat(s.paddingTop) + parseFloat(s.paddingBottom);
+        if (line.getBoundingClientRect().height > 28 + pad + 1) bad.push(`${where} 끊김 줄바꿈 ${Math.round(line.getBoundingClientRect().height)}px`);
+        if (line.scrollWidth > line.clientWidth + 1) bad.push(`${where} 끊김 가로 넘침 ${line.scrollWidth - line.clientWidth}px`);
+        const cy = [...line.children].map(e => e.getBoundingClientRect()).map(r => (r.top + r.bottom) / 2);
+        if (cy.length > 1 && Math.max(...cy) - Math.min(...cy) > 2) bad.push(`${where} 끊김 줄 높이 어긋남`);
+      }
       for (const e of frame.querySelectorAll(".spin")) if ((getComputedStyle(e).animationPlayState === "paused") !== (dis() && !e.closest(".cnl, .mst"))) bad.push(`${where} 끊김과 도는 표시가 다름 ${e.parentElement.className}`);
       dead(where);
     };
@@ -167,6 +175,25 @@ const screens = async ([device, light, shard]) => {
     }
     return { count, pressed, bad: [...new Set(bad)] };
   }, [device, light, measure.toString(), shard, shards]);
+  if (!light && !shard && (device === "iPhone" || device === "Android" || device === "웹")) {
+    await page.setViewportSize({ width: 320, height: 700 });
+    const wrapBad = await page.evaluate(d => {
+      const bad = [];
+      for (const cd of ["off", "lost"]) {
+        reset(); S.dev = d; S.tab = "job"; S.job = "J05"; S.mo = 1; S.cd = cd; draw();
+        const line = document.querySelector(".f .mid > .cnl");
+        if (!line) { bad.push(`${d} 320 ${cd} 끊김 한 줄 없음`); continue; }
+        const s = getComputedStyle(line);
+        const pad = parseFloat(s.paddingTop) + parseFloat(s.paddingBottom);
+        if (line.getBoundingClientRect().height > 28 + pad + 1) bad.push(`${d} 320 ${cd} 끊김 줄바꿈 ${Math.round(line.getBoundingClientRect().height)}px`);
+        if (line.scrollWidth > line.clientWidth + 1) bad.push(`${d} 320 ${cd} 끊김 가로 넘침 ${line.scrollWidth - line.clientWidth}px`);
+        const cy = [...line.children].map(e => e.getBoundingClientRect()).map(r => (r.top + r.bottom) / 2);
+        if (cy.length > 1 && Math.max(...cy) - Math.min(...cy) > 2) bad.push(`${d} 320 ${cd} 끊김 줄 높이 어긋남`);
+      }
+      return bad;
+    }, device);
+    result.bad.push(...wrapBad);
+  }
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual(result.bad, [], `${device} ${light ? "라이트" : "다크"}`);
@@ -505,6 +532,15 @@ const hostStatus = async ([device, width, light]) => {
   const focus = await tones();
   assert.notEqual(over[0], rest[0], `${device} ${width} 서버 줄에 마우스를 올려도 그대로`);
   for (const x of [rest, over, focus]) assert.ok(x.slice(0, 3).every(gray) && x[3] <= 0, `${device} ${width} 서버 줄 상태 ${x}`);
+  if (device === "Mac" && width === 1440 && !light) {
+    await page.evaluate(() => {
+      reset(); S.dev = "Mac"; S.tab = "job"; S.job = "J05"; S.mo = 1; S.hk = "cpu"; S.ov = 0;
+      S.hq = { k: "cpu", m: "1h", at: Date.now() - HOUR + 60, ok: null };
+      draw();
+    });
+    assert.equal(await page.locator(".f .hbn").count(), 0, "1시간 숨김 중 알림이 보임");
+    await page.waitForFunction(() => !S.hq && document.querySelectorAll(".f .hbn").length === 1, null, { timeout: 1500 });
+  }
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual(found.bad, []);

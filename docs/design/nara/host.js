@@ -10,6 +10,7 @@ const gb=(b,u)=>(Math.round(b/u*10)/10).toLocaleString('ko-KR'),GIB=2**30,GB=1e9
 const josa=t=>{const c=String(t).trim().charCodeAt(String(t).trim().length-1)-44032;return c>=0&&c<11172&&c%28?'이':'가'}
 const HOUR=36e5,CALM=18e4
 const hstep=(q,k,now)=>!q||k=='disk'||k&&k!=q.k?null:q.m=='1h'?now-q.at<HOUR?q:null:k?{...q,ok:null}:q.ok==null?{...q,ok:now}:now-q.ok<CALM?q:null
+let htm;const hsync=()=>{clearTimeout(htm);htm=null;if(S.hq?.m=='1h'){const left=HOUR-(Date.now()-S.hq.at);htm=setTimeout(()=>{htm=null;draw()},Math.max(0,left))}}
 const hvis=h=>{const k=hkind(h);return k&&k!='disk'&&S.hq?.k==k?h.diskLow?'disk':'':k}
 const HMN=()=>`<div class="hmn" data-part="pick" data-shape="작은 메뉴" role="group" aria-label="이 기기에서 숨기기"><small>이 기기에서 숨기기</small><div>${lk('hide:clear','풀릴 때까지')}${lk('hide:1h','1시간')}</div></div>`
 const hfree=h=>h.diskFreeBytes==null?'':`남은 공간 ${gb(h.diskFreeBytes,GB)} GB`

@@ -32,7 +32,7 @@ const OL=(ic,t,a)=>sh('out','한 줄 결과',`<span>${i(ic,20)}</span><em>${t}</
 const FS=(h,L,o={})=>{const ro=o.pc&&ph();return sec(h,sh('form','설정 줄',L.map(([l,d,op,s])=>{const k=S.at+'/'+h+'/'+l,v=val(k,d),tx=`<span class="tx"><b>${l}</b>${s?`<small>${s}</small>`:''}</span>`;return typeof d=='boolean'?`<div class="rw fr2">${tx}<button class="sw" role="switch" aria-checked="${v}" aria-label="${esq(l)}" ${ro?'disabled':''} data-a="tg:${reg({k,v})}"><i></i></button></div>`:ro||!op?`<div class="rw fr2">${tx}<em class="num">${v}</em></div>`:typeof op=='string'?`<button class="rw fr2" data-a="${op}">${tx}<em class="num">${v}</em>${i('r',16)}</button>`:`<button class="rw fr2" data-a="vs:${reg({k,l,op,v})}">${tx}<em class="num">${v}</em>${i('r',16)}</button>`}).join(''),'fs0'))}
 const limS=k=>{const[w,n,s]=LIM[k];return`${w} · ${n?`${n}% 남음`:'<span class="wn">0% 남음</span>'} · ${untl(s)} 뒤 초기화`}
 const limN=(k,t)=>{const[w,n,s]=LIM[k];return[[t,w].filter(Boolean).join(' '),`${n}% 남음`,`${untl(s)} 뒤 초기화<br>${LIMT}에 잼`,n,n?'':'wn']}
-const cnv=v=>sh('note','끊김 한 줄',`${v=='lost'?i('cloud',16):SPN}<span>${v=='lost'?'연결이 끊겼어요':`${esc(hostR().hostName||'컴퓨터')}에 다시 연결하는 중`}</span><time class="num">14:52까지 받음</time>${v=='lost'?lk('cnr','다시 연결'):''}`,'cnl','div','role="status"')
+const cnv=v=>{const m=v=='lost'?'연결이 끊겼어요':`${hostR().hostName||'컴퓨터'}에 다시 연결하는 중`;return sh('note','끊김 한 줄',`${v=='lost'?i('cloud',16):SPN}<span title="${esq(m)}">${esc(m)}</span><time class="num">14:52까지 받음</time>${v=='lost'?lk('cnr','다시 연결'):''}`,'cnl','div','role="status"')}
 const cnl=()=>dis()?cnv(S.cd):''
 const TR=(L,cur,bad)=>C.flow(L,cur,bad)
 C.find=t=>sh('pick','찾기 칸',`${i('search',16)}<input placeholder="${t}" aria-label="${t}">`,'sk0','label')
