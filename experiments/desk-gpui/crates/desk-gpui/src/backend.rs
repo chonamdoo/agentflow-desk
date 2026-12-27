@@ -831,6 +831,11 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotPageChanged {
+        bot_id: String,
+        page_id: String,
+        revoked: bool,
+    },
     BotPagesLoaded {
         bot_id: String,
         serial: u64,
@@ -1300,6 +1305,7 @@ impl BackendMsg {
                 | Self::RoomArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
+                | Self::BotPageChanged { .. }
                 | Self::BotPageRevoked { .. }
                 | Self::BotDashboardLoaded { .. }
                 | Self::BotMemoryLoaded { .. }
@@ -12774,6 +12780,18 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
             Some(BackendMsg::BotGenUiBlockChanged(bot_id))
         }
+        RealtimeNotice::BotPageUpdated {
+            bot_id,
+            page_id,
+            revoked,
+        } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::BotPageChanged {
+                bot_id,
+                page_id,
+                revoked,
+            }),
+        }),
         RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::Scoped {
             connection,
             msg: Box::new(BackendMsg::BotBrowserStep(ev)),
@@ -17390,6 +17408,35 @@ Idle: 2
     }
 
     #[test]
+    fn bot_page_updated_notice_is_scoped_to_its_connection() {
+        let notice = || RealtimeNotice::BotPageUpdated {
+            bot_id: "bot-1".to_string(),
+            page_id: "page-1".to_string(),
+            revoked: true,
+        };
+        let mapped = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            &mapped,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(
+                    msg.as_ref(),
+                    BackendMsg::BotPageChanged { bot_id, page_id, revoked: true }
+                        if bot_id == "bot-1" && page_id == "page-1"
+                )
+        ));
+        assert!(mapped.for_connection(8).is_none());
+        let same = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            same.for_connection(7),
+            Some(BackendMsg::BotPageChanged {
+                bot_id,
+                page_id,
+                revoked: true,
+            }) if bot_id == "bot-1" && page_id == "page-1"
+        ));
+    }
+
+    #[test]
     fn personal_capability_changed_notice_maps_and_respects_connection_epoch() {
         let mapped =
             map_realtime_notice_to_backend_msg(RealtimeNotice::PersonalCapabilityChanged, 7);
@@ -19089,6 +19136,11 @@ Idle: 2
             BackendMsg::BotModelPatchFailed {
                 bot_id: "bot-1".to_string(),
                 message: "old connection".to_string(),
+            },
+            BackendMsg::BotPageChanged {
+                bot_id: "bot-1".to_string(),
+                page_id: "page-1".to_string(),
+                revoked: true,
             },
             BackendMsg::BotImportCommitted(old_result()),
             BackendMsg::RoutineSaved(old_result()),

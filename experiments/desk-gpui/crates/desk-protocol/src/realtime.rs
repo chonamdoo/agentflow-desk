@@ -191,6 +191,11 @@ pub enum RealtimeNotice {
         label: String,
         heartbeat: bool,
     },
+    BotPageUpdated {
+        bot_id: String,
+        page_id: String,
+        revoked: bool,
+    },
     BotChatUpdated {
         bot_id: String,
         conversation_id: Option<String>,
@@ -1268,6 +1273,21 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 notices.push(notice);
             }
         }
+        "bot.page_updated" => {
+            if let (Some(bot_id), Some(page_id)) = (
+                bot_id,
+                extract_non_empty_str(payload, &["pageId", "page_id"]),
+            ) {
+                notices.push(RealtimeNotice::BotPageUpdated {
+                    bot_id,
+                    page_id,
+                    revoked: matches!(
+                        payload.get("action").and_then(Value::as_str),
+                        Some("revoked" | "deleted")
+                    ),
+                });
+            }
+        }
         _ if ty.starts_with("bot.chat.")
             || ty.starts_with("bot.run.")
             || ty.starts_with("bot.page.")
@@ -1652,6 +1672,32 @@ mod tests {
             };
             let notices = classify_realtime_event_notices(&events[0]);
             assert_eq!(notices, vec![expected]);
+        }
+    }
+
+    #[test]
+    fn a_bot_page_event_names_the_page_and_whether_it_was_revoked() {
+        for (action, revoked) in [
+            ("revoked", true),
+            ("deleted", true),
+            ("updated", false),
+            ("created", false),
+        ] {
+            let raw = RawEventEnvelope {
+                seq: 7,
+                session_id: None,
+                event_type: "bot.page_updated".into(),
+                payload: serde_json::json!({"botId": "bot-1", "pageId": "page-1", "action": action}),
+                ts: String::new(),
+            };
+            assert_eq!(
+                classify_realtime_event_notices(&raw),
+                vec![RealtimeNotice::BotPageUpdated {
+                    bot_id: "bot-1".into(),
+                    page_id: "page-1".into(),
+                    revoked,
+                }]
+            );
         }
     }
 
