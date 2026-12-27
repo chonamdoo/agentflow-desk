@@ -1,11 +1,19 @@
 use std::env;
 use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", test))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOOL_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+static MOBILE_QA_TOOLING_CACHED: OnceLock<bool> = OnceLock::new();
+static MOBILE_QA_PREWARM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + timeout;
@@ -27,6 +35,26 @@ pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> O
             }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn wait_child_output_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> Option<(ExitStatus, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = stdout;
+        let mut buf = Vec::new();
+        let res = reader.read_to_end(&mut buf).ok().map(|_| buf);
+        let _ = tx.send(res);
+    });
+    let status = wait_child_with_timeout(child, timeout)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let output = rx.recv_timeout(remaining).ok().flatten()?;
+    Some((status, output))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -53,18 +81,44 @@ pub fn device_tooling_present() -> bool {
         .any(|program| tool_path(program).is_file())
 }
 
+fn probe_host_mobile_qa_tooling() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let adb = tool_path("adb");
+    if is_executable_file(&adb) {
+        return true;
+    }
+    let xcrun = tool_path("xcrun");
+    host_mobile_qa_tooling_present_with(true, &adb, &xcrun, TOOL_PROBE_TIMEOUT)
+}
+
+pub fn prewarm_host_mobile_qa_tooling() {
+    if !cfg!(target_os = "macos") || MOBILE_QA_TOOLING_CACHED.get().is_some() {
+        return;
+    }
+    if MOBILE_QA_PREWARM_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let value = probe_host_mobile_qa_tooling();
+    let _ = MOBILE_QA_TOOLING_CACHED.set(value);
+    MOBILE_QA_PREWARM_ACTIVE.store(false, Ordering::Release);
+}
+
 pub fn host_mobile_qa_tooling_present() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let adb = tool_path("adb");
-        let xcrun = tool_path("xcrun");
-        host_mobile_qa_tooling_present_with(
-            cfg!(target_os = "macos"),
-            &adb,
-            &xcrun,
-            TOOL_PROBE_TIMEOUT,
-        )
-    })
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    if let Some(&cached) = MOBILE_QA_TOOLING_CACHED.get() {
+        return cached;
+    }
+    if MOBILE_QA_PREWARM_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    *MOBILE_QA_TOOLING_CACHED.get_or_init(probe_host_mobile_qa_tooling)
 }
 
 fn host_mobile_qa_tooling_present_with(
@@ -175,7 +229,7 @@ mod tests {
         write_script(&adb_exec, "#!/bin/sh\nexit 0\n", 0o755);
         write_script(&xcrun_ok, "#!/bin/sh\nexit 0\n", 0o755);
         write_script(&xcrun_fail, "#!/bin/sh\nexit 1\n", 0o755);
-        write_script(&xcrun_hang, "#!/bin/sh\nsleep 5\nexit 0\n", 0o755);
+        write_script(&xcrun_hang, "#!/bin/sh\nexec sleep 5\n", 0o755);
 
         assert!(!host_mobile_qa_tooling_present_with(
             true,
@@ -207,6 +261,31 @@ mod tests {
             &xcrun_hang,
             Duration::from_millis(150)
         ));
+
+        let mut ok_child = Command::new("/bin/sh")
+            .args(["-c", "printf '6\\n'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ok child");
+        let (status, out) = wait_child_output_with_timeout(&mut ok_child, Duration::from_secs(1))
+            .expect("ok child output");
+        assert!(status.success());
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "6");
+
+        let start = Instant::now();
+        let mut leaky_pipe = Command::new("/bin/sh")
+            .args(["-c", "sleep 1 & exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn leaky pipe");
+        assert!(
+            wait_child_output_with_timeout(&mut leaky_pipe, Duration::from_millis(150)).is_none()
+        );
+        assert!(start.elapsed() < Duration::from_millis(700));
 
         let _ = fs::remove_dir_all(&dir);
     }

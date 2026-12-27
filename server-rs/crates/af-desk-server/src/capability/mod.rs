@@ -462,6 +462,11 @@ fn automations_power_gate(_: &ProbeCtx<'_>) -> State {
 pub const MIN_MANAGED_WORKER_LANDLOCK_ABI: u32 = 6;
 #[cfg(target_os = "linux")]
 const LANDLOCK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+static LANDLOCK_ABI_CACHED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static LANDLOCK_PREWARM_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
 fn probe_linux_landlock_abi() -> Option<u32> {
@@ -482,13 +487,11 @@ fn probe_linux_landlock_abi() -> Option<u32> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let status = crate::qa_tooling::wait_child_with_timeout(&mut child, LANDLOCK_PROBE_TIMEOUT)?;
+    let (status, buf) =
+        crate::qa_tooling::wait_child_output_with_timeout(&mut child, LANDLOCK_PROBE_TIMEOUT)?;
     if !status.success() {
         return None;
     }
-    let mut stdout = child.stdout.take()?;
-    let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut stdout, &mut buf).ok()?;
     let abi = String::from_utf8(buf).ok()?.trim().parse::<i64>().ok()?;
     if abi > 0 {
         u32::try_from(abi).ok()
@@ -500,8 +503,13 @@ fn probe_linux_landlock_abi() -> Option<u32> {
 pub fn cached_linux_landlock_abi() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        static CACHED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(probe_linux_landlock_abi)
+        if let Some(&cached) = LANDLOCK_ABI_CACHED.get() {
+            return cached;
+        }
+        if LANDLOCK_PREWARM_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        *LANDLOCK_ABI_CACHED.get_or_init(probe_linux_landlock_abi)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -510,8 +518,24 @@ pub fn cached_linux_landlock_abi() -> Option<u32> {
 }
 
 pub fn prewarm_host_capability_probes() {
-    let _ = cached_linux_landlock_abi();
-    let _ = crate::qa_tooling::host_mobile_qa_tooling_present();
+    #[cfg(target_os = "linux")]
+    {
+        if LANDLOCK_ABI_CACHED.get().is_none()
+            && LANDLOCK_PREWARM_ACTIVE
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            let value = probe_linux_landlock_abi();
+            let _ = LANDLOCK_ABI_CACHED.set(value);
+            LANDLOCK_PREWARM_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    crate::qa_tooling::prewarm_host_mobile_qa_tooling();
 }
 
 fn host_managed_coding_worker_for(
