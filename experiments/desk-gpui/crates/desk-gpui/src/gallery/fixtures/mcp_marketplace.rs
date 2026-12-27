@@ -134,7 +134,10 @@ fn pane_view(
             cx,
             McpMarketplaceCallbacks {
                 on_refresh: Arc::new(|| {}),
+                on_open_custom_install: Arc::new(|| {}),
                 on_open_install: Arc::new(|_, _| {}),
+                on_open_oauth: Arc::new(|_| {}),
+                on_refresh_oauth: Arc::new(|_| {}),
                 on_test_install: Arc::new(|_| {}),
                 on_toggle_install: Arc::new(|_, _| {}),
                 on_uninstall: Arc::new(|_| {}),
@@ -230,6 +233,8 @@ fn install(
         discovered_tools: Vec::new(),
         installed_at: 1_700_000_000,
         updated_at: 1_700_000_000,
+        owner_confirmed: true,
+        oauth: None,
     }
 }
 

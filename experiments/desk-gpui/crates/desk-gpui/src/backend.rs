@@ -29,9 +29,10 @@ use desk_protocol::{
     FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse,
     HostStatusResponse, ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest,
     ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
-    McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
-    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
+    McpCustomInstallRequest, McpCustomPreviewTestRequest, McpMarketplaceCatalogResponse,
+    McpMarketplaceInstallRequest, McpMarketplaceInstallView, McpMarketplacePreviewRequest,
+    McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest, McpMarketplaceToggleRequest,
+    McpOAuthSaveTokenRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
     MobileScope, NetworkPutRequest, NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest,
     OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
@@ -1087,6 +1088,8 @@ pub enum BackendMsg {
         entry: Box<McpCatalogEntry>,
         existing: Option<Box<McpMarketplaceInstallView>>,
     },
+    OpenCustomMcpInstall,
+    OpenMcpOAuthModal(Box<McpMarketplaceInstallView>),
     CloseMcpMarketplaceInstall,
     McpMarketplaceLoaded(
         Result<
@@ -1100,6 +1103,7 @@ pub enum BackendMsg {
     McpMarketplacePreviewLoaded(Result<Box<McpMarketplacePreviewResponse>, String>),
     McpMarketplacePreviewTestLoaded(Result<Box<McpServerTestResult>, String>),
     McpMarketplaceInstalled(Result<Box<McpMarketplaceInstallView>, String>),
+    McpOAuthTokenSaved(Result<Box<McpMarketplaceInstallView>, String>),
     McpMarketplaceActionResult {
         message: Option<String>,
         installs: Result<Vec<McpMarketplaceInstallView>, String>,
@@ -1557,6 +1561,9 @@ impl BackendMsg {
                 | Self::ConnectorActionDone(_)
                 | Self::McpPreviewLoaded { .. }
                 | Self::McpMarketplaceInstalled(_)
+                | Self::McpMarketplacePreviewTestLoaded(_)
+                | Self::McpOAuthTokenSaved(_)
+                | Self::McpMarketplaceActionResult { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::InboxRechecked { .. }
                 | Self::ToolApprovalsLoaded { .. }
@@ -11708,6 +11715,93 @@ impl BackendController {
         });
     }
 
+    pub fn preview_test_custom_mcp_marketplace(&self, req: McpCustomPreviewTestRequest) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .preview_test_custom_mcp_marketplace(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| format_refusal_or_fallback(&e, "직접 추가 MCP 연결 테스트 실패"));
+            let _ = tx
+                .send(BackendMsg::McpMarketplacePreviewTestLoaded(res))
+                .await;
+        });
+    }
+
+    pub fn install_custom_mcp_marketplace(&self, req: McpCustomInstallRequest) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .install_custom_mcp_marketplace(&req)
+                .await
+                .map(|env| Box::new(env.install))
+                .map_err(|e| format_refusal_or_fallback(&e, "직접 추가 MCP를 등록하지 못했습니다"));
+            let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
+        });
+    }
+
+    pub fn save_mcp_oauth_token(&self, install_id: String, req: McpOAuthSaveTokenRequest) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpOAuthTokenSaved(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .save_mcp_oauth_token(&install_id, &req)
+                .await
+                .map(|env| Box::new(env.install))
+                .map_err(|e| format_refusal_or_fallback(&e, "OAuth 토큰을 저장하지 못했습니다"));
+            let _ = tx.send(BackendMsg::McpOAuthTokenSaved(res)).await;
+        });
+    }
+
+    pub fn refresh_mcp_oauth_token(&self, install_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceActionResult {
+                message: Some("Nara 서버에 연결되지 않았습니다.".to_string()),
+                installs: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let message = match client.refresh_mcp_oauth_token(&install_id).await {
+                Ok(env) => Some(format!(
+                    "{} OAuth 토큰을 갱신했습니다.",
+                    env.install.title_ko
+                )),
+                Err(err) => Some(format_refusal_or_fallback(
+                    &err,
+                    "OAuth 토큰을 갱신하지 못했습니다",
+                )),
+            };
+            let installs = client
+                .list_mcp_marketplace_installs()
+                .await
+                .map(|r| r.installs)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::McpMarketplaceActionResult { message, installs })
+                .await;
+        });
+    }
+
     pub fn test_mcp_marketplace_install(&self, install_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -13717,6 +13811,32 @@ fn connector_error_code_ko(code: &str) -> Option<&'static str> {
         }
         "forbidden" => Some("이 작업을 실행할 권한이 없어요."),
         "unauthorized" => Some("인증 상태를 확인한 뒤 다시 연결해 주세요."),
+        "owner_confirmation_required" => Some("소유자 확인(confirmedByOwner) 체크가 필요합니다."),
+        "local_confirmation_required" => {
+            Some("직접 추가 및 OAuth 자격 증명 저장은 로컬 소유자 세션에서만 가능합니다.")
+        }
+        "invalid_install_id" => {
+            Some("설치 ID는 영문 소문자·숫자·하이픈만 사용할 수 있습니다 (2~63자).")
+        }
+        "invalid_spec" => Some("MCP 설정 형식이 올바르지 않습니다."),
+        "invalid_command" => Some("실행 명령에 공백이나 셸 특수문자를 넣을 수 없습니다."),
+        "invalid_arg" => Some("실행 인자에 허용되지 않은 문자가 포함되어 있습니다."),
+        "invalid_url" => Some("서버 URL이 안전 검사를 통과하지 못했습니다."),
+        "invalid_transport" => Some("지원하지 않는 MCP 전송 방식입니다."),
+        "mcp_oauth_reauth_required" => Some("OAuth 재인증이 필요합니다. 토큰을 다시 등록해 주세요."),
+        "mcp_oauth_key_changed" => {
+            Some("갱신 중 OAuth 자격 증명이 변경되었습니다. 최신 상태로 다시 시도해 주세요.")
+        }
+        "mcp_oauth_invalid_token_endpoint" => Some("유효하지 않은 OAuth 토큰 엔드포인트 주소입니다."),
+        "mcp_oauth_invalid_payload" => Some("OAuth 토큰 입력 형식을 확인해 주세요."),
+        "mcp_oauth_transport_mismatch" => {
+            Some("OAuth는 원격 HTTP/SSE MCP 서버에서만 사용할 수 있습니다.")
+        }
+        "mcp_oauth_not_configured" => Some("등록된 OAuth 자격 증명이 없습니다."),
+        "mcp_oauth_refresh_failed" => Some("OAuth 토큰 갱신에 실패했습니다."),
+        "mcp_oauth_vault_unavailable" => {
+            Some("서버 Vault를 사용할 수 없어 OAuth 토큰을 저장하지 못했습니다.")
+        }
         _ => None,
     }
 }

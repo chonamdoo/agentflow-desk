@@ -6,7 +6,7 @@ use std::sync::Arc;
 use desk_protocol::{
     ExternalConnectorKind, ExternalConnectorState, ExternalConnectorStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceCategory, McpMarketplaceHostCompat,
-    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTrustTier,
+    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTrustTier, McpOAuthAuthStatus,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -111,8 +111,11 @@ pub const BUILTIN_CONNECTOR_CATALOG_ENTRIES: [BuiltinConnectorCatalogEntry; 6] =
 #[derive(Clone)]
 pub struct McpMarketplaceCallbacks {
     pub on_refresh: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_custom_install: Arc<dyn Fn() + Send + Sync>,
     pub on_open_install:
         Arc<dyn Fn(McpCatalogEntry, Option<McpMarketplaceInstallView>) + Send + Sync>,
+    pub on_open_oauth: Arc<dyn Fn(McpMarketplaceInstallView) + Send + Sync>,
+    pub on_refresh_oauth: Arc<dyn Fn(String) + Send + Sync>,
     pub on_test_install: Arc<dyn Fn(String) + Send + Sync>,
     pub on_toggle_install: Arc<dyn Fn(String, bool) + Send + Sync>,
     pub on_uninstall: Arc<dyn Fn(String) + Send + Sync>,
@@ -221,6 +224,16 @@ pub fn risk_tier_tone(risk: McpMarketplaceRiskTier) -> StatusTone {
     }
 }
 
+pub fn oauth_status_tone(status: McpOAuthAuthStatus) -> StatusTone {
+    match status {
+        McpOAuthAuthStatus::Connected => StatusTone::Done,
+        McpOAuthAuthStatus::Expiring
+        | McpOAuthAuthStatus::Expired
+        | McpOAuthAuthStatus::NeedsReauth => StatusTone::Needs,
+        McpOAuthAuthStatus::Unknown => StatusTone::Idle,
+    }
+}
+
 struct CatalogCardProps {
     title_ko: String,
     transport_label: String,
@@ -244,6 +257,8 @@ pub struct McpMarketplacePane {
     pub installs: Vec<McpMarketplaceInstallView>,
     pub connectors: Vec<ExternalConnectorStatus>,
     pub loading: bool,
+    pub connected: bool,
+    pub read_only_connection: bool,
     pub busy_install_id: Option<String>,
     pub error_message: Option<String>,
     pub status_message: Option<String>,
@@ -267,6 +282,8 @@ impl McpMarketplacePane {
             installs: Vec::new(),
             connectors: Vec::new(),
             loading: false,
+            connected: true,
+            read_only_connection: false,
             busy_install_id: None,
             error_message: None,
             status_message: None,
@@ -280,6 +297,10 @@ impl McpMarketplacePane {
             callbacks,
             layout_probe: None,
         }
+    }
+
+    pub fn actions_locked(&self) -> bool {
+        !self.connected || self.read_only_connection
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -396,14 +417,28 @@ impl McpMarketplacePane {
         let toggle_id = install.install_id.clone();
         let remove_id = install.install_id.clone();
         let next_enabled = !install.enabled;
+        let locked = self.actions_locked();
         let busy = self.busy_install_id.as_deref() == Some(install.install_id.as_str());
+        let row_disabled = busy || locked;
         let on_test = self.callbacks.on_test_install.clone();
         let on_toggle = self.callbacks.on_toggle_install.clone();
         let on_uninstall = self.callbacks.on_uninstall.clone();
+        let on_open_oauth = self.callbacks.on_open_oauth.clone();
+        let on_refresh_oauth = self.callbacks.on_refresh_oauth.clone();
         let on_reconfigure = self.callbacks.on_open_install.clone();
         let entry_for_reconfigure = catalog_entry.cloned();
         let install_for_reconfigure = install.clone();
+        let install_for_oauth = install.clone();
+        let oauth_refresh_id = install.install_id.clone();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let oauth_meta = install.oauth.as_ref();
+        let supports_oauth = install.supports_oauth();
+        let has_refresh_token = oauth_meta.is_some_and(|o| o.has_refresh_token);
+        let oauth_btn_label = if oauth_meta.is_some() {
+            "OAuth 재등록"
+        } else {
+            "OAuth 등록"
+        };
 
         let health_pill = match install.last_test_ok {
             Some(true) => status_pill(
@@ -481,7 +516,18 @@ impl McpMarketplacePane {
                                     StatusTone::Idle
                                 },
                             ))
-                            .child(health_pill),
+                            .child(health_pill)
+                            .when(install.is_custom(), |d| {
+                                d.child(status_pill(palette, "◆", "직접 추가", StatusTone::Human))
+                            })
+                            .when_some(oauth_meta, |d, oauth| {
+                                d.child(status_pill(
+                                    palette,
+                                    "●",
+                                    oauth.auth_status.label_ko(),
+                                    oauth_status_tone(oauth.auth_status),
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -497,41 +543,119 @@ impl McpMarketplacePane {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .px(px(space::S2U))
-                                    .py(px(space::legacy::PX3))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s3))
-                                    .hover(|s| s.bg(rgb(palette.s1)))
+                                    .when(!row_disabled, |d| d.hover(|s| s.bg(rgb(palette.s1))))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(type_scale::legacy::T10_5))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg2))
-                                    .cursor_pointer()
+                                    .text_color(if row_disabled {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        rgb(palette.fg2)
+                                    })
+                                    .when(!row_disabled, |d| d.cursor_pointer())
                                     .on_click(move |_, _, _| {
-                                        if !busy {
+                                        if !row_disabled {
                                             on_test(test_id.clone());
                                         }
                                     })
                                     .child("연결 테스트"),
                             )
+                            .when(supports_oauth && has_refresh_token, |d| {
+                                let refresh_id = oauth_refresh_id.clone();
+                                let on_refresh = on_refresh_oauth.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "mcp-oauth-refresh-{install_id}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s3))
+                                        .when(!row_disabled, |el| {
+                                            el.hover(|s| s.bg(rgb(palette.s1)))
+                                        })
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if row_disabled {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg2)
+                                        })
+                                        .when(!row_disabled, |el| el.cursor_pointer())
+                                        .on_click(move |_, _, _| {
+                                            if !row_disabled {
+                                                on_refresh(refresh_id.clone());
+                                            }
+                                        })
+                                        .child("OAuth 갱신"),
+                                )
+                            })
+                            .when(supports_oauth, |d| {
+                                let inst = install_for_oauth.clone();
+                                let on_oauth = on_open_oauth.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "mcp-oauth-register-{install_id}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s3))
+                                        .when(!row_disabled, |el| {
+                                            el.hover(|s| s.bg(rgb(palette.s1)))
+                                        })
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if row_disabled {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg2)
+                                        })
+                                        .when(!row_disabled, |el| el.cursor_pointer())
+                                        .on_click(move |_, _, _| {
+                                            if !row_disabled {
+                                                on_oauth(inst.clone());
+                                            }
+                                        })
+                                        .child(oauth_btn_label),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("mcp-toggle-{install_id}")))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .px(px(space::S2U))
-                                    .py(px(space::legacy::PX3))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s3))
-                                    .hover(|s| s.bg(rgb(palette.s1)))
+                                    .when(!row_disabled, |d| d.hover(|s| s.bg(rgb(palette.s1))))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(type_scale::legacy::T10_5))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg2))
-                                    .cursor_pointer()
+                                    .text_color(if row_disabled {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        rgb(palette.fg2)
+                                    })
+                                    .when(!row_disabled, |d| d.cursor_pointer())
                                     .on_click(move |_, _, _| {
-                                        if !busy {
+                                        if !row_disabled {
                                             on_toggle(toggle_id.clone(), next_enabled);
                                         }
                                     })
@@ -544,21 +668,29 @@ impl McpMarketplacePane {
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .px(px(space::S2U))
-                                        .py(px(space::legacy::PX3))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
-                                        .hover(|s| s.bg(rgb(palette.s1)))
+                                        .when(!row_disabled, |el| {
+                                            el.hover(|s| s.bg(rgb(palette.s1)))
+                                        })
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_size(px(type_scale::legacy::T10_5))
+                                        .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg2))
-                                        .cursor_pointer()
+                                        .text_color(if row_disabled {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg2)
+                                        })
+                                        .when(!row_disabled, |el| el.cursor_pointer())
                                         .on_click(move |_, _, _| {
-                                            on_reconfigure(
-                                                entry.clone(),
-                                                Some(install_for_reconfigure.clone()),
-                                            );
+                                            if !row_disabled {
+                                                on_reconfigure(
+                                                    entry.clone(),
+                                                    Some(install_for_reconfigure.clone()),
+                                                );
+                                            }
                                         })
                                         .child("설정"),
                                 )
@@ -569,17 +701,21 @@ impl McpMarketplacePane {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .px(px(space::S2U))
-                                    .py(px(space::legacy::PX3))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_size(px(type_scale::legacy::T10_5))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(danger_fg)
-                                    .cursor_pointer()
+                                    .text_color(if row_disabled {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        danger_fg
+                                    })
+                                    .when(!row_disabled, |d| d.cursor_pointer())
                                     .on_click(move |_, _, _| {
-                                        if !busy {
+                                        if !row_disabled {
                                             on_uninstall(remove_id.clone());
                                         }
                                     })
@@ -1238,6 +1374,9 @@ impl Render for McpMarketplacePane {
             cx,
         );
         let on_refresh = self.callbacks.on_refresh.clone();
+        let on_open_custom = self.callbacks.on_open_custom_install.clone();
+        let actions_locked = self.actions_locked();
+        let (custom_bg, custom_fg) = primary_action_style(palette, !actions_locked);
         let cols = layout_columns_for_width(self.container_width_px);
 
         let all_entries: &[McpCatalogEntry] = self
@@ -1384,28 +1523,56 @@ impl Render for McpMarketplacePane {
                     )
                     .child(
                         div()
-                            .id("mcp-marketplace-refresh")
                             .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S2_5U))
-                            .py(px(space::legacy::PX5))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                on_refresh();
-                            })
-                            .child(if self.loading {
-                                "불러오는 중…"
-                            } else {
-                                "새로고침"
-                            }),
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .id("mcp-marketplace-add-custom")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::MD))
+                                    .bg(custom_bg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(custom_fg)
+                                    .when(!actions_locked, |d| d.cursor_pointer())
+                                    .on_click(move |_, _, _| {
+                                        if !actions_locked {
+                                            on_open_custom();
+                                        }
+                                    })
+                                    .child("직접 추가"),
+                            )
+                            .child(
+                                div()
+                                    .id("mcp-marketplace-refresh")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_refresh();
+                                    })
+                                    .child(if self.loading {
+                                        "불러오는 중…"
+                                    } else {
+                                        "새로고침"
+                                    }),
+                            ),
                     ),
             );
 
@@ -1694,5 +1861,29 @@ mod tests {
         assert_eq!(layout_columns_for_width(720.0), 2);
         assert_eq!(layout_columns_for_width(719.0), 1);
         assert_eq!(layout_columns_for_width(480.0), 1);
+    }
+
+    #[test]
+    fn oauth_status_tone_maps_statuses_consistently() {
+        assert_eq!(
+            oauth_status_tone(McpOAuthAuthStatus::Connected),
+            StatusTone::Done
+        );
+        assert_eq!(
+            oauth_status_tone(McpOAuthAuthStatus::Expiring),
+            StatusTone::Needs
+        );
+        assert_eq!(
+            oauth_status_tone(McpOAuthAuthStatus::Expired),
+            StatusTone::Needs
+        );
+        assert_eq!(
+            oauth_status_tone(McpOAuthAuthStatus::NeedsReauth),
+            StatusTone::Needs
+        );
+        assert_eq!(
+            oauth_status_tone(McpOAuthAuthStatus::Unknown),
+            StatusTone::Idle
+        );
     }
 }

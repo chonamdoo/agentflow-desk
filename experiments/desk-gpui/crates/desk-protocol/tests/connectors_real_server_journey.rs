@@ -8,8 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use desk_protocol::{
     ChannelAllowlistRule, ConfirmChannelPairingBody, ConnectorTransportMode,
     CreateChannelTicketRequest, DeskClient, DeskConfig, DeskError, ExternalConnectorKind,
-    InboundEmailPreviewRequest, InboundTestRequest, OAuthCompleteRequest, OAuthStartRequest,
-    RequestChannelPairingBody, UpsertConnectorRequest,
+    InboundEmailPreviewRequest, InboundTestRequest, McpCustomInstallRequest,
+    McpMarketplaceProviderTarget, McpMarketplaceTransport, McpOAuthAuthStatus,
+    McpOAuthSaveTokenRequest, McpOAuthTokenPayload, McpServerSpec, OAuthCompleteRequest,
+    OAuthStartRequest, RequestChannelPairingBody, UpsertConnectorRequest,
 };
 use serde_json::{Value, json};
 
@@ -391,6 +393,211 @@ async fn desk_client_channels_ops_tickets_ingress_inbound_roundtrip_against_real
         .await
         .expect("list_channel_tickets after revoke");
     assert!(after_revoke.tickets.is_empty());
+
+    server_guard.shutdown();
+}
+
+#[tokio::test]
+async fn real_server_custom_mcp_install_oauth_and_cleanup() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-desk-mcp-oauth-e2e-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    let _temp_guard = TempDirGuard(root.clone());
+
+    let token = "mcp-custom-oauth-e2e-token-0123456789abcdef0123456789abcdef01";
+    let (base_url, mut server_guard) = start_real_desk_server(&root, token);
+    let client =
+        DeskClient::new(DeskConfig::new(&base_url, token).expect("config")).expect("client");
+
+    let mut secrets = std::collections::BTreeMap::new();
+    secrets.insert("API_KEY".to_string(), "sk-e2e-custom-secret".to_string());
+
+    let default_targets: Vec<McpMarketplaceProviderTarget> = McpMarketplaceProviderTarget::ALL
+        .iter()
+        .copied()
+        .take(1)
+        .collect();
+
+    let unconfirmed = McpCustomInstallRequest {
+        catalog_id: "custom".to_string(),
+        install_id: "e2e-unconfirmed".to_string(),
+        name: "Unconfirmed Custom".to_string(),
+        title_ko: Some("미승인 커스텀".to_string()),
+        transport: McpMarketplaceTransport::Stdio,
+        pinned_version: "custom".to_string(),
+        spec_without_secrets: McpServerSpec::Stdio {
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "@example/mcp@1.0.0".to_string()],
+            env: None,
+            cwd: None,
+            enabled: None,
+        },
+        secrets: secrets.clone(),
+        confirmed_by_owner: false,
+        target_providers: default_targets.clone(),
+        target_bot_ids: Vec::new(),
+        remember_secrets: None,
+        oauth: None,
+    };
+    let rejected = client
+        .install_custom_mcp_marketplace(&unconfirmed)
+        .await
+        .expect_err("unconfirmed custom install must be rejected");
+    match rejected {
+        DeskError::HttpStatus { status, .. } => assert_eq!(status, 403),
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    let stdio_req = McpCustomInstallRequest {
+        install_id: "e2e-custom-stdio".to_string(),
+        name: "E2E Custom Stdio".to_string(),
+        title_ko: Some("E2E 직접 추가".to_string()),
+        confirmed_by_owner: true,
+        ..unconfirmed
+    };
+    let installed = client
+        .install_custom_mcp_marketplace(&stdio_req)
+        .await
+        .expect("install custom stdio MCP");
+    assert_eq!(installed.install.install_id, "e2e-custom-stdio");
+    assert_eq!(installed.install.catalog_id, "custom");
+    assert!(installed.install.owner_confirmed);
+    assert!(installed.install.vault_refs.contains_key("API_KEY"));
+    assert!(
+        !serde_json::to_string(&installed.install)
+            .expect("serialize install")
+            .contains("sk-e2e-custom-secret")
+    );
+
+    let list = client
+        .list_mcp_marketplace_installs()
+        .await
+        .expect("list installs");
+    let fetched = list
+        .installs
+        .iter()
+        .find(|i| i.install_id == "e2e-custom-stdio")
+        .expect("custom stdio install in list");
+    assert!(fetched.owner_confirmed);
+
+    let http_req = McpCustomInstallRequest {
+        catalog_id: "custom".to_string(),
+        install_id: "e2e-custom-http".to_string(),
+        name: "E2E Custom HTTP".to_string(),
+        title_ko: Some("E2E 원격 HTTP".to_string()),
+        transport: McpMarketplaceTransport::StreamableHttp,
+        pinned_version: "custom".to_string(),
+        spec_without_secrets: McpServerSpec::Http {
+            url: "https://mcp.example.com/mcp".to_string(),
+            headers: None,
+            enabled: None,
+        },
+        secrets: std::collections::BTreeMap::new(),
+        confirmed_by_owner: true,
+        target_providers: default_targets,
+        target_bot_ids: Vec::new(),
+        remember_secrets: None,
+        oauth: None,
+    };
+    let http_installed = client
+        .install_custom_mcp_marketplace(&http_req)
+        .await
+        .expect("install custom http MCP");
+    assert!(http_installed.install.owner_confirmed);
+    assert!(http_installed.install.supports_oauth());
+
+    let no_oauth_refresh = client
+        .refresh_mcp_oauth_token("e2e-custom-http")
+        .await
+        .expect_err("refresh without oauth configured must fail");
+    match no_oauth_refresh {
+        DeskError::HttpStatus { status, .. } => assert_eq!(status, 404),
+        other => panic!("expected HTTP 404, got {other:?}"),
+    }
+
+    let oauth_unconfirmed = McpOAuthSaveTokenRequest {
+        confirmed_by_owner: false,
+        oauth: McpOAuthTokenPayload {
+            access_token: "acc-e2e-token-value".to_string(),
+            refresh_token: Some("ref-e2e-token-value".to_string()),
+            token_endpoint: Some("https://auth.example.com/oauth/token".to_string()),
+            client_id: Some("e2e-client".to_string()),
+            client_secret: Some("cs-e2e-secret".to_string()),
+            expires_in: Some(3600),
+            expires_at: None,
+            scope: Some("read".to_string()),
+            token_type: Some("Bearer".to_string()),
+        },
+        remember_secrets: None,
+    };
+    let oauth_rejected = client
+        .save_mcp_oauth_token("e2e-custom-http", &oauth_unconfirmed)
+        .await
+        .expect_err("unconfirmed oauth token save must be rejected");
+    match oauth_rejected {
+        DeskError::HttpStatus { status, .. } => assert_eq!(status, 403),
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    let oauth_req = McpOAuthSaveTokenRequest {
+        confirmed_by_owner: true,
+        ..oauth_unconfirmed
+    };
+    let saved = client
+        .save_mcp_oauth_token("e2e-custom-http", &oauth_req)
+        .await
+        .expect("save oauth token");
+    let oauth_meta = saved.oauth.as_ref().expect("oauth metadata returned");
+    assert_eq!(oauth_meta.auth_status, McpOAuthAuthStatus::Connected);
+    assert!(oauth_meta.has_refresh_token);
+    let saved_json = serde_json::to_string(&saved).expect("serialize oauth save");
+    assert!(!saved_json.contains("acc-e2e-token-value"));
+    assert!(!saved_json.contains("ref-e2e-token-value"));
+    assert!(!saved_json.contains("cs-e2e-secret"));
+
+    let list_after_oauth = client
+        .list_mcp_marketplace_installs()
+        .await
+        .expect("list installs after oauth");
+    let fetched_http = list_after_oauth
+        .installs
+        .iter()
+        .find(|i| i.install_id == "e2e-custom-http")
+        .expect("custom http install in list");
+    assert_eq!(
+        fetched_http.oauth.as_ref().map(|o| o.auth_status),
+        Some(McpOAuthAuthStatus::Connected)
+    );
+
+    let stdio_oauth_err = client
+        .save_mcp_oauth_token("e2e-custom-stdio", &oauth_req)
+        .await
+        .expect_err("oauth on stdio install must be rejected");
+    match stdio_oauth_err {
+        DeskError::HttpStatus { status, .. } => assert_eq!(status, 400),
+        other => panic!("expected HTTP 400, got {other:?}"),
+    }
+
+    client
+        .uninstall_mcp_marketplace("e2e-custom-stdio")
+        .await
+        .expect("uninstall custom stdio");
+    client
+        .uninstall_mcp_marketplace("e2e-custom-http")
+        .await
+        .expect("uninstall custom http");
+
+    let final_list = client
+        .list_mcp_marketplace_installs()
+        .await
+        .expect("list after cleanup");
+    assert!(final_list.installs.is_empty());
 
     server_guard.shutdown();
 }
