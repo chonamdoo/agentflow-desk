@@ -360,6 +360,8 @@ data class SessionDto(
     val autonomy: String? = null,
     val effectiveAutonomy: String? = null,
     val limitResume: JsonElement? = null,
+    val sessionMode: String? = null,
+    val worktreeRemovedAt: String? = null,
 )
 
 @Serializable

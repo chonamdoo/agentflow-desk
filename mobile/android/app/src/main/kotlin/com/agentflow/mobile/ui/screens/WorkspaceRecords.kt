@@ -26,6 +26,8 @@ import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -58,6 +60,8 @@ internal fun <T> WorkspaceChoices(
 @Composable
 internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
     val state by editor.state.collectAsStateWithLifecycle()
+    var confirmDelete by remember(editor) { mutableStateOf(false) }
+    val hasContent = state.original.orEmpty().isNotEmpty() || state.text.isNotEmpty()
     LaunchedEffect(editor) { editor.load() }
     DsCard {
         SectionLabel("생각 정리")
@@ -76,14 +80,49 @@ internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
                 minLines = 4,
                 maxLines = 8,
             )
-            if (state.saved) Text("저장했습니다")
-            if (writable) TextButton(
-                enabled = !state.busy && state.text != state.original && state.failure == null,
-                onClick = editor::save,
-            ) { Text(if (state.busy) "저장 중" else "저장") }
+            if (state.deleted) {
+                Text("메모를 지웠습니다")
+            } else if (state.saved) {
+                Text("저장했습니다")
+            }
+            if (writable) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    TextButton(
+                        enabled = !state.busy && state.text != state.original && state.failure == null,
+                        onClick = editor::save,
+                        modifier = Modifier.testTag("project-note-save"),
+                    ) { Text(if (state.busy) "저장 중" else "저장") }
+                    TextButton(
+                        enabled = !state.busy && state.failure == null && hasContent,
+                        onClick = { confirmDelete = true },
+                        modifier = Modifier.testTag("project-note-delete"),
+                    ) { Text("메모 삭제") }
+                }
+            }
         } else if (state.failure == null) {
             Text("메모를 불러오는 중")
         }
+    }
+    if (confirmDelete) {
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = "메모 삭제 확인",
+                body = "이 기기에 저장한 프로젝트 메모를 삭제할까요?",
+                confirmLabel = "삭제",
+                cancelLabel = "취소",
+                onConfirm = {
+                    confirmDelete = false
+                    editor.delete()
+                },
+                onDismiss = { confirmDelete = false },
+            ),
+            onConfirm = {
+                confirmDelete = false
+                editor.delete()
+            },
+            onDismiss = { confirmDelete = false },
+            modifier = Modifier.testTag("project-note-delete-dialog"),
+        )
     }
 }
 
@@ -93,7 +132,12 @@ internal fun RegisteredProject.activeProjectSessions() =
     sessions.filter { it.projectId == projectId && !it.isArchived && it.sessionId.isNotBlank() }.distinctBy { it.sessionId }
 
 @Composable
-internal fun SessionRecords(host: HostProfile, project: RegisteredProject, workspace: WorkspaceViewModel) {
+internal fun SessionRecords(
+    host: HostProfile,
+    project: RegisteredProject,
+    workspace: WorkspaceViewModel,
+    checkpointsAvailable: Boolean? = null,
+) {
     val sessions = project.activeProjectSessions()
     var sessionId by remember(project.projectId) { mutableStateOf((sessions.firstOrNull { !it.isSideChat } ?: sessions.firstOrNull())?.sessionId) }
     var page by remember { mutableStateOf(RecordPage.GIT) }
@@ -137,6 +181,18 @@ internal fun SessionRecords(host: HostProfile, project: RegisteredProject, works
                     ) { retry++ }
                 }
             }
+        }
+    }
+    if (page == RecordPage.GIT) {
+        key(host, project.projectId, session.sessionId) {
+            CheckpointRestoreSection(
+                host = host,
+                workspace = workspace,
+                session = session,
+                checkpointsAvailable = checkpointsAvailable,
+                refreshKey = retry,
+                onRestored = { retry++ },
+            )
         }
     }
 }

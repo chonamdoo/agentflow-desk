@@ -431,11 +431,24 @@ internal fun WorkspaceScreen(
                             onDismiss = { showNote = false },
                         ) {
                             TextButton({ showNote = false }, Modifier.testTag("project-note-close")) { Text("닫기") }
-                            Column(Modifier.verticalScroll(rememberScrollState())) {
+                            Column(
+                                Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                            ) {
                                 when {
                                     !online -> Text("연결한 뒤 다시 확인하세요.")
                                     MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
-                                    else -> WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
+                                    else -> {
+                                        WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
+                                        WorkspacePromoteSection(
+                                            host = host,
+                                            workspace = workspace,
+                                            scope = scope,
+                                            online = online,
+                                            promoteAvailable = snapshot.sessionsPromoteAvailable,
+                                            everydaySessions = snapshot.everydaySessions,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -603,7 +616,12 @@ internal fun WorkspaceScreen(
                                 when {
                                     !online -> Text("연결한 뒤 다시 확인하세요.")
                                     MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
-                                    else -> SessionRecords(host, project, workspace)
+                                    else -> SessionRecords(
+                                        host = host,
+                                        project = project,
+                                        workspace = workspace,
+                                        checkpointsAvailable = snapshot.sessionsCheckpointsAvailable,
+                                    )
                                 }
                             }
                             ProjectTab.ARCHIVE -> item {

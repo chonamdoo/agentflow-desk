@@ -8,9 +8,13 @@ import kotlinx.serialization.json.Json
 private val errorJson = Json { ignoreUnknownKeys = true }
 
 /** Reads the host's `{ "error": { "code", "message" } }` envelope; null when the body is empty or not that shape. */
-internal fun parseApiError(rawBody: String?): ApiErrorDetailDto? {
+internal fun parseRawApiError(rawBody: String?): ApiErrorDetailDto? {
     if (rawBody.isNullOrBlank()) return null
-    val detail = runCatching { errorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody).error }.getOrNull() ?: return null
+    return runCatching { errorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody).error }.getOrNull()
+}
+
+internal fun parseApiError(rawBody: String?): ApiErrorDetailDto? {
+    val detail = parseRawApiError(rawBody) ?: return null
     return detail.copy(message = serverErrorMessageKo(detail.code, detail.message))
 }
 
