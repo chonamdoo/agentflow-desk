@@ -825,11 +825,12 @@ async fn a_new_sign_in_is_shown_before_the_resume_is_due() {
 
                 desk.limit_until(Some(in_one_hour()));
                 let on_account = desk.scheduled_chat(id).await;
-                assert_eq!(
-                    desk.logins().last(),
-                    Some(&format!("profiles/{account}")),
-                    "{id}"
-                );
+                let expected_login = match provider {
+                    #[cfg(feature = "synthetic-provider")]
+                    SupportedProvider::SyntheticLocal => String::new(),
+                    _ => format!("profiles/{account}"),
+                };
+                assert_eq!(desk.logins().last(), Some(&expected_login), "{id}");
                 desk.register_account_named(id, &format!("acc-{id}-other"));
                 desk.db()
                     .bump_provider_account_auth_generation(&account)

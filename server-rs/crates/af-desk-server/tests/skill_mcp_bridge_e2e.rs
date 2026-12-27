@@ -995,6 +995,7 @@ fn assert_bot_skill_transport(
             let TurnTransport::OneShotCli { spawn, .. } = transport else {
                 panic!("expected CLI")
             };
+            assert!(spawn.args.iter().any(|a| a == "--no-tools"));
             assert!(
                 !spawn
                     .args
