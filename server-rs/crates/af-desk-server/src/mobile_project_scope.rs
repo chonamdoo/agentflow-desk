@@ -1146,6 +1146,12 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         "session.resume_recovery",
         RealtimeEventScopePolicy::SessionBound,
     ),
+    event_policy("session.finished", RealtimeEventScopePolicy::SessionBound),
+    event_policy("session.failed", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "session.needs_input",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
     event_policy(
         "session.pr_feedback",
         RealtimeEventScopePolicy::SessionBound,
@@ -1673,6 +1679,34 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy(
         "github.updated",
         RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "issue.opened",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/issue/projectId"]),
+    ),
+    event_policy(
+        "issue.labeled",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/issue/projectId"]),
+    ),
+    event_policy(
+        "issue.commented",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/issue/projectId"]),
+    ),
+    event_policy(
+        "pr.opened",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/pr/projectId"]),
+    ),
+    event_policy(
+        "pr.merged",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/pr/projectId"]),
+    ),
+    event_policy(
+        "pr.checks_failed",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/pr/projectId"]),
+    ),
+    event_policy(
+        "pr.review_requested",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/pr/projectId"]),
     ),
     event_policy(
         "bot.dashboard.updated",

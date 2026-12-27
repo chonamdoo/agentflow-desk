@@ -42,6 +42,7 @@ macro_rules! str_enum {
     };
 }
 
+pub mod coordination;
 pub mod work;
 
 str_enum!(SliceMode {

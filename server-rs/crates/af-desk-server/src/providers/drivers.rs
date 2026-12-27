@@ -1696,11 +1696,10 @@ pub fn resolve_account_env_for_spec(
         spec.profile_dir.env_var_name().to_string(),
         resolved.display().to_string(),
     );
-    if spec.profile_dir == crate::providers::ProfileDirEnv::AgyHome {
-        env.insert(
-            crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
-            "1".to_string(),
-        );
+    for &(key, value) in spec.isolated_extra_env {
+        if !key.is_empty() {
+            env.insert(key.to_string(), value.to_string());
+        }
     }
     env
 }
@@ -4881,5 +4880,61 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             first_elapsed < Duration::from_millis(500),
             "expected immediate first output inside throttle window, got {first_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn resolve_account_env_for_spec_applies_custom_profile_dir_and_isolated_extra_env() {
+        let data_dir = Path::new("/tmp/af-resolve-env");
+        let agy_env = resolve_account_env_for_spec(
+            SupportedProvider::Agy.descriptor().account_env,
+            data_dir,
+            Some("profiles/agy-1"),
+        );
+        assert_eq!(
+            agy_env.get("AGY_HOME").map(String::as_str),
+            Some("/tmp/af-resolve-env/profiles/agy-1")
+        );
+        assert_eq!(
+            agy_env
+                .get(crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let claude_env = resolve_account_env_for_spec(
+            SupportedProvider::Claude.descriptor().account_env,
+            data_dir,
+            Some("profiles/claude-1"),
+        );
+        assert_eq!(
+            claude_env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/af-resolve-env/profiles/claude-1")
+        );
+        assert!(!claude_env.contains_key(crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV));
+
+        let custom_spec = AccountEnvSpec {
+            profile_dir: crate::providers::ProfileDirEnv::Custom("FOURTH_CLI_HOME"),
+            isolated_extra_env: &[("FOURTH_CLI_FILE_TOKENS", "1")],
+            subscription_env_removals: &[],
+            isolated_only_subscription_removals: &[],
+            subscription_guard: crate::providers::SubscriptionGuard::Off,
+            api_key: ApiKeyEnv {
+                api_key_var: "FOURTH_API_KEY",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        };
+        let custom_env =
+            resolve_account_env_for_spec(custom_spec, data_dir, Some("/var/profiles/fourth-2"));
+        assert_eq!(
+            custom_env.get("FOURTH_CLI_HOME").map(String::as_str),
+            Some("/var/profiles/fourth-2")
+        );
+        assert_eq!(
+            custom_env.get("FOURTH_CLI_FILE_TOKENS").map(String::as_str),
+            Some("1")
+        );
+        assert!(resolve_account_env_for_spec(custom_spec, data_dir, None).is_empty());
     }
 }

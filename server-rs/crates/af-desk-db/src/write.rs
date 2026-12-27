@@ -914,8 +914,13 @@ impl DeskDb {
                     .into(),
             });
         }
+        let persisted_for_gate = try_read_persisted_settings_json(data_dir).ok();
         if !is_owner
             && (opt_in_touch.touches_owner_approval()
+                || crate::settings::patch_touches_owner_account_failover_opt_in(
+                    patch,
+                    persisted_for_gate.as_ref(),
+                )
                 || patch
                     .get("providers")
                     .and_then(Value::as_object)
@@ -2491,12 +2496,18 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {
+            let sql = format!(
+                "SELECT r.automation_id
+                 FROM automation_runs r
+                 JOIN sessions s ON s.id = r.session_id
+                 WHERE r.session_id = ?1
+                   AND {}
+                 ORDER BY r.started_at DESC
+                 LIMIT 1",
+                automation_run_owns_session_sql("s")
+            );
             let val: Option<String> = conn
-                .query_row(
-                    "SELECT automation_id FROM automation_runs WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
-                    [session_id],
-                    |r| r.get(0),
-                )
+                .query_row(&sql, [session_id], |r| r.get(0))
                 .optional()?;
             Ok(val)
         })
@@ -2898,10 +2909,49 @@ impl DeskDb {
     pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         self.with_conn(|conn| {
+            let sql = format!(
+                "SELECT 1
+                 FROM sessions s
+                 WHERE s.id = ?1
+                   AND (
+                     COALESCE(json_extract(s.started_by, '$.kind'), '') = 'automation'
+                     OR COALESCE(json_extract(s.start_meta, '$.automationRunOwned'), 0) = 1
+                     OR (
+                       {}
+                       AND EXISTS (
+                         SELECT 1 FROM automation_runs r WHERE r.session_id = s.id
+                       )
+                     )
+                   )
+                 LIMIT 1",
+                automation_run_owns_session_sql("s")
+            );
+            let found: Option<i64> = conn.query_row(&sql, [&sid], |r| r.get(0)).optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    pub fn is_automation_run_turn(&self, session_id: &str, turn_id: &str) -> Result<bool, DbError> {
+        if self.is_automation_run_session(session_id)? {
+            return Ok(true);
+        }
+        let sid = session_id.to_string();
+        let tid = turn_id.to_string();
+        self.with_conn(|conn| {
             let found: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM automation_runs WHERE session_id = ?1 LIMIT 1",
-                    [&sid],
+                    "SELECT 1 FROM items i
+                     WHERE i.session_id = ?1
+                       AND i.turn_id = ?2
+                       AND i.kind = 'user_message'
+                       AND json_valid(i.data)
+                       AND EXISTS (
+                         SELECT 1 FROM automation_runs r
+                         WHERE r.session_id = i.session_id
+                           AND json_extract(i.data, '$.clientMessageId') = 'auto-run-' || r.id
+                       )
+                     LIMIT 1",
+                    params![sid, tid],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -3445,6 +3495,431 @@ fn find_github_pr_scoped_on_conn(
     Ok(matches.remove(0))
 }
 
+struct GithubDiffSnapshot<'a> {
+    prev_issues: &'a HashMap<i64, Value>,
+    saved_issues: &'a [Value],
+    incoming_issues: &'a HashMap<i64, &'a Value>,
+    prev_prs: &'a HashMap<i64, Value>,
+    saved_prs: &'a [Value],
+    incoming_prs: &'a HashMap<i64, &'a Value>,
+}
+
+fn is_trusted_github_author_assoc(assoc: Option<&str>) -> bool {
+    matches!(
+        assoc.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("owner" | "member" | "collaborator")
+    )
+}
+
+fn normalized_incoming_assoc(val: &Value) -> Option<String> {
+    str_f(val, "authorAssociation")
+        .or_else(|| str_f(val, "author_association"))
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "owner"
+                    | "member"
+                    | "collaborator"
+                    | "contributor"
+                    | "first_time_contributor"
+                    | "first_timer"
+                    | "mannequin"
+                    | "none"
+            )
+        })
+}
+
+fn string_set_lower(values: &[String]) -> std::collections::HashSet<String> {
+    values.iter().map(|s| s.to_ascii_lowercase()).collect()
+}
+
+fn pr_checks_are_failing(checks: &Value) -> bool {
+    checks.get("state").and_then(Value::as_str) == Some("failure")
+        || checks.get("failed").and_then(Value::as_i64).unwrap_or(0) > 0
+}
+
+fn normalize_reviewers_vec(raw: Option<&Value>) -> Option<Vec<String>> {
+    let arr = raw?.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let name = item
+            .as_str()
+            .or_else(|| str_f(item, "login"))
+            .or_else(|| str_f(item, "slug"))
+            .or_else(|| str_f(item, "name"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(n) = name
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(n))
+        {
+            out.push(n.to_string());
+        }
+    }
+    Some(out)
+}
+
+fn event_safe_issue_json(issue: &Value, untrusted: bool) -> Value {
+    let mut out = issue.clone();
+    if untrusted && let Some(obj) = out.as_object_mut() {
+        obj.remove("title");
+        obj.remove("body");
+    }
+    out
+}
+
+fn event_safe_pr_json(pr: &Value, untrusted: bool) -> Value {
+    let mut out = pr.clone();
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(checks) = obj.get("checks").and_then(Value::as_object) {
+            let mut summary = serde_json::Map::new();
+            for k in ["state", "total", "passed", "failed", "pending"] {
+                if let Some(v) = checks.get(k) {
+                    summary.insert(k.to_string(), v.clone());
+                }
+            }
+            obj.insert("checks".to_string(), Value::Object(summary));
+        }
+        if untrusted {
+            obj.remove("title");
+            obj.remove("body");
+            obj.remove("headBranch");
+        }
+    }
+    out
+}
+
+pub fn automation_run_owns_session_sql(session_alias: &str) -> String {
+    format!(
+        "({session_alias}.role NOT IN ('pm', 'orchestrator') \
+         OR COALESCE(json_extract({session_alias}.started_by, '$.kind'), '') = 'automation' \
+         OR COALESCE(json_extract({session_alias}.start_meta, '$.automationRunOwned'), 0) = 1)"
+    )
+}
+
+fn neutralize_event_template_delimiters(raw: &str) -> String {
+    let mut out = raw.to_string();
+    while out.contains("{{") || out.contains("}}") {
+        out = out.replace("{{", "{ {").replace("}}", "} }");
+    }
+    out
+}
+
+fn is_invisible_or_bidi_event_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn sanitize_event_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let is_ctrl = ch.is_control() && !matches!(ch, '\n' | '\t');
+        if is_invisible_or_bidi_event_char(ch) || is_ctrl {
+            continue;
+        }
+        out.push(ch);
+    }
+    neutralize_event_template_delimiters(&out)
+}
+
+fn sanitize_event_text_value(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = sanitize_event_string(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_event_text_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_event_text_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_issue_baseline_entry(issue: &Value) -> Value {
+    let labels = normalize_github_labels(issue.get("labels"));
+    let comments = issue
+        .get("comments")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    json!({ "labels": labels, "comments": comments })
+}
+
+fn build_pr_baseline_entry(pr: &Value, prev: Option<&Value>) -> Value {
+    let incoming_state =
+        normalize_github_pr_state(str_f(pr, "state"), pr["isDraft"].as_bool().unwrap_or(false));
+    let prev_state = prev.and_then(|p| p.get("state").and_then(Value::as_str));
+    let state = if prev_state == Some("merged") {
+        "merged"
+    } else {
+        incoming_state
+    };
+    let head_sha = str_f(pr, "headSha")
+        .or_else(|| str_f(pr, "headRefOid"))
+        .map(|s| Value::String(s.to_string()))
+        .or_else(|| prev.and_then(|p| p.get("headSha").cloned()))
+        .unwrap_or(Value::Null);
+    let checks_norm = normalize_github_checks_summary(pr.get("checks"));
+    let failing = pr_checks_are_failing(&checks_norm);
+    let mut entry = json!({
+        "state": state,
+        "headSha": head_sha,
+        "checks": { "state": if failing { "failure" } else { "success" }, "failed": i64::from(failing) },
+    });
+    if let Some(rr) = pr.get("requestedReviewers").filter(|v| !v.is_null()) {
+        entry["requestedReviewers"] = rr.clone();
+    } else if let Some(prev_rr) = prev.and_then(|p| p.get("requestedReviewers")) {
+        entry["requestedReviewers"] = prev_rr.clone();
+    }
+    entry
+}
+
+fn baseline_maps_from_json(raw: &Value) -> (HashMap<i64, Value>, HashMap<i64, Value>) {
+    let mut issues = HashMap::new();
+    if let Some(obj) = raw.get("issues").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Ok(num) = k.parse::<i64>() {
+                issues.insert(num, v.clone());
+            }
+        }
+    }
+    let mut prs = HashMap::new();
+    if let Some(obj) = raw.get("prs").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Ok(num) = k.parse::<i64>() {
+                prs.insert(num, v.clone());
+            }
+        }
+    }
+    (issues, prs)
+}
+
+fn emit_github_diff_events_on_tx(
+    tx: &Connection,
+    project_id: &str,
+    snap: &GithubDiffSnapshot<'_>,
+) -> Result<(), DbError> {
+    let seq_gen: i64 =
+        tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    for issue in snap.saved_issues {
+        let Some(num) = issue["number"].as_i64() else {
+            continue;
+        };
+        let Some(raw_issue) = snap.incoming_issues.get(&num).copied() else {
+            continue;
+        };
+        let assoc = normalized_incoming_assoc(raw_issue);
+        let untrusted = !is_trusted_github_author_assoc(assoc.as_deref());
+        let safe_issue = event_safe_issue_json(issue, untrusted);
+        let new_labels: Vec<String> = issue
+            .get("labels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+        let new_comments = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
+        let attach_meta = |mut payload: Value| {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("projectId".into(), json!(project_id));
+                obj.insert("issue".into(), safe_issue.clone());
+                obj.insert("untrustedExternal".into(), json!(untrusted));
+                if let Some(ref a) = assoc {
+                    obj.insert("authorAssociation".into(), json!(a));
+                }
+            }
+            payload
+        };
+        match snap.prev_issues.get(&num) {
+            None => {
+                let mut payload = attach_meta(json!({
+                    "dedupKey": format!("issue.opened:{project_id}:{num}"),
+                }));
+                sanitize_event_text_value(&mut payload);
+                append_event_on_conn(tx, None, "issue.opened", &payload)?;
+            }
+            Some(prev) => {
+                let prev_labels: Vec<String> = prev
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect();
+                let prev_label_set = string_set_lower(&prev_labels);
+                let mut added: Vec<String> = new_labels
+                    .iter()
+                    .filter(|lbl| !prev_label_set.contains(&lbl.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+                if !added.is_empty() {
+                    added.sort();
+                    let mut payload = attach_meta(json!({
+                        "added": added,
+                        "dedupKey": format!(
+                            "g{seq_gen}:issue.labeled:{project_id}:{num}:{}",
+                            added.join(",")
+                        ),
+                    }));
+                    sanitize_event_text_value(&mut payload);
+                    append_event_on_conn(tx, None, "issue.labeled", &payload)?;
+                }
+                let prev_comments = prev.get("comments").and_then(Value::as_i64).unwrap_or(0);
+                if new_comments > prev_comments {
+                    let unverified = raw_issue
+                        .get("commentsUnverified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let all_comments_self = raw_issue
+                        .get("allCommentsSelf")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !unverified && !all_comments_self {
+                        let non_self: Vec<Value> = raw_issue
+                            .get("newComments")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|c| c.get("fromSelf").and_then(Value::as_bool) != Some(true))
+                            .map(|c| {
+                                let c_assoc = normalized_incoming_assoc(c);
+                                let c_trusted = is_trusted_github_author_assoc(c_assoc.as_deref());
+                                let mut cm = c.clone();
+                                if !c_trusted && let Some(obj) = cm.as_object_mut() {
+                                    obj.remove("body");
+                                }
+                                cm
+                            })
+                            .collect();
+                        if !non_self.is_empty() {
+                            let mut payload = attach_meta(json!({
+                                "comments": Value::Array(non_self),
+                                "dedupKey": format!(
+                                    "g{seq_gen}:issue.commented:{project_id}:{num}:{new_comments}"
+                                ),
+                            }));
+                            sanitize_event_text_value(&mut payload);
+                            append_event_on_conn(tx, None, "issue.commented", &payload)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pr in snap.saved_prs {
+        let Some(num) = pr["number"].as_i64() else {
+            continue;
+        };
+        let Some(raw_pr) = snap.incoming_prs.get(&num).copied() else {
+            continue;
+        };
+        let assoc = normalized_incoming_assoc(raw_pr);
+        let untrusted = !is_trusted_github_author_assoc(assoc.as_deref());
+        let safe_pr = event_safe_pr_json(pr, untrusted);
+        let new_state = pr.get("state").and_then(Value::as_str).unwrap_or("open");
+        let new_head = pr
+            .get("headSha")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let new_failing = pr.get("checks").is_some_and(pr_checks_are_failing);
+        let attach_meta = |mut payload: Value| {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("projectId".into(), json!(project_id));
+                obj.insert("pr".into(), safe_pr.clone());
+                obj.insert("untrustedExternal".into(), json!(untrusted));
+                if let Some(ref a) = assoc {
+                    obj.insert("authorAssociation".into(), json!(a));
+                }
+            }
+            payload
+        };
+        let prev = snap.prev_prs.get(&num);
+        if prev.is_none() && new_state != "merged" {
+            let mut payload = attach_meta(json!({
+                "dedupKey": format!("pr.opened:{project_id}:{num}"),
+            }));
+            sanitize_event_text_value(&mut payload);
+            append_event_on_conn(tx, None, "pr.opened", &payload)?;
+        }
+        let prev_state = prev.and_then(|p| p.get("state").and_then(Value::as_str));
+        if new_state == "merged" && prev_state != Some("merged") {
+            let mut payload = attach_meta(json!({
+                "dedupKey": format!("pr.merged:{project_id}:{num}"),
+            }));
+            sanitize_event_text_value(&mut payload);
+            append_event_on_conn(tx, None, "pr.merged", &payload)?;
+        }
+        let prev_failing = prev
+            .and_then(|p| p.get("checks"))
+            .is_some_and(pr_checks_are_failing);
+        let prev_head = prev
+            .and_then(|p| p.get("headSha").and_then(Value::as_str))
+            .unwrap_or("");
+        if new_failing && (!prev_failing || (!new_head.is_empty() && new_head != prev_head)) {
+            let mut payload = attach_meta(json!({
+                "dedupKey": format!("g{seq_gen}:pr.checks_failed:{project_id}:{num}:{new_head}"),
+            }));
+            sanitize_event_text_value(&mut payload);
+            append_event_on_conn(tx, None, "pr.checks_failed", &payload)?;
+        }
+        if let Some(new_reviewers) = normalize_reviewers_vec(raw_pr.get("requestedReviewers")) {
+            let prev_reviewers = prev
+                .and_then(|p| normalize_reviewers_vec(p.get("requestedReviewers")))
+                .unwrap_or_default();
+            let prev_set = string_set_lower(&prev_reviewers);
+            let mut added: Vec<String> = new_reviewers
+                .into_iter()
+                .filter(|r| !prev_set.contains(&r.to_ascii_lowercase()))
+                .collect();
+            if !added.is_empty() {
+                added.sort();
+                let mut payload = attach_meta(json!({
+                    "reviewers": added,
+                    "dedupKey": format!(
+                        "g{seq_gen}:pr.review_requested:{project_id}:{num}:{}",
+                        added.join(",")
+                    ),
+                }));
+                sanitize_event_text_value(&mut payload);
+                append_event_on_conn(tx, None, "pr.review_requested", &payload)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl DeskDb {
     pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| list_github_issues_on_conn(conn, project_id))
@@ -3580,6 +4055,48 @@ impl DeskDb {
         })
     }
 
+    pub fn github_synced_issue_comment_counts(
+        &self,
+        project_id: &str,
+    ) -> Result<HashMap<i64, i64>, DbError> {
+        self.with_conn(|conn| {
+            let etags_raw: Option<String> = conn
+                .query_row(
+                    "SELECT etags FROM github_sync_state WHERE project_id = ?1 LIMIT 1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = etags_raw
+                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                && let Some(issues) = parsed
+                    .pointer("/_automationBaseline/issues")
+                    .and_then(Value::as_object)
+            {
+                let mut out = HashMap::new();
+                for (k, v) in issues {
+                    if let (Ok(num), Some(cnt)) =
+                        (k.parse::<i64>(), v.get("comments").and_then(Value::as_i64))
+                    {
+                        out.insert(num, cnt);
+                    }
+                }
+                return Ok(out);
+            }
+            let mut stmt =
+                conn.prepare("SELECT number, comments FROM github_issues WHERE project_id = ?1")?;
+            let rows = stmt.query_map([project_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut out = HashMap::new();
+            for row in rows {
+                let (num, cnt) = row?;
+                out.insert(num, cnt);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn sync_github_cache(
         &self,
         project_id: &str,
@@ -3589,6 +4106,55 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let state_row: Option<(Option<String>, String)> = tx
+                    .query_row(
+                        "SELECT baseline_at, etags FROM github_sync_state WHERE project_id = ?1 LIMIT 1",
+                        [project_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (baseline_at, mut etags_obj) = match state_row {
+                    Some((b, raw)) => {
+                        let parsed = serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        (b, parsed)
+                    }
+                    None => (None, serde_json::Map::new()),
+                };
+                let has_baseline = baseline_at
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let (prev_issues, prev_prs) = if has_baseline {
+                    if let Some(base_snap) = etags_obj.get("_automationBaseline") {
+                        baseline_maps_from_json(base_snap)
+                    } else {
+                        let iss_map: HashMap<i64, Value> =
+                            list_github_issues_on_conn(tx, project_id)?
+                                .into_iter()
+                                .filter_map(|v| {
+                                    v["number"]
+                                        .as_i64()
+                                        .map(|n| (n, build_issue_baseline_entry(&v)))
+                                })
+                                .collect();
+                        let pr_map: HashMap<i64, Value> =
+                            list_github_prs_on_conn(tx, project_id)?
+                                .into_iter()
+                                .filter_map(|v| {
+                                    v["number"]
+                                        .as_i64()
+                                        .map(|n| (n, build_pr_baseline_entry(&v, None)))
+                                })
+                                .collect();
+                        (iss_map, pr_map)
+                    }
+                } else {
+                    (HashMap::new(), HashMap::new())
+                };
+                let mut incoming_issues: HashMap<i64, &Value> = HashMap::new();
                 for issue in issues {
                     let (Some(n), Some(t), Some(u)) = (
                         issue["number"].as_i64().filter(|&n| n > 0),
@@ -3598,15 +4164,80 @@ impl DeskDb {
                         continue;
                     };
                     upsert_github_issue_tx(tx, project_id, n, t, u, issue, &now)?;
+                    incoming_issues.insert(n, issue);
                 }
+                let mut incoming_prs: HashMap<i64, &Value> = HashMap::new();
                 for pr in prs {
+                    if let Some(n) = pr["number"].as_i64().filter(|&n| n > 0) {
+                        incoming_prs.insert(n, pr);
+                    }
                     upsert_github_pr_tx(tx, project_id, pr, &now)?;
                 }
+                let mut next_baseline_issues = serde_json::Map::new();
+                for (num, v) in &prev_issues {
+                    next_baseline_issues.insert(num.to_string(), v.clone());
+                }
+                for (&num, issue) in &incoming_issues {
+                    let mut entry = build_issue_baseline_entry(issue);
+                    let unverified = issue
+                        .get("commentsUnverified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let cap_exceeded = issue
+                        .get("commentsCapExceeded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if unverified
+                        && !cap_exceeded
+                        && let Some(prev_cnt) = prev_issues
+                            .get(&num)
+                            .and_then(|p| p.get("comments"))
+                            .and_then(Value::as_i64)
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("comments".to_string(), json!(prev_cnt));
+                    }
+                    next_baseline_issues.insert(num.to_string(), entry);
+                }
+                let mut next_baseline_prs = serde_json::Map::new();
+                for (num, v) in &prev_prs {
+                    next_baseline_prs.insert(num.to_string(), v.clone());
+                }
+                for (&num, pr) in &incoming_prs {
+                    next_baseline_prs.insert(
+                        num.to_string(),
+                        build_pr_baseline_entry(pr, prev_prs.get(&num)),
+                    );
+                }
+                etags_obj.insert(
+                    "_automationBaseline".to_string(),
+                    json!({
+                        "issues": Value::Object(next_baseline_issues),
+                        "prs": Value::Object(next_baseline_prs),
+                    }),
+                );
+                let etags_json = serde_json::to_string(&Value::Object(etags_obj))?;
                 tx.execute(
-                    "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
-                     ON CONFLICT(project_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
-                    params![project_id, now],
+                    "INSERT INTO github_sync_state (project_id, etags, baseline_at, last_sync_at, last_error, updated_at) VALUES (?1,?2,?3,?3,NULL,?3)
+                     ON CONFLICT(project_id) DO UPDATE SET etags=excluded.etags, baseline_at=COALESCE(github_sync_state.baseline_at, excluded.baseline_at), last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
+                    params![project_id, etags_json, now],
                 )?;
+                let saved_issues = list_github_issues_on_conn(tx, project_id)?;
+                let saved_prs = list_github_prs_on_conn(tx, project_id)?;
+                if has_baseline {
+                    emit_github_diff_events_on_tx(
+                        tx,
+                        project_id,
+                        &GithubDiffSnapshot {
+                            prev_issues: &prev_issues,
+                            saved_issues: &saved_issues,
+                            incoming_issues: &incoming_issues,
+                            prev_prs: &prev_prs,
+                            saved_prs: &saved_prs,
+                            incoming_prs: &incoming_prs,
+                        },
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
@@ -3617,10 +4248,7 @@ impl DeskDb {
                         "number": Value::Null,
                     }),
                 )?;
-                Ok((
-                    list_github_issues_on_conn(tx, project_id)?,
-                    list_github_prs_on_conn(tx, project_id)?,
-                ))
+                Ok((saved_issues, saved_prs))
             })
         })
     }
@@ -3832,6 +4460,93 @@ impl DeskDb {
         self.create_or_group_qa_request(&resolved)
     }
 
+    pub fn create_or_group_qa_request_with_projection_after_git(
+        &self,
+        input: &Value,
+        data_dir: &Path,
+        expected_project_path: &str,
+        resolved_head_sha: &str,
+    ) -> Result<CreateQaRequestOutcome, DbError> {
+        let mut resolved = input.clone();
+        let Some(obj) = resolved.as_object_mut() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Expected JSON object body".to_string(),
+            });
+        };
+        obj.remove("commitSha");
+        let (project_id, explicit_af_run) = parse_qa_request_scope(&resolved)?;
+        let normalized_head = resolved_head_sha.trim();
+        if !is_valid_qa_commit_sha(normalized_head) {
+            return Err(DbError::Conflict {
+                code: "commit_sha_unavailable",
+                message: "Resolved git HEAD is not a valid non-zero commit SHA".to_string(),
+            });
+        }
+        let head_lower = normalized_head.to_ascii_lowercase();
+        let mono = now_mono_ms();
+        self.with_conn(|conn| {
+            sweep_expired_qa_leases_on_conn(conn, mono)?;
+            let outcome = with_write_tx(conn, |tx| {
+                let row: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT path, archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                        [&project_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((current_path, archived_at)) = row else {
+                    return Err(DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!(
+                            "Project not found; cannot resolve commitSha for '{project_id}'"
+                        ),
+                    });
+                };
+                if archived_at.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "project_archived",
+                        message: "Project is archived; cannot resolve commitSha".to_string(),
+                    });
+                }
+                if current_path != expected_project_path {
+                    return Err(DbError::Conflict {
+                        code: "commit_sha_unavailable",
+                        message: "Project path changed while resolving commitSha; retry request"
+                            .to_string(),
+                    });
+                }
+                let effective_sha =
+                    match crate::projection::ProjectionReader::for_data_dir(data_dir)
+                        .lookup_pr_commit_sha(
+                            &project_id,
+                            Some(&current_path),
+                            explicit_af_run.as_deref(),
+                        )? {
+                        crate::projection::ProjectionPrShaLookup::Found(proj_sha) => proj_sha,
+                        crate::projection::ProjectionPrShaLookup::NoPrForRun => {
+                            let run_label = explicit_af_run.as_deref().unwrap_or("");
+                            return Err(DbError::Conflict {
+                                code: "pr_required",
+                                message: format!(
+                                    "No pull request commit SHA found in af projection for run '{run_label}'"
+                                ),
+                            });
+                        }
+                        crate::projection::ProjectionPrShaLookup::ProjectionUnavailable => {
+                            head_lower.clone()
+                        }
+                    };
+                if let Some(obj) = resolved.as_object_mut() {
+                    obj.insert("commitSha".to_string(), Value::String(effective_sha));
+                }
+                let params = parse_qa_request_params(&resolved)?;
+                create_or_group_qa_request_tx(tx, &params)
+            })?;
+            finish_qa_request_outcome(conn, outcome)
+        })
+    }
+
     /// Creates a QA request or groups into an active request for the same `(projectId, afRun)`.
     pub fn create_or_group_qa_request(
         &self,
@@ -3841,136 +4556,8 @@ impl DeskDb {
         let mono = now_mono_ms();
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
-            enum TxResult {
-                Created(String),
-                Grouped(String),
-                SpecMismatch(Value, String),
-            }
-            let outcome = with_write_tx(conn, |tx| {
-                let sql = format!(
-                    "SELECT {QA_REQUEST_COLS} FROM qa_requests
-                     WHERE project_id = ?1 AND af_run = ?2
-                       AND state IN ('draft', 'approved')
-                       AND discarded_at IS NULL
-                     ORDER BY created_at ASC LIMIT 1"
-                );
-                let existing = tx
-                    .query_row(
-                        &sql,
-                        params![params.project_id, params.af_run],
-                        row_to_qa_request_json,
-                    )
-                    .optional()?;
-                if let Some(existing_val) = existing {
-                    let existing_id = existing_val
-                        .get("requestId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let existing_commit = existing_val
-                        .get("commitSha")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let existing_suite = existing_val
-                        .get("suiteId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let mut existing_plats: Vec<String> = existing_val
-                        .get("requiredPlatforms")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    existing_plats.sort();
-                    existing_plats.dedup();
-
-                    let existing_expected_artifacts: BTreeMap<String, String> = existing_val
-                        .get("expectedArtifacts")
-                        .and_then(Value::as_object)
-                        .map(|map| {
-                            map.iter()
-                                .filter_map(|(k, v)| {
-                                    v.as_str()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(|s| (k.clone(), s.to_ascii_lowercase()))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let same_spec = existing_commit.eq_ignore_ascii_case(&params.commit_sha)
-                        && existing_suite == params.suite_id
-                        && existing_plats == params.required_platforms
-                        && existing_expected_artifacts == params.expected_artifacts;
-                    if !same_spec {
-                        let summary = json!({
-                            "requestId": existing_val["requestId"],
-                            "projectId": existing_val["projectId"],
-                            "afRun": existing_val["afRun"],
-                            "commitSha": existing_val["commitSha"],
-                            "suiteId": existing_val["suiteId"],
-                            "suiteVersion": existing_val["suiteVersion"],
-                            "requiredPlatforms": existing_val["requiredPlatforms"],
-                            "expectedArtifacts": existing_val["expectedArtifacts"],
-                            "participants": existing_val["participants"],
-                            "state": existing_val["state"],
-                            "payloadSha256": existing_val["payloadSha256"],
-                        });
-                        return Ok(TxResult::SpecMismatch(
-                            summary,
-                            format!(
-                                "Active QA request {existing_id} for run {} has a different spec",
-                                params.af_run
-                            ),
-                        ));
-                    }
-
-                    let mut participants: Vec<String> = existing_val
-                        .get("participants")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for p in &params.participants {
-                        if !participants.contains(p) {
-                            participants.push(p.clone());
-                        }
-                    }
-                    let participants_json = serde_json::to_string(&participants)?;
-                    let now = now_iso();
-                    tx.execute(
-                        "UPDATE qa_requests
-                         SET participants_json = ?1, updated_at = ?2
-                         WHERE request_id = ?3",
-                        params![participants_json, now, existing_id],
-                    )?;
-                    return Ok(TxResult::Grouped(existing_id));
-                }
-
-                insert_qa_request_tx(tx, &params)?;
-                Ok(TxResult::Created(params.request_id.clone()))
-            })?;
-
-            match outcome {
-                TxResult::Created(rid) => Ok(CreateQaRequestOutcome::Created(
-                    get_qa_request_on_conn(conn, &rid)?,
-                )),
-                TxResult::Grouped(rid) => Ok(CreateQaRequestOutcome::Grouped(
-                    get_qa_request_on_conn(conn, &rid)?,
-                )),
-                TxResult::SpecMismatch(existing, message) => {
-                    Ok(CreateQaRequestOutcome::SpecMismatch { existing, message })
-                }
-            }
+            let outcome = with_write_tx(conn, |tx| create_or_group_qa_request_tx(tx, &params))?;
+            finish_qa_request_outcome(conn, outcome)
         })
     }
 
@@ -4737,6 +5324,146 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
     })
 }
 
+enum QaTxResult {
+    Created(String),
+    Grouped(String),
+    SpecMismatch(Value, String),
+}
+
+fn create_or_group_qa_request_tx(
+    tx: &Connection,
+    params: &QaRequestCreateParams,
+) -> Result<QaTxResult, DbError> {
+    let sql = format!(
+        "SELECT {QA_REQUEST_COLS} FROM qa_requests
+         WHERE project_id = ?1 AND af_run = ?2
+           AND state IN ('draft', 'approved')
+           AND discarded_at IS NULL
+         ORDER BY created_at ASC LIMIT 1"
+    );
+    let existing = tx
+        .query_row(
+            &sql,
+            params![params.project_id, params.af_run],
+            row_to_qa_request_json,
+        )
+        .optional()?;
+    if let Some(existing_val) = existing {
+        let existing_id = existing_val
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let existing_commit = existing_val
+            .get("commitSha")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let existing_suite = existing_val
+            .get("suiteId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut existing_plats: Vec<String> = existing_val
+            .get("requiredPlatforms")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        existing_plats.sort();
+        existing_plats.dedup();
+
+        let existing_expected_artifacts: BTreeMap<String, String> = existing_val
+            .get("expectedArtifacts")
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (k.clone(), s.to_ascii_lowercase()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let same_spec = existing_commit.eq_ignore_ascii_case(&params.commit_sha)
+            && existing_suite == params.suite_id
+            && existing_plats == params.required_platforms
+            && existing_expected_artifacts == params.expected_artifacts;
+        if !same_spec {
+            let summary = json!({
+                "requestId": existing_val["requestId"],
+                "projectId": existing_val["projectId"],
+                "afRun": existing_val["afRun"],
+                "commitSha": existing_val["commitSha"],
+                "suiteId": existing_val["suiteId"],
+                "suiteVersion": existing_val["suiteVersion"],
+                "requiredPlatforms": existing_val["requiredPlatforms"],
+                "expectedArtifacts": existing_val["expectedArtifacts"],
+                "participants": existing_val["participants"],
+                "state": existing_val["state"],
+                "payloadSha256": existing_val["payloadSha256"],
+            });
+            return Ok(QaTxResult::SpecMismatch(
+                summary,
+                format!(
+                    "Active QA request {existing_id} for run {} has a different spec",
+                    params.af_run
+                ),
+            ));
+        }
+
+        let mut participants: Vec<String> = existing_val
+            .get("participants")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for p in &params.participants {
+            if !participants.contains(p) {
+                participants.push(p.clone());
+            }
+        }
+        let participants_json = serde_json::to_string(&participants)?;
+        let now = now_iso();
+        tx.execute(
+            "UPDATE qa_requests
+             SET participants_json = ?1, updated_at = ?2
+             WHERE request_id = ?3",
+            params![participants_json, now, existing_id],
+        )?;
+        return Ok(QaTxResult::Grouped(existing_id));
+    }
+
+    insert_qa_request_tx(tx, params)?;
+    Ok(QaTxResult::Created(params.request_id.clone()))
+}
+
+fn finish_qa_request_outcome(
+    conn: &Connection,
+    outcome: QaTxResult,
+) -> Result<CreateQaRequestOutcome, DbError> {
+    match outcome {
+        QaTxResult::Created(rid) => Ok(CreateQaRequestOutcome::Created(get_qa_request_on_conn(
+            conn, &rid,
+        )?)),
+        QaTxResult::Grouped(rid) => Ok(CreateQaRequestOutcome::Grouped(get_qa_request_on_conn(
+            conn, &rid,
+        )?)),
+        QaTxResult::SpecMismatch(existing, message) => {
+            Ok(CreateQaRequestOutcome::SpecMismatch { existing, message })
+        }
+    }
+}
+
 fn insert_qa_request_tx(tx: &Connection, params: &QaRequestCreateParams) -> Result<(), DbError> {
     let now = now_iso();
     let platforms_json = serde_json::to_string(&params.required_platforms)?;
@@ -4979,6 +5706,7 @@ fn append_providers_updated_on_conn(
 fn validate_account_failover_accounts_on_conn(
     tx: &rusqlite::Connection,
     patch: &Value,
+    base: &Value,
 ) -> Result<(), DbError> {
     let Some(map) = patch
         .get("providers")
@@ -4988,18 +5716,33 @@ fn validate_account_failover_accounts_on_conn(
     else {
         return Ok(());
     };
+    let base_section = base
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("accountFailover"))
+        .and_then(Value::as_object);
     let bad = |message: String| DbError::InvalidInput {
         code: "invalid_settings_patch",
         message,
     };
     for (provider, entry_val) in map {
-        let Some(arr) = entry_val
-            .as_object()
-            .and_then(|o| o.get("backupAccountIds"))
-            .and_then(Value::as_array)
-        else {
+        let Some(entry_obj) = entry_val.as_object() else {
             continue;
         };
+        let Some(arr) = entry_obj.get("backupAccountIds").and_then(Value::as_array) else {
+            continue;
+        };
+        let base_owner_auto_rotate = base_section
+            .and_then(|bmap| bmap.get(provider))
+            .and_then(Value::as_object)
+            .and_then(|bobj| bobj.get("ownerAutoRotate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let owner_opt_in_context = entry_obj
+            .get("ownerAutoRotate")
+            .and_then(Value::as_bool)
+            .is_some()
+            || base_owner_auto_rotate;
         let mut seen: Vec<&str> = Vec::with_capacity(arr.len());
         for account_id in arr
             .iter()
@@ -5018,19 +5761,22 @@ fn validate_account_failover_accounts_on_conn(
                 )
                 .optional()?;
             let Some((provider_kind, archived_at)) = row else {
+                if owner_opt_in_context {
+                    continue;
+                }
                 return Err(bad(format!(
                     "Unknown backup account '{account_id}' for '{provider}'"
                 )));
             };
-            if archived_at.is_some() {
-                return Err(bad(format!(
-                    "Archived backup account '{account_id}' for '{provider}'"
-                )));
-            }
             let lower = provider_kind.trim().to_ascii_lowercase();
             if crate::settings::normalize_provider_id(&lower) != provider.as_str() {
                 return Err(bad(format!(
                     "Backup account '{account_id}' belongs to '{provider_kind}', not '{provider}'"
+                )));
+            }
+            if archived_at.is_some() && !owner_opt_in_context {
+                return Err(bad(format!(
+                    "Archived backup account '{account_id}' for '{provider}'"
                 )));
             }
         }
@@ -5523,8 +6269,8 @@ fn apply_settings_patch_on_conn_with_reply_style(
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
-    validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    validate_account_failover_accounts_on_conn(tx, patch, &base)?;
     crate::settings_names::validate_changed_settings(
         patch,
         &base,

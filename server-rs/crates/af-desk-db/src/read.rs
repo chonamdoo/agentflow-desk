@@ -539,8 +539,11 @@ impl DeskDb {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let sql = format!(
-                    "SELECT session_id, automation_id FROM automation_runs \
-                     WHERE session_id IN ({placeholders}) ORDER BY started_at DESC"
+                    "SELECT r.session_id, r.automation_id FROM automation_runs r \
+                     JOIN sessions s ON s.id = r.session_id \
+                     WHERE r.session_id IN ({placeholders}) AND {} \
+                     ORDER BY r.started_at DESC",
+                    crate::write::automation_run_owns_session_sql("s")
                 );
                 let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
                 let mut stmt = conn.prepare(&sql)?;
@@ -1080,11 +1083,16 @@ impl DeskDb {
             };
             let session_archived =
                 session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived");
-            let has_automation_run: bool = read.query_row(
-                "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE session_id = ?1)",
-                [session_id],
-                |r| r.get(0),
-            )?;
+            let has_automation_run_sql = format!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM automation_runs r
+                    JOIN sessions s ON s.id = r.session_id
+                    WHERE r.session_id = ?1 AND {}
+                )",
+                crate::write::automation_run_owns_session_sql("s")
+            );
+            let has_automation_run: bool =
+                read.query_row(&has_automation_run_sql, [session_id], |r| r.get(0))?;
             let unattended_non_full = (session.automation_run_id.is_some()
                 || has_automation_run
                 || crate::session_todos::is_non_user_started_by(&session.started_by))

@@ -273,8 +273,10 @@ fn report(view: &DiffPane) -> &Report {
 }
 
 fn error(view: &DiffPane) -> &'static str {
-    match view.analysis.outcome {
-        Some(Err(message)) => message,
+    match view.analysis.outcome.as_ref() {
+        Some(Err(
+            AnalysisFailure::Text(message) | AnalysisFailure::Unavailable { message, .. },
+        )) => message,
         _ => panic!("analysis error expected"),
     }
 }

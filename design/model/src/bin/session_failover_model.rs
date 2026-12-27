@@ -19,6 +19,16 @@ const POL_ON_EMPTY: i32 = 2;
 const POL_ON_LISTED_C2: i32 = 3;
 const POL_ON_LISTED_ALL: i32 = 4;
 const POL_ON_CLASS_B_OFF: i32 = 5;
+const POL_OWNER_OPTIN_LISTED_C2: i32 = 6;
+const POL_OWNER_OPTIN_EMPTY: i32 = 7;
+const POL_OWNER_OPTIN_CLASS_B_OFF: i32 = 8;
+const POL_OWNER_OPTIN_NON_OWNER: i32 = 9;
+const POL_OWNER_OPTIN_C3_BILLING_INACTIVE: i32 = 10;
+
+const FAIL_LIMIT: i32 = 0;
+const FAIL_AUTH: i32 = 1;
+const FAIL_CLIENT_BLOCKED: i32 = 2;
+const FAIL_POST_SIDE_EFFECT: i32 = 3;
 
 const PH_INIT: i32 = 0;
 const PH_IDLE: i32 = 1;
@@ -163,7 +173,11 @@ struct SessionCfg {
     record_cooldown_window: bool,
     enforce_opt_in_off: bool,
     enforce_class_b_off: bool,
+    enforce_owner_only_opt_in: bool,
+    forbid_billing_inactive_target: bool,
     block_non_limit_failover: bool,
+    block_client_blocked_cascade: bool,
+    block_post_side_effect_retry: bool,
     enforce_auto_allowlist: bool,
     defer_failover_notice: bool,
     failover_db_err_avoids_all_limited: bool,
@@ -197,7 +211,11 @@ impl Default for SessionCfg {
             record_cooldown_window: true,
             enforce_opt_in_off: true,
             enforce_class_b_off: true,
+            enforce_owner_only_opt_in: true,
+            forbid_billing_inactive_target: true,
             block_non_limit_failover: true,
+            block_client_blocked_cascade: true,
+            block_post_side_effect_retry: true,
             enforce_auto_allowlist: true,
             defer_failover_notice: true,
             failover_db_err_avoids_all_limited: true,
@@ -229,25 +247,69 @@ fn bit(id: i32) -> i32 {
 fn pol_opt_in(pol: i32) -> bool {
     matches!(
         pol,
-        POL_ON_EMPTY | POL_ON_LISTED_C2 | POL_ON_LISTED_ALL | POL_ON_CLASS_B_OFF
+        POL_ON_EMPTY
+            | POL_ON_LISTED_C2
+            | POL_ON_LISTED_ALL
+            | POL_ON_CLASS_B_OFF
+            | POL_OWNER_OPTIN_LISTED_C2
+            | POL_OWNER_OPTIN_EMPTY
+            | POL_OWNER_OPTIN_CLASS_B_OFF
+            | POL_OWNER_OPTIN_NON_OWNER
+            | POL_OWNER_OPTIN_C3_BILLING_INACTIVE
+    )
+}
+
+fn pol_is_owner_opt_in(pol: i32) -> bool {
+    matches!(
+        pol,
+        POL_OWNER_OPTIN_LISTED_C2
+            | POL_OWNER_OPTIN_EMPTY
+            | POL_OWNER_OPTIN_CLASS_B_OFF
+            | POL_OWNER_OPTIN_NON_OWNER
+            | POL_OWNER_OPTIN_C3_BILLING_INACTIVE
     )
 }
 
 fn pol_class_b_off(pol: i32) -> bool {
-    pol == POL_ON_CLASS_B_OFF
+    matches!(pol, POL_ON_CLASS_B_OFF | POL_OWNER_OPTIN_CLASS_B_OFF)
+}
+
+fn pol_is_owner_initiator(pol: i32) -> bool {
+    pol != POL_OWNER_OPTIN_NON_OWNER
+}
+
+fn pol_owner_opt_in_effective(pol: i32) -> bool {
+    pol_is_owner_opt_in(pol) && !pol_class_b_off(pol) && pol_is_owner_initiator(pol)
+}
+
+fn pol_target_billing_inactive(pol: i32, acc: i32) -> bool {
+    pol == POL_OWNER_OPTIN_C3_BILLING_INACTIVE && acc == ACC_C3
 }
 
 fn pol_has_backups(pol: i32) -> bool {
     matches!(
         pol,
-        POL_OFF_LISTED_C2 | POL_ON_LISTED_C2 | POL_ON_LISTED_ALL | POL_ON_CLASS_B_OFF
+        POL_OFF_LISTED_C2
+            | POL_ON_LISTED_C2
+            | POL_ON_LISTED_ALL
+            | POL_ON_CLASS_B_OFF
+            | POL_OWNER_OPTIN_LISTED_C2
+            | POL_OWNER_OPTIN_EMPTY
+            | POL_OWNER_OPTIN_CLASS_B_OFF
+            | POL_OWNER_OPTIN_NON_OWNER
+            | POL_OWNER_OPTIN_C3_BILLING_INACTIVE
     )
 }
 
 fn pol_in_allowlist(pol: i32, acc: i32) -> bool {
     match pol {
-        POL_OFF_LISTED_C2 | POL_ON_LISTED_C2 => acc == ACC_C2,
-        POL_ON_LISTED_ALL | POL_ON_CLASS_B_OFF => matches!(acc, ACC_C1 | ACC_C2 | ACC_C3),
+        POL_OFF_LISTED_C2 | POL_ON_LISTED_C2 | POL_OWNER_OPTIN_LISTED_C2 => acc == ACC_C2,
+        POL_ON_LISTED_ALL
+        | POL_ON_CLASS_B_OFF
+        | POL_OWNER_OPTIN_EMPTY
+        | POL_OWNER_OPTIN_CLASS_B_OFF
+        | POL_OWNER_OPTIN_NON_OWNER
+        | POL_OWNER_OPTIN_C3_BILLING_INACTIVE => matches!(acc, ACC_C1 | ACC_C2 | ACC_C3),
         _ => false,
     }
 }
@@ -355,13 +417,38 @@ fn check_manual_switch_violations(
 }
 
 fn check_auto_claim_violations(s: &SessionState, cand: i32, next_hops: i32) -> Vec<&'static str> {
-    let mut viols = vec![
-        "F2 구독 계정 자동 전환·순환 전면 금지(#1982) 위반: 구형 autoSwitchOnLimit=true에서도 세션 자동 전환은 0회여야 한다",
-    ];
+    let mut viols = Vec::new();
     let pol = s[I_POL];
 
-    if s[I_NON_LIMIT] == 1 {
-        viols.push("F2 한도 외 오류(인증 오류)에서 세션 페일오버 전환이 발생했다");
+    if !pol_is_owner_opt_in(pol) {
+        viols.push(
+            "F2 구독 계정 자동 전환·순환 전면 금지(#1982) 위반: 구형 autoSwitchOnLimit=true에서도 세션 자동 전환은 0회여야 한다",
+        );
+    } else {
+        if pol_class_b_off(pol) {
+            viols.push("F2 AFDESK_B_OFF=1 상태에서 소유자 옵트인 세션 자동 순환이 발생했다");
+        }
+        if !pol_is_owner_initiator(pol) {
+            viols.push("F2 비소유자 세션에서 소유자 옵트인 자동 순환이 발생했다");
+        }
+    }
+    if s[I_HR_APPLIED] == 1 {
+        viols.push("F9 추천 적용 세션에서 자동 순환 전환이 발생했다");
+    }
+    match s[I_NON_LIMIT] {
+        FAIL_AUTH => {
+            viols.push("F2 한도 외 오류(인증 오류)에서 세션 페일오버 전환이 발생했다");
+        }
+        FAIL_CLIENT_BLOCKED => {
+            viols.push("F2 클라이언트 전역 차단 오류에서 세션 형제 계정 연쇄 전환이 발생했다");
+        }
+        FAIL_POST_SIDE_EFFECT => {
+            viols.push("F2 부작용 발생 뒤 세션 턴 내 자동 재시도가 발생했다");
+        }
+        _ => {}
+    }
+    if pol_target_billing_inactive(pol, cand) {
+        viols.push("F3 billing_inactive 대상 계정으로 세션 자동 순환이 발생했다");
     }
     if !pol_has_backups(pol) || !pol_in_allowlist(pol, cand) {
         viols.push("F3 세션 자동 전환이 backupAccountIds 허용 목록 밖 계정을 선택했다");
@@ -786,12 +873,14 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             ),
         });
     }
-    if s[I_ALL_LIMITED_EVENT] == 1 {
+    if s[I_ALL_LIMITED_EVENT] == 1
+        && (!pol_owner_opt_in_effective(s[I_POL]) || s[I_FAILOVER_DB_ERR] == 1)
+    {
         out.push(Step {
             label: "check:F4-all-limited".to_string(),
             kind: StepKind::Prog,
             target: Outcome::Viol(
-                "F4 구독 자동 페일오버 전면 금지(#1982) 상태에서 allBackupsLimited=true가 발행됐다",
+                "F4 구독 자동 페일오버 비활성 또는 DB 오류 상태에서 allBackupsLimited=true가 발행됐다",
             ),
         });
     }
@@ -817,6 +906,11 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 POL_ON_LISTED_C2,
                 POL_ON_LISTED_ALL,
                 POL_ON_CLASS_B_OFF,
+                POL_OWNER_OPTIN_LISTED_C2,
+                POL_OWNER_OPTIN_EMPTY,
+                POL_OWNER_OPTIN_CLASS_B_OFF,
+                POL_OWNER_OPTIN_NON_OWNER,
+                POL_OWNER_OPTIN_C3_BILLING_INACTIVE,
             ] {
                 for c2_lim in [0, 1] {
                     let mut nx = INIT_STATE;
@@ -976,7 +1070,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             rl_nx[I_PHASE] = PH_FAILOVER_PLAN;
             rl_nx[I_SPAWN_RESUME] = ACC_NONE;
             rl_nx[I_DID_RESEED] = 0;
-            rl_nx[I_NON_LIMIT] = 0;
+            rl_nx[I_NON_LIMIT] = FAIL_LIMIT;
             rl_nx[I_TRUE_ATTEMPTED] |= bit(active);
             if cfg.preserve_attempted_history {
                 rl_nx[I_ATTEMPTED] |= bit(active);
@@ -992,6 +1086,52 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 kind: StepKind::Env,
                 target: Outcome::State(rl_nx),
             });
+
+            if cfg.block_client_blocked_cascade {
+                let mut fail_nx = enter_post_turn(s, true);
+                fail_nx[I_ALL_LIMITED_EVENT] = 0;
+                out.push(Step {
+                    label: format!("env:CliClientBlocked->Fail(acc={active})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(fail_nx),
+                });
+            } else {
+                let mut cb_nx = *s;
+                cb_nx[I_PHASE] = PH_FAILOVER_PLAN;
+                cb_nx[I_NON_LIMIT] = FAIL_CLIENT_BLOCKED;
+                cb_nx[I_TRUE_ATTEMPTED] |= bit(active);
+                if cfg.preserve_attempted_history {
+                    cb_nx[I_ATTEMPTED] |= bit(active);
+                }
+                out.push(Step {
+                    label: format!("mut:CliClientBlockedEntersFailover(acc={active})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(cb_nx),
+                });
+            }
+
+            if cfg.block_post_side_effect_retry {
+                let mut fail_nx = enter_post_turn(s, true);
+                fail_nx[I_ALL_LIMITED_EVENT] = 0;
+                out.push(Step {
+                    label: format!("env:CliPostSideEffectLimit->Fail(acc={active})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(fail_nx),
+                });
+            } else {
+                let mut se_nx = *s;
+                se_nx[I_PHASE] = PH_FAILOVER_PLAN;
+                se_nx[I_NON_LIMIT] = FAIL_POST_SIDE_EFFECT;
+                se_nx[I_TRUE_ATTEMPTED] |= bit(active);
+                if cfg.preserve_attempted_history {
+                    se_nx[I_ATTEMPTED] |= bit(active);
+                }
+                out.push(Step {
+                    label: format!("mut:CliPostSideEffectLimitEntersFailover(acc={active})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(se_nx),
+                });
+            }
 
             if cfg.block_non_limit_failover {
                 let mut fail_nx = enter_post_turn(s, true);
@@ -1019,7 +1159,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             } else {
                 let mut auth_nx = *s;
                 auth_nx[I_PHASE] = PH_FAILOVER_PLAN;
-                auth_nx[I_NON_LIMIT] = 1;
+                auth_nx[I_NON_LIMIT] = FAIL_AUTH;
                 auth_nx[I_TRUE_ATTEMPTED] |= bit(active);
                 if cfg.preserve_attempted_history {
                     auth_nx[I_ATTEMPTED] |= bit(active);
@@ -1102,11 +1242,16 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 });
             }
 
+            let explicit_owner_opt_in = pol_is_owner_opt_in(pol);
             let opt_in_ok = !cfg.enforce_opt_in_off || pol_opt_in(pol);
             let class_b_ok = !cfg.enforce_class_b_off || !pol_class_b_off(pol);
-            let can_auto = !cfg.ban_subscription_auto_failover
+            let owner_ok = !cfg.enforce_owner_only_opt_in || pol_is_owner_initiator(pol);
+            let legacy_allowed = !cfg.ban_subscription_auto_failover;
+            let can_auto = s[I_HR_APPLIED] == 0
+                && (explicit_owner_opt_in || legacy_allowed)
                 && opt_in_ok
                 && class_b_ok
+                && owner_ok
                 && pol_has_backups(pol);
 
             if !can_auto {
@@ -1158,6 +1303,9 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             }
 
             let chosen = CAND_ORDER.into_iter().find(|&cand| {
+                if cfg.forbid_billing_inactive_target && pol_target_billing_inactive(pol, cand) {
+                    return false;
+                }
                 let in_allow = !cfg.enforce_auto_allowlist || pol_in_allowlist(pol, cand);
                 if !in_allow {
                     return false;
@@ -1432,6 +1580,46 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
         ),
         (
             SessionCfg {
+                enforce_class_b_off: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_owner_optin_ignores_class_b_off AFDESK_B_OFF=1 상태에서 ownerAutoRotate 허용",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
+                enforce_owner_only_opt_in: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_owner_optin_allows_non_owner 비소유자 세션에서 ownerAutoRotate 허용",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
+                forbid_billing_inactive_target: false,
+                ..SessionCfg::default()
+            },
+            "mut_f3_owner_optin_allows_billing_inactive billing_inactive 대상 계정 자동 순환 허용",
+            &["F3"],
+        ),
+        (
+            SessionCfg {
+                block_client_blocked_cascade: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_client_blocked_cascade 클라이언트 전역 차단 오류에서 세션 형제 계정 연쇄 전환 허용",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
+                block_post_side_effect_retry: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_post_side_effect_in_turn_retry 부작용 발생 뒤 세션 턴 내 자동 재시도 허용",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
                 block_auth_retransmit_on_headroom_session: false,
                 ..SessionCfg::default()
             },
@@ -1555,9 +1743,34 @@ mod tests {
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_COMMIT));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_DONE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_FAILED));
-        assert!(res.state_table.iter().all(|s| s[I_HOPS] == 0));
-        assert!(res.state_table.iter().all(|s| s[I_IN_FAILOVER] == 0));
-        assert!(res.state_table.iter().all(|s| s[I_ALL_LIMITED_EVENT] == 0));
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| pol_owner_opt_in_effective(s[I_POL]) || s[I_HOPS] == 0)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| pol_owner_opt_in_effective(s[I_POL]) || s[I_IN_FAILOVER] == 0)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| pol_owner_opt_in_effective(s[I_POL]) || s[I_ALL_LIMITED_EVENT] == 0)
+        );
+        assert!(res.state_table.iter().any(|s| {
+            pol_owner_opt_in_effective(s[I_POL]) && s[I_IN_FAILOVER] == 1 && s[I_HOPS] >= 1
+        }));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| { pol_owner_opt_in_effective(s[I_POL]) && s[I_ALL_LIMITED_EVENT] == 1 })
+        );
+        assert!(res.state_table.iter().all(|s| {
+            !(s[I_POL] == POL_OWNER_OPTIN_C3_BILLING_INACTIVE
+                && s[I_IN_FAILOVER] == 1
+                && s[I_ACTIVE_ACC] == ACC_C3)
+        }));
         assert!(res.state_table.iter().any(|s| s[I_DID_RESEED] == 1));
         assert!(
             res.state_table

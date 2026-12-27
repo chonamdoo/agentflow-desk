@@ -514,13 +514,29 @@ pub async fn handle(
                 }
                 (&Method::DELETE, None) => {
                     let pid_stop = id.clone();
-                    let res = run_db(ctx.db, move |db| db.archive_project(&id)).await;
-                    if res.is_ok()
-                        && let Some(ref srv) = ctx.server_state
-                        && let Some(ref sup) = srv.factory_supervisor
-                    {
-                        sup.stop_project_task(&pid_stop);
-                    }
+                    let cleanup_state = ctx
+                        .server_state
+                        .as_ref()
+                        .map(|srv| std::sync::Arc::clone(&srv.batch3_state));
+                    let on_archived = ctx
+                        .server_state
+                        .as_ref()
+                        .and_then(|srv| srv.factory_supervisor.clone())
+                        .map(|sup| {
+                            Box::new(move || {
+                                sup.stop_project_task(&pid_stop);
+                            }) as Box<dyn FnOnce() + Send>
+                        });
+                    let cleanup_ref = cleanup_state
+                        .as_deref()
+                        .map(|s| s as &dyn crate::features::af_cli::context::ProjectArchiveCleanup);
+                    let res = crate::features::af_cli::context::archive_project_and_cleanup(
+                        ctx.db,
+                        &id,
+                        cleanup_ref,
+                        on_archived,
+                    )
+                    .await;
                     return Some(match res {
                         Ok(()) => json_response_opts(
                             StatusCode::OK,
@@ -630,6 +646,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
@@ -641,6 +658,10 @@ pub async fn handle(
                     || p.contains_key("blackboxModels")
                     || p.contains_key("httpEndpointHosts")
                     || p.contains_key("cliAutoUpdate")
+                    || af_desk_db::settings::patch_touches_owner_account_failover_opt_in(
+                        &body,
+                        Some(&persisted_settings_for_gate),
+                    )
             }
             Some(_) => true,
         };

@@ -2666,6 +2666,7 @@ pub fn collect_due_routine_slots(
 }
 
 /// Evaluates all enabled bot routines for a single scheduler tick, creating DB run rows synchronously for unit tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn run_scheduler_tick_sync(
     db: &DeskDb,
     state: &mut RoutineSchedulerState,
@@ -2675,7 +2676,19 @@ pub fn run_scheduler_tick_sync(
         state.last_tick_ms = now_ms;
         return Ok(0);
     }
-    let mut started = db.promote_ready_queued_routine_runs()?.len();
+    let mut started = 0usize;
+    for candidate in db.list_ready_queued_routine_runs_excluding(&HashSet::new())? {
+        let (Some(run_id), Some(bot_id), Some(routine_id)) = (
+            candidate.get("runId").and_then(Value::as_str),
+            candidate.get("botId").and_then(Value::as_str),
+            candidate.get("routineId").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if db.try_promote_queued_bot_run(bot_id, routine_id, run_id)? {
+            started += 1;
+        }
+    }
     let due_slots = collect_due_routine_slots(db, state, now_ms)?;
     let mut failed_routine_ids: HashSet<(String, String)> = HashSet::new();
     for slot in due_slots {

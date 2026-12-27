@@ -4,6 +4,7 @@ pub mod skills;
 pub mod telegram_receive;
 pub mod triggers;
 pub mod types;
+pub mod watch_poller;
 pub mod webhook_wake;
 
 pub use executor::{
@@ -26,6 +27,7 @@ pub use types::{
     MAX_WORKFLOW_SUMMARY_BYTES, WorkflowRuntimeGate, WorkflowStepExecutionRequest,
     WorkflowStepResult, WorkflowStepRunError, WorkflowStepRunner, validate_and_parse_step_output,
 };
+pub use watch_poller::poll_bot_watch_targets;
 pub use webhook_wake::{
     BOT_WEBHOOK_RATE_LIMIT_PER_MIN, CONNECTOR_WEBHOOK_RATE_LIMIT_PER_MIN, RealBotWebhookWakeRunner,
     WebhookRateLimitExceeded, WebhookRateLimiter, WebhookWakeRunner, WebhookWakeWorker,

@@ -114,6 +114,8 @@ fn sample_session_meta(
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
         account_id: None,
+        autonomy: None,
+        effective_autonomy: None,
         project_id: Some("proj-a".to_string()),
         cwd: "/tmp/proj-a".to_string(),
         branch: Some("main".to_string()),

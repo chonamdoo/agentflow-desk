@@ -6490,6 +6490,14 @@ mod tests {
             crate::providers::live_progress::NormalizedProgressEvent::TodoList { todos, .. }
                 if todos.len() == 1 && todos[0].to_wire_json()["text"] == "live"
         ));
+        let plan_event = rx.try_recv().expect("live to-do plan change");
+        assert!(matches!(
+            plan_event,
+            crate::providers::live_progress::NormalizedProgressEvent::TodoPlanChange(change)
+                if change.complete_input
+                    && change.entries.len() == 1
+                    && change.entries[0].to_wire_json()["text"] == "live"
+        ));
         assert!(rx.try_recv().is_err());
 
         state.cancelling = true;

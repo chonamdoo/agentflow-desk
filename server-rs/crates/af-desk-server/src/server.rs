@@ -2245,6 +2245,7 @@ impl RunningServer {
     }
 
     /// Returns the number of currently active turns tracked by the server.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn active_turn_count(&self) -> usize {
         self.state
             .batch3_state
@@ -4684,6 +4685,10 @@ async fn handle_http_request(
                 db,
                 realtime: &state.batch4_state,
                 live_browser: state.live_browser.as_ref(),
+                session_locker: {
+                    let b3 = Arc::clone(&state.batch3_state);
+                    Arc::new(move |sid: &str| b3.session_lock(sid))
+                },
                 live_surfaces: &state.batch3_state.live_surfaces,
                 live_surface_subscription,
                 live_surface_allowed_projects: (live_surface_verified.is_some()).then(|| {

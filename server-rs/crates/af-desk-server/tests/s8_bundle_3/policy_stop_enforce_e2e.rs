@@ -1571,8 +1571,8 @@ mod c19_estop_hold_resume {
             "paused bot must not promote queued routine run"
         );
         assert!(
-            db.promote_ready_queued_routine_runs()
-                .expect("promote ready")
+            db.list_ready_queued_routine_runs_excluding(&std::collections::HashSet::new())
+                .expect("list ready")
                 .is_empty(),
             "batch promoter must skip paused bot"
         );
