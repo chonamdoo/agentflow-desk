@@ -1959,16 +1959,18 @@ impl RealJourneyHarness {
                     let (display_bots_count, display_rendered_bots, auth_error_text, registry_path) =
                         revoked_win
                             .app
-                            .read_with(cx, |app, cx| {
-                                app.persist_cloud_hosts_registry();
-                                (
-                                    app.bots_count,
-                                    app.bots_pane.read(cx).bots().len(),
-                                    app.inbox_pane.read(cx).bot_action_error.clone(),
-                                    app.cloud_registry_path.clone(),
-                                )
+                            .update(cx, |app, cx| {
+                                app.persist_cloud_hosts_registry().map(|()| {
+                                    (
+                                        app.bots_count,
+                                        app.bots_pane.read(cx).bots().len(),
+                                        app.inbox_pane.read(cx).bot_action_error.clone(),
+                                        app.cloud_registry_path.clone(),
+                                    )
+                                })
                             })
-                            .map_err(|e| format!("read revoked window state: {e}"))?;
+                            .map_err(|e| format!("read revoked window state: {e}"))?
+                            .map_err(|e| format!("persist cloud-hosts.json: {e}"))?;
                     revoked_win.shutdown(cx);
                     effects.window_lifecycle_transitions += 2;
                     effects.accessibility_checks += 1;
@@ -2460,6 +2462,162 @@ impl RealJourneyHarness {
     }
 }
 
+async fn run_cloud_host_registry_journey(
+    cx: &mut AsyncApp,
+    primary_win: &LiveGpuiWindow,
+    client_home: &Path,
+) -> Result<(), String> {
+    use std::fs;
+    let reg_path = client_home.join("cloud-hosts.json");
+    let original_bytes = fs::read(&reg_path).ok();
+    fs::create_dir_all(client_home).map_err(|e| format!("mkdir client_home: {e}"))?;
+
+    let valid_json = r#"{
+        "activeTarget": "local",
+        "hosts": [
+            {
+                "id": "aws-seoul",
+                "label": "AWS 서울",
+                "destination": "afdesk@100.64.10.1",
+                "provider": "aws",
+                "region": "ap-northeast-2",
+                "accountOrProject": "123456789012"
+            },
+            {
+                "id": "home-linux",
+                "label": "집 리눅스",
+                "destination": "ops@100.64.10.2",
+                "provider": "linux-host"
+            },
+            {
+                "id": "home-mac-mini",
+                "label": "Mac Mini",
+                "destination": "ops@100.64.10.3",
+                "provider": "macos-host"
+            }
+        ]
+    }"#;
+    fs::write(&reg_path, valid_json).map_err(|e| format!("write valid cloud-hosts.json: {e}"))?;
+
+    let app = primary_win.app.clone();
+    let result = primary_win
+        .handle
+        .update(cx, |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.reload_cloud_hosts_registry();
+                if this.cloud_hosts_load_error.is_some() {
+                    return Err("expected valid non-GCP registry to clear load error".to_owned());
+                }
+                if this.cloud_hosts_registry.hosts.len() != 3 {
+                    return Err(format!(
+                        "expected 3 hosts, found {}",
+                        this.cloud_hosts_registry.hosts.len()
+                    ));
+                }
+                let linux = this
+                    .cloud_hosts_registry
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == "home-linux")
+                    .ok_or_else(|| "missing home-linux profile".to_owned())?
+                    .clone();
+                if linux.subtitle() != "ops@100.64.10.2 · Linux" {
+                    return Err(format!("unexpected linux subtitle: {}", linux.subtitle()));
+                }
+                let macos = this
+                    .cloud_hosts_registry
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == "home-mac-mini")
+                    .ok_or_else(|| "missing home-mac-mini profile".to_owned())?;
+                if macos.subtitle() != "ops@100.64.10.3 · macOS" {
+                    return Err(format!("unexpected macos subtitle: {}", macos.subtitle()));
+                }
+                let aws = this
+                    .cloud_hosts_registry
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == "aws-seoul")
+                    .ok_or_else(|| "missing aws-seoul profile".to_owned())?;
+                if aws.subtitle() != "afdesk@100.64.10.1 · ap-northeast-2 · 123456789012" {
+                    return Err(format!("unexpected aws subtitle: {}", aws.subtitle()));
+                }
+
+                let corrupt = "{ broken";
+                fs::write(&reg_path, corrupt).map_err(|e| format!("write corrupt json: {e}"))?;
+                this.reload_cloud_hosts_registry();
+                if this.cloud_hosts_load_error.is_none() {
+                    return Err(
+                        "expected corrupt registry to set cloud_hosts_load_error".to_owned()
+                    );
+                }
+                match &this.action_notice {
+                    Some((msg, true)) if msg.contains("cloud-hosts.json") => {}
+                    other => {
+                        return Err(format!(
+                            "expected error action_notice mentioning cloud-hosts.json, got {other:?}"
+                        ));
+                    }
+                }
+
+                this.switch_to_local_target(cx);
+                let after_local = fs::read_to_string(&reg_path)
+                    .map_err(|e| format!("read after local switch: {e}"))?;
+                if after_local != corrupt {
+                    return Err(
+                        "switch_to_local_target overwrote corrupt cloud-hosts.json".to_owned()
+                    );
+                }
+                if !matches!(this.action_notice, Some((_, true))) {
+                    return Err("switch_to_local_target cleared error action_notice".to_owned());
+                }
+
+                this.switch_to_cloud_profile(linux, cx);
+                let after_cloud = fs::read_to_string(&reg_path)
+                    .map_err(|e| format!("read after cloud switch: {e}"))?;
+                if after_cloud != corrupt {
+                    return Err(
+                        "switch_to_cloud_profile overwrote corrupt cloud-hosts.json".to_owned()
+                    );
+                }
+                if !matches!(this.action_notice, Some((_, true))) {
+                    return Err("switch_to_cloud_profile cleared error action_notice".to_owned());
+                }
+
+                if this.persist_cloud_hosts_registry().is_ok() {
+                    return Err(
+                        "persist_cloud_hosts_registry should fail on corrupt file".to_owned()
+                    );
+                }
+                let after_persist = fs::read_to_string(&reg_path)
+                    .map_err(|e| format!("read after persist attempt: {e}"))?;
+                if after_persist != corrupt {
+                    return Err(
+                        "persist_cloud_hosts_registry overwrote corrupt cloud-hosts.json"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            })
+        })
+        .map_err(|e| format!("cloud host registry journey update: {e}"))?;
+
+    match &original_bytes {
+        Some(bytes) => {
+            fs::write(&reg_path, bytes).map_err(|e| format!("restore cloud-hosts.json: {e}"))?;
+        }
+        None => {
+            let _ = fs::remove_file(&reg_path);
+        }
+    }
+    let _ = primary_win.handle.update(cx, |_, _, cx| {
+        app.update(cx, |this, _| {
+            this.reload_cloud_hosts_registry();
+        })
+    });
+    result
+}
+
 async fn run_all_journeys(
     cx: &mut AsyncApp,
     server: Arc<Mutex<Option<IsolatedRealServer>>>,
@@ -2508,6 +2666,7 @@ async fn run_all_journeys(
         .update(|cx| LiveGpuiWindow::open(cx, &rt_init, owner_client, &client_home, 1440.0, 900.0))
         .map_err(|e| format!("open primary window: {e}"))??;
     hydrate_window_bots(cx, &primary_win, initial_bots, None).await?;
+    run_cloud_host_registry_journey(cx, &primary_win, &client_home).await?;
 
     let mut harness = RealJourneyHarness {
         server,

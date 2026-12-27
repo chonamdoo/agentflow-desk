@@ -170,9 +170,9 @@ use crate::cli::{
     check_current_process_worktree_guard,
 };
 use crate::cloud_targets::{
-    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry,
-    EMPTY_REMOTE_HOSTS_MESSAGE, apply_saved_startup_target, load_registry, resolve_registry_path,
-    save_registry_atomic,
+    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry, EMPTY_REMOTE_HOSTS_MESSAGE,
+    RegistryLoadOutcome, apply_saved_startup_target, load_registry_checked, resolve_registry_path,
+    save_registry_atomic, uses_saved_startup_target,
 };
 use crate::composer::ComposerBuffer;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
@@ -2639,6 +2639,7 @@ pub struct DeskApp {
     connection_mode: ConnectionMode,
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
+    cloud_hosts_load_error: Option<String>,
     show_target_switcher_menu: bool,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
@@ -2927,22 +2928,104 @@ impl DeskApp {
 
     fn reload_cloud_hosts_registry(&mut self) {
         if let Some(path) = &self.cloud_registry_path {
-            match load_registry(path) {
-                Ok(registry) => {
+            match load_registry_checked(path) {
+                RegistryLoadOutcome::Loaded(registry) => {
                     self.cloud_hosts_registry = registry;
+                    let prev_err = self.cloud_hosts_load_error.take();
+                    if let Some(prev) = prev_err
+                        && self.action_notice.as_ref().is_some_and(|(m, _)| m == &prev)
+                    {
+                        self.action_notice = None;
+                    }
                 }
-                Err(err) => {
-                    self.action_notice =
-                        Some((format!("호스트 목록을 읽지 못했습니다: {err}"), true));
+                RegistryLoadOutcome::NotFound => {
+                    self.cloud_hosts_registry = CloudHostsRegistry::default();
+                    let prev_err = self.cloud_hosts_load_error.take();
+                    if let Some(prev) = prev_err
+                        && self.action_notice.as_ref().is_some_and(|(m, _)| m == &prev)
+                    {
+                        self.action_notice = None;
+                    }
+                }
+                RegistryLoadOutcome::Failed { path, reason } => {
+                    let msg = format!(
+                        "호스트 목록을 읽지 못했습니다 ({}): {reason}",
+                        path.display()
+                    );
+                    self.cloud_hosts_load_error = Some(msg.clone());
+                    self.action_notice = Some((msg, true));
                 }
             }
         }
     }
 
-    fn persist_cloud_hosts_registry(&self) {
-        if let Some(path) = &self.cloud_registry_path {
-            let _ = save_registry_atomic(path, &self.cloud_hosts_registry);
+    fn persist_cloud_hosts_registry(&mut self) -> anyhow::Result<()> {
+        let Some(path) = self.cloud_registry_path.clone() else {
+            return Ok(());
+        };
+        if let RegistryLoadOutcome::Failed {
+            path: failed_path,
+            reason,
+        } = load_registry_checked(&path)
+        {
+            let msg = format!(
+                "호스트 목록을 읽지 못해 저장을 거부했습니다 ({}): {reason}",
+                failed_path.display()
+            );
+            self.cloud_hosts_load_error = Some(msg.clone());
+            anyhow::bail!("{msg}");
         }
+        if let Some(prev_err) = self.cloud_hosts_load_error.clone() {
+            anyhow::bail!("호스트 목록을 다시 불러온 뒤 저장해 주세요: {prev_err}");
+        }
+        save_registry_atomic(&path, &self.cloud_hosts_registry)
+    }
+
+    fn retry_from_server_error(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_hosts_load_error.is_some() {
+            self.reload_cloud_hosts_registry();
+            if let Some(err) = self.cloud_hosts_load_error.clone() {
+                self.server_error = Some(err);
+                cx.notify();
+                return;
+            }
+            if let Some(reg_path) = &self.cloud_registry_path
+                && uses_saved_startup_target(&self.args)
+            {
+                let mut candidate_args = self.args.clone();
+                match apply_saved_startup_target(&mut candidate_args, &self.cloud_hosts_registry) {
+                    Ok(true) => {
+                        if let Err(err) = candidate_args.validate_mode() {
+                            let msg = format!(
+                                "호스트 목록을 적용하지 못했습니다 ({}): {err}",
+                                reg_path.display()
+                            );
+                            self.server_error = Some(msg);
+                            cx.notify();
+                            return;
+                        }
+                        self.server_error = None;
+                        self.args = candidate_args;
+                        self.start_remote_attach_retry(cx);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        let msg = format!(
+                            "호스트 목록을 읽지 못했습니다 ({}): {err}",
+                            reg_path.display()
+                        );
+                        self.cloud_hosts_load_error = Some(msg.clone());
+                        self.server_error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        self.server_error = None;
+        self.backend.retry_discovery(self.args.clone());
+        cx.notify();
     }
 
     fn is_cloud_target_selected(&self) -> bool {
@@ -2990,12 +3073,18 @@ impl DeskApp {
                 return;
             }
         }
+        let prev_active_target = self.cloud_hosts_registry.active_target.clone();
+        self.cloud_hosts_registry.set_active_local();
+        if let Err(err) = self.persist_cloud_hosts_registry() {
+            self.cloud_hosts_registry.active_target = prev_active_target;
+            self.action_notice = Some((err.to_string(), true));
+            cx.notify();
+            return;
+        }
         self.remote_attach_attempt_gen
             .fetch_add(1, Ordering::AcqRel);
         self.remote_attach_progress = None;
         self.args = candidate_args.clone();
-        self.cloud_hosts_registry.set_active_local();
-        self.persist_cloud_hosts_registry();
         self.connection_mode = ConnectionMode::Local {
             is_standalone: false,
             identity: None,
@@ -3029,9 +3118,15 @@ impl DeskApp {
             cx.notify();
             return;
         }
-        self.args = candidate_args;
+        let prev_active_target = self.cloud_hosts_registry.active_target.clone();
         self.cloud_hosts_registry.set_active_cloud(&profile.id);
-        self.persist_cloud_hosts_registry();
+        if let Err(err) = self.persist_cloud_hosts_registry() {
+            self.cloud_hosts_registry.active_target = prev_active_target;
+            self.action_notice = Some((err.to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.args = candidate_args;
         self.surface_state.forget_host_restart();
         self.action_notice = None;
         let backend = self.backend.clone();
@@ -3276,9 +3371,13 @@ impl DeskApp {
                             gcp_project: None,
                             instance_name: None,
                         };
+                        let prev_registry = this.cloud_hosts_registry.clone();
                         this.cloud_hosts_registry.upsert_profile(profile);
                         this.cloud_hosts_registry.set_active_cloud("cloud-default");
-                        this.persist_cloud_hosts_registry();
+                        if let Err(err) = this.persist_cloud_hosts_registry() {
+                            this.cloud_hosts_registry = prev_registry;
+                            this.action_notice = Some((err.to_string(), true));
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -5786,17 +5885,18 @@ impl DeskApp {
             this.sync_display_lang(cx);
         });
         let cloud_registry_path = resolve_registry_path(args.home.as_deref());
-        let (cloud_hosts_registry, cloud_hosts_error) = match cloud_registry_path
-            .as_deref()
-            .map(load_registry)
-        {
-            Some(Ok(registry)) => (registry, None),
-            Some(Err(err)) => (
-                CloudHostsRegistry::default(),
-                Some((format!("호스트 목록을 읽지 못했습니다: {err}"), true)),
-            ),
-            None => (CloudHostsRegistry::default(), None),
-        };
+        let (cloud_hosts_registry, cloud_hosts_load_error) =
+            match cloud_registry_path.as_deref().map(load_registry_checked) {
+                Some(RegistryLoadOutcome::Loaded(registry)) => (registry, None),
+                Some(RegistryLoadOutcome::NotFound) | None => (CloudHostsRegistry::default(), None),
+                Some(RegistryLoadOutcome::Failed { path, reason }) => (
+                    CloudHostsRegistry::default(),
+                    Some(format!(
+                        "호스트 목록을 읽지 못했습니다 ({}): {reason}",
+                        path.display()
+                    )),
+                ),
+            };
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5820,6 +5920,7 @@ impl DeskApp {
             connection_mode: initial_connection_mode,
             cloud_registry_path,
             cloud_hosts_registry,
+            cloud_hosts_load_error: cloud_hosts_load_error.clone(),
             show_target_switcher_menu: false,
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
@@ -6011,7 +6112,7 @@ impl DeskApp {
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
-            action_notice: cloud_hosts_error,
+            action_notice: cloud_hosts_load_error.map(|msg| (msg, true)),
             pending_bot_composer_prefill: None,
             pending_new_project_starter: None,
             thread_pending_questions: Vec::new(),
@@ -10374,8 +10475,7 @@ impl DeskApp {
                 {
                     self.start_remote_attach_retry(cx);
                 } else {
-                    self.backend.retry_discovery(self.args.clone());
-                    cx.notify();
+                    self.retry_from_server_error(cx);
                 }
             }
             BackendMsg::SwitchToLocalTarget => {
@@ -20408,10 +20508,20 @@ impl DeskApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(danger_fg)
-                            .child(format!(
-                                "Nara 서버 연결 오류: {}",
-                                crate::banners::format_connection_error_ko(err)
-                            )),
+                            .child(
+                                if self
+                                    .cloud_hosts_load_error
+                                    .as_deref()
+                                    .is_some_and(|reg_err| reg_err == err)
+                                {
+                                    err.to_string()
+                                } else {
+                                    format!(
+                                        "Nara 서버 연결 오류: {}",
+                                        crate::banners::format_connection_error_ko(err)
+                                    )
+                                },
+                            ),
                     ),
             )
             .child(
@@ -20427,9 +20537,7 @@ impl DeskApp {
                     .flex_shrink_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.server_error = None;
-                        this.backend.retry_discovery(this.args.clone());
-                        cx.notify();
+                        this.retry_from_server_error(cx);
                     }))
                     .child("다시 연결"),
             )
@@ -27017,10 +27125,27 @@ pub fn run() -> Result<()> {
         println!("sent={sent}");
         return Ok(());
     }
-    if let Some(reg_path) = resolve_registry_path(args.home.as_deref()) {
-        let startup_reg = load_registry(&reg_path)?;
-        if apply_saved_startup_target(&mut args, &startup_reg) {
-            args.validate_mode()?;
+    let mut startup_registry_error: Option<String> = None;
+    if uses_saved_startup_target(&args)
+        && let Some(reg_path) = resolve_registry_path(args.home.as_deref())
+    {
+        match load_registry_checked(&reg_path) {
+            RegistryLoadOutcome::Loaded(startup_reg) => {
+                if apply_saved_startup_target(&mut args, &startup_reg)? {
+                    args.validate_mode()?;
+                }
+            }
+            RegistryLoadOutcome::NotFound => {}
+            RegistryLoadOutcome::Failed { path, reason } => {
+                let msg = format!(
+                    "호스트 목록을 읽지 못했습니다 ({}): {reason}",
+                    path.display()
+                );
+                if args.bench_report.is_some() {
+                    bail!("{msg}");
+                }
+                startup_registry_error = Some(msg);
+            }
         }
     }
     let runtime = Arc::new(
@@ -27031,13 +27156,6 @@ pub fn run() -> Result<()> {
     );
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
-    let resolved = remote_attach::resolve_startup_with_autostart(
-        &runtime,
-        &args,
-        Some(ui_tx.clone()),
-        |_| {},
-        || resolve_connection_sync(&runtime, &args, Some(ui_tx.clone())),
-    )?;
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         app_started_at,
         args.bench_report.clone(),
@@ -27045,7 +27163,7 @@ pub fn run() -> Result<()> {
     )));
 
     let backend = Arc::new(
-        BackendController::new(runtime, ui_tx)
+        BackendController::new(runtime.clone(), ui_tx.clone())
             .with_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref())),
     );
 
@@ -27062,85 +27180,105 @@ pub fn run() -> Result<()> {
         initial_connection_mode,
         initial_host_mode,
         initial_remote_attach_progress,
-    ) = match resolved {
-        StartupBootstrapOutcome::RemoteConnected(attached) => {
-            bench.lock().expect("bench").mark_auto_discovered(false);
-            backend.set_remote_tunnel(Some(attached.tunnel));
-            let mode = ConnectionMode::Remote {
-                destination: attached.destination,
-                instance_id: attached.instance_id,
-                local_port: attached.local_port,
-            };
-            backend.connect_client_with_mode(attached.client, mode.clone());
-            (None, mode, attached.host_mode, None)
-        }
-        StartupBootstrapOutcome::RemoteFailed(failure) => {
-            if args.bench_report.is_some() {
-                bail!(
-                    "Remote attach failed for {}: {}",
-                    failure.destination,
-                    failure.reason
-                );
+    ) = if let Some(err) = startup_registry_error {
+        (
+            Some(err),
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+            None,
+            None,
+        )
+    } else {
+        let resolved = remote_attach::resolve_startup_with_autostart(
+            &runtime,
+            &args,
+            Some(ui_tx.clone()),
+            |_| {},
+            || resolve_connection_sync(&runtime, &args, Some(ui_tx.clone())),
+        )?;
+        match resolved {
+            StartupBootstrapOutcome::RemoteConnected(attached) => {
+                bench.lock().expect("bench").mark_auto_discovered(false);
+                backend.set_remote_tunnel(Some(attached.tunnel));
+                let mode = ConnectionMode::Remote {
+                    destination: attached.destination,
+                    instance_id: attached.instance_id,
+                    local_port: attached.local_port,
+                };
+                backend.connect_client_with_mode(attached.client, mode.clone());
+                (None, mode, attached.host_mode, None)
             }
-            let destination = failure.destination.clone();
-            let local_port = failure.local_port.unwrap_or(0);
-            let progress = failure.to_progress();
-            (
-                None,
-                ConnectionMode::Remote {
-                    destination,
-                    instance_id: String::new(),
-                    local_port,
-                },
-                None,
-                Some(progress),
-            )
-        }
-        StartupBootstrapOutcome::Local(local_resolved) => match local_resolved {
-            ResolvedConnection::Connected(conn) => {
-                bench
-                    .lock()
-                    .expect("bench")
-                    .mark_auto_discovered(conn.auto_discovered);
-                backend.set_managed_server_supervised(conn.managed_server, args.clone());
-                backend.set_remote_tunnel(conn.remote_tunnel);
-                backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
-                (None, conn.connection_mode, conn.initial_host_mode, None)
-            }
-            ResolvedConnection::DiscoveryFailed { error } => {
+            StartupBootstrapOutcome::RemoteFailed(failure) => {
                 if args.bench_report.is_some() {
-                    bail!("No running Nara server found: {error}");
+                    bail!(
+                        "Remote attach failed for {}: {}",
+                        failure.destination,
+                        failure.reason
+                    );
                 }
-                (
-                    Some(error),
-                    ConnectionMode::Local {
-                        is_standalone: false,
-                        identity: None,
-                    },
-                    None,
-                    None,
-                )
-            }
-            ResolvedConnection::RemoteAttachFailed { destination, error } => {
-                if args.bench_report.is_some() {
-                    bail!("Remote attach failed for {destination}: {error}");
-                }
-                let remote_port = (args.remote_attach_port != 0).then_some(args.remote_attach_port);
-                let progress =
-                    RemoteAttachFailure::from_message(&destination, None, remote_port, error)
-                        .to_progress();
+                let destination = failure.destination.clone();
+                let local_port = failure.local_port.unwrap_or(0);
+                let progress = failure.to_progress();
                 (
                     None,
                     ConnectionMode::Remote {
                         destination,
                         instance_id: String::new(),
-                        local_port: 0,
+                        local_port,
                     },
                     None,
                     Some(progress),
                 )
             }
-        },
+            StartupBootstrapOutcome::Local(local_resolved) => match local_resolved {
+                ResolvedConnection::Connected(conn) => {
+                    bench
+                        .lock()
+                        .expect("bench")
+                        .mark_auto_discovered(conn.auto_discovered);
+                    backend.set_managed_server_supervised(conn.managed_server, args.clone());
+                    backend.set_remote_tunnel(conn.remote_tunnel);
+                    backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
+                    (None, conn.connection_mode, conn.initial_host_mode, None)
+                }
+                ResolvedConnection::DiscoveryFailed { error } => {
+                    if args.bench_report.is_some() {
+                        bail!("No running Nara server found: {error}");
+                    }
+                    (
+                        Some(error),
+                        ConnectionMode::Local {
+                            is_standalone: false,
+                            identity: None,
+                        },
+                        None,
+                        None,
+                    )
+                }
+                ResolvedConnection::RemoteAttachFailed { destination, error } => {
+                    if args.bench_report.is_some() {
+                        bail!("Remote attach failed for {destination}: {error}");
+                    }
+                    let remote_port =
+                        (args.remote_attach_port != 0).then_some(args.remote_attach_port);
+                    let progress =
+                        RemoteAttachFailure::from_message(&destination, None, remote_port, error)
+                            .to_progress();
+                    (
+                        None,
+                        ConnectionMode::Remote {
+                            destination,
+                            instance_id: String::new(),
+                            local_port: 0,
+                        },
+                        None,
+                        Some(progress),
+                    )
+                }
+            },
+        }
     };
 
     let backend_for_quit = backend.clone();
