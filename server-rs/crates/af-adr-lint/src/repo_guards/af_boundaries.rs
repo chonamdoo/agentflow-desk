@@ -17,7 +17,7 @@ use crate::repo_guards::{
     RepoGuardRule as R, RepoGuardRules, read_source_lossy, run_git, walk_dir_skipping,
 };
 use crate::rules::contains_word;
-use crate::text::is_word_start;
+use crate::text::{is_word_start, parallel_flat_map_try};
 
 const WALK_SKIP: &[&str] = &[
     "node_modules",
@@ -169,31 +169,34 @@ fn scan_dir(
 ) -> Result<(), String> {
     let mut files = Vec::new();
     walk_dir_skipping(walk_root, rel_base, WALK_SKIP, &mut files)?;
-    for (full, rel) in files {
-        let (l, is_test) = (
-            app_rel(&rel),
-            rel.contains(".test.") || rel.contains(".spec."),
-        );
-        let is_js = matches!(Language::from_path(l), Some(Language::TsJs { .. }));
-        let allow = has_item(ALLOWED_FILES, l)
-            || l.split('/')
-                .any(|s| has_item("test|tests|e2e|__tests__", s));
-        if l.ends_with(".d.ts")
-            || l.ends_with(".d.mts")
-            || !is_js
-            || staged.is_some_and(|s| !s.contains(&rel))
-            || (!is_test && allow)
-        {
-            continue;
-        }
-        if let Some(src) = read_source_lossy(&full)? {
+    let targets: Vec<_> = files
+        .into_iter()
+        .filter(|(_, rel)| {
+            let l = app_rel(rel);
+            let is_test = rel.contains(".test.") || rel.contains(".spec.");
+            let is_js = matches!(Language::from_path(l), Some(Language::TsJs { .. }));
+            let allow = has_item(ALLOWED_FILES, l)
+                || l.split('/')
+                    .any(|s| has_item("test|tests|e2e|__tests__", s));
+            !(l.ends_with(".d.ts")
+                || l.ends_with(".d.mts")
+                || !is_js
+                || staged.is_some_and(|s| !s.contains(rel))
+                || (!is_test && allow))
+        })
+        .collect();
+    let found = parallel_flat_map_try(&targets, 16, |(full, rel), local| {
+        let is_test = rel.contains(".test.") || rel.contains(".spec.");
+        if let Some(src) = read_source_lossy(full)? {
             if is_test {
-                scan_test_hygiene_with_rules(&src, &rel, rules, out);
+                scan_test_hygiene_with_rules(&src, rel, rules, local);
             } else {
-                scan_af_boundaries_source(&rel, &src, rules, out);
+                scan_af_boundaries_source(rel, &src, rules, local);
             }
         }
-    }
+        Ok(())
+    })?;
+    out.extend(found);
     Ok(())
 }
 

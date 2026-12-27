@@ -436,6 +436,16 @@ pub fn load_source_tree_rs_files(
     out
 }
 
+pub(crate) fn load_git_batch_blobs_map(
+    repo_root: &Path,
+    rev_prefix: &str,
+    paths: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    load_git_batch_blobs(repo_root, rev_prefix, paths, false, &mut out);
+    out
+}
+
 fn load_git_batch_blobs(
     repo_root: &Path,
     rev_prefix: &str,

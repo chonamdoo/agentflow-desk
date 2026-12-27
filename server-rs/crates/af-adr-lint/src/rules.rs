@@ -24,6 +24,7 @@ mod provider_names;
 mod server_test_time;
 mod unrun_tests;
 
+pub(crate) use doc_refs::check_doc_refs_repo_with_tracked;
 pub use doc_refs::{
     DOC_REFS_LIST, DOC_REFS_RULE, DOC_REFS_RULE_SOURCE, DocRefFinding, DocReference,
     check_doc_refs_list_diff, check_doc_refs_repo, check_doc_refs_state, code_spans,
@@ -32,6 +33,7 @@ pub use doc_refs::{
 };
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;
+pub(crate) use provider_names::check_provider_names_repo_with_tracked;
 pub use provider_names::{
     PROVIDER_NAMES_LIST, PROVIDER_NAMES_RULE, PROVIDER_NAMES_RULE_SOURCE, PROVIDER_REGISTRY_SOURCE,
     check_provider_names_list_diff, check_provider_names_repo, render_provider_names_pending,
@@ -76,7 +78,18 @@ pub fn check_file_diff(
         .and_then(|n| n.to_str())
         .unwrap_or("");
 
-    if let Some(src) = content {
+    let is_manifest_or_special = file_name == "Cargo.toml"
+        || path.ends_with(".css")
+        || is_android_strings_xml(path)
+        || path.ends_with(".py")
+        || path.ends_with(".html")
+        || path.ends_with(".htm");
+    let language = (!is_manifest_or_special)
+        .then(|| Language::from_path(path))
+        .flatten();
+    if let Some(src) = content
+        && language.is_none()
+    {
         crate::repo_guards::bot_walls::scan_changed_file_for_bot_walls(path, src, violations);
     }
 
@@ -111,13 +124,19 @@ pub fn check_file_diff(
 
     crate::w7b1_ratchets::check_capability_not_built_diff(file_diff, content, violations);
 
-    let Some(language) = Language::from_path(path) else {
+    let Some(language) = language else {
         return;
     };
     let Some(src) = content else {
         return;
     };
     let lexed = lex_source(language, src);
+    crate::repo_guards::bot_walls::scan_changed_file_for_bot_walls_with_lex(
+        path,
+        src,
+        Some(&lexed),
+        violations,
+    );
 
     check_comments_and_doc_attrs(path, &lexed, &added_lines, violations);
 

@@ -10,12 +10,14 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 use crate::Violation;
 use crate::repo_guards::af_boundaries::scan_af_boundaries_in_repo;
 use crate::repo_guards::anti_slop::{find_unreferenced_internal_exports, scan_anti_slop_source};
 use crate::repo_guards::bot_walls::scan_bot_walls_in_repo;
 use crate::repo_guards::skill_parity::check_skill_catalog_parity;
+use crate::text::parallel_flat_map_try;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoGuardRule {
@@ -191,127 +193,251 @@ pub fn check_repo_guards(
         (merge_base, changed, BTreeSet::new())
     };
 
-    let mut files = Vec::new();
-    for sub in ["app", "crates", "extensions"] {
-        let dir = config.repo_root.join(sub);
-        if dir.is_dir() {
-            walk_dir(&dir, &config.repo_root, &mut files)?;
-        }
-    }
-
-    let (mut all_sources, mut strict_sources, mut base_sources) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for (full, rel) in files {
-        if !is_checked_code_ext(&rel) {
-            continue;
-        }
-        let Some(source) = read_source_lossy(&full)? else {
-            continue;
-        };
-        all_sources.insert(rel.clone(), source.clone());
-        if config.staged_only && !staged_set.contains(&rel) {
-            continue;
-        }
-        let strict = changed_set.contains(&rel);
-        if strict {
-            strict_sources.insert(rel.clone(), source.clone());
-            if let Ok(base_text) =
-                run_git(&config.repo_root, &["show", &format!("{base_ref}:{rel}")])
+    let (
+        main_anti_slop,
+        server_anti_slop,
+        af_res,
+        desk_dep_res,
+        bot_res,
+        skill_res,
+        cap_res,
+        g3_res,
+        class_ab_res,
+        ui_anti_slop,
+    ) = thread::scope(|scope| {
+        let base_ref_ref = base_ref.as_str();
+        let changed_ref = &changed_set;
+        let staged_ref = &staged_set;
+        let main_h = scope.spawn(move || -> Result<Vec<Violation>, String> {
+            let mut local_violations = Vec::new();
+            let mut files = Vec::new();
+            for sub in ["app", "crates", "extensions"] {
+                let dir = config.repo_root.join(sub);
+                if dir.is_dir() {
+                    walk_dir(&dir, &config.repo_root, &mut files)?;
+                }
+            }
+            let code_files: Vec<_> = files
+                .into_iter()
+                .filter(|(_, rel)| is_checked_code_ext(rel))
+                .collect();
+            let need_all_sources = config
+                .rules
+                .is_enabled(RepoGuardRule::NoUnreferencedInternalExport)
+                && code_files.iter().any(|(_, rel)| {
+                    (!config.staged_only || staged_ref.contains(rel)) && changed_ref.contains(rel)
+                });
+            let entries = parallel_flat_map_try(&code_files, 16, |(full, rel), out| {
+                let is_staged = !config.staged_only || staged_ref.contains(rel);
+                if !need_all_sources && !is_staged {
+                    return Ok(());
+                }
+                let Some(source) = read_source_lossy(full)? else {
+                    return Ok(());
+                };
+                let mut file_violations = Vec::new();
+                let mut strict_entry = None;
+                let mut base_entry = None;
+                if is_staged {
+                    let strict = changed_ref.contains(rel);
+                    if strict && need_all_sources {
+                        strict_entry = Some((rel.clone(), source.clone()));
+                        if let Ok(base_text) = run_git(
+                            &config.repo_root,
+                            &["show", &format!("{base_ref_ref}:{rel}")],
+                        ) {
+                            base_entry = Some((rel.clone(), base_text));
+                        }
+                    }
+                    scan_anti_slop_source(
+                        rel,
+                        &source,
+                        strict,
+                        &config.rules,
+                        &mut file_violations,
+                    );
+                }
+                let all_entry = need_all_sources.then(|| (rel.clone(), source));
+                out.push((all_entry, strict_entry, base_entry, file_violations));
+                Ok(())
+            })?;
+            let (mut all_sources, mut strict_sources, mut base_sources) =
+                (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+            for (all_entry, strict_entry, base_entry, file_violations) in entries {
+                if let Some((k, v)) = all_entry {
+                    all_sources.insert(k, v);
+                }
+                if let Some((k, v)) = strict_entry {
+                    strict_sources.insert(k, v);
+                }
+                if let Some((k, v)) = base_entry {
+                    base_sources.insert(k, v);
+                }
+                local_violations.extend(file_violations);
+            }
+            if config
+                .rules
+                .is_enabled(RepoGuardRule::NoUnreferencedInternalExport)
+                && !strict_sources.is_empty()
             {
-                base_sources.insert(rel.clone(), base_text);
+                find_unreferenced_internal_exports(
+                    &strict_sources,
+                    &all_sources,
+                    &base_sources,
+                    &mut local_violations,
+                );
             }
-        }
-        scan_anti_slop_source(&rel, &source, strict, &config.rules, violations);
-    }
+            Ok(local_violations)
+        });
 
-    let server_rs_dir = config.repo_root.join("server-rs");
-    if server_rs_dir.is_dir() {
-        let mut rs_files = Vec::new();
-        walk_dir(&server_rs_dir, &config.repo_root, &mut rs_files)?;
-        for (full, rel) in rs_files {
-            if !rel.ends_with(".rs") || (config.staged_only && !staged_set.contains(&rel)) {
-                continue;
+        let server_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut local = Vec::new();
+            let server_rs_dir = config.repo_root.join("server-rs");
+            if server_rs_dir.is_dir() {
+                let mut rs_files = Vec::new();
+                walk_dir(&server_rs_dir, &config.repo_root, &mut rs_files)?;
+                let targets: Vec<_> = rs_files
+                    .into_iter()
+                    .filter(|(_, rel)| {
+                        rel.ends_with(".rs") && (!config.staged_only || staged_ref.contains(rel))
+                    })
+                    .collect();
+                local = parallel_flat_map_try(&targets, 16, |(full, rel), out| {
+                    if let Some(source) = read_source_lossy(full)? {
+                        scan_anti_slop_source(rel, &source, false, &config.rules, out);
+                    }
+                    Ok(())
+                })?;
             }
-            if let Some(source) = read_source_lossy(&full)? {
-                scan_anti_slop_source(&rel, &source, false, &config.rules, violations);
+            Ok(local)
+        });
+
+        let af_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut local = Vec::new();
+            scan_af_boundaries_in_repo(
+                &config.repo_root,
+                config.staged_only.then_some(staged_ref),
+                &config.rules,
+                &mut local,
+            )?;
+            Ok(local)
+        });
+
+        let desk_dep_h = scope.spawn(|| -> Vec<Violation> {
+            let mut local = Vec::new();
+            if config
+                .rules
+                .is_enabled(RepoGuardRule::NoServerRsToDeskGpuiDep)
+            {
+                crate::manifests::check_server_rs_no_desk_gpui_deps(&config.repo_root, &mut local);
             }
-        }
-    }
+            local
+        });
 
-    if config
-        .rules
-        .is_enabled(RepoGuardRule::NoUnreferencedInternalExport)
-    {
-        find_unreferenced_internal_exports(
-            &strict_sources,
-            &all_sources,
-            &base_sources,
-            violations,
-        );
-    }
+        let bot_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut local = Vec::new();
+            scan_bot_walls_in_repo(
+                &config.repo_root,
+                config.staged_only,
+                staged_ref,
+                &config.rules,
+                &mut local,
+            )?;
+            Ok(local)
+        });
 
-    scan_af_boundaries_in_repo(
-        &config.repo_root,
-        config.staged_only.then_some(&staged_set),
-        &config.rules,
-        violations,
-    )?;
+        let skill_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut local = Vec::new();
+            check_skill_catalog_parity(&config.repo_root, &config.rules, &mut local)?;
+            Ok(local)
+        });
 
-    if config
-        .rules
-        .is_enabled(RepoGuardRule::NoServerRsToDeskGpuiDep)
-    {
-        crate::manifests::check_server_rs_no_desk_gpui_deps(&config.repo_root, violations);
-    }
-
-    scan_bot_walls_in_repo(
-        &config.repo_root,
-        config.staged_only,
-        &staged_set,
-        &config.rules,
-        violations,
-    )?;
-
-    check_skill_catalog_parity(&config.repo_root, &config.rules, violations)?;
-
-    if config.rules.is_enabled(RepoGuardRule::NoCapabilityNotBuilt) {
-        crate::w7b1_ratchets::check_capability_not_built_repo(
-            &config.repo_root,
-            RepoGuardRule::NoCapabilityNotBuilt.as_str(),
-            violations,
-        )?;
-    }
-
-    if config.rules.is_enabled(RepoGuardRule::NoG3SettingsPending) {
-        crate::w7b1_ratchets::check_pending_file_zero(
-            &config.repo_root,
-            crate::w7b1_ratchets::G3_PENDING_PATH,
-            RepoGuardRule::NoG3SettingsPending.as_str(),
-            false,
-            violations,
-        );
-    }
-
-    if config.rules.is_enabled(RepoGuardRule::ClassABBoundary) {
-        crate::w7b1_ratchets::check_class_ab_repo_isolation(&config.repo_root, violations)?;
-    }
-
-    for sub in ["experiments/desk-gpui", "mobile"] {
-        let dir = config.repo_root.join(sub);
-        if !dir.is_dir() {
-            continue;
-        }
-        let mut ui_files = Vec::new();
-        walk_dir(&dir, &config.repo_root, &mut ui_files)?;
-        for (full, rel) in ui_files {
-            if !is_checked_code_ext(&rel) || (config.staged_only && !staged_set.contains(&rel)) {
-                continue;
+        let cap_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut local = Vec::new();
+            if config.rules.is_enabled(RepoGuardRule::NoCapabilityNotBuilt) {
+                crate::w7b1_ratchets::check_capability_not_built_repo(
+                    &config.repo_root,
+                    RepoGuardRule::NoCapabilityNotBuilt.as_str(),
+                    &mut local,
+                )?;
             }
-            if let Some(source) = read_source_lossy(&full)? {
-                scan_anti_slop_source(&rel, &source, false, &config.rules, violations);
+            Ok(local)
+        });
+
+        let g3_h = scope.spawn(|| -> Vec<Violation> {
+            let mut local = Vec::new();
+            if config.rules.is_enabled(RepoGuardRule::NoG3SettingsPending) {
+                crate::w7b1_ratchets::check_pending_file_zero(
+                    &config.repo_root,
+                    crate::w7b1_ratchets::G3_PENDING_PATH,
+                    RepoGuardRule::NoG3SettingsPending.as_str(),
+                    false,
+                    &mut local,
+                );
             }
-        }
-    }
+            local
+        });
+
+        let class_ab_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut local = Vec::new();
+            if config.rules.is_enabled(RepoGuardRule::ClassABBoundary) {
+                crate::w7b1_ratchets::check_class_ab_repo_isolation(&config.repo_root, &mut local)?;
+            }
+            Ok(local)
+        });
+
+        let ui_h = scope.spawn(|| -> Result<Vec<Violation>, String> {
+            let mut targets = Vec::new();
+            for sub in ["experiments/desk-gpui", "mobile"] {
+                let dir = config.repo_root.join(sub);
+                if !dir.is_dir() {
+                    continue;
+                }
+                let mut ui_files = Vec::new();
+                walk_dir(&dir, &config.repo_root, &mut ui_files)?;
+                targets.extend(ui_files.into_iter().filter(|(_, rel)| {
+                    is_checked_code_ext(rel) && (!config.staged_only || staged_ref.contains(rel))
+                }));
+            }
+            parallel_flat_map_try(&targets, 16, |(full, rel), out| {
+                if let Some(source) = read_source_lossy(full)? {
+                    scan_anti_slop_source(rel, &source, false, &config.rules, out);
+                }
+                Ok(())
+            })
+        });
+
+        let join_err = |h: thread::ScopedJoinHandle<'_, Result<Vec<Violation>, String>>| {
+            h.join()
+                .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+        };
+        let join_ok =
+            |h: thread::ScopedJoinHandle<'_, Vec<Violation>>| h.join().unwrap_or_default();
+
+        (
+            join_err(main_h),
+            join_err(server_h),
+            join_err(af_h),
+            join_ok(desk_dep_h),
+            join_err(bot_h),
+            join_err(skill_h),
+            join_err(cap_h),
+            join_ok(g3_h),
+            join_err(class_ab_h),
+            join_err(ui_h),
+        )
+    });
+
+    violations.extend(main_anti_slop?);
+    violations.extend(server_anti_slop?);
+    violations.extend(af_res?);
+    violations.extend(desk_dep_res);
+    violations.extend(bot_res?);
+    violations.extend(skill_res?);
+    violations.extend(cap_res?);
+    violations.extend(g3_res);
+    violations.extend(class_ab_res?);
+    violations.extend(ui_anti_slop?);
 
     Ok(())
 }

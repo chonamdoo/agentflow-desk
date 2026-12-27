@@ -13,7 +13,7 @@ use crate::repo_guards::ts_tok::{
 use crate::repo_guards::{
     RepoGuardRule as R, RepoGuardRules, read_source_lossy, walk_dir_skipping,
 };
-use crate::text::{is_word_end, is_word_start};
+use crate::text::{is_word_end, is_word_start, parallel_flat_map_try};
 
 pub const BANNED_WEB_WALL_PACKAGES: &[&str] = &[
     "puppeteer-extra-plugin-stealth",
@@ -248,12 +248,28 @@ fn rust_needs_bot_wall_lex(source: &str) -> bool {
 }
 
 pub fn scan_rust_source_for_bot_walls(source: &str, rel: &str, out: &mut Vec<Violation>) {
+    scan_rust_source_for_bot_walls_with_lex(source, rel, None, out);
+}
+
+pub(crate) fn scan_rust_source_for_bot_walls_with_lex(
+    source: &str,
+    rel: &str,
+    prelexed: Option<&LexedFile>,
+    out: &mut Vec<Violation>,
+) {
     if rel == SELF_RUST_FILE || !rust_needs_bot_wall_lex(source) {
         return;
     }
-    let lex = lex_source(Language::Rust, source);
+    let owned_lex;
+    let lex = match prelexed {
+        Some(existing) => existing,
+        None => {
+            owned_lex = lex_source(Language::Rust, source);
+            &owned_lex
+        }
+    };
     let mut seen = BTreeSet::new();
-    scan_rust_banned_imports(&lex, rel, &mut seen, out);
+    scan_rust_banned_imports(lex, rel, &mut seen, out);
     let (mut has_excl, mut auto_lines) = (false, Vec::new());
     let mut check_str = |line: usize, text: &str, tag: &str| {
         if lex.is_line_in_test(line) {
@@ -283,7 +299,7 @@ pub fn scan_rust_source_for_bot_walls(source: &str, rel: &str, out: &mut Vec<Vio
     for lit in &lex.strings {
         check_str(lit.start_line, &decode_rust_str(&lit.raw, &lit.value), "");
     }
-    for (line, joined) in collect_rust_concats(&lex) {
+    for (line, joined) in collect_rust_concats(lex) {
         check_str(line, &joined, " in concat!()");
     }
     if has_excl {
@@ -672,14 +688,31 @@ pub fn scan_js_source_for_bot_walls(
     rules: &RepoGuardRules,
     out: &mut Vec<Violation>,
 ) {
+    scan_js_source_for_bot_walls_with_lex(source, rel, rules, None, out);
+}
+
+pub(crate) fn scan_js_source_for_bot_walls_with_lex(
+    source: &str,
+    rel: &str,
+    rules: &RepoGuardRules,
+    prelexed: Option<&LexedFile>,
+    out: &mut Vec<Violation>,
+) {
     let Some(lang @ Language::TsJs { .. }) = Language::from_path(rel) else {
         return;
     };
     if !js_needs_bot_wall_lex(source) {
         return;
     }
-    let lex = lex_source(lang, source);
-    let toks = tokenize_js(&lex);
+    let owned_lex;
+    let lex = match prelexed {
+        Some(existing) => existing,
+        None => {
+            owned_lex = lex_source(lang, source);
+            &owned_lex
+        }
+    };
+    let toks = tokenize_js(lex);
     if rules.is_enabled(R::BotWallsWebDeps) {
         let mut check_imp = |off: usize, spec: &str| {
             if is_banned_web_package(spec) {
@@ -701,8 +734,8 @@ pub fn scan_js_source_for_bot_walls(
                 msg,
             );
         }
-        scan_js_exclude_switches(rel, &lex, &toks, out);
-        scan_js_string_tokens(rel, &lex, &toks, out);
+        scan_js_exclude_switches(rel, lex, &toks, out);
+        scan_js_string_tokens(rel, lex, &toks, out);
     }
 }
 
@@ -1332,7 +1365,16 @@ fn has_skipped_dir(rel: &str, skip: &[&str]) -> bool {
 }
 
 pub(crate) fn scan_changed_file_for_bot_walls(rel: &str, content: &str, out: &mut Vec<Violation>) {
-    scan_file_with_rules(rel, content, &RepoGuardRules::all(), true, out);
+    scan_file_with_rules(rel, content, &RepoGuardRules::all(), true, None, out);
+}
+
+pub(crate) fn scan_changed_file_for_bot_walls_with_lex(
+    rel: &str,
+    content: &str,
+    prelexed: Option<&LexedFile>,
+    out: &mut Vec<Violation>,
+) {
+    scan_file_with_rules(rel, content, &RepoGuardRules::all(), true, prelexed, out);
 }
 
 fn scan_file_with_rules(
@@ -1340,6 +1382,7 @@ fn scan_file_with_rules(
     content: &str,
     rules: &RepoGuardRules,
     check_skip_dirs: bool,
+    prelexed: Option<&LexedFile>,
     out: &mut Vec<Violation>,
 ) {
     let Some(name) = Path::new(rel).file_name().and_then(|n| n.to_str()) else {
@@ -1377,14 +1420,14 @@ fn scan_file_with_rules(
             && rules.is_enabled(R::BotWallsRustCdpInjection)
             && !has_skipped_dir(rel, src_skip) =>
         {
-            scan_rust_source_for_bot_walls(content, rel, out);
+            scan_rust_source_for_bot_walls_with_lex(content, rel, prelexed, out);
         }
         _ if matches!(Language::from_path(rel), Some(Language::TsJs { .. }))
             && (rules.is_enabled(R::BotWallsWebDeps)
                 || rules.is_enabled(R::BotWallsWebStealthScript))
             && !has_skipped_dir(rel, src_skip) =>
         {
-            scan_js_source_for_bot_walls(content, rel, rules, out);
+            scan_js_source_for_bot_walls_with_lex(content, rel, rules, prelexed, out);
         }
         _ => {}
     }
@@ -1405,13 +1448,17 @@ fn walk_matching_sub(
     }
     let mut found = Vec::new();
     walk_dir_skipping(&dir, repo_root, skip_dirs, &mut found)?;
-    for (full, rel) in found {
-        if (!staged_only || staged.contains(&rel))
-            && let Some(s) = read_source_lossy(&full)?
-        {
-            scan_file_with_rules(&rel, &s, rules, false, out);
+    let targets: Vec<_> = found
+        .into_iter()
+        .filter(|(_, rel)| !staged_only || staged.contains(rel))
+        .collect();
+    let scanned = parallel_flat_map_try(&targets, 16, |(full, rel), local| {
+        if let Some(s) = read_source_lossy(full)? {
+            scan_file_with_rules(rel, &s, rules, false, None, local);
         }
-    }
+        Ok(())
+    })?;
+    out.extend(scanned);
     Ok(())
 }
 
@@ -1429,44 +1476,73 @@ pub(crate) fn scan_bot_walls_in_repo(
                 && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
                 && let Some(s) = read_source_lossy(&p)?
             {
-                scan_file_with_rules(top, &s, rules, false, out);
+                scan_file_with_rules(top, &s, rules, false, None, out);
             }
         }
     }
-    if rules.is_enabled(R::BotWallsCargoDeps) || rules.is_enabled(R::BotWallsRustCdpInjection) {
-        let rust_rules = rules
-            .clone()
-            .without(R::BotWallsWebDeps)
-            .without(R::BotWallsWebStealthScript);
-        for sub in ["crates", "server-rs", "experiments", "design", "tools"] {
-            walk_matching_sub(
-                repo_root,
-                sub,
-                MANIFEST_SKIP_DIRS,
-                staged_only,
-                staged,
-                &rust_rules,
-                out,
-            )?;
-        }
-    }
-    if rules.is_enabled(R::BotWallsWebDeps) || rules.is_enabled(R::BotWallsWebStealthScript) {
-        let web_rules = rules
-            .clone()
-            .without(R::BotWallsCargoDeps)
-            .without(R::BotWallsRustCdpInjection);
-        for sub in ["app", "extensions", "tools"] {
-            walk_matching_sub(
-                repo_root,
-                sub,
-                SRC_SKIP_DIRS,
-                staged_only,
-                staged,
-                &web_rules,
-                out,
-            )?;
-        }
-    }
+    let run_rust =
+        rules.is_enabled(R::BotWallsCargoDeps) || rules.is_enabled(R::BotWallsRustCdpInjection);
+    let run_web =
+        rules.is_enabled(R::BotWallsWebDeps) || rules.is_enabled(R::BotWallsWebStealthScript);
+    let (rust_res, web_res) = std::thread::scope(|scope| {
+        let rust_h = run_rust.then(|| {
+            let rust_rules = rules
+                .clone()
+                .without(R::BotWallsWebDeps)
+                .without(R::BotWallsWebStealthScript);
+            scope.spawn(move || -> Result<Vec<Violation>, String> {
+                let mut local = Vec::new();
+                for sub in ["crates", "server-rs", "experiments", "design", "tools"] {
+                    walk_matching_sub(
+                        repo_root,
+                        sub,
+                        MANIFEST_SKIP_DIRS,
+                        staged_only,
+                        staged,
+                        &rust_rules,
+                        &mut local,
+                    )?;
+                }
+                Ok(local)
+            })
+        });
+        let web_h = run_web.then(|| {
+            let web_rules = rules
+                .clone()
+                .without(R::BotWallsCargoDeps)
+                .without(R::BotWallsRustCdpInjection);
+            scope.spawn(move || -> Result<Vec<Violation>, String> {
+                let mut local = Vec::new();
+                for sub in ["app", "extensions", "tools"] {
+                    walk_matching_sub(
+                        repo_root,
+                        sub,
+                        SRC_SKIP_DIRS,
+                        staged_only,
+                        staged,
+                        &web_rules,
+                        &mut local,
+                    )?;
+                }
+                Ok(local)
+            })
+        });
+        let rust_res = rust_h
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+            })
+            .unwrap_or_else(|| Ok(Vec::new()));
+        let web_res = web_h
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+            })
+            .unwrap_or_else(|| Ok(Vec::new()));
+        (rust_res, web_res)
+    });
+    out.extend(rust_res?);
+    out.extend(web_res?);
     Ok(())
 }
 

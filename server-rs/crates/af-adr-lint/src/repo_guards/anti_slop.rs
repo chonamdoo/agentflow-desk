@@ -1,11 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use crate::Violation;
 use crate::lexer::{CommentKind, Language, LexedFile, lex_source};
 use crate::repo_guards::ts_tok::{JsTok, TokKind, is_ident_tok, matching_close, tokenize_js};
 use crate::repo_guards::{RepoGuardRule as R, RepoGuardRules};
 use crate::rules::{contains_brand_term, contains_word};
-use crate::text::{is_word_end, is_word_start};
+use crate::text::{AsciiNeedleSet, contains_ascii_icase, is_word_end, is_word_start};
+
+fn inspiration_needle_set() -> &'static AsciiNeedleSet {
+    static SET: OnceLock<AsciiNeedleSet> = OnceLock::new();
+    SET.get_or_init(|| AsciiNeedleSet::new(INSPIRATION_NAMES.iter().map(|s| s.as_bytes().to_vec())))
+}
 
 const INSPIRATION_NAMES: &[&str] = &[
     "orca", "rakazo", "hermes", "openclaw", "nanoclaw", "goose", "paseo",
@@ -39,19 +45,61 @@ pub fn scan_anti_slop_source(
     violations: &mut Vec<Violation>,
 ) {
     let is_test = is_anti_slop_test_or_fixture(rel_path);
-    let lexed = Language::from_path(rel_path).map(|l| lex_source(l, source));
-    let toks = lexed
-        .as_ref()
-        .and_then(|lex| matches!(lex.language, Language::TsJs { .. }).then(|| tokenize_js(lex)));
+    let lang = Language::from_path(rel_path);
+    let src_bytes = source.as_bytes();
 
-    if !is_test
+    let need_ext = !is_test
         && rules.is_enabled(R::NoStaticExtensionImport)
         && (rel_path.starts_with("app/")
             || rel_path.starts_with("crates/")
             || rel_path.starts_with("server-rs/"))
-        && !rel_path.starts_with("extensions/")
-        && let Some(lex) = lexed.as_ref()
-    {
+        && !rel_path.starts_with("extensions/");
+    let ext_hit = match lang {
+        Some(Language::Rust) => need_ext && source.contains("ext_mcp_"),
+        Some(Language::TsJs { .. }) => {
+            need_ext && (contains_ascii_icase(src_bytes, b"ext-mcp-") || source.contains('\\'))
+        }
+        _ => false,
+    };
+
+    let is_hot = rel_path.ends_with(".hot.ts") || rel_path.ends_with(".hot.tsx");
+    let need_hot = is_hot
+        && matches!(lang, Some(Language::TsJs { .. }))
+        && (rules.is_enabled(R::HotPathNoTimers)
+            || (!is_test && rules.is_enabled(R::HotPathNoPerTickAllocOrSort)));
+
+    let in_p5 = is_p5_scoped_path(rel_path) || strict;
+    let is_ui_inspiration_target = rel_path.starts_with("experiments/desk-gpui/")
+        || (rel_path.starts_with("mobile/")
+            && !rel_path.ends_with(".gradle.kts")
+            && !rel_path.ends_with(".gradle"));
+    let need_insp = !is_test
+        && rules.is_enabled(R::NoInspirationNames)
+        && ((in_p5 && (rel_path.starts_with("app/") || rel_path.starts_with("extensions/")))
+            || is_ui_inspiration_target)
+        && !is_importer_source_allowlist(rel_path);
+    let insp_hit = need_insp && inspiration_needle_set().matches(src_bytes);
+
+    let need_p5_comments = !is_test && in_p5 && rules.is_enabled(R::P5NoSlopCommentsOrEmptyCatch);
+    let need_p5_toks = !is_test
+        && in_p5
+        && matches!(lang, Some(Language::TsJs { .. }))
+        && (rules.is_enabled(R::NoSilentCatch) || rules.is_enabled(R::NoStubOkTrue));
+
+    let lexed = if ext_hit || need_hot || insp_hit || need_p5_comments || need_p5_toks {
+        lang.map(|l| lex_source(l, source))
+    } else {
+        None
+    };
+    let toks = if ext_hit || need_hot || need_p5_toks {
+        lexed
+            .as_ref()
+            .and_then(|lex| matches!(lex.language, Language::TsJs { .. }).then(|| tokenize_js(lex)))
+    } else {
+        None
+    };
+
+    if ext_hit && let Some(lex) = lexed.as_ref() {
         match lex.language {
             Language::Rust => check_rust_static_extension_mod(rel_path, lex, violations),
             Language::TsJs { .. } => {
@@ -63,9 +111,7 @@ pub fn scan_anti_slop_source(
         }
     }
 
-    if (rel_path.ends_with(".hot.ts") || rel_path.ends_with(".hot.tsx"))
-        && let (Some(lex), Some(t)) = (lexed.as_ref(), toks.as_deref())
-    {
+    if need_hot && let (Some(lex), Some(t)) = (lexed.as_ref(), toks.as_deref()) {
         if rules.is_enabled(R::HotPathNoTimers) {
             check_hot_timers(rel_path, lex, t, violations);
         }
@@ -74,18 +120,7 @@ pub fn scan_anti_slop_source(
         }
     }
 
-    let in_p5 = is_p5_scoped_path(rel_path) || strict;
-    let is_ui_inspiration_target = rel_path.starts_with("experiments/desk-gpui/")
-        || (rel_path.starts_with("mobile/")
-            && !rel_path.ends_with(".gradle.kts")
-            && !rel_path.ends_with(".gradle"));
-
-    if !is_test
-        && rules.is_enabled(R::NoInspirationNames)
-        && ((in_p5 && (rel_path.starts_with("app/") || rel_path.starts_with("extensions/")))
-            || is_ui_inspiration_target)
-        && !is_importer_source_allowlist(rel_path)
-    {
+    if insp_hit {
         for (idx, line) in source.lines().enumerate() {
             if lexed
                 .as_ref()
@@ -120,11 +155,10 @@ pub fn scan_anti_slop_source(
         }
     }
 
-    if !is_test
-        && in_p5
+    if (need_p5_comments || need_p5_toks)
         && let Some(lex) = lexed.as_ref()
     {
-        if rules.is_enabled(R::P5NoSlopCommentsOrEmptyCatch) {
+        if need_p5_comments {
             check_slop_comments_and_suppressions(rel_path, lex, violations);
         }
         if let Some(t) = toks.as_deref() {

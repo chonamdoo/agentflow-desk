@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 use std::process::Command;
+use std::sync::RwLock;
 
 use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
+use crate::text::parallel_flat_map;
 
 pub const DOC_REFS_RULE: &str = "doc-ref-shrink-only";
 pub const DOC_REFS_LIST: &str = "tools/doc-ref-pending.txt";
@@ -173,121 +175,88 @@ pub fn is_scanned_doc(path: &str) -> bool {
     in_doc_tree || path == "AGENTS.md" || path.ends_with("/AGENTS.md")
 }
 
-pub struct RepoIndex<'a> {
-    root: &'a Path,
-    tracked: BTreeSet<String>,
-    by_name: BTreeMap<String, Vec<String>>,
-    line_counts: BTreeMap<String, Option<usize>>,
+fn resolve_in_tracked(
+    tracked: &HashSet<&str>,
+    by_name: &HashMap<&str, Vec<&str>>,
+    doc: &str,
+    path: &str,
+) -> Result<String, String> {
+    if path.starts_with("./") || path.starts_with("../") {
+        let base = Path::new(doc).parent().unwrap_or(Path::new(""));
+        let mut parts: Vec<String> = Vec::new();
+        for component in base.join(path).components() {
+            match component {
+                Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+                Component::ParentDir => {
+                    if parts.pop().is_none() {
+                        return Err(format!("relative path `{path}` leaves this repository"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let joined = parts.join("/");
+        return if tracked.contains(joined.as_str()) {
+            Ok(joined)
+        } else {
+            Err(format!("no tracked file `{joined}`"))
+        };
+    }
+    if tracked.contains(path) {
+        return Ok(path.to_string());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let suffix = format!("/{path}");
+    let candidates: Vec<&&str> = by_name
+        .get(name)
+        .map(|paths| paths.iter().filter(|p| p.ends_with(&suffix)).collect())
+        .unwrap_or_default();
+    match candidates.as_slice() {
+        [] => Err(format!("no tracked file matches `{path}`")),
+        [single] => Ok((**single).to_string()),
+        many => Err(format!(
+            "`{path}` is ambiguous ({} tracked files match)",
+            many.len()
+        )),
+    }
 }
 
-impl<'a> RepoIndex<'a> {
-    pub fn new(root: &'a Path, tracked: &[String]) -> Self {
-        let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in tracked {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            by_name
-                .entry(name.to_string())
-                .or_default()
-                .push(path.clone());
-        }
-        Self {
-            root,
-            tracked: tracked.iter().cloned().collect(),
-            by_name,
-            line_counts: BTreeMap::new(),
-        }
-    }
-
-    fn resolve(&self, doc: &str, path: &str) -> Result<String, String> {
-        if path.starts_with("./") || path.starts_with("../") {
-            let base = Path::new(doc).parent().unwrap_or(Path::new(""));
-            let mut parts: Vec<String> = Vec::new();
-            for component in base.join(path).components() {
-                match component {
-                    Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-                    Component::ParentDir => {
-                        if parts.pop().is_none() {
-                            return Err(format!("relative path `{path}` leaves this repository"));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let joined = parts.join("/");
-            return if self.tracked.contains(&joined) {
-                Ok(joined)
-            } else {
-                Err(format!("no tracked file `{joined}`"))
-            };
-        }
-        if self.tracked.contains(path) {
-            return Ok(path.to_string());
-        }
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let suffix = format!("/{path}");
-        let candidates: Vec<&String> = self
-            .by_name
-            .get(name)
-            .map(|paths| paths.iter().filter(|p| p.ends_with(&suffix)).collect())
-            .unwrap_or_default();
-        match candidates.as_slice() {
-            [] => Err(format!("no tracked file matches `{path}`")),
-            [single] => Ok((*single).clone()),
-            many => Err(format!(
-                "`{path}` is ambiguous ({} tracked files match)",
-                many.len()
-            )),
-        }
-    }
-
-    fn line_count(&mut self, path: &str) -> Option<usize> {
-        if let Some(count) = self.line_counts.get(path) {
-            return *count;
-        }
-        let count = fs::read(self.root.join(path)).ok().map(|bytes| {
-            let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
-            newlines + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))
-        });
-        self.line_counts.insert(path.to_string(), count);
-        count
-    }
-
-    pub fn check_reference(&mut self, doc: &str, reference: &DocReference) -> Result<(), String> {
-        if let Some(prefix) = &reference.prefix {
-            return if is_external_prefix(prefix) {
-                Ok(())
-            } else {
-                Err(format!("unknown repository prefix `{prefix}:`"))
-            };
-        }
-        let target = self.resolve(doc, &reference.path)?;
-        let Some(count) = self.line_count(&target) else {
-            return Err(format!("`{target}` could not be read"));
-        };
-        for &(start, end) in &reference.ranges {
-            if start == 0 || start > end {
-                return Err(format!("line range {start}-{end} is not a valid range"));
-            }
-            if end > count {
-                return Err(format!(
-                    "line {end} is past the end of `{target}` ({count} lines)"
-                ));
-            }
-        }
-        Ok(())
-    }
+fn read_line_count(root: &Path, path: &str) -> Option<usize> {
+    fs::read(root.join(path)).ok().map(|bytes| {
+        let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+        newlines + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))
+    })
 }
 
 pub fn collect_doc_ref_findings(
     repo_root: &Path,
     tracked: &[String],
 ) -> BTreeMap<String, DocRefFinding> {
-    let mut index = RepoIndex::new(repo_root, tracked);
-    let mut findings = BTreeMap::new();
-    for doc in tracked.iter().filter(|path| is_scanned_doc(path)) {
+    let tracked_set: HashSet<&str> = tracked.iter().map(String::as_str).collect();
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for path in tracked {
+        let name = path.rsplit('/').next().unwrap_or(path.as_str());
+        by_name.entry(name).or_default().push(path.as_str());
+    }
+    let docs: Vec<&String> = tracked.iter().filter(|path| is_scanned_doc(path)).collect();
+    let line_counts: RwLock<HashMap<String, Option<usize>>> = RwLock::new(HashMap::new());
+    let get_line_count = |target: &str| -> Option<usize> {
+        if let Ok(cache) = line_counts.read()
+            && let Some(cached) = cache.get(target)
+        {
+            return *cached;
+        }
+        let count = read_line_count(repo_root, target);
+        if let Ok(mut cache) = line_counts.write() {
+            cache.insert(target.to_string(), count);
+        }
+        count
+    };
+    let found_list = parallel_flat_map(&docs, 16, |doc, out: &mut Vec<DocRefFinding>| {
         let Ok(text) = fs::read_to_string(repo_root.join(doc)) else {
-            continue;
+            return;
         };
+        let mut seen = HashSet::new();
         let mut fence: Option<(u8, usize)> = None;
         for (line_index, line) in text.lines().enumerate() {
             if let Some((marker, run)) = fence_marker(line) {
@@ -310,17 +279,51 @@ pub fn collect_doc_ref_findings(
                 let Some(reference) = parse_doc_reference(span) else {
                     continue;
                 };
-                if let Err(reason) = index.check_reference(doc, &reference) {
-                    let finding = DocRefFinding {
-                        doc: doc.clone(),
-                        line: line_index + 1,
-                        span: span.trim().to_string(),
-                        reason,
-                    };
-                    findings.entry(finding.key()).or_insert(finding);
+                let check = if let Some(prefix) = &reference.prefix {
+                    if is_external_prefix(prefix) {
+                        Ok(())
+                    } else {
+                        Err(format!("unknown repository prefix `{prefix}:`"))
+                    }
+                } else {
+                    resolve_in_tracked(&tracked_set, &by_name, doc, &reference.path).and_then(
+                        |target| {
+                            let Some(count) = get_line_count(&target) else {
+                                return Err(format!("`{target}` could not be read"));
+                            };
+                            for &(start, end) in &reference.ranges {
+                                if start == 0 || start > end {
+                                    return Err(format!(
+                                        "line range {start}-{end} is not a valid range"
+                                    ));
+                                }
+                                if end > count {
+                                    return Err(format!(
+                                        "line {end} is past the end of `{target}` ({count} lines)"
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                if let Err(reason) = check {
+                    let trimmed_span = span.trim().to_string();
+                    if seen.insert(trimmed_span.clone()) {
+                        out.push(DocRefFinding {
+                            doc: (*doc).clone(),
+                            line: line_index + 1,
+                            span: trimmed_span,
+                            reason,
+                        });
+                    }
                 }
             }
         }
+    });
+    let mut findings = BTreeMap::new();
+    for finding in found_list {
+        findings.entry(finding.key()).or_insert(finding);
     }
     findings
 }
@@ -416,6 +419,20 @@ pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
+pub(crate) fn check_doc_refs_repo_with_tracked(
+    repo_root: &Path,
+    tracked: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    let list_path = repo_root.join(DOC_REFS_LIST);
+    if !list_path.exists() && !repo_root.join(DOC_REFS_RULE_SOURCE).exists() {
+        return;
+    }
+    let findings = collect_doc_ref_findings(repo_root, tracked);
+    let list = fs::read_to_string(&list_path).ok();
+    check_doc_refs_state(&findings, list.as_deref(), violations);
+}
+
 pub fn check_doc_refs_repo(repo_root: &Path, violations: &mut Vec<Violation>) {
     let list_path = repo_root.join(DOC_REFS_LIST);
     if !list_path.exists() && !repo_root.join(DOC_REFS_RULE_SOURCE).exists() {
@@ -428,9 +445,7 @@ pub fn check_doc_refs_repo(repo_root: &Path, violations: &mut Vec<Violation>) {
             return;
         }
     };
-    let findings = collect_doc_ref_findings(repo_root, &tracked);
-    let list = fs::read_to_string(&list_path).ok();
-    check_doc_refs_state(&findings, list.as_deref(), violations);
+    check_doc_refs_repo_with_tracked(repo_root, &tracked, violations);
 }
 
 fn touches_pending_list(file_diff: &FileDiff) -> bool {

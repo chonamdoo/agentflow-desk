@@ -5,9 +5,9 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::Violation;
-use crate::diff::{DiffSource, FileDiff, FileStatus, load_source_tree_rs_files};
+use crate::diff::{FileDiff, FileStatus, load_git_batch_blobs_map};
 use crate::lexer::{Language, lex_source};
-use crate::text::is_word_start;
+use crate::text::{is_word_start, parallel_flat_map};
 
 pub const STANDALONE_TEST_RULE: &str = "server-standalone-test-shrink-only";
 pub const NESTED_CARGO_TEST_RULE: &str = "server-nested-cargo-test-shrink-only";
@@ -373,6 +373,9 @@ fn command_arg_ident(code_only: &str, arg_start: usize, arg_end: usize) -> Optio
 }
 
 pub fn find_nested_cargo_lines(source: &str) -> Vec<usize> {
+    if !source.contains("Command::new") {
+        return Vec::new();
+    }
     let lexed = lex_source(Language::Rust, source);
     let code_only = lexed.code_only.as_str();
     let command_ranges = find_command_new_arg_ranges(lexed.code_no_strings.as_str());
@@ -440,8 +443,20 @@ enum SourceSnapshot<'a> {
     GitIndex {
         repo_root: &'a Path,
         files: BTreeSet<String>,
-        rs_blobs: BTreeMap<String, String>,
+        blobs: BTreeMap<String, String>,
     },
+}
+
+fn is_crate_test_rs_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("server-rs/crates/") else {
+        return false;
+    };
+    if !path.ends_with(".rs") {
+        return false;
+    }
+    let mut parts = rest.splitn(3, '/');
+    let _crate_name = parts.next();
+    parts.next() == Some("tests")
 }
 
 impl<'a> SourceSnapshot<'a> {
@@ -471,12 +486,25 @@ impl<'a> SourceSnapshot<'a> {
                 }
             }
         }
-        let rs_blobs =
-            load_source_tree_rs_files(repo_root, &DiffSource::Staged, CRATES_ROOT, false);
+        let mut batch_paths: Vec<String> = files
+            .iter()
+            .filter(|path| is_crate_test_rs_path(path))
+            .cloned()
+            .collect();
+        for extra in [
+            SERVER_CARGO_TOML,
+            STANDALONE_TESTS_LIST,
+            NESTED_CARGO_TESTS_LIST,
+        ] {
+            if files.contains(extra) {
+                batch_paths.push(extra.to_string());
+            }
+        }
+        let blobs = load_git_batch_blobs_map(repo_root, "", &batch_paths);
         Ok(Self::GitIndex {
             repo_root,
             files,
-            rs_blobs,
+            blobs,
         })
     }
 
@@ -503,18 +531,15 @@ impl<'a> SourceSnapshot<'a> {
             Self::GitIndex {
                 repo_root,
                 files,
-                rs_blobs,
+                blobs,
             } => {
                 if !files.contains(rel_path) {
                     return None;
                 }
-                if rel_path.ends_with(".rs") {
-                    return rs_blobs
-                        .get(rel_path)
-                        .cloned()
-                        .or_else(|| read_git_file(repo_root, "", rel_path));
-                }
-                read_git_file(repo_root, "", rel_path)
+                blobs
+                    .get(rel_path)
+                    .cloned()
+                    .or_else(|| read_git_file(repo_root, "", rel_path))
             }
         }
     }
@@ -561,21 +586,11 @@ impl<'a> SourceSnapshot<'a> {
                 files.sort();
                 Ok(files)
             }
-            Self::GitIndex { files, .. } => {
-                let prefix = format!("{CRATES_ROOT}/");
-                Ok(files
-                    .iter()
-                    .filter(|path| {
-                        let Some(rest) = path.strip_prefix(&prefix) else {
-                            return false;
-                        };
-                        let mut parts = rest.splitn(3, '/');
-                        let _crate_name = parts.next();
-                        parts.next() == Some("tests") && path.ends_with(".rs")
-                    })
-                    .cloned()
-                    .collect())
-            }
+            Self::GitIndex { files, .. } => Ok(files
+                .iter()
+                .filter(|path| is_crate_test_rs_path(path))
+                .cloned()
+                .collect()),
         }
     }
 }
@@ -702,17 +717,17 @@ pub fn scan_standalone_server_tests(repo_root: &Path) -> Result<BTreeSet<String>
 fn scan_nested_cargo_tests_in(
     snapshot: &SourceSnapshot<'_>,
 ) -> Result<BTreeMap<String, Vec<usize>>, String> {
-    let mut hits = BTreeMap::new();
-    for rel in snapshot.list_crate_test_files()? {
-        let Some(source) = snapshot.read_file(&rel) else {
-            continue;
+    let files = snapshot.list_crate_test_files()?;
+    let found = parallel_flat_map(&files, 16, |rel, out| {
+        let Some(source) = snapshot.read_file(rel) else {
+            return;
         };
         let lines = find_nested_cargo_lines(&source);
         if !lines.is_empty() {
-            hits.insert(rel, lines);
+            out.push((rel.clone(), lines));
         }
-    }
-    Ok(hits)
+    });
+    Ok(found.into_iter().collect())
 }
 
 pub fn scan_nested_cargo_tests(repo_root: &Path) -> Result<Vec<(String, usize)>, String> {
@@ -820,14 +835,20 @@ fn check_nested_cargo_growth(
         return;
     };
     let listed = parse_list_paths(list);
+    let paths: Vec<String> = actual
+        .keys()
+        .filter(|path| listed.contains(*path))
+        .cloned()
+        .collect();
+    let base_blobs = load_git_batch_blobs_map(repo_root, comparison_ref, &paths);
     for (path, lines) in actual {
         if !listed.contains(path) {
             continue;
         }
-        let Some(base_src) = read_git_file(repo_root, comparison_ref, path) else {
+        let Some(base_src) = base_blobs.get(path) else {
             continue;
         };
-        let base_count = find_nested_cargo_lines(&base_src).len();
+        let base_count = find_nested_cargo_lines(base_src).len();
         if lines.len() > base_count {
             let line = lines.last().copied().unwrap_or(1);
             violations.push(Violation {
@@ -911,15 +932,24 @@ pub fn check_server_test_time_repo(
     }
 
     let comparison_ref = base_ref.map(|base| resolve_comparison_ref(repo_root, base, staged_only));
+    let base_lists = comparison_ref
+        .as_deref()
+        .map(|base| {
+            let paths = vec![
+                STANDALONE_TESTS_LIST.to_string(),
+                NESTED_CARGO_TESTS_LIST.to_string(),
+            ];
+            load_git_batch_blobs_map(repo_root, base, &paths)
+        })
+        .unwrap_or_default();
 
     match scan_standalone_server_tests_in(&snapshot) {
         Ok(standalone) => {
             let actual: Vec<(String, usize)> = standalone.into_iter().map(|p| (p, 1)).collect();
             let list = snapshot.read_file(STANDALONE_TESTS_LIST);
-            let base_entries = comparison_ref
-                .as_deref()
-                .and_then(|base| read_git_file(repo_root, base, STANDALONE_TESTS_LIST))
-                .map(|src| parse_list_paths(&src));
+            let base_entries = base_lists
+                .get(STANDALONE_TESTS_LIST)
+                .map(|src| parse_list_paths(src));
             check_list_state(
                 STANDALONE_TEST_RULE,
                 STANDALONE_TESTS_LIST,
@@ -953,10 +983,9 @@ pub fn check_server_test_time_repo(
                 .filter_map(|(path, lines)| lines.first().map(|&line| (path.clone(), line)))
                 .collect();
             let list = snapshot.read_file(NESTED_CARGO_TESTS_LIST);
-            let base_entries = comparison_ref
-                .as_deref()
-                .and_then(|base| read_git_file(repo_root, base, NESTED_CARGO_TESTS_LIST))
-                .map(|src| parse_list_paths(&src));
+            let base_entries = base_lists
+                .get(NESTED_CARGO_TESTS_LIST)
+                .map(|src| parse_list_paths(src));
             check_list_state(
                 NESTED_CARGO_TEST_RULE,
                 NESTED_CARGO_TESTS_LIST,
