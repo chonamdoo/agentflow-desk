@@ -1,18 +1,17 @@
+import type { RateLimitWindow } from "@codeden/contracts";
 import { Link, useLocation } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
-import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
-import { Meter } from "@/components/ui/card";
 import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api";
 import {
   isFiveHourWindow,
   quotaPeriod,
-  remainingLimit,
   resolveProviderDisplayName,
 } from "@/components/usage/format";
+import { QuotaWindowRow } from "@/components/usage/quota-window";
 import {
   type Account,
   accountStatusKey,
@@ -61,10 +60,23 @@ function Disclosure({
   );
 }
 
-function AccountLimits({ account, warnPercent }: { account: Account; warnPercent: number }) {
+function AccountLimits({
+  account,
+  windows,
+  now,
+}: {
+  account: Account;
+  windows: readonly RateLimitWindow[];
+  now: number;
+}) {
   const { t, lang } = useI18n();
   const entry = account.entry;
-  const periods = account.windows
+  const reached = entry?.state === "limited" || entry?.state === "restricted";
+  const readings =
+    reached && !account.signedOut
+      ? windows.filter((w) => w.provider === entry.provider && w.accountId === account.id)
+      : account.windows;
+  const periods = readings
     .filter((w) => w.windowId.trim() && quotaPeriod(w, lang).trim())
     .sort((a, b) => Number(isFiveHourWindow(b.windowId)) - Number(isFiveHourWindow(a.windowId)));
   if (!periods.length) {
@@ -76,47 +88,9 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
       </p>
     );
   }
-  return periods.map((w) => {
-    const period = quotaPeriod(w, lang);
-    const pct = remainingLimit(w);
-    return (
-      <div key={w.windowId} className="space-y-[var(--s1u)]">
-        <NaraNum
-          label={period}
-          value={
-            pct === null ? t("settings.usage.unavailable") : t("subscriptions.remaining", { pct })
-          }
-          measuredAt={
-            w.resetsAt
-              ? t("subscriptions.reset", {
-                  time: new Date(w.resetsAt).toLocaleString(lang, {
-                    month: "numeric",
-                    day: "numeric",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  }),
-                })
-              : t("settings.usage.noReset")
-          }
-          state="ready"
-        />
-        {pct !== null && (
-          <Meter
-            value={pct}
-            tone={
-              pct === 0
-                ? "failed"
-                : 100 - pct >= warnPercent || w.status === "warning"
-                  ? "needs"
-                  : "running"
-            }
-            aria-label={`${account.label} · ${period}`}
-            aria-valuetext={t("subscriptions.remaining", { pct })}
-          />
-        )}
-      </div>
-    );
-  });
+  return periods.map((w) => (
+    <QuotaWindowRow key={w.windowId} window={w} owner={account.label} now={now} />
+  ));
 }
 
 function SubscriptionUsage() {
@@ -205,7 +179,7 @@ function SubscriptionUsage() {
                 }
               >
                 <div className="space-y-[var(--s3u)] pb-[var(--s3u)] text-ui text-fg3 [overflow-wrap:anywhere]">
-                  <AccountLimits account={a} warnPercent={data.warnPercent} />
+                  <AccountLimits account={a} windows={data.windows} now={now} />
                 </div>
               </Disclosure>
             ))}

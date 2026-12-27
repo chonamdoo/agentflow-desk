@@ -74,8 +74,13 @@ describe("QueuedMessages", () => {
       withQueue({ list: async () => items, edit, remove }),
     );
     expect(await screen.findAllByTestId("queued-message")).toHaveLength(1);
-    expect(screen.getByTestId("queued-send-now-warning")).toBeTruthy();
     fireEvent.click(screen.getByTestId("queued-waiting-toggle"));
+    const warning = screen.getByTestId("queued-send-now-warning");
+    expect(
+      screen
+        .getAllByTestId("queued-send-now-btn")
+        .map((button) => button.getAttribute("aria-describedby")),
+    ).toEqual([warning.id, warning.id]);
     const [first] = await screen.findAllByTestId("queued-message");
     fireEvent.click(within(first as HTMLElement).getByRole("button", { name: /^(Edit|수정)$/ }));
     const box = screen.getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
@@ -85,6 +90,8 @@ describe("QueuedMessages", () => {
     expect(edit).toHaveBeenCalledWith("s-q", "a", "first, but better");
 
     const latest = screen.getAllByTestId("queued-message")[1] as HTMLElement;
+    expect(within(latest).getByText("second").className).toContain("line-clamp-2");
+    expect(within(latest).getByText("second").className).not.toContain("line-clamp-3");
     fireEvent.click(within(latest).getByTestId("queued-cancel-btn"));
     await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
     expect(remove).toHaveBeenCalledWith("s-q", "b");

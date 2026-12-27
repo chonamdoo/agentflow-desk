@@ -2,6 +2,7 @@ import type { AfProjectState, HostMode, Snapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
+import { StatusDot } from "@/components/common/status-dot";
 import { HostDisconnectBanner, HostModeBanner } from "@/components/shell/host-mode-banner";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
@@ -227,7 +228,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
   });
 
-  it("detects disconnect within 15s via 5s heartbeat misses, shows 연결 끊김 — hh:mm:ss 기준, and locks mutating controls", async () => {
+  it("detects disconnect within 15s via 5s heartbeat misses, says the connection is lost with the last contact time once, stops list dots, and locks mutating controls", async () => {
     const snap = await snapshotWithMode("normal");
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 10, 27, 9, 41, 22));
@@ -258,9 +259,11 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
         <HostDisconnectBanner />
         <HostModeBanner />
         <AfCardList projectId={PROJECT_ID} />
+        <StatusDot tone="running" className="list-dot" />
       </>,
       client,
     );
+    const dotMotion = () => view.container.querySelector(".list-dot .animate-ping");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10);
@@ -272,6 +275,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
         await vi.advanceTimersByTimeAsync(5_000);
       });
       expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+      expect(dotMotion()).not.toBeNull();
 
       healthy = false;
       await act(async () => {
@@ -279,7 +283,13 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       });
 
       const disconnectBanner = screen.getByTestId("host-disconnect-banner");
-      expect(disconnectBanner.textContent).toMatch(/연결 끊김 — \d{2}:\d{2}:\d{2} 기준/);
+      expect(disconnectBanner.textContent).toBe("연결이 끊겼어요마지막 09:41:27다시 연결");
+      expect(disconnectBanner.querySelector(".animate-spin")).toBeNull();
+      const lastStamp = screen.getByTestId("host-disconnect-last");
+      expect(lastStamp.className).not.toContain("max-md:hidden");
+      expect(lastStamp.className).toContain("shrink-0");
+      expect(disconnectBanner.querySelector(".min-w-0.truncate")).not.toBeNull();
+      expect(dotMotion()).toBeNull();
       expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
       const workingCard = within(screen.getByTestId("af-card-card:1"));
       expect(workingCard.getByTestId<HTMLButtonElement>("af-action-abort").disabled).toBe(true);
@@ -290,13 +300,14 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
         await vi.advanceTimersByTimeAsync(5_000);
       });
       expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+      expect(dotMotion()).not.toBeNull();
       expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(false);
     } finally {
       stopHeartbeat();
     }
   });
 
-  it("delays socket-closed banner briefly, hides lock copy before heartbeat disconnect, and deduplicates retry probes", async () => {
+  it("delays the reconnecting line briefly, offers retry only after the connection is lost, and deduplicates retry probes", async () => {
     vi.useFakeTimers();
     let rejectProbe: (() => void) | null = null;
     const getHealth = vi.fn(
@@ -317,18 +328,27 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       await vi.advanceTimersByTimeAsync(450);
     });
     const banner = screen.getByTestId("host-disconnect-banner");
-    expect(banner.textContent).not.toContain("상태 변경 버튼이 잠깁니다");
+    expect(banner.textContent).toBe("컴퓨터에 다시 연결하는 중");
+    expect(banner.querySelector(".animate-spin")).not.toBeNull();
+    expect(screen.queryByTestId("host-disconnect-retry")).toBeNull();
+
+    act(() => useConnectionStore.getState().markDisconnected(Date.now()));
+    expect(banner.textContent).toContain("연결이 끊겼어요");
+    expect(banner.querySelector(".animate-spin")).toBeNull();
 
     const retry = screen.getByTestId<HTMLButtonElement>("host-disconnect-retry");
     fireEvent.click(retry);
     fireEvent.click(retry);
     expect(getHealth).toHaveBeenCalledTimes(1);
     expect(retry.disabled).toBe(true);
+    expect(banner.textContent).toContain("컴퓨터에 다시 연결하는 중");
+    expect(banner.querySelector(".animate-spin")).not.toBeNull();
 
     await act(async () => {
       rejectProbe?.();
     });
-    expect(screen.getByTestId("host-disconnect-error")).toBeTruthy();
+    expect(banner.textContent).toContain("연결이 끊겼어요");
+    act(() => useConnectionStore.getState().markHealthy(Date.now()));
 
     act(() => {
       useConnectionStore.getState().setSocket("connecting");

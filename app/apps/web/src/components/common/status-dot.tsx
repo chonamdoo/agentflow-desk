@@ -1,5 +1,6 @@
 import type { SessionStatus } from "@codeden/contracts";
 import { statusTone, type Tone } from "@/lib/format";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { cn } from "@/lib/utils";
 
 type ExtendedTone = Tone | "needs" | "refusal" | "sealed" | "human" | "merged" | "taint";
@@ -27,6 +28,7 @@ export function StatusDot({
   tone?: ExtendedTone;
   className?: string;
 }) {
+  const connectionLost = useLiveConnectionLost();
   const t = tone ?? (status ? statusTone[status] : "idle");
   return (
     <span
@@ -35,7 +37,7 @@ export function StatusDot({
       className={cn("relative inline-flex size-2 shrink-0", className)}
       aria-hidden
     >
-      {t === "running" && (
+      {t === "running" && !connectionLost && (
         <span className="absolute inset-0 animate-ping rounded-full bg-running/60 [animation-duration:1.8s]" />
       )}
       <span

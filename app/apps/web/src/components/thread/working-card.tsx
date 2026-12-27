@@ -1,3 +1,4 @@
+import type { ItemOf } from "@codeden/contracts";
 import { useEffect, useState } from "react";
 import {
   BotCharacter,
@@ -5,6 +6,8 @@ import {
   type BotSilhouette,
 } from "@/components/bots/bot-character";
 import { copyWithFeedback } from "@/lib/copy";
+import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import { threadItems } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
@@ -71,6 +74,8 @@ export interface WorkingCardProps {
   readonly note?: WorkingNote | null;
   readonly details?: WorkingDetails | null;
   readonly defaultExpanded?: boolean;
+  readonly subtaskCount?: number;
+  readonly onOpenSubtasks?: () => void;
   readonly onStop?: () => void;
   readonly onRetry?: () => void;
   readonly stopDisabled?: boolean;
@@ -122,11 +127,11 @@ export function formatWorkingElapsed(
 ): string {
   const clamped = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0);
   const totalSeconds = Math.floor(clamped / 1000);
-  if (totalSeconds >= 60) {
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes}:${String(seconds).padStart(2, "0")}`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes >= 60) {
+    return `${Math.floor(totalMinutes / 60)}시간 ${totalMinutes % 60}분`;
   }
+  if (totalMinutes >= 1) return `${totalMinutes}분 ${totalSeconds % 60}초`;
   if (options?.precise && clamped > 0 && clamped % 1000 >= 100) {
     return `${(clamped / 1000).toFixed(1)}초`;
   }
@@ -519,14 +524,19 @@ export function WorkingCard({
   note,
   details,
   defaultExpanded,
+  subtaskCount = 0,
+  onOpenSubtasks,
   onStop,
   onRetry,
   stopDisabled = false,
   className,
   testId,
 }: WorkingCardProps) {
+  const { t } = useI18n();
+  const connectionLost = useLiveConnectionLost();
   const baseStatus: WorkingStatus = explicitStatus ?? (stage === "done" ? "done" : "running");
   const isTicking =
+    !connectionLost &&
     (baseStatus === "running" || baseStatus === "late") &&
     elapsedMs === undefined &&
     startedAt !== undefined &&
@@ -550,6 +560,7 @@ export function WorkingCard({
 
   const silenceMs = activityEpoch !== null ? Math.max(0, now - activityEpoch) : computedElapsedMs;
   const effectiveStatus: WorkingStatus =
+    !connectionLost &&
     explicitStatus === undefined &&
     baseStatus === "running" &&
     lateThresholdMs > 0 &&
@@ -616,6 +627,7 @@ export function WorkingCard({
       data-fail={effectiveStatus === "failed" ? "" : undefined}
       data-done={effectiveStatus === "done" ? "" : undefined}
       data-wait={effectiveStatus === "waiting" ? "" : undefined}
+      data-paused={connectionLost ? "" : undefined}
     >
       <div className="wk-hd" data-plain={bot ? undefined : ""}>
         {bot ? (
@@ -648,6 +660,17 @@ export function WorkingCard({
         ) : null}
 
         <span className="el">{elapsedLabel}</span>
+        {subtaskCount > 0 && onOpenSubtasks ? (
+          <button
+            type="button"
+            data-testid="working-subtasks"
+            aria-haspopup="dialog"
+            onClick={onOpenSubtasks}
+            className="sub nara-focus-inset min-h-[28px] max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+          >
+            {t("thread.subtasks", { count: subtaskCount })}
+          </button>
+        ) : null}
         <span className="st">{resolvedStatusText}</span>
 
         <span className="sp">
@@ -792,7 +815,7 @@ export function WorkingCard({
 
           {details.timeSplit ? (
             <div>
-              <p className="dl">{elapsedLabel}가 어디에 쓰였나</p>
+              <p className="dl">걸린 시간 {elapsedLabel}</p>
               <div className="wk-split">
                 {details.timeSplit.thinkingSec > 0 ? (
                   <i
@@ -849,6 +872,7 @@ export function WorkingRoom({
   className,
   testId,
 }: WorkingRoomProps) {
+  const connectionLost = useLiveConnectionLost();
   const activeCount = items.filter(
     (item) => item.status === "running" || item.status === "late",
   ).length;
@@ -856,7 +880,11 @@ export function WorkingRoom({
     activeCount === 2 ? "둘 다 멈추기" : activeCount > 2 ? "모두 멈추기" : "멈추기";
 
   return (
-    <div className={cn("wk-room", className)} data-testid={testId ?? "working-room"}>
+    <div
+      className={cn("wk-room", className)}
+      data-testid={testId ?? "working-room"}
+      data-paused={connectionLost ? "" : undefined}
+    >
       <div className="rh">
         <span className="nm">{roomName}</span>
         {activeCount > 0 ? (
@@ -949,6 +977,8 @@ export interface DerivedWorkingTurn {
   readonly steps: readonly WorkingStep[];
   readonly details: WorkingDetails | null;
   readonly lastActivityAt: string;
+  readonly subtasks: readonly ItemOf<"subagent">[];
+  readonly subtaskStartedAt?: Readonly<Record<string, string>>;
 }
 
 export function deriveWorkingTurn(
@@ -969,6 +999,7 @@ export function deriveWorkingTurn(
       ],
       details: null,
       lastActivityAt: turn.startedAt,
+      subtasks: [],
     };
   }
 
@@ -976,6 +1007,8 @@ export function deriveWorkingTurn(
   const steps: WorkingStep[] = [];
   const commands: string[] = [];
   const files: WorkingFileEntry[] = [];
+  const subtasks: ItemOf<"subagent">[] = [];
+  const subtaskStartedAt: Record<string, string> = {};
   let lastActivityAt = turn.startedAt;
   let stage: WorkingStage = "thinking";
 
@@ -1074,6 +1107,11 @@ export function deriveWorkingTurn(
         });
         if (running) stage = "running_command";
       }
+    } else if (item.kind === "subagent") {
+      subtasks.push(item);
+      if (entry.createdAt) {
+        subtaskStartedAt[item.id] = entry.createdAt;
+      }
     } else if (item.kind === "assistant_message" && item.status === "in_progress") {
       stage = "writing";
     }
@@ -1111,5 +1149,12 @@ export function deriveWorkingTurn(
         }
       : null;
 
-  return { stage, steps: compactSteps.slice(-3), details, lastActivityAt };
+  return {
+    stage,
+    steps: compactSteps.slice(-3),
+    details,
+    lastActivityAt,
+    subtasks,
+    subtaskStartedAt,
+  };
 }

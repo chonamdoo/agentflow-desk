@@ -33,6 +33,7 @@ import { ErrorCard, isTodoListActive, NoticeCard, PlanCard, TodoCard } from "./c
 import { SubagentCard } from "./cards/subagent-card";
 import { ForkFromHere } from "./fork-from-here";
 import { AssistantMessage, UserMessage } from "./messages";
+import { SubtasksSheet } from "./subtasks-sheet";
 import { WorkGroup } from "./work/work-group";
 import { deriveWorkingTurn, WorkingCard } from "./working-card";
 
@@ -52,15 +53,32 @@ function Working({
     [transcript, threadId, turn],
   );
   const heardAt = useTurnHeardAt(sessionId, turn.id);
+  const openChildThread = useLayoutStore((s) => s.openChildThread);
+  const [subtasksOpen, setSubtasksOpen] = useState(false);
+  const openSubtask = (childThreadId: string) => {
+    setSubtasksOpen(false);
+    openChildThread(sessionId, childThreadId);
+  };
   return (
-    <WorkingCard
-      stage={derived.stage}
-      startedAt={turn.startedAt}
-      lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
-      steps={derived.steps}
-      details={derived.details}
-      testId={`working-turn-${turn.id}`}
-    />
+    <>
+      <WorkingCard
+        stage={derived.stage}
+        startedAt={turn.startedAt}
+        lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
+        steps={derived.steps}
+        details={derived.details}
+        subtaskCount={derived.subtasks.length}
+        onOpenSubtasks={() => setSubtasksOpen(true)}
+        testId={`working-turn-${turn.id}`}
+      />
+      <SubtasksSheet
+        open={subtasksOpen}
+        subtasks={derived.subtasks}
+        startedAtById={derived.subtaskStartedAt}
+        onSelect={openSubtask}
+        onClose={() => setSubtasksOpen(false)}
+      />
+    </>
   );
 }
 

@@ -68,7 +68,6 @@ export const enSettings = {
   "settings.usage.subscription": "Subscription usage",
   "settings.usage.accounts": "Accounts: {count}",
   "settings.usage.unavailable": "Limit unavailable",
-  "settings.usage.noReset": "Reset time unavailable",
   "settings.usage.budget": "Budgets and alerts",
   "settings.usage.loading": "Loading subscription limits…",
   "settings.usage.current": "In conversation",

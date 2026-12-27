@@ -33,6 +33,7 @@ import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
+import { useShownHostResources } from "@/stores/host-alert-mute";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
@@ -144,7 +145,7 @@ export function SessionRightStack({
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
   const offline = useClientDisconnected();
-  const hostResources = useConnectionStore((s) => s.hostResources);
+  const hostResources = useShownHostResources();
   const hostServers = useConnectionStore((s) => s.hostServers);
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
   const pip = useNaraPipStore((s) => s.item);

@@ -286,6 +286,7 @@ test("send now stops the current answer and sends the chosen message first", asy
     await tray(page).getByTestId("queued-waiting-toggle").click();
     const rows = tray(page).getByTestId("queued-message");
     await expect(rows).toHaveCount(2);
+    await expect(page.getByTestId("queued-send-now-warning")).toHaveCount(1);
     await rows
       .nth(1)
       .getByRole("button", { name: /^(Send now|지금 보내기)$/ })

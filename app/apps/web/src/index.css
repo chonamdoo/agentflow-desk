@@ -956,6 +956,10 @@
     overflow: hidden;
     box-shadow: inset 0 0 0 1px var(--line);
   }
+  .meter[data-tone="failed"][data-empty] {
+    background: color-mix(in oklch, var(--failed) 20%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--failed) 35%, transparent);
+  }
   .meter > i {
     display: block;
     block-size: 100%;
@@ -2395,10 +2399,32 @@
     padding: 12px 15px;
   }
   .wk-hd .el {
+    flex: none;
     font-family: var(--font-mono);
     font-size: var(--t-2xs);
     color: var(--fg3);
     font-variant-numeric: tabular-nums;
+  }
+  .wk-hd .sub {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    margin-inline: calc(var(--s1u) * -1);
+    padding-inline: var(--s2u);
+    border-radius: var(--r-sm);
+    font-size: var(--t-2xs);
+    font-weight: 600;
+    color: var(--fg2);
+    font-variant-numeric: tabular-nums;
+  }
+  .wk-hd .el:has(+ .sub)::after {
+    content: "·";
+    margin-left: var(--s2u);
+    color: var(--fg4);
+  }
+  .wk-hd .sub:hover {
+    color: var(--fg);
+    text-decoration: underline;
   }
   .wk-hd .st {
     font-size: var(--t-2xs);
@@ -2683,6 +2709,10 @@
     block-size: 8px;
     border-radius: 8px;
   }
+}
+
+[data-paused] :is(.spin, .wk-step[data-run] > .g > svg) {
+  animation: none;
 }
 
 @keyframes wk-spin {

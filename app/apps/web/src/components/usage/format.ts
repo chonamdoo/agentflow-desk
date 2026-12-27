@@ -202,6 +202,23 @@ export function quotaPeriod(window: RateLimitWindow, lang: UiLanguage) {
   return quotaWindowPeriod(window.windowId, lang, window.label);
 }
 
+export function quotaHeading(window: RateLimitWindow, lang: UiLanguage) {
+  const period = quotaPeriod(window, lang);
+  return lang === "ko" ? period.replace(/^주간/, "이번 주") : period;
+}
+
+export function resetCountdown(resetsAt: string, lang: UiLanguage, now: number): string {
+  const minutes = Math.max(1, Math.ceil((Date.parse(resetsAt) - now) / 60_000));
+  const [day, hour, minute] = lang === "ko" ? ["일", "시간", "분"] : [" d", " h", " min"];
+  const days = Math.floor(minutes / 1_440);
+  const hours = Math.floor((minutes % 1_440) / 60);
+  const parts =
+    days > 0
+      ? [`${days}${day}`, hours > 0 && `${hours}${hour}`]
+      : [hours > 0 && `${hours}${hour}`, minutes % 60 > 0 && `${minutes % 60}${minute}`];
+  return parts.filter(Boolean).join(" ");
+}
+
 export function currentLimit(window: RateLimitWindow, now: number) {
   return (
     !window.stale &&
