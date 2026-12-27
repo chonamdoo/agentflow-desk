@@ -5288,6 +5288,12 @@ export function BotWorkspace({
                     block={block}
                     locale={lang}
                     readOnly={viewOnly}
+                    onCardReply={({ blockId, values }) => {
+                      const targetId = blockId ?? block.id;
+                      if (targetId) {
+                        void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                      }
+                    }}
                     onSubmitReview={({ blockId, values }) => {
                       const targetId = blockId ?? block.id;
                       if (targetId) {
