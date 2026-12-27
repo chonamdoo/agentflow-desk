@@ -178,7 +178,7 @@ fn check_on_conn(
         return Ok(LimitResumeCheck::Gone);
     };
     let session = get_session_on_conn(conn, &reservation.session_id)?;
-    let is_stopped = session.archived_at.is_some()
+    let is_stopped = crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)?
         || session.status != "idle"
         || is_estop_on_conn(conn)?
         || (!session.is_af_bound() && estop_epoch_on_conn(conn)? != reservation.estop_epoch)
@@ -232,16 +232,18 @@ pub(crate) fn record_limit_resume_on_conn(
     else {
         return Ok(());
     };
-    let resume_at =
-        if session.archived_at.is_some() || session.status != "idle" || is_estop_on_conn(conn)? {
-            Err(LimitResumeReason::Stopped)
-        } else {
-            request.resume_at.and_then(|at| {
-                (streak.failures <= MAX_CONSECUTIVE_LIMIT_FAILURES)
-                    .then_some(at)
-                    .ok_or(LimitResumeReason::AttemptsExhausted)
-            })
-        };
+    let resume_at = if crate::session_todos::is_session_or_project_archived_on_conn(conn, session)?
+        || session.status != "idle"
+        || is_estop_on_conn(conn)?
+    {
+        Err(LimitResumeReason::Stopped)
+    } else {
+        request.resume_at.and_then(|at| {
+            (streak.failures <= MAX_CONSECUTIVE_LIMIT_FAILURES)
+                .then_some(at)
+                .ok_or(LimitResumeReason::AttemptsExhausted)
+        })
+    };
     conn.execute(
         "INSERT OR REPLACE INTO session_limit_resumes \
          (session_id, failed_turn_id, resume_at, reason, estop_epoch, provider, model, \
@@ -308,6 +310,20 @@ pub(crate) fn close_limit_resume_on_conn(
         params![session_id, reason.as_str()],
     )?;
     Ok(closed > 0)
+}
+
+pub(crate) fn close_project_limit_resumes_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    reason: LimitResumeReason,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE session_limit_resumes SET resume_at = NULL, reason = ?2 \
+         WHERE resume_at IS NOT NULL \
+           AND session_id IN (SELECT id FROM sessions WHERE project_id = ?1)",
+        params![project_id, reason.as_str()],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn end_limit_resume_on_conn(
@@ -1157,6 +1173,109 @@ mod tests {
                 .expect("resume");
         }
         assert_eq!(fx.db.next_limit_resume_except(&[]).expect("next"), None);
+    }
+
+    #[test]
+    fn archiving_a_project_closes_its_chat_resumes_for_good() {
+        for provider in KNOWN_PROVIDER_IDS.iter().copied().chain(["acme-local"]) {
+            let fx = Fixture::new();
+            let now = time_text(Utc::now());
+            fx.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at) \
+                         VALUES ('p-arch', 'local', 'p-arch', 'p-arch', '/tmp/p-arch', ?1, ?1)",
+                        [&now],
+                    )?;
+                    Ok(())
+                })
+                .expect("project");
+            let sid = fx.chat(provider);
+            fx.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET project_id = 'p-arch' WHERE id = ?1",
+                        [&sid],
+                    )?;
+                    Ok(())
+                })
+                .expect("attach project");
+            let failed_turn_id = fx.hit_limit(&sid, Ok(in_one_hour()));
+            assert!(fx.is_scheduled(&sid), "{provider}");
+
+            fx.db.archive_project("p-arch").expect("archive project");
+            for restored in [false, true] {
+                if restored {
+                    fx.db
+                        .restore_registered_project("p-arch")
+                        .expect("restore project");
+                }
+                let view = fx.view(&sid);
+                assert_eq!(view["state"], "not_scheduled", "{provider} {restored}");
+                assert_eq!(view["reason"], "stopped", "{provider} {restored}");
+                assert_eq!(view["resumeAt"], Value::Null, "{provider} {restored}");
+                fx.assert_never_resumes(&sid, &failed_turn_id, provider);
+            }
+
+            let late_sid = fx.chat(provider);
+            fx.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET project_id = 'p-arch' WHERE id = ?1",
+                        [&late_sid],
+                    )?;
+                    Ok(())
+                })
+                .expect("attach project");
+            let late_turn_id = fx.hit_limit(&late_sid, Ok(in_one_hour()));
+            assert!(fx.is_scheduled(&late_sid), "{provider}");
+            fx.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE projects SET archived_at = ?1 WHERE id = 'p-arch'",
+                        [&now],
+                    )?;
+                    Ok(())
+                })
+                .expect("mark project archived");
+            let view = fx.view(&late_sid);
+            assert_eq!(view["state"], "not_scheduled", "{provider}");
+            assert_eq!(view["reason"], "stopped", "{provider}");
+            assert!(matches!(
+                fx.check(&late_sid, &late_turn_id, Utc::now()),
+                LimitResumeCheck::Refused(LimitResumeReason::Stopped)
+            ));
+            let before = fx.turn_statuses(&late_sid);
+            assert!(matches!(
+                fx.db
+                    .append_limit_resume_turn(&late_sid, &late_turn_id, "continue"),
+                Err(DbError::Conflict {
+                    code: "limit_resume_gone",
+                    ..
+                })
+            ));
+            assert_eq!(fx.turn_statuses(&late_sid), before, "{provider}");
+            fx.db
+                .close_limit_resume(&late_sid, &late_turn_id, LimitResumeReason::Stopped)
+                .expect("close refused");
+            fx.assert_never_resumes(&late_sid, &late_turn_id, provider);
+
+            let during_turn_sid = fx.chat(provider);
+            fx.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET project_id = 'p-arch' WHERE id = ?1",
+                        [&during_turn_sid],
+                    )?;
+                    Ok(())
+                })
+                .expect("attach project");
+            let during_turn_id = fx.hit_limit(&during_turn_sid, Ok(in_one_hour()));
+            let view = fx.view(&during_turn_sid);
+            assert_eq!(view["state"], "not_scheduled", "{provider}");
+            assert_eq!(view["reason"], "stopped", "{provider}");
+            fx.assert_never_resumes(&during_turn_sid, &during_turn_id, provider);
+        }
     }
 
     #[test]
