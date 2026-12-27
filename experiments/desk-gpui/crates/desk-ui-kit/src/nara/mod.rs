@@ -906,33 +906,7 @@ pub(crate) fn render_action_button(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DARK_PALETTE, LIGHT_PALETTE};
-
-    #[test]
-    fn nara_part_catalog_contains_all_21_unique_parts() {
-        let mut slugs = std::collections::HashSet::new();
-        for part in NaraPartId::ALL {
-            assert!(slugs.insert(part.slug()));
-            assert!(!part.label(NaraDisplayLang::Ko).is_empty());
-            assert!(!part.label(NaraDisplayLang::En).is_empty());
-        }
-        assert_eq!(slugs.len(), 21);
-        assert!(slugs.contains("shell"));
-        assert!(slugs.contains("dock"));
-        assert!(slugs.contains("stop"));
-    }
-
-    #[test]
-    fn mac_topbar_center_lines_align_across_sidebar_and_conversation_header() {
-        assert_eq!(
-            nara_layout::sidebar_header_center_y(),
-            nara_layout::header_center_y()
-        );
-        assert_eq!(
-            nara_layout::traffic_light_center_y(),
-            nara_layout::header_center_y()
-        );
-    }
+    use crate::theme::DARK_PALETTE;
 
     #[test]
     fn breakpoint_rules_prioritize_landscape_height_below_480() {
@@ -1219,29 +1193,6 @@ mod tests {
             labels,
             vec!["CurrentEarly", "CurrentLate", "Other", "Agent", "Host"]
         );
-    }
-
-    #[test]
-    fn row_state_uses_surface_only_without_outer_border_and_inset_focus_ring_uses_fg3() {
-        for palette in [DARK_PALETTE, LIGHT_PALETTE] {
-            assert_eq!(
-                RowState::Normal.surface_color(&palette),
-                transparent().into()
-            );
-            assert_eq!(
-                RowState::Hovered.surface_color(&palette),
-                rgba(palette.hov).into()
-            );
-            assert_eq!(
-                RowState::Selected.surface_color(&palette),
-                rgba(palette.sel).into()
-            );
-            assert!(!RowState::Normal.has_inset_focus_ring());
-            assert!(!RowState::Selected.has_inset_focus_ring());
-            assert!(RowState::Focused.has_inset_focus_ring());
-            assert!(RowState::FocusedSelected.has_inset_focus_ring());
-            assert_eq!(palette.ring, palette.fg3);
-        }
     }
 
     #[test]

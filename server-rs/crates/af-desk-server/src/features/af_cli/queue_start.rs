@@ -302,15 +302,20 @@ impl QueueRound {
         let Err(error) = confirm_queued_slice_workflow(db, &self.home_dir, slice).await else {
             return true;
         };
-        if error.code == COMPOSITION_CHANGED {
+        if error.code == COMPOSITION_CHANGED || error.code == super::team_pin::CONFLICT_CODE {
             if !self.release_queued_request(project, start, held).await {
                 return false;
             }
             let (db, slice_id) = (Arc::clone(db), slice.slice_id.clone());
+            let reason_label = if error.code == COMPOSITION_CHANGED {
+                "changed workflow"
+            } else {
+                "team pin conflict"
+            };
             let refused =
                 tokio::task::spawn_blocking(move || db.refuse_pm_slice_start(&slice_id)).await;
             if let Ok(Err(err)) = refused {
-                eprintln!("af_queue: a PM slice with a changed workflow was not closed: {err}");
+                eprintln!("af_queue: a PM slice with a {reason_label} was not closed: {err}");
             }
         }
         false

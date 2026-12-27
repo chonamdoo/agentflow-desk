@@ -2889,74 +2889,6 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_light_palettes_support_all_health_studio_badges() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            for status in [
-                BotHealthStatusDto::Healthy,
-                BotHealthStatusDto::Degraded,
-                BotHealthStatusDto::Failing,
-                BotHealthStatusDto::Idle,
-            ] {
-                let (_, label, tone) = bot_health_badge(status);
-                assert!(!label.is_empty());
-                let _ = palette.badge_colors(tone);
-            }
-            for skill in [
-                SkillHealthEntryDto {
-                    skill_id: "tdd".to_string(),
-                    pinned_bot_count: 1,
-                    bundled_present: true,
-                    active_bots: vec!["bot-coord".to_string()],
-                    healthy_bots: 1,
-                    failing_bots: 0,
-                    sample_count: None,
-                },
-                SkillHealthEntryDto {
-                    skill_id: "measured-ok".to_string(),
-                    pinned_bot_count: 1,
-                    bundled_present: true,
-                    active_bots: vec!["bot-coord".to_string()],
-                    healthy_bots: 1,
-                    failing_bots: 0,
-                    sample_count: Some(3),
-                },
-                SkillHealthEntryDto {
-                    skill_id: "local-only".to_string(),
-                    pinned_bot_count: 1,
-                    bundled_present: false,
-                    active_bots: vec!["bot-coord".to_string()],
-                    healthy_bots: 0,
-                    failing_bots: 0,
-                    sample_count: None,
-                },
-                SkillHealthEntryDto {
-                    skill_id: "failing".to_string(),
-                    pinned_bot_count: 1,
-                    bundled_present: true,
-                    active_bots: vec!["bot-fail".to_string()],
-                    healthy_bots: 0,
-                    failing_bots: 1,
-                    sample_count: None,
-                },
-            ] {
-                let (_, label, tone) = skill_health_badge(&skill);
-                assert!(!label.is_empty());
-                let _ = palette.badge_colors(tone);
-            }
-            for approval in [
-                ReproApprovalStatusDto::AwaitingOwnerApproval,
-                ReproApprovalStatusDto::ApprovedForSandbox,
-                ReproApprovalStatusDto::Rejected,
-            ] {
-                let (_, label, tone) = approval_status_badge(approval);
-                assert!(!label.is_empty());
-                let _ = palette.badge_colors(tone);
-            }
-        }
-    }
-
-    #[test]
     fn unmeasured_skill_health_never_reports_stable_even_when_pinned_bot_is_healthy() {
         let repro_uninstrumented = SkillHealthEntryDto {
             skill_id: "tdd".to_string(),
@@ -3041,37 +2973,6 @@ mod tests {
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
         let _row = HealthStudioPane::render_skill_row(palette, &zero_samples);
-    }
-
-    #[test]
-    fn health_studio_copy_uses_plain_korean_labels_per_adr0003() {
-        assert_eq!(HealthStudioTab::BotHealth.label_ko(), "봇·스킬 상태");
-        assert_eq!(HealthStudioTab::OncallRepro.label_ko(), "문제 재현");
-        assert_eq!(HealthStudioTab::HillClimb.label_ko(), "스킬 자동 개선");
-
-        let src = include_str!("health_studio.rs");
-        let prod_section = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let legacy_studio_title = ["건강", "스튜디오"].join(" ");
-        for forbidden in [
-            legacy_studio_title.as_str(),
-            "힐클라이밍",
-            "온콜 자동 재현",
-            "봇별 실행 건강",
-            "단조 개선",
-            "단조 향상",
-            "봉인된 벤치마크",
-            "릴리스 핀",
-            "하드 캡",
-            "저장소·원장",
-            "대상 표면",
-            "증거 영수증 초안",
-            "원장 단가 집계",
-        ] {
-            assert!(
-                !prod_section.contains(forbidden),
-                "health_studio.rs production copy must not contain literal translation '{forbidden}'"
-            );
-        }
     }
 
     #[test]

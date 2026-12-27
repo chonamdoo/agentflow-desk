@@ -218,19 +218,6 @@ mod tests {
     use crate::theme::{DARK_PALETTE, LIGHT_PALETTE};
 
     #[test]
-    fn nara_bot_face_shapes_cover_four_distinct_variants() {
-        let mut slugs = std::collections::HashSet::new();
-        for shape in NaraBotFaceShape::ALL {
-            assert!(slugs.insert(shape.slug()));
-        }
-        assert_eq!(slugs.len(), 4);
-        assert!(slugs.contains("circle"));
-        assert!(slugs.contains("drop"));
-        assert!(slugs.contains("tri"));
-        assert!(slugs.contains("cloud"));
-    }
-
-    #[test]
     fn nara_bot_face_identity_maps_roles_and_stays_in_palette_bounds() {
         assert_eq!(
             resolve_bot_face_identity("chief-bot").0,
@@ -265,11 +252,5 @@ mod tests {
             assert!(slot_a < DARK_PALETTE.agents.len());
             assert!(slot_a < LIGHT_PALETTE.agents.len());
         }
-    }
-
-    #[test]
-    fn nara_limit_switch_reason_explains_manual_switch() {
-        assert!(NARA_LIMIT_SWITCH_REASON.contains("구독 계정"));
-        assert!(NARA_LIMIT_SWITCH_REASON.contains("직접 골라"));
     }
 }

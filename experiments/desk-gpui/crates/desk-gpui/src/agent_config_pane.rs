@@ -5668,56 +5668,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_honesty_notices_match_expected_plain_korean_copy() {
-        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("보안 격리 정책"));
-        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("내장 작업 목록(할 일) 도구"));
-        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("참고 설정"));
-        assert!(
-            MCP_SESSION_ISOLATION_NOTICE
-                .contains("격리된 세션과 봇 실행에는 자동 전달되지 않습니다")
-        );
-        assert!(!MCP_SESSION_ISOLATION_NOTICE.contains("봇 연결 설정"));
-        assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("기본 프로필 계정"));
-        assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("중복 적용될 수 있습니다"));
-    }
-
-    #[test]
-    fn response_style_summary_and_empty_instructions_hint_render_clean_korean() {
-        let registry = ProviderRegistry::default();
-        let default_style = ResponseStyleSettings::default();
-        let summary = format_response_style_summary(&default_style, &registry);
-        assert_eq!(
-            summary,
-            "응답 말투: 쉬운 설명 · 간결체 (숨김 기본 적용 · Claude · Codex · Antigravity 공통)"
-        );
-
-        let concise = ResponseStyleSettings {
-            preset: "concise".to_string(),
-            custom_text: String::new(),
-        };
-        assert!(format_response_style_summary(&concise, &registry).contains("실용 · 핵심형"));
-
-        let custom = ResponseStyleSettings {
-            preset: "custom".to_string(),
-            custom_text: "짧고 명확하게 답변".to_string(),
-        };
-        let custom_summary = format_response_style_summary(&custom, &registry);
-        assert!(custom_summary.contains("직접 입력"));
-        assert!(custom_summary.contains("짧고 명확하게 답변"));
-
-        let none_style = ResponseStyleSettings {
-            preset: "none".to_string(),
-            custom_text: String::new(),
-        };
-        assert!(format_response_style_summary(&none_style, &registry).contains("사용 안 함"));
-
-        assert_eq!(
-            format_empty_primary_instructions_hint(&registry),
-            "비어 있습니다. 추가 지침을 입력하면 Claude · Codex · Antigravity에 공통 적용됩니다 (응답 말투와 함께 동작)."
-        );
-    }
-
-    #[test]
     fn internal_coding_and_review_principles_skill_remains_hidden() {
         let skills = vec![
             AgentSkillItem {

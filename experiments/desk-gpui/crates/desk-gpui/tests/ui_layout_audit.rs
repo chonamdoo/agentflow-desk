@@ -1535,6 +1535,10 @@ fn audit_other_modals(
             edges: None,
             nodes_summary: None,
             has_active_run: Some(false),
+            pinned: false,
+            selectable: None,
+            blocked_reason: None,
+            team_pin_conflict: None,
         };
         af_wf.update(cx, |m, _| {
             m.state.load_composition_item(&custom_item);

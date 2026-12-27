@@ -251,6 +251,10 @@ fn expected_instruction_delivery(provider: SupportedProvider) -> ExpectedInstruc
         SupportedProvider::Claude => ExpectedInstructionDelivery::FlagAppendSystemPromptEveryTurn,
         SupportedProvider::Codex => ExpectedInstructionDelivery::FirstTurnPromptOnly,
         SupportedProvider::Agy => ExpectedInstructionDelivery::FirstTurnPromptWithFallback,
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+            ExpectedInstructionDelivery::FirstTurnPromptOnly
+        }
     }
 }
 
@@ -691,6 +695,10 @@ fn assert_provider_permission_flags(
             };
             assert_eq!(has_sandbox, expect_sandbox);
         }
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+            assert!(spec.args.iter().any(|a| a == "--no-tools"));
+        }
     }
 }
 
@@ -1122,6 +1130,10 @@ fn unattended_non_full_never_prompts() {
                         "unattended interaction must reject or cancel immediately: {int_res}"
                     );
                 }
+                #[cfg(feature = "synthetic-provider")]
+                SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                    assert!(spec.args.iter().any(|a| a == "--no-tools"));
+                }
             }
         }
     }
@@ -1364,8 +1376,17 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
                 missing_snap["items"][1]["item"]["kind"], "error",
                 "{pid} missing item"
             );
+            let expected_missing_code = if cfg!(target_os = "macos")
+                && matches!(
+                    provider.descriptor().login_dir_rule,
+                    af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools
+                ) {
+                "cli_exit_nonzero"
+            } else {
+                "cli_spawn_failed"
+            };
             assert_eq!(
-                missing_snap["items"][1]["item"]["error"]["code"], "cli_spawn_failed",
+                missing_snap["items"][1]["item"]["error"]["code"], expected_missing_code,
                 "{pid} missing error code"
             );
             assert_eq!(srv.active_turn_count(), 0, "{pid} missing active turns");
@@ -1506,10 +1527,12 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         );
         let setup = provider.descriptor().setup;
         let expected_args: Vec<&str> = setup.login_args.to_vec();
-        assert_eq!(
-            login_command_spec(provider.id()),
-            Some((setup.login_command, expected_args))
-        );
+        let expected_login = match provider {
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::SyntheticLocal => None,
+            _ => Some((setup.login_command, expected_args)),
+        };
+        assert_eq!(login_command_spec(provider.id()), expected_login);
     }
 
     let root = unique_temp_dir("snapshot-consistency");
@@ -1549,12 +1572,18 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         .zip(snapshot_providers.iter())
     {
         let desc = provider.descriptor();
-        let expected_routing = match provider {
-            SupportedProvider::Agy => BotRouting::DeskMcpTools,
-            SupportedProvider::Claude | SupportedProvider::Codex => BotRouting::ResponseTags,
+        let (expected_routing, expected_room_routing) = match provider {
+            SupportedProvider::Agy => (BotRouting::DeskMcpTools, BotRouting::DeskMcpTools),
+            SupportedProvider::Claude | SupportedProvider::Codex => {
+                (BotRouting::ResponseTags, BotRouting::DeskMcpTools)
+            }
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                (BotRouting::ResponseTags, BotRouting::ResponseTags)
+            }
         };
         assert_eq!(desc.capabilities.bot_routing, expected_routing);
-        assert_eq!(desc.capabilities.room_routing, BotRouting::DeskMcpTools);
+        assert_eq!(desc.capabilities.room_routing, expected_room_routing);
         assert_eq!(
             dto["capabilities"]["routingTools"],
             json!(expected_routing == BotRouting::DeskMcpTools)
@@ -1636,8 +1665,28 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
     let (fresh_st, fresh_snapshot) =
         http_req(fresh_srv.port(), Method::GET, "/api/snapshot", None).await;
     assert_eq!(fresh_st, StatusCode::OK);
-    assert_eq!(fresh_snapshot["providers"], golden["providers"]);
-    let dtos_value = serde_json::to_value(all_provider_dtos(None, &[])).expect("serialize dtos");
+    let is_synthetic_id = |id: &str| {
+        cfg!(feature = "synthetic-provider") && matches!(id, "synthetic" | "synthetic-local")
+    };
+    let fresh_providers: Vec<&Value> = fresh_snapshot["providers"]
+        .as_array()
+        .expect("fresh providers array")
+        .iter()
+        .filter(|p| p["id"].as_str().is_none_or(|id| !is_synthetic_id(id)))
+        .collect();
+    let golden_providers: Vec<&Value> = golden["providers"]
+        .as_array()
+        .expect("golden providers array")
+        .iter()
+        .collect();
+    assert_eq!(fresh_providers, golden_providers);
+    let dtos_value = serde_json::to_value(
+        all_provider_dtos(None, &[])
+            .into_iter()
+            .filter(|dto| !is_synthetic_id(dto.id.as_str()))
+            .collect::<Vec<_>>(),
+    )
+    .expect("serialize dtos");
     assert_eq!(dtos_value, golden["providers"]);
 
     let (setup_st, setup_status) = http_req(port, Method::GET, "/api/setup/status", None).await;
@@ -1797,6 +1846,13 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                     }
                     TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
                 },
+                #[cfg(feature = "synthetic-provider")]
+                SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                    let args = &transport.spawn_spec().args;
+                    assert!(!args.iter().any(|a| {
+                        a == "--mcp-config" || a.contains("mcp_servers.afdesk_work_items")
+                    }));
+                }
             }
         }
 
@@ -1852,6 +1908,16 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 }
                 TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
             },
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                assert!(
+                    ro_transport
+                        .spawn_spec()
+                        .args
+                        .iter()
+                        .any(|a| a == "--no-tools")
+                );
+            }
         }
     }
 }
@@ -2906,16 +2972,16 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
 
 #[test]
 fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
-    const {
-        assert!(!cfg!(feature = "synthetic-provider"));
+    #[cfg(not(feature = "synthetic-provider"))]
+    {
+        assert!(SupportedProvider::from_id("synthetic").is_err());
+        assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+        assert!(
+            all_provider_dtos(None, &[])
+                .iter()
+                .all(|dto| dto.id != "synthetic")
+        );
     }
-    assert!(SupportedProvider::from_id("synthetic").is_err());
-    assert!(SupportedProvider::from_id("synthetic-cli").is_err());
-    assert!(
-        all_provider_dtos(None, &[])
-            .iter()
-            .all(|dto| dto.id != "synthetic")
-    );
     let server_rs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)

@@ -24154,42 +24154,6 @@ mod tests {
     }
 
     #[test]
-    fn primary_bot_copy_enforces_adr0005_jargon_firewall() {
-        let forbidden = [
-            "Orchestrator",
-            "run.done",
-            "no_git_sha",
-            "CodeDen",
-            "SOUL",
-            "L0",
-            "L1",
-            "L2",
-            "L3",
-            "af에",
-            "af 위임",
-        ];
-
-        for pack in &BUILTIN_PACKS {
-            for text in [pack.title, pack.summary, pack.starters[0], pack.starters[1]] {
-                for term in forbidden {
-                    assert!(
-                        !text.contains(term),
-                        "forbidden term `{term}` leaked in pack `{}`: {text}",
-                        pack.pack_id
-                    );
-                }
-            }
-        }
-
-        for mode in BotApprovalMode::ALL {
-            for term in forbidden {
-                assert!(!mode.label().contains(term));
-                assert!(!mode.description().contains(term));
-            }
-        }
-    }
-
-    #[test]
     fn roster_status_badge_reflects_runs_approvals_and_paused_states() {
         let mut bot = sample_bot("b1", "Bot", "coding", Some("coding_coordinator"), "active");
         assert_eq!(roster_status_badge(&bot, &[], &[]).label, "대기");

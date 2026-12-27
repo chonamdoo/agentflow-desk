@@ -109,17 +109,22 @@ import {
 } from "./http-features";
 import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./http-orchestration";
 import { httpIncidentsApi } from "./incidents-api";
+import { httpMobileAccessApi } from "./mobile-access-api";
 import { httpAuthApi, httpDraftIdentity, httpNetworkApi } from "./network-api";
+import { httpPrFeedbackFixApi } from "./pr-feedback-fix-api";
 import { createHttpProviderAccountsApi } from "./provider-accounts-api";
 import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { parseRiskBriefing } from "./risk-briefing-api";
 import { httpSelfImprovementApi } from "./self-improvement-api";
 import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
+import { httpTurnTimingApi } from "./turn-timing-api";
 import type { MentionCandidate } from "./types";
 import { httpUpdatesApi } from "./updates-api";
+import { httpWorktreeConflictsApi } from "./worktree-conflicts-api";
 import { probeTicketedRealtimeConnection } from "./ws-ticket";
 
 const ProviderBindingsListResponse = z.object({
@@ -606,7 +611,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
     getDiff: (id, scope) =>
       post(`/sessions/${enc(id)}/diff`, scope, (v) => {
-        const parsed = DiffResult.parse(v);
+        const parsed = { ...DiffResult.parse(v), riskBriefing: parseRiskBriefing(v) };
         if (typeof v !== "object" || v === null || Array.isArray(v)) return parsed;
         const cp = parseCommentPolicyBoundary((v as Record<string, unknown>).commentPolicy);
         if (cp.status === "ok") return { ...parsed, commentPolicy: cp.report };
@@ -702,6 +707,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     decisionMetrics: httpDecisionMetricsApi(http),
     botBackups: httpBotBackupsApi(http),
     selfImprovement: httpSelfImprovementApi(http),
+    mobileAccess: httpMobileAccessApi(http),
+    prFeedbackFix: httpPrFeedbackFixApi(http),
+    turnTiming: httpTurnTimingApi(http),
+    worktreeConflicts: httpWorktreeConflictsApi(http),
     diagnostics: httpDiagnosticsApi(
       http,
       origin,

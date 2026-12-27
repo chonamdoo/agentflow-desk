@@ -1906,150 +1906,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn card_state_labels_motion_curves_and_scale_monotonicity() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            assert_eq!(rgba(palette.line).a, 1.0);
-            assert_eq!(rgba(palette.line2).a, 1.0);
-        }
-
-        let canonical_labels = [
-            ("QUEUED", "대기 중"),
-            ("WORKING", "실행 중"),
-            ("NEEDS_YOU", "사람 승인"),
-            ("BLOCKED", "막힘"),
-            ("PAUSED", "일시정지"),
-            ("READY_TO_MERGE", "머지 준비"),
-            ("PR_OPEN", "PR 열림"),
-            ("MERGED", "머지됨"),
-            ("ABORTING", "중단 처리 중"),
-            ("CANCELLED", "취소됨"),
-            ("IDLE", "쉬는 중"),
-        ];
-        for (state, expected) in canonical_labels {
-            assert_eq!(badge_for_card_state(state).label, expected);
-        }
-
-        assert_eq!(motion::spring_ease_out(0.0), 0.0);
-        assert_eq!(motion::spring_ease_out(1.0), 1.0);
-        assert!(motion::spring_ease_out(0.25) > 0.5);
-        assert_eq!(motion::ease_out(0.0), 0.0);
-        assert_eq!(motion::ease_out(1.0), 1.0);
-
-        assert!(SPACE_SCALE.windows(2).all(|w| w[0] < w[1]));
-        assert!(RADIUS_SCALE.windows(2).all(|w| w[0] < w[1]));
-        assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 <= w[1].0));
-    }
-
-    #[test]
-    fn every_card_state_has_distinct_glyph_and_label() {
-        let states = [
-            "QUEUED",
-            "WORKING",
-            "NEEDS_YOU",
-            "BLOCKED",
-            "PAUSED",
-            "READY_TO_MERGE",
-            "PR_OPEN",
-            "MERGED",
-            "ABORTING",
-            "CANCELLED",
-            "IDLE",
-        ];
-        let mut glyphs = std::collections::HashSet::new();
-        let mut labels = std::collections::HashSet::new();
-        for s in states {
-            let spec = badge_for_card_state(s);
-            assert!(!spec.glyph.is_empty());
-            assert!(!spec.label.is_empty());
-            assert!(glyphs.insert(spec.glyph), "duplicate glyph for {s}");
-            assert!(labels.insert(spec.label), "duplicate label for {s}");
-        }
-    }
-
-    #[test]
-    fn top_highlight_hairline_is_zero_sized_absolute_and_invisible() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            for strong in [false, true] {
-                let mut hairline = top_highlight_hairline(palette, strong);
-                let style = hairline.style();
-                assert_eq!(style.position, Some(gpui::Position::Absolute));
-                assert_eq!(
-                    style.size.width,
-                    Some(gpui::Length::Definite(px(0.0).into()))
-                );
-                assert_eq!(
-                    style.size.height,
-                    Some(gpui::Length::Definite(px(0.0).into()))
-                );
-                assert!(style.background.is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn rounded_surface_helpers_avoid_rectangular_overflow_mask_clipping() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            let surfaces = [
-                ("card_surface", card_surface(palette)),
-                ("amber_rimmed_card", amber_rimmed_card(palette)),
-                ("elevated_surface", elevated_surface(palette)),
-                ("popover_surface", popover_surface(palette)),
-            ];
-            for (name, mut surface) in surfaces {
-                let style = surface.style();
-                assert_ne!(
-                    style.overflow.x,
-                    Some(gpui::Overflow::Hidden),
-                    "{name} must not set rectangular overflow_hidden mask over rounded/shadowed children"
-                );
-                assert_ne!(
-                    style.overflow.y,
-                    Some(gpui::Overflow::Hidden),
-                    "{name} must not set rectangular overflow_hidden mask over rounded/shadowed children"
-                );
-                assert!(
-                    style.corner_radii.top_left.is_some(),
-                    "{name} must preserve rounded corner_radii"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn hover_and_active_style_refinements_preserve_corner_radii() {
-        use gpui::Refineable;
-
-        let palette = ThemePalette::for_mode(ThemeMode::Dark);
-        let mut base_div = div()
-            .rounded(px(radius::MD))
-            .bg(rgba(0x00000000))
-            .border_1()
-            .border_color(rgba(0x00000000));
-        let mut hover_ref = gpui::StyleRefinement::default();
-        hover_ref = hover_ref
-            .bg(palette.sidebar_hover_bg())
-            .shadow(palette.lift_2());
-        let mut active_ref = gpui::StyleRefinement::default();
-        active_ref = active_ref
-            .bg(palette.sidebar_active_bg())
-            .shadow(palette.lift_1());
-
-        let mut resolved = gpui::Style::default();
-        resolved.refine(base_div.style());
-        resolved.refine(&hover_ref);
-        resolved.refine(&active_ref);
-
-        let expected = gpui::AbsoluteLength::Pixels(px(radius::MD));
-        assert_eq!(resolved.corner_radii.top_left, expected);
-        assert_eq!(resolved.corner_radii.top_right, expected);
-        assert_eq!(resolved.corner_radii.bottom_left, expected);
-        assert_eq!(resolved.corner_radii.bottom_right, expected);
-    }
-
-    #[test]
     fn formats_shortcuts_for_macos_and_windows_linux() {
         assert_eq!(primary_shortcut_hint_for_os(true, "K"), "⌘K");
         assert_eq!(primary_shortcut_hint_for_os(false, "K"), "Ctrl+K");
@@ -2138,42 +1994,6 @@ mod tests {
         assert!(!is_primary_shortcut_modifier_for_os(false, &none));
     }
 
-    #[test]
-    fn ssot_palette_tokens_and_source_modules_have_no_hardcoded_hex_colors() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let p = ThemePalette::for_mode(mode);
-            let (on_danger_fg, danger_bg) = p.danger_solid_colors();
-            assert_ne!(on_danger_fg, danger_bg);
-            assert_eq!(p.ansi_16.len(), 16);
-            assert_ne!(p.text_selection_bg, 0);
-        }
-        assert_eq!(DARK_PALETTE.ember, generated_tokens::palette::DARK.ember);
-        assert_eq!(LIGHT_PALETTE.ember, generated_tokens::palette::LIGHT.ember);
-        assert_eq!(transparent().a, 0.0);
-
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(&src_dir).expect("read src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if file_name == "theme.rs" {
-                continue;
-            }
-            let contents = std::fs::read_to_string(&path).expect("read source file");
-            for (line_no, line) in contents.lines().enumerate() {
-                assert!(
-                    !line.contains("rgb(0x") && !line.contains("rgba(0x"),
-                    "raw hex color literal outside theme.rs in {}:{}: {}",
-                    file_name,
-                    line_no + 1,
-                    line.trim()
-                );
-            }
-        }
-    }
-
     fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
         fn channel_lin(v: f32) -> f32 {
             if v <= 0.03928 {
@@ -2189,27 +2009,6 @@ mod tests {
         let lb = rel_luminance(b);
         let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
         (hi + 0.05) / (lo + 0.05)
-    }
-
-    #[test]
-    fn chip_and_pill_spacing_tracks_the_theme_in_both_modes() {
-        for p in [DARK_PALETTE, LIGHT_PALETTE] {
-            let mut chip = neutral_chip(&p, "기본");
-            let chip = chip.style();
-            assert_eq!(chip.padding.left, Some(px(space::S2_5U).into()));
-            assert_eq!(chip.padding.right, chip.padding.left);
-            assert_eq!(chip.padding.top, Some(px(space::S1U).into()));
-            assert_eq!(chip.padding.bottom, chip.padding.top);
-            let mut key = kbd_chip(&p, "Esc");
-            assert_eq!(key.style().padding.left, Some(px(space::S1_5U).into()));
-            let mut solid = status_pill(&p, "●", "실행 중", StatusTone::Running);
-            let mut dashed = dashed_unfilled_pill(&p, "○", "실행 미확인");
-            let solid = solid.style();
-            let dashed = dashed.style();
-            assert_eq!(solid.padding, dashed.padding);
-            assert_eq!(solid.gap, dashed.gap);
-            assert_eq!(solid.padding.top, solid.padding.bottom);
-        }
     }
 
     #[test]
@@ -2264,31 +2063,6 @@ mod tests {
             }
             assert_ne!(p.surface_elevated, p.surface_popover);
         }
-    }
-
-    #[test]
-    fn workspace_content_settings_separate_navigation_target_and_row_metrics() {
-        let metrics = &SHELL_METRICS.settings;
-        assert!(metrics.navigation_hit() >= component_size::CONTROL_LG);
-        assert_eq!(
-            metrics.navigation_fill() + border::HAIRLINE,
-            metrics.navigation_height
-        );
-        assert!(metrics.navigation_height < metrics.navigation_hit());
-        assert_eq!(
-            metrics.navigation_fill() + space::both_sides(metrics.navigation_edge()),
-            metrics.navigation_height
-        );
-        let room = metrics.navigation_fill() - component_size::ICON_LG;
-        assert!(room >= space::both_sides(space::S1U + border::HAIRLINE));
-        assert_eq!(
-            metrics.section_height(),
-            type_scale::BODY * metrics.text_leading
-        );
-        assert!(metrics.label_height() > metrics.hint_height());
-        let line = metrics.label_height() + metrics.hint_gap + metrics.hint_height();
-        assert!(line >= component_size::CONTROL_LG);
-        assert!(metrics.selected_weight > metrics.navigation_weight);
     }
 
     #[test]

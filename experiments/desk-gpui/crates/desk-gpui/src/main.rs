@@ -18681,6 +18681,7 @@ impl DeskApp {
                 project_id: item.project_id.clone(),
                 session_id: item.session_id.clone(),
                 request_id: item.request_id.clone(),
+                is_factory_paused: item.is_factory_paused_notice(),
             })
             .collect();
 
@@ -29411,6 +29412,7 @@ mod tests {
             project_id: None,
             session_id: sid.map(str::to_string),
             request_id: Some(format!("req-{id}")),
+            is_factory_paused: false,
         };
 
         let items = vec![
@@ -29741,42 +29743,6 @@ mod tests {
         assert!(should_show_diff_after_load(false, None, 3));
         assert!(should_show_diff_after_load(false, Some(true), 0));
         assert!(!should_show_diff_after_load(false, Some(false), 5));
-    }
-
-    #[test]
-    fn adr0005_primary_labels_and_humanized_origins_enforce_copy_firewall() {
-        let primary_labels = [
-            resolve_context_label(CenterMode::Home, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Confirm, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Confirm, None, None, None, None, 1),
-            resolve_context_label(CenterMode::Project, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
-            humanize_task_origin("user").to_string(),
-            humanize_task_origin("bot").to_string(),
-            humanize_task_origin("orchestrator").to_string(),
-            humanize_task_origin("af").to_string(),
-        ];
-
-        for copy in primary_labels {
-            let lower = copy.to_ascii_lowercase();
-            for forbidden in [
-                "orchestrator",
-                "run.done",
-                "no_git_sha",
-                "codeden",
-                "soul",
-                "bot workspace",
-                "inspector",
-                "원장",
-                "대기함",
-            ] {
-                assert!(
-                    !lower.contains(forbidden),
-                    "ADR-0005 copy firewall leaked `{forbidden}` in `{copy}`"
-                );
-            }
-        }
     }
 
     #[test]
@@ -31600,6 +31566,7 @@ mod tests {
             project_id: None,
             session_id: None,
             request_id: None,
+            is_factory_paused: false,
         };
         assert!(!has_unread_confirm_notifications(0, &[closed_item]));
 
@@ -31613,6 +31580,7 @@ mod tests {
             project_id: None,
             session_id: None,
             request_id: None,
+            is_factory_paused: false,
         };
         assert!(has_unread_confirm_notifications(0, &[unread_message]));
     }

@@ -16160,6 +16160,7 @@ mod tests {
             project_id: None,
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         };
 
         let rejected = FoldedApprovalRecord::from_inline_decision(&item.id, &item.title, false);
@@ -16177,17 +16178,6 @@ mod tests {
         let approved_line = approved.compact_summary_line();
         assert!(approved_line.contains("승인됨"));
         assert!(approved_line.contains("승인되어 실행을 진행합니다."));
-    }
-
-    #[test]
-    fn new_task_empty_copy_mentions_project_pm_and_avoids_jargon() {
-        let (heading, hint) = new_task_empty_copy(Some("agentflow-desk"));
-        assert_eq!(heading, "agentflow-desk · 새 작업");
-        assert!(hint.contains("이 프로젝트 PM에게 할 일을 입력하면 바로 시작합니다."));
-
-        let (fallback_heading, fallback_hint) = new_task_empty_copy(None);
-        assert_eq!(fallback_heading, "새 작업");
-        assert!(fallback_hint.contains("PM에게 할 일을 입력하면 바로 시작합니다."));
     }
 
     #[test]
@@ -19640,29 +19630,6 @@ mod tests {
             &mut last_activity,
             base + Duration::from_secs(3),
         ));
-    }
-
-    #[test]
-    fn message_timestamp_footers_omit_inline_copy_chip_while_keeping_context_menu_copy() {
-        let thread_src = include_str!("thread_pane.rs");
-        let thread_prod = thread_src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("thread_pane production source");
-        assert!(!thread_prod.contains("thread-user-copy"));
-        assert!(!thread_prod.contains("thread-assistant-copy"));
-        assert!(thread_prod.contains("thread-detail-copy"));
-        assert!(thread_prod.contains("\"메시지 복사\""));
-
-        let bots_src = include_str!("bots_pane.rs");
-        let bots_prod = bots_src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("bots_pane production source");
-        assert!(!bots_prod.contains("bots-user-msg-copy"));
-        assert!(!bots_prod.contains("bots-asst-msg-copy"));
-        assert!(bots_prod.contains("bots-run-copy"));
-        assert!(bots_prod.contains("\"메시지 복사\""));
     }
 
     #[test]

@@ -65,7 +65,10 @@ it("passes headSha and resolves the inbox item on merge, and blocks merge on vie
     resolveInbox,
   };
 
+  const fixButton = async () =>
+    (await screen.findByTestId("inbox-pr-feedback-fix")) as HTMLButtonElement;
   const view = renderWithClient(<InboxEntry item={item} />, client, { withRouter: true });
+  expect((await fixButton()).disabled).toBe(false);
   await user.click(await screen.findByRole("button", { name: "Merge" }));
   await waitFor(() =>
     expect(merge).toHaveBeenCalledWith(prId, { method: "squash", sha: "deadbeef1234" }),
@@ -80,6 +83,7 @@ it("passes headSha and resolves the inbox item on merge, and blocks merge on vie
   expect(screen.getByTestId("inbox-merge-blocked-reason").textContent).toBe(
     VIEW_ONLY_CHANGE_REASON,
   );
+  expect((await fixButton()).disabled).toBe(true);
   locked.unmount();
 
   useConnectionStore.setState({ viewOnly: false, disconnected: true });
@@ -88,6 +92,7 @@ it("passes headSha and resolves the inbox item on merge, and blocks merge on vie
     ((await screen.findByRole("button", { name: "Merge" })) as HTMLButtonElement).disabled,
   ).toBe(true);
   expect(screen.getByTestId("inbox-merge-blocked-reason").textContent?.length).toBeGreaterThan(0);
+  expect((await fixButton()).disabled).toBe(true);
 });
 
 it("blocks merge in inbox when the PR headSha is missing or blank", async () => {

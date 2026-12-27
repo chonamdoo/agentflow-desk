@@ -2529,6 +2529,7 @@ async fn run_connected_journey(
             project_id: None,
             session_id: Some(live_session_sid.clone()),
             request_id: Some("req-q-1".to_string()),
+            is_factory_paused: false,
         };
         let a_item = crate::inbox_pane::InboxItemView {
             id: "inb-a-live".to_string(),
@@ -2540,6 +2541,7 @@ async fn run_connected_journey(
             project_id: None,
             session_id: Some(live_session_sid.clone()),
             request_id: Some("req-a-1".to_string()),
+            is_factory_paused: false,
         };
         let mut stale_item = a_item.clone();
         stale_item.request_id = Some("req-a-stale".to_string());

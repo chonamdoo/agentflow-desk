@@ -60,10 +60,18 @@ impl ChildFixture {
     }
 
     async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with_setup(tag, extra_env, |_| {}).await
+    }
+
+    async fn start_with_setup<F>(tag: &str, extra_env: &[(&str, &str)], setup: F) -> Self
+    where
+        F: FnOnce(&Path),
+    {
         let root = std::env::temp_dir().join(format!("af-sess-fo-{tag}-{}", uuid::Uuid::new_v4()));
         for d in ["bin", "home", "lock", "data", "proj", "cli-logs"] {
             fs::create_dir_all(root.join(d)).expect("mkdir");
         }
+        setup(&root);
         let token_path = root.join("token.txt");
         fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("token");
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -118,8 +126,9 @@ impl ChildFixture {
         panic!("server did not become healthy");
     }
 
-    async fn try_api(
+    async fn try_api_with_token(
         &self,
+        token: Option<&str>,
         method: Method,
         path: &str,
         body: Option<Value>,
@@ -137,8 +146,10 @@ impl ChildFixture {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", format!("127.0.0.1:{}", self.port))
-            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+            .header("host", format!("127.0.0.1:{}", self.port));
+        if let Some(tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
         if !bytes.is_empty() {
             req = req.header("content-type", "application/json");
         }
@@ -149,6 +160,46 @@ impl ChildFixture {
         let st = resp.status();
         let raw = resp.into_body().collect().await.ok()?.to_bytes();
         Some((st, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+    }
+
+    async fn try_api(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<(StatusCode, Value)> {
+        self.try_api_with_token(Some(TEST_TOKEN), method, path, body)
+            .await
+    }
+
+    async fn pair_mobile_standard_token(&self) -> String {
+        let (st, pair_resp) = self
+            .api(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({"scope": "mobile:standard", "allowLoopback": true})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pair_resp}");
+        let code = pair_resp["code"].as_str().expect("pair code");
+        let (st, ex_body) = self
+            .try_api_with_token(
+                None,
+                Method::POST,
+                "/api/auth/pair/exchange",
+                Some(json!({
+                    "code": code,
+                    "deviceName": "Loopback Mobile",
+                    "host": format!("127.0.0.1:{}", self.port)
+                })),
+            )
+            .await
+            .expect("exchange");
+        assert_eq!(st, StatusCode::OK, "{ex_body}");
+        ex_body["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
     }
 
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -184,6 +235,141 @@ impl ChildFixture {
             .api(Method::POST, "/api/provider-accounts", Some(body))
             .await;
         assert_eq!(st, StatusCode::CREATED, "{out}");
+    }
+
+    fn seed_verified_probe(&self, id: &str, auth_generation: i64) {
+        let path = self.sub("data").join("provider-account-probes.json");
+        let mut map: BTreeMap<String, Value> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        map.insert(
+            id.to_string(),
+            json!({
+                "authState": "ready",
+                "lastCheckedAt": "2026-12-27T12:00:00Z",
+                "verificationState": "verified",
+                "isolationStatus": "isolated_verified",
+                "authGeneration": auth_generation
+            }),
+        );
+        fs::create_dir_all(self.sub("data")).expect("data dir");
+        fs::write(&path, serde_json::to_vec_pretty(&map).unwrap()).expect("write probes");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod probes");
+    }
+
+    async fn set_account_enabled(&self, id: &str, enabled: bool) {
+        let (st, body) = self
+            .api(
+                Method::PATCH,
+                &format!("/api/provider-accounts/{id}"),
+                Some(json!({ "enabled": enabled })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    fn install_owner_rotation_claude_cli_in(root: &Path) {
+        let l = root.join("cli-logs").display().to_string();
+        let d = root.display().to_string();
+        let script = format!(
+            "#!/bin/sh\n\
+afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac\n\
+if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+set -eu\n\
+id=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
+printf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\n\
+printf '%s' \"$*\" >> \"{l}/claude-$id.args.log\"\n\
+printf '\\n---END---\\n' >> \"{l}/claude-$id.args.log\"\n\
+if [ -f \"{d}/hold-$id\" ]; then\n\
+  printf 'started\\n' > \"{d}/started-$id\"\n\
+  while [ -f \"{d}/hold-$id\" ]; do sleep 0.02; done\n\
+fi\n\
+if [ -f \"{d}/client-blocked-$id\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit: client_access_disabled\"}}'\n\
+  exit 0\n\
+fi\n\
+if [ -f \"{d}/auth-fail-$id\" ]; then\n\
+  echo \"invalid_grant: OAuth token has expired\" >&2\n\
+  exit 1\n\
+fi\n\
+if [ -f \"{d}/write-file-$id\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu_w\",\"name\":\"Write\",\"input\":{{\"file_path\":\"b-output.txt\",\"content\":\"hello\"}}}}]}}}}'\n\
+fi\n\
+if [ -f \"{d}/tool-then-limit-$id\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Read\",\"input\":{{\"file_path\":\"a.txt\"}}}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+  exit 0\n\
+fi\n\
+if [ -f \"{d}/fail-once-$id\" ]; then\n\
+  rm -f \"{d}/fail-once-$id\"\n\
+  echo \"transient upstream error\" >&2\n\
+  exit 1\n\
+fi\n\
+if [ -f \"{d}/limit-$id\" ] || [ -f \"{d}/limit-all\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+  exit 0\n\
+fi\n\
+printf '{{\"type\":\"result\",\"result\":\"claude-%s-ok\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n"
+        );
+        write_exec(&root.join("bin").join("claude"), &script);
+    }
+
+    fn install_owner_rotation_claude_cli(&self) {
+        Self::install_owner_rotation_claude_cli_in(&self.root);
+    }
+
+    fn seed_claude_model_cache_in(root: &Path) {
+        let l = root.join("cli-logs").display().to_string();
+        let d = root.display().to_string();
+        let script = format!(
+            "#!/bin/sh\n\
+if [ \"${{1:-}}\" = \"--version\" ]; then echo '2.1.300 (Claude Code)'; exit 0; fi\n\
+if [ \"${{1:-}}\" = \"auth\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"subscriptionType\":\"pro\"}}'; exit 0; fi\n\
+case \" $* \" in *\" --input-format stream-json \"*) echo '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{{\"models\":[{{\"value\":\"claude-sonnet-4-6\",\"displayName\":\"Sonnet 4.6\",\"description\":\"Sonnet\"}}]}}}}}}'; exit 0 ;; esac\n\
+afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac\n\
+if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+set -eu\n\
+id=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
+printf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\n\
+if [ -f \"{d}/limit-$id\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+  exit 0\n\
+fi\n\
+printf '{{\"type\":\"result\",\"result\":\"claude-%s-ok\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n"
+        );
+        let claude_bin = root.join("bin").join("claude");
+        write_exec(&claude_bin, &script);
+        let meta = fs::metadata(&claude_bin).expect("claude bin meta");
+        let mtime_unix_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cache_payload = json!({
+            "version": 2,
+            "providers": {
+                "claude": {
+                    "provider": "claude",
+                    "fingerprint": {
+                        "binaryPath": claude_bin.display().to_string(),
+                        "fileSizeBytes": meta.len(),
+                        "mtimeUnixSecs": mtime_unix_secs
+                    },
+                    "status": "live",
+                    "fetchedAt": "2026-12-27T00:00:00Z",
+                    "models": [
+                        { "id": "claude-sonnet-4-6", "displayName": "Sonnet 4.6", "isDefault": true }
+                    ]
+                }
+            }
+        });
+        fs::write(
+            root.join("data").join("provider-models-cache.json"),
+            serde_json::to_vec(&cache_payload).expect("serialize model cache"),
+        )
+        .expect("write provider-models-cache.json");
     }
 
     async fn create_project(&self) -> String {
@@ -1378,4 +1564,681 @@ async fn session_turn_hold_gate_rebind_race_skips_window_and_preserves_usage_led
         })
         .expect("usage_ledger preserved");
     assert_eq!((in_tok, out_tok), (321, 55));
+}
+
+#[tokio::test]
+async fn owner_opt_in_default_off_legacy_and_class_b_off_do_not_rotate() {
+    for (tag, extra_env, patch) in [
+        (
+            "opt-off-default",
+            &[][..],
+            json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": { "ownerAutoRotate": false, "autoSwitchOnLimit": true }
+                    }
+                }
+            }),
+        ),
+        (
+            "opt-on-boff",
+            &[("AFDESK_B_OFF", "1")][..],
+            json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": { "ownerAutoRotate": true }
+                    }
+                }
+            }),
+        ),
+    ] {
+        let fx = ChildFixture::start(tag, extra_env).await;
+        fx.install_owner_rotation_claude_cli();
+        for id in ["acc-c1", "acc-c2"] {
+            fx.create_account(id, "claude", id, false).await;
+            fx.seed_verified_probe(id, 1);
+        }
+        fx.patch_settings(patch).await;
+        fs::write(fx.sub("limit-acc-c1"), b"1").unwrap();
+        let pid = fx.create_project().await;
+        let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+        let res = fx.send_session_and_wait(&sid, "must not rotate").await;
+        assert_eq!(
+            res["turns"].as_array().unwrap().last().unwrap()["status"],
+            "failed",
+            "{tag}: {res}"
+        );
+        assert_eq!(res["session"]["accountId"], "acc-c1", "{tag}");
+        assert_eq!(
+            fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+            vec![1, 0],
+            "{tag}"
+        );
+        assert!(!fx.events().iter().any(|ev| {
+            ev.event_type == "provider.failover" && ev.session_id.as_deref() == Some(sid.as_str())
+        }));
+    }
+}
+
+#[tokio::test]
+async fn owner_opt_in_n_account_permanent_id_rotation_emits_failover() {
+    let fx = ChildFixture::start("owner-n-rot", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2", "acc-c3"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    fs::write(fx.sub("limit-acc-c1"), b"1").unwrap();
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let res = fx.send_session_and_wait(&sid, "rotate cleanly").await;
+    assert_eq!(res["session"]["status"], "idle", "{res}");
+    assert_eq!(res["session"]["accountId"], "acc-c2", "{res}");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c1.log",
+            "claude-acc-c2.log",
+            "claude-acc-c3.log"
+        ]),
+        vec![1, 1, 0]
+    );
+    let evs = fx
+        .wait_for_event("provider.failover", |ev| {
+            ev.event_type == "provider.failover" && ev.session_id.as_deref() == Some(sid.as_str())
+        })
+        .await;
+    assert!(evs.iter().any(|ev| {
+        ev.payload["from"]["accountId"] == "acc-c1"
+            && ev.payload["to"]["accountId"] == "acc-c2"
+            && ev.payload["reason"] == "usage_limit_reached"
+    }));
+}
+
+#[tokio::test]
+async fn owner_opt_in_post_side_effect_limit_queues_reseed_with_slash_quoting_and_unsent_retry() {
+    let fx = ChildFixture::start("owner-reseed-se", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let t1 = fx
+        .send_session_and_wait(&sid, "remember /compact and path /Users/foo/bar")
+        .await;
+    assert_eq!(t1["session"]["status"], "idle", "{t1}");
+
+    fs::write(fx.sub("tool-then-limit-acc-c1"), b"1").unwrap();
+    let t2 = fx.send_session_and_wait(&sid, "side effect turn").await;
+    assert_eq!(
+        t2["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{t2}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![2, 0]
+    );
+    assert_eq!(t2["session"]["accountId"], "acc-c2", "{t2}");
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    assert_eq!(
+        db.session_account_reseed_state(&sid).unwrap().as_deref(),
+        Some("pending")
+    );
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.session_id.as_deref() == Some(sid.as_str())
+            && ev.payload["reason"] == "usage_limit_reached_next_turn_reseed"
+            && ev.payload["to"]["accountId"] == "acc-c2"
+    }));
+
+    fs::write(fx.sub("fail-once-acc-c2"), b"1").unwrap();
+    let t3 = fx.send_session_and_wait(&sid, "transient fail on b").await;
+    assert_eq!(
+        t3["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{t3}"
+    );
+    assert_eq!(
+        db.session_account_reseed_state(&sid).unwrap().as_deref(),
+        Some("pending")
+    );
+
+    let t4 = fx.send_session_and_wait(&sid, "retry on b").await;
+    assert_eq!(t4["session"]["status"], "idle", "{t4}");
+    assert_eq!(db.session_account_reseed_state(&sid).unwrap(), None);
+    let b_args = fs::read_to_string(fx.sub("cli-logs").join("claude-acc-c2.args.log")).unwrap();
+    assert!(
+        b_args.contains("/\u{2060}compact"),
+        "expected slash-command joiner in handoff: {b_args}"
+    );
+    assert!(
+        b_args.contains("/Users/foo/bar"),
+        "expected filesystem path preserved in handoff: {b_args}"
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_m7_reseed_pending_skips_disabled_target_and_routes_to_c() {
+    let fx = ChildFixture::start("owner-m7-reseed", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2", "acc-c3"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let t1 = fx.send_session_and_wait(&sid, "seed turn").await;
+    assert_eq!(t1["session"]["status"], "idle", "{t1}");
+
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    db.set_session_account_for_rotation(&sid, "acc-c2", Some("pending"))
+        .expect("set pending reseed to acc-c2");
+    fx.set_account_enabled("acc-c2", false).await;
+
+    let t2 = fx
+        .send_session_and_wait(&sid, "next turn after disable")
+        .await;
+    assert_eq!(t2["session"]["status"], "idle", "{t2}");
+    assert_eq!(t2["session"]["accountId"], "acc-c3", "{t2}");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c1.log",
+            "claude-acc-c2.log",
+            "claude-acc-c3.log"
+        ]),
+        vec![1, 0, 1]
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_dynamic_two_one_zero_two_scaling_with_default_accounts() {
+    let fx = ChildFixture::start("owner-scale", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+
+    let pid = fx.create_project().await;
+    let (pst, pbody) = fx
+        .api(
+            Method::PATCH,
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "defaultAccounts": { "claude": "acc-c1" } })),
+        )
+        .await;
+    assert_eq!(pst, StatusCode::OK, "{pbody}");
+
+    fx.set_account_enabled("acc-c1", false).await;
+    let (cst, cbody) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": pid, "provider": "claude", "title": "scale-2-1" })),
+        )
+        .await;
+    assert_eq!(cst, StatusCode::CREATED, "{cbody}");
+    let sid = cbody["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(cbody["session"]["accountId"], "acc-c2", "{cbody}");
+
+    let t1 = fx.send_session_and_wait(&sid, "run on b").await;
+    assert_eq!(t1["session"]["status"], "idle", "{t1}");
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![0, 1]
+    );
+
+    fs::write(fx.sub("limit-acc-c2"), b"1").unwrap();
+    let t2 = fx.send_session_and_wait(&sid, "exhaust to zero").await;
+    assert_eq!(
+        t2["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{t2}"
+    );
+    assert_eq!(
+        t2["turns"].as_array().unwrap().last().unwrap()["error"]["code"],
+        "usage_limit_reached",
+        "{t2}"
+    );
+
+    fx.set_account_enabled("acc-c1", true).await;
+    fx.seed_verified_probe("acc-c1", 1);
+    let t3 = fx.send_session_and_wait(&sid, "scale back to two").await;
+    assert_eq!(
+        t3["turns"].as_array().unwrap().last().unwrap()["status"],
+        "completed",
+        "{t3}"
+    );
+    assert_eq!(t3["session"]["accountId"], "acc-c1", "{t3}");
+    assert_eq!(fx.log_hits("claude-acc-c1.log"), 1);
+}
+
+#[tokio::test]
+async fn owner_opt_in_client_access_disabled_circuit_breaker_does_not_rotate() {
+    let fx = ChildFixture::start("owner-client-blk", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    fs::write(fx.sub("client-blocked-acc-c1"), b"1").unwrap();
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let res = fx.send_session_and_wait(&sid, "client blocked").await;
+    assert_eq!(
+        res["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{res}"
+    );
+    assert_eq!(res["session"]["accountId"], "acc-c1", "{res}");
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 0]
+    );
+    assert!(!fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover" && ev.session_id.as_deref() == Some(sid.as_str())
+    }));
+}
+
+#[tokio::test]
+async fn owner_opt_in_manual_switch_mid_turn_prevents_stale_auto_rotation() {
+    let fx = ChildFixture::start("owner-man-prec", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2", "acc-c3"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    fs::write(fx.sub("hold-acc-c1"), b"1").unwrap();
+    fs::write(fx.sub("limit-acc-c1"), b"1").unwrap();
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "in-flight limit" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st}");
+
+    let started = fx.sub("started-acc-c1");
+    let start_deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !started.exists() {
+        assert!(
+            tokio::time::Instant::now() < start_deadline,
+            "acc-c1 did not reach hold barrier"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    db.set_session_account_for_rotation(&sid, "acc-c3", Some("pending"))
+        .expect("simulate concurrent switch to acc-c3");
+    db.bump_session_account_version(&sid)
+        .expect("bump session account version mid-turn");
+    let _ = fs::remove_file(fx.sub("hold-acc-c1"));
+
+    let done = fx.wait_session_idle_after(&sid, 1).await;
+    assert_eq!(done["session"]["accountId"], "acc-c3", "{done}");
+    assert_eq!(fx.log_hits("claude-acc-c2.log"), 0);
+}
+
+#[tokio::test]
+async fn owner_opt_in_round_robin_b_to_c_preserves_backup_file_evidence() {
+    let fx = ChildFixture::start("owner-rr-bc", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2", "acc-c3"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    fs::write(fx.sub("limit-acc-c2"), b"1").unwrap();
+    fs::write(fx.sub("write-file-acc-c3"), b"1").unwrap();
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c2").await;
+    let res = fx.send_session_and_wait(&sid, "rotate b to c").await;
+    assert_eq!(
+        res["turns"].as_array().unwrap().last().unwrap()["status"],
+        "completed",
+        "{res}"
+    );
+    assert_eq!(res["session"]["accountId"], "acc-c3", "{res}");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c1.log",
+            "claude-acc-c2.log",
+            "claude-acc-c3.log"
+        ]),
+        vec![0, 1, 1]
+    );
+    assert!(
+        res.to_string().contains("b-output.txt"),
+        "expected backup account C file evidence preserved: {res}"
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_explicit_model_selection_account_skips_proactive_switch() {
+    let fx = ChildFixture::start_with_setup(
+        "owner-exp-pro",
+        &[],
+        ChildFixture::seed_claude_model_cache_in,
+    )
+    .await;
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": {
+                    "ownerAutoRotate": true,
+                    "proactiveSwitchRemainingPct": 20
+                }
+            }
+        }
+    }))
+    .await;
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    db.upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
+        account_id: "acc-c1".to_string(),
+        provider: "claude".to_string(),
+        window_id: "five_hour".to_string(),
+        status: "ok".to_string(),
+        used_percent: Some(90.0),
+        resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+        observed_at: Some(chrono::Utc::now().to_rfc3339()),
+        session_id: None,
+    })
+    .expect("seed acc-c1 low headroom");
+    db.upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
+        account_id: "acc-c2".to_string(),
+        provider: "claude".to_string(),
+        window_id: "five_hour".to_string(),
+        status: "ok".to_string(),
+        used_percent: Some(10.0),
+        resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+        observed_at: Some(chrono::Utc::now().to_rfc3339()),
+        session_id: None,
+    })
+    .expect("seed acc-c2 high headroom");
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({
+                "text": "explicit account stays put",
+                "modelSelection": { "provider": "claude", "accountId": "acc-c1", "model": "claude-sonnet-4-6" }
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {out}");
+    let res = fx.wait_session_idle_after(&sid, 1).await;
+    assert_eq!(res["session"]["accountId"], "acc-c1", "{res}");
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 0]
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_mobile_standard_on_owner_session_does_not_rotate() {
+    let fx = ChildFixture::start("owner-mob-sess", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let mobile_token = fx.pair_mobile_standard_token().await;
+    fx.set_account_enabled("acc-c1", false).await;
+    let (mst, mbody) = fx
+        .try_api_with_token(
+            Some(&mobile_token),
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "mobile must not fallback" })),
+        )
+        .await
+        .expect("mobile post");
+    assert!(
+        mst == StatusCode::CONFLICT || mst == StatusCode::FORBIDDEN,
+        "mobile non-owner must not trigger 2->1 fallback: {mst} {mbody}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![0, 0]
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_backup_auth_failure_only_marks_backup_needs_login() {
+    let fx = ChildFixture::start("owner-b-auth", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    fs::write(fx.sub("limit-acc-c1"), b"1").unwrap();
+    fs::write(fx.sub("auth-fail-acc-c2"), b"1").unwrap();
+
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let res = fx.send_session_and_wait(&sid, "backup auth fail").await;
+    assert_eq!(
+        res["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{res}"
+    );
+    let probes_raw =
+        fs::read_to_string(fx.sub("data").join("provider-account-probes.json")).expect("probes");
+    let probes: Value = serde_json::from_str(&probes_raw).expect("parse probes");
+    assert_eq!(
+        probes["acc-c1"]["verificationState"], "verified",
+        "primary acc-c1 must remain verified: {probes}"
+    );
+    assert_eq!(
+        probes["acc-c2"]["verificationState"],
+        "needs_login",
+        "backup acc-c2 must be marked needs_login: probes={probes} hits={:?} res={res}",
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"])
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_reseed_pending_with_explicit_model_selection_account_does_not_fail_model_unavailable()
+ {
+    let fx = ChildFixture::start_with_setup(
+        "owner-reseed-exp",
+        &[],
+        ChildFixture::seed_claude_model_cache_in,
+    )
+    .await;
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    db.set_session_account_reseed_state(&sid, "pending")
+        .expect("reseed pending");
+    db.upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
+        account_id: "acc-c1".to_string(),
+        provider: "claude".to_string(),
+        window_id: "account".to_string(),
+        status: "limited".to_string(),
+        used_percent: Some(100.0),
+        resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+        observed_at: Some(chrono::Utc::now().to_rfc3339()),
+        session_id: Some(sid.clone()),
+    })
+    .expect("seed acc-c1 limited");
+
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({
+                "text": "explicit limited account",
+                "modelSelection": { "provider": "claude", "accountId": "acc-c1", "model": "claude-sonnet-4-6" }
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {out}");
+    let res = fx.wait_session_idle_after(&sid, 1).await;
+    let last_err = res["turns"].as_array().unwrap().last().unwrap()["error"]["code"]
+        .as_str()
+        .unwrap_or("");
+    assert_ne!(
+        last_err, "model_unavailable",
+        "explicit modelSelection.accountId must not trigger pre-turn switch to model_unavailable: {res}"
+    );
+    assert_eq!(
+        res["session"]["accountId"], "acc-c1",
+        "explicit modelSelection.accountId must keep session on acc-c1: {res}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c2.log"]),
+        vec![0],
+        "backup acc-c2 must not be invoked when explicit modelSelection.accountId pinned acc-c1: {res}"
+    );
+}
+
+#[tokio::test]
+async fn owner_opt_in_mobile_standard_mid_turn_limit_does_not_rotate() {
+    let fx = ChildFixture::start("owner-mob-mid", &[]).await;
+    fx.install_owner_rotation_claude_cli();
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+    let mobile_token = fx.pair_mobile_standard_token().await;
+    fs::write(fx.sub("limit-acc-c1"), b"1").unwrap();
+
+    let (mst, mbody) = fx
+        .try_api_with_token(
+            Some(&mobile_token),
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "mobile mid-turn limit" })),
+        )
+        .await
+        .expect("mobile post");
+    assert!(
+        mst.is_success(),
+        "mobile post must be accepted: {mst} {mbody}"
+    );
+    let res = fx.wait_session_idle_after(&sid, 1).await;
+    assert_eq!(
+        res["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "mobile turn must fail honestly on limit without rotating: {res}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 0]
+    );
 }

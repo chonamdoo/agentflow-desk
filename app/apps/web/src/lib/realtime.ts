@@ -43,9 +43,11 @@ import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
+import { mobileAccountManagementKey } from "./api/mobile-access-api";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries, withSnapshotProjectId } from "./archived-sessions";
 import { invalidateAutomations, isAutomationEvent, isScheduleCalendarEvent } from "./automations";
+import { BOTS_STATUS_KEY } from "./bots-status-key";
 import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
@@ -161,6 +163,15 @@ export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
       );
     },
   });
+}
+
+function changesEmergencyStop(event: { type?: unknown; payload?: unknown }): boolean {
+  if (event.type === "bot.estop_changed" || event.type === "bots.estop.updated") return true;
+  if (event.type !== "schedule.updated") return false;
+  const payload = event.payload;
+  return Boolean(
+    payload && typeof payload === "object" && "action" in payload && payload.action === "estop",
+  );
 }
 
 function providerViews(): readonly QueryKey[] {
@@ -526,6 +537,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   });
 
   const apply = (raw: RawEventEnvelope) => {
+    if (changesEmergencyStop(raw)) {
+      rereadFromStart(BOTS_STATUS_KEY);
+    }
     const personalAssistNotice = PersonalAssistNoticeEnvelopeSchema.safeParse(raw);
     if (personalAssistNotice.success) {
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -743,6 +757,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
+        rereadFromStart(mobileAccountManagementKey);
         void queryClient.invalidateQueries({ queryKey: usageKeys.sessions });
         invalidateLimitResumeSessions(queryClient);
       }
@@ -779,6 +794,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       predicate: (q) => q.queryKey[0] !== "snapshot" && q.queryKey[0] !== "swarm-batches",
     });
     refreshActiveSwarmBatches(queryClient);
+    rereadFromStart(mobileAccountManagementKey);
+  };
+
+  const rereadFromStart = (queryKey: QueryKey) => {
+    void queryClient
+      .cancelQueries({ queryKey })
+      .then(() => queryClient.invalidateQueries({ queryKey }));
   };
 
   const load = async () => {
@@ -965,6 +987,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "bot_event": {
           const event = dispatchBotEvent(msg.event);
           if (event?.type === "bot.estop_changed") {
+            rereadFromStart(BOTS_STATUS_KEY);
             invalidateLimitResumeSessions(queryClient);
           }
           break;
