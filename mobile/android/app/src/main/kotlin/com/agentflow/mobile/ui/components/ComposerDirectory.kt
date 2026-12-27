@@ -41,14 +41,15 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 
 internal data class ComposerDirectorySource(
     val hostId: String,
     val baseUrl: String,
     val pairedAt: Long,
-    val cached: (ComposerDirectoryTarget, Boolean) -> List<String>? = { _, _ -> null },
-    val read: suspend (ComposerDirectoryTarget, Boolean) -> Result<List<String>>,
+    val cached: (ComposerDirectoryTarget, Boolean, String?) -> List<ComposerDirectoryItem>? = { _, _, _ -> null },
+    val read: suspend (ComposerDirectoryTarget, Boolean, String?) -> Result<List<ComposerDirectoryItem>>,
 )
 
 internal val LocalComposerDirectory = compositionLocalOf<ComposerDirectorySource?> { null }
@@ -61,7 +62,7 @@ internal fun ComposerDirectorySuggestionsPanel(
     query: ComposerDirectoryQuery,
     state: ComposerDirectoryState,
     enabled: Boolean,
-    onSelect: (String) -> Unit,
+    onSelect: (ComposerDirectoryItem) -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -70,6 +71,17 @@ internal fun ComposerDirectorySuggestionsPanel(
     val panelShape = RoundedCornerShape(AgentFlowRadius.lg)
     val matches = remember(state.items, query) {
         state.items.filter { query.matches(it) }
+    }
+    val headingText = when {
+        !query.isSkill -> "파일"
+        query is ComposerDirectoryQuery.Skill && query.explicitSkillPrefix -> "스킬"
+        matches.any { !it.isSkill } -> "명령 · 스킬"
+        else -> "스킬"
+    }
+    val emptyText = when {
+        !query.isSkill -> "일치하는 파일이 없습니다."
+        query is ComposerDirectoryQuery.Skill && query.explicitSkillPrefix -> "일치하는 스킬이 없습니다."
+        else -> "일치하는 명령이나 스킬이 없습니다."
     }
     Column(
         modifier = modifier
@@ -88,7 +100,7 @@ internal fun ComposerDirectorySuggestionsPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (query.isSkill) "스킬" else "파일",
+                text = headingText,
                 modifier = Modifier
                     .weight(1f)
                     .padding(start = AgentFlowSpacing.s1u)
@@ -210,7 +222,7 @@ internal fun ComposerDirectorySuggestionsPanel(
             }
             matches.isEmpty() -> {
                 Text(
-                    text = if (query.isSkill) "일치하는 스킬이 없습니다." else "일치하는 파일이 없습니다.",
+                    text = emptyText,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)
@@ -225,15 +237,14 @@ internal fun ComposerDirectorySuggestionsPanel(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 180.dp)
+                        .heightIn(max = 220.dp)
                         .testTag("composer-directory-list"),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
-                    items(matches, key = { it }) { item ->
+                    items(matches, key = { it.stableKey }) { item ->
                         ComposerDirectorySuggestionRow(
-                            prefix = if (query.isSkill) "/" else "@",
-                            label = item,
-                            isSkill = query.isSkill,
+                            item = item,
+                            isSlashEntry = query.isSkill,
                             enabled = enabled,
                             onClick = { onSelect(item) },
                         )
@@ -246,9 +257,8 @@ internal fun ComposerDirectorySuggestionsPanel(
 
 @Composable
 private fun ComposerDirectorySuggestionRow(
-    prefix: String,
-    label: String,
-    isSkill: Boolean,
+    item: ComposerDirectoryItem,
+    isSlashEntry: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
@@ -256,11 +266,37 @@ private fun ComposerDirectorySuggestionRow(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val rowShape = RoundedCornerShape(AgentFlowRadius.md)
+    val badgeShape = RoundedCornerShape(AgentFlowRadius.sm)
+    val testTagValue = when {
+        isSlashEntry && !item.isSkill -> "composer-directory-item-cmd-${item.name}"
+        else -> "composer-directory-item-${item.name}"
+    }
+    val clickLabel = when {
+        !isSlashEntry -> "파일 삽입"
+        item.isSkill -> "스킬 삽입"
+        else -> "명령 삽입"
+    }
+    val primaryLabel = if (isSlashEntry && item.isSkill) {
+        "/skill:${item.name}"
+    } else if (isSlashEntry) {
+        "/${item.name}"
+    } else {
+        item.name
+    }
+    val secondaryText = buildString {
+        if (item.description.isNotBlank()) {
+            append(item.description)
+        }
+        if (!item.argumentHint.isNullOrBlank()) {
+            if (isNotEmpty()) append(" · ")
+            append(item.argumentHint)
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = AgentFlowComponentSize.controlMd)
-            .testTag("composer-directory-item-$label")
+            .testTag(testTagValue)
             .clip(rowShape)
             .background(tokens.s2, rowShape)
             .border(
@@ -273,26 +309,60 @@ private fun ComposerDirectorySuggestionRow(
                 interactionSource = interactionSource,
                 indication = null,
                 role = Role.Button,
-                onClickLabel = if (isSkill) "스킬 삽입" else "파일 삽입",
+                onClickLabel = clickLabel,
                 onClick = onClick,
             )
             .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1_5u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = prefix,
-            style = MaterialTheme.typography.labelLarge,
-            color = tokens.fg2,
-            maxLines = 1,
-        )
-        Text(
-            text = label,
+        if (!isSlashEntry) {
+            Text(
+                text = "@",
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.fg2,
+                maxLines = 1,
+            )
+        }
+        Column(
             modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (enabled) tokens.fg else tokens.fg4,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = primaryLabel,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (enabled) tokens.fg else tokens.fg4,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isSlashEntry) {
+                    Text(
+                        text = if (item.isSkill) "스킬" else "명령",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg2,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(badgeShape)
+                            .background(tokens.mobileSurface, badgeShape)
+                            .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s0_5u),
+                    )
+                }
+            }
+            if (secondaryText.isNotBlank()) {
+                Text(
+                    text = secondaryText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }

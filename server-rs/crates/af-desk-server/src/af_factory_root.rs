@@ -140,5 +140,6 @@ pub use af_desk_sessions::visual_choice;
 pub use af_desk_sessions::wake_coalesce;
 pub use af_desk_sessions::work_items;
 pub use af_desk_sessions::workspace_isolation;
+pub use af_desk_sessions::worktree_conflict;
 pub use af_desk_sessions::worktree_identity;
 pub mod worktree_retirement;

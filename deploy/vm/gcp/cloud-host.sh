@@ -22,8 +22,11 @@ INSTANCE_NAME="afdesk-vm"
 MACHINE_TYPE="e2-standard-4"
 NETWORK="default"
 NETWORK_TAG="afdesk-vm"
+TAG_EXPLICIT=0
 DEVICE_NAME="afdesk-data"
 DATA_DISK_NAME=""
+DATA_DISK_SIZE=""
+BOOT_DISK_SIZE=""
 ATTACH_PORT="$AFDESK_ATTACH_PORT"
 DESK_HOME="${AFDESK_LOCAL_HOME:-${HOME}/.agentflow-desk}"
 DESTINATION=""
@@ -73,8 +76,10 @@ Options:
   --zone <zone>            Compute Engine zone (default: asia-northeast3-a)
   --instance <name>        VM instance name (default: afdesk-vm)
   --machine-type <type>    Machine type for create-vm.sh (default: e2-standard-4)
+  --data-disk-size <size>  Data disk size for create-vm.sh (optional)
+  --boot-disk-size <size>  Boot disk size for create-vm.sh (optional)
   --network <name>         VPC network (default: default)
-  --tag <network-tag>      Target network tag (default: afdesk-vm)
+  --tag <network-tag>      Target network tag (default: afdesk-vm, or <instance> for custom --instance)
   --desk-home <path>       Local Nara home (default: ~/.agentflow-desk)
   --destination <target>   SSH destination (e.g. afdesk@100.x.y.z) for register
   --ssh-key <path>         SSH attach private key path override
@@ -101,6 +106,15 @@ case "$SUBCMD" in
     ;;
 esac
 
+validate_disk_size() {
+  local flag="$1"
+  local value="$2"
+  if ! printf '%s' "$value" | grep -Eq '^[1-9][0-9]*(GB|TB)$'; then
+    echo "FAIL: invalid ${flag} '${value}' (expected positive integer followed by GB or TB)" >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --id) shift; PROFILE_ID="${1:-}" ;;
@@ -109,8 +123,18 @@ while [ "$#" -gt 0 ]; do
     --zone) shift; ZONE="${1:-}" ;;
     --instance) shift; INSTANCE_NAME="${1:-}" ;;
     --machine-type) shift; MACHINE_TYPE="${1:-}" ;;
+    --data-disk-size)
+      shift
+      DATA_DISK_SIZE="${1:-}"
+      validate_disk_size "--data-disk-size" "$DATA_DISK_SIZE"
+      ;;
+    --boot-disk-size)
+      shift
+      BOOT_DISK_SIZE="${1:-}"
+      validate_disk_size "--boot-disk-size" "$BOOT_DISK_SIZE"
+      ;;
     --network) shift; NETWORK="${1:-}" ;;
-    --tag) shift; NETWORK_TAG="${1:-}" ;;
+    --tag) shift; NETWORK_TAG="${1:-}"; TAG_EXPLICIT=1 ;;
     --desk-home) shift; DESK_HOME="${1:-}" ;;
     --destination) shift; DESTINATION="${1:-}" ;;
     --ssh-key) shift; SSH_KEY_OVERRIDE="${1:-}" ;;
@@ -148,6 +172,23 @@ fi
 REGION="${ZONE%-*}"
 if [ -z "$DATA_DISK_NAME" ]; then
   DATA_DISK_NAME="${INSTANCE_NAME}-data"
+fi
+if [ "$INSTANCE_NAME" != "afdesk-vm" ] && [ "$TAG_EXPLICIT" -eq 0 ]; then
+  NETWORK_TAG="$INSTANCE_NAME"
+fi
+if [ "$INSTANCE_NAME" = "afdesk-vm" ]; then
+  IAP_RULE_NAME="afdesk-bootstrap-iap-ssh"
+else
+  if command -v sha256sum >/dev/null 2>&1; then
+    IAP_HASH=$(printf '%s' "$INSTANCE_NAME" | sha256sum | cut -c1-8)
+  else
+    IAP_HASH=$(printf '%s' "$INSTANCE_NAME" | shasum -a 256 | cut -c1-8)
+  fi
+  IAP_SHORT=$(printf '%s' "$INSTANCE_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//' | cut -c1-42 | sed -E 's/-+$//')
+  if [ -z "$IAP_SHORT" ]; then
+    IAP_SHORT="vm"
+  fi
+  IAP_RULE_NAME="afdesk-iap-${IAP_SHORT}-${IAP_HASH}"
 fi
 
 REGISTRY_FILE="${DESK_HOME}/cloud-hosts.json"
@@ -370,7 +411,7 @@ open_iap_session() {
 
 package_desk_source() {
   mkdir -p "$BUNDLE_ROOT/vm" "$BUNDLE_ROOT/desk"
-  git -C "$REPO_ROOT" archive HEAD .cargo server-rs skills | tar -C "$BUNDLE_ROOT/desk" -xf -
+  git -C "$REPO_ROOT" archive HEAD .cargo server-rs skills design/tokens | tar -C "$BUNDLE_ROOT/desk" -xf -
   git -C "$REPO_ROOT" ls-files -z -- deploy/vm | COPYFILE_DISABLE=1 tar -C "$REPO_ROOT" --null -T - -cf - |
     tar -C "$BUNDLE_ROOT/vm" --strip-components=2 -xf -
 }
@@ -466,7 +507,7 @@ REMOTE_EOF
     remote_desk_build
     cat <<'REMOTE_EOF'
 if [ "$INIT_LAYOUT" = 1 ]; then
-  bash "$WORK/vm/provision.sh"
+  bash "$WORK/vm/provision.sh" --gcp-iap-ssh
 fi
 /usr/local/sbin/afdesk-hostctl deploy --release "$WORK/release.tar.gz" --sha256 "$RELEASE_BUNDLE_SHA"
 } </dev/null
@@ -488,16 +529,23 @@ REMOTE_EOF
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
+  DRY_CREATE_CMD="bash ${SCRIPT_DIR}/create-vm.sh --project ${PROJECT} --zone ${ZONE} --instance ${INSTANCE_NAME} --machine-type ${MACHINE_TYPE} --network ${NETWORK} --tag ${NETWORK_TAG}"
+  if [ -n "$DATA_DISK_SIZE" ]; then
+    DRY_CREATE_CMD="${DRY_CREATE_CMD} --data-disk-size ${DATA_DISK_SIZE}"
+  fi
+  if [ -n "$BOOT_DISK_SIZE" ]; then
+    DRY_CREATE_CMD="${DRY_CREATE_CMD} --boot-disk-size ${BOOT_DISK_SIZE}"
+  fi
   cat <<EOF
 [dry-run] End-to-end GCP Seoul Cloud Host setup (profile=${PROFILE_ID}, project=${PROJECT}, zone=${ZONE}):
   1. Generate dedicated SSH keys in ${HOST_KEY_DIR} (0700 dir, 0600 attach + cli keys)
   2. Create or reuse /data disk (${DATA_DISK_NAME}) and VM (${INSTANCE_NAME}, ${MACHINE_TYPE}, --no-service-account --no-scopes):
-     bash ${SCRIPT_DIR}/create-vm.sh --project ${PROJECT} --zone ${ZONE} --instance ${INSTANCE_NAME} --machine-type ${MACHINE_TYPE} --network ${NETWORK} --tag ${NETWORK_TAG}
+     ${DRY_CREATE_CMD}
   3. Attach one daily encrypted snapshot schedule (28-day retention) to ${DATA_DISK_NAME}:
      bash ${SCRIPT_DIR}/snapshot-schedule.sh --project ${PROJECT} --region ${REGION} --zone ${ZONE} --disk ${DATA_DISK_NAME}
   4. Apply temporary IAP-only TCP:22 rule (${IAP_RULE_NAME}, source=${IAP_SOURCE_CIDR}, priority=${IAP_PRIORITY}) without public SSH
   5. Package local server-rs + deploy/vm + migrations + pinned agentflow-core (${AF_CORE_SHA}) without credentials and upload via --tunnel-through-iap
-  6. Build af and the first Desk release (/opt/afdesk/releases, selected by /opt/afdesk/current), format /dev/disk/by-id/google-${DEVICE_NAME}, install /etc/ssh/authorized_keys.d/afdesk, run provision.sh --init-binding, resume host, and join Tailscale
+  6. Build af and the first Desk release (/opt/afdesk/releases, selected by /opt/afdesk/current), format /dev/disk/by-id/google-${DEVICE_NAME} only when newly created, install /etc/ssh/authorized_keys.d/afdesk, run provision.sh --gcp-iap-ssh (with --init-binding only when newly formatted or pending), resume host, and join Tailscale
   7. Delete ${IAP_RULE_NAME} and enforce permanent zero-ingress VPC firewall:
      bash ${SCRIPT_DIR}/firewall-zero-ingress.sh --project ${PROJECT} --network ${NETWORK} --tag ${NETWORK_TAG} --include-ipv6
   8. Register cloud host profile '${PROFILE_ID}' in ${REGISTRY_FILE} (activate=${ACTIVATE})
@@ -535,6 +583,12 @@ if [ -z "$EXISTING_STATUS" ]; then
   else
     NEW_DATA_DISK=1
   fi
+  if [ -n "$DATA_DISK_SIZE" ]; then
+    CREATE_EXTRA+=(--data-disk-size "$DATA_DISK_SIZE")
+  fi
+  if [ -n "$BOOT_DISK_SIZE" ]; then
+    CREATE_EXTRA+=(--boot-disk-size "$BOOT_DISK_SIZE")
+  fi
   bash "$SCRIPT_DIR/create-vm.sh" \
     --project "$PROJECT" \
     --zone "$ZONE" \
@@ -542,7 +596,7 @@ if [ -z "$EXISTING_STATUS" ]; then
     --machine-type "$MACHINE_TYPE" \
     --network "$NETWORK" \
     --tag "$NETWORK_TAG" \
-    "${CREATE_EXTRA[@]}"
+    ${CREATE_EXTRA[@]+"${CREATE_EXTRA[@]}"}
 elif [ "$EXISTING_STATUS" != "RUNNING" ]; then
   gcloud compute instances start "$INSTANCE_NAME" --project="$PROJECT" --zone="$ZONE"
 fi
@@ -595,6 +649,8 @@ if [ -n "$CORE_SOURCE_DIR" ] && [ -d "$CORE_SOURCE_DIR/.git" ]; then
   RESOLVED_CORE_DIR="$CORE_SOURCE_DIR"
 elif [ -d "$REPO_ROOT/../agentflow-core/.git" ]; then
   RESOLVED_CORE_DIR="$REPO_ROOT/../agentflow-core"
+elif [ -d "$REPO_ROOT/../agentFlow/.git" ]; then
+  RESOLVED_CORE_DIR="$REPO_ROOT/../agentFlow"
 fi
 
 mkdir -p "$BUNDLE_ROOT/af-core"
@@ -619,6 +675,37 @@ echo "Building and provisioning pure-Rust Nara on $INSTANCE_NAME..."
 set -euo pipefail
 {
 umask 0022
+
+DATA_DEV="/dev/disk/by-id/google-${DEVICE_NAME}"
+INIT_BINDING_PENDING="/var/lib/afdesk/init-binding-pending"
+BINDING_FILE="/var/lib/afdesk/binding.json"
+if [ "$NEW_DATA_DISK" = 1 ]; then
+  if [ ! -b "$DATA_DEV" ]; then
+    echo "FAIL: data disk $DATA_DEV not attached" >&2
+    exit 1
+  fi
+  DISK_SERIAL=$(lsblk -ndo SERIAL "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  if [ -z "$DISK_SERIAL" ]; then
+    echo "FAIL: empty lsblk SERIAL for $DATA_DEV; refusing to record init-binding-pending" >&2
+    exit 1
+  fi
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    EXPECTED_UUID=$(tr -d ' \t\r\n' < /proc/sys/kernel/random/uuid)
+  elif command -v uuidgen >/dev/null 2>&1; then
+    EXPECTED_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+  else
+    EXPECTED_UUID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  fi
+  if [ -z "$EXPECTED_UUID" ]; then
+    echo "FAIL: cannot generate filesystem UUID for $DATA_DEV" >&2
+    exit 1
+  fi
+  install -d -m 0755 -o root -g root /var/lib/afdesk
+  umask 0077
+  printf 'serial=%s\nuuid=%s\n' "$DISK_SERIAL" "$EXPECTED_UUID" > "$INIT_BINDING_PENDING"
+  chmod 0600 "$INIT_BINDING_PENDING"
+  umask 0022
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -653,16 +740,28 @@ fi
 TS_IP=$(tailscale ip -4)
 install -m 0755 -o root -g root "$CARGO_TARGET_DIR"/release/af /usr/local/bin/
 
-DATA_DEV="/dev/disk/by-id/google-${DEVICE_NAME}"
 if [ ! -b "$DATA_DEV" ]; then
   echo "FAIL: data disk $DATA_DEV not attached" >&2
   exit 1
 fi
 if [ "$NEW_DATA_DISK" = 1 ]; then
-  mkfs.ext4 -L afdesk-data "$DATA_DEV" </dev/null
-elif [ "$(blkid -p -s TYPE -o value "$DATA_DEV")" != ext4 ]; then
-  echo "FAIL: expected an ext4 filesystem on existing disk $DATA_DEV; refusing to format" >&2
-  exit 1
+  mkfs.ext4 -L afdesk-data -U "$EXPECTED_UUID" "$DATA_DEV" </dev/null
+  DISK_UUID=$(blkid -p -s UUID -o value "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  if [ "$DISK_UUID" != "$EXPECTED_UUID" ]; then
+    echo "FAIL: formatted UUID ($DISK_UUID) does not match expected UUID ($EXPECTED_UUID) on $DATA_DEV" >&2
+    exit 1
+  fi
+else
+  BLKID_RC=0
+  FS_TYPE=$(blkid -p -s TYPE -o value "$DATA_DEV" 2>/dev/null) || BLKID_RC=$?
+  if [ "$BLKID_RC" -ne 0 ] && [ "$BLKID_RC" -ne 2 ]; then
+    echo "FAIL: blkid failed on $DATA_DEV (rc=$BLKID_RC); refusing to format" >&2
+    exit 1
+  fi
+  if [ "$FS_TYPE" != ext4 ]; then
+    echo "FAIL: expected an ext4 filesystem on existing disk $DATA_DEV; refusing to format. If you confirm this disk is from an interrupted first setup, run 'sudo mkfs.ext4 -L afdesk-data -U <UUID> $DATA_DEV' (using the uuid in /var/lib/afdesk/init-binding-pending, or a new UUID recorded together with serial=<SERIAL> and uuid=<UUID> in /var/lib/afdesk/init-binding-pending with chmod 0600) before retrying." >&2
+    exit 1
+  fi
 fi
 
 install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d
@@ -674,8 +773,33 @@ if [ ! -e /etc/xdg/systemd/user/afdesk-server.service ] && [ ! -e /etc/afdesk/gi
 UnsetEnvironment=CODEDEN_GIT_CREDENTIAL_FILE
 UNIT
 fi
-bash "$WORK/vm/provision.sh" --init-binding --data-device "$DATA_DEV" --first-release "$WORK/release"
-if [ "$(/usr/local/sbin/afdesk-hostctl status | awk -F= '/^mode=/{print $2}')" = "boot-hold" ]; then
+ALLOW_INIT_BINDING=0
+if [ -f "$INIT_BINDING_PENDING" ]; then
+  PENDING_SERIAL=$(awk -F= '/^serial=/{print substr($0,8); exit}' "$INIT_BINDING_PENDING" | tr -d ' \t\r\n')
+  PENDING_UUID=$(awk -F= '/^uuid=/{print substr($0,6); exit}' "$INIT_BINDING_PENDING" | tr -d ' \t\r\n')
+  CUR_SERIAL=$(lsblk -ndo SERIAL "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  CUR_UUID=$(blkid -p -s UUID -o value "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  if [ -n "$PENDING_SERIAL" ] && [ -n "$PENDING_UUID" ] && [ -n "$CUR_SERIAL" ] && [ -n "$CUR_UUID" ] && \
+     [ "$PENDING_SERIAL" = "$CUR_SERIAL" ] && [ "$PENDING_UUID" = "$CUR_UUID" ]; then
+    ALLOW_INIT_BINDING=1
+  else
+    echo "WARN: $INIT_BINDING_PENDING (serial=$PENDING_SERIAL, uuid=$PENDING_UUID) does not strictly match $DATA_DEV (serial=$CUR_SERIAL, uuid=$CUR_UUID); skipping --init-binding" >&2
+  fi
+fi
+PROVISION_ARGS=(--gcp-iap-ssh --data-device "$DATA_DEV" --first-release "$WORK/release")
+if [ "$ALLOW_INIT_BINDING" = 1 ]; then
+  PROVISION_ARGS+=(--init-binding)
+fi
+bash "$WORK/vm/provision.sh" "${PROVISION_ARGS[@]}"
+if [ -f "$BINDING_FILE" ]; then
+  rm -f "$INIT_BINDING_PENDING"
+fi
+HOST_MODE=$(/usr/local/sbin/afdesk-hostctl status | awk -F= '/^mode=/{print $2}')
+if [ "$HOST_MODE" = "quarantine" ] || [ "$HOST_MODE" = "adopting" ]; then
+  echo "FAIL: host is in $HOST_MODE mode (existing or restored data disk requires manual adoption). Complete: af-desk-host host adopt --original-retired <old-instance>, af hold --global --pause, af status --all --board, af-desk-host host adopt --commit, af-desk-host host resume, then rerun deploy/vm/gcp/cloud-host.sh up to finish af scope init and unit enablement" >&2
+  exit 1
+fi
+if [ "$HOST_MODE" = "boot-hold" ]; then
   /usr/local/sbin/afdesk-hostctl resume
 fi
 

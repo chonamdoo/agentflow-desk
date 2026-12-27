@@ -4,11 +4,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{DeskClient, DeskConfig, Item, StartSessionOutcome, StartSessionRequest};
+use desk_protocol::{
+    CapabilityId, CapabilityState, CapabilityUnavailableReason, DeskClient, DeskConfig, Item,
+    StartSessionOutcome, StartSessionRequest, is_capability_available, resolve_capability_state,
+};
 use serde_json::{Value, json};
 
 use crate::backend::{REDACTED_OUTPUT_NOTICE, build_thread_items};
-use crate::thread_pane::build_thread_working_card_data;
+use crate::thread_pane::{
+    ThreadRoleKind, build_thread_working_card_data, format_transcript_items,
+    visible_thread_item_count_for,
+};
+use crate::ui_components::nara::NaraDisplayLang;
 
 const REDACTED_MARKER: &str = "[REDACTED sha256:0123456789ab]";
 
@@ -113,6 +120,133 @@ fn start_server() -> RealServer {
         url: url.expect("af-desk-server ready JSON"),
         token,
     }
+}
+
+fn seed_completion_check_item(db_path: &Path, session_id: &str) {
+    let query = format!(
+        "SELECT thread_id || '|' || turn_id || '|' || COALESCE(MAX(position), 0) FROM items WHERE session_id = {};",
+        sql_quote(session_id)
+    );
+    let output = Command::new("sqlite3")
+        .arg(db_path)
+        .arg(&query)
+        .output()
+        .expect("sqlite3 query for completion_check");
+    assert!(output.status.success(), "sqlite3 query failed");
+    let meta = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut parts = meta.split('|');
+    let thread_id = parts.next().filter(|s| !s.is_empty()).expect("thread_id");
+    let turn_id = parts.next().filter(|s| !s.is_empty()).expect("turn_id");
+    let max_pos: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let item = json!({
+        "id": "seed-cc-1",
+        "kind": "completion_check",
+        "chainId": "cc-real-1",
+        "sessionId": session_id,
+        "originTurnId": turn_id,
+        "state": "reported",
+        "status": "failed",
+        "reason": "limit_reached",
+        "stoppedBy": null,
+        "stopDetail": "detail --access-key ak_real_secret",
+        "returnedCount": 3,
+        "maxReturns": 3,
+        "failures": [
+            {
+                "index": 0,
+                "command": "deploy --password\nreal_pass_secret --author kim",
+                "exitCode": 1,
+                "timedOut": false
+            }
+        ],
+        "autoTurnIds": ["t-auto-1"],
+        "updatedAt": "2026-12-27T01:05:00.000Z"
+    });
+    let data = serde_json::to_string(&item).expect("serialize completion_check item");
+    let now = "2026-12-27T01:05:00.000Z";
+    let sql = format!(
+        "INSERT OR REPLACE INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {});\n",
+        sql_quote(session_id),
+        sql_quote("seed-cc-1"),
+        sql_quote(thread_id),
+        sql_quote(turn_id),
+        max_pos + 1,
+        sql_quote("completion_check"),
+        sql_quote("reported"),
+        sql_quote(&data),
+        sql_quote(now),
+        sql_quote(now),
+    );
+    let insert = Command::new("sqlite3")
+        .arg(db_path)
+        .arg(&sql)
+        .output()
+        .expect("sqlite3 insert completion_check");
+    assert!(
+        insert.status.success(),
+        "sqlite3 insert completion_check failed: {}",
+        String::from_utf8_lossy(&insert.stderr)
+    );
+}
+
+fn verify_completion_check_capability_gate(
+    rt: &tokio::runtime::Runtime,
+    server: &RealServer,
+    db_path: &Path,
+    session_id: &str,
+) {
+    let top_snapshot = rt.block_on(async {
+        let config = DeskConfig::new(&server.url, &server.token).expect("config");
+        let client = DeskClient::new(config).expect("client");
+        client
+            .get_snapshot()
+            .await
+            .expect("fetch real server top snapshot")
+    });
+    let cc_state = resolve_capability_state(
+        top_snapshot.capabilities.as_ref(),
+        CapabilityId::SessionsCompletionChecks,
+    );
+    let cc_available = is_capability_available(
+        top_snapshot.capabilities.as_ref(),
+        CapabilityId::SessionsCompletionChecks,
+    );
+    assert_eq!(
+        cc_state,
+        Some(CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        })
+    );
+    assert!(!cc_available);
+
+    seed_completion_check_item(db_path, session_id);
+    let session_snapshot = rt.block_on(async {
+        let config = DeskConfig::new(&server.url, &server.token).expect("config");
+        let client = DeskClient::new(config).expect("client");
+        client
+            .get_session_snapshot(session_id, None)
+            .await
+            .expect("re-fetch snapshot with completion_check")
+    });
+    let gated_items = build_thread_items(&session_snapshot);
+    let cc_view = gated_items
+        .iter()
+        .find(|item| matches!(item.role_kind, ThreadRoleKind::CompletionCheck(_)))
+        .expect("completion_check decoded from real server snapshot");
+    assert!(!cc_view.body.contains("real_pass_secret"));
+    assert!(!cc_view.body.contains("ak_real_secret"));
+    assert!(cc_view.body.contains("--author kim"));
+
+    let hidden_count = visible_thread_item_count_for(&gated_items, cc_available);
+    let shown_count = visible_thread_item_count_for(&gated_items, true);
+    assert_eq!(shown_count, hidden_count + 1);
+    assert!(
+        !format_transcript_items(&gated_items, cc_available, NaraDisplayLang::En)
+            .contains("Checks failed")
+    );
+    assert!(
+        format_transcript_items(&gated_items, true, NaraDisplayLang::En).contains("Checks failed")
+    );
 }
 
 fn find_sqlite_db(data_dir: &Path) -> PathBuf {
@@ -405,6 +539,8 @@ pub fn run() {
         .expect("missing long redacted file_read entry on working card");
     assert!(redacted_file.path.ends_with(REDACTED_OUTPUT_NOTICE));
     assert!(redacted_file.path.chars().count() <= 96);
+
+    verify_completion_check_capability_gate(&rt, &server, &db_path, &session_id);
 
     drop(server);
     println!("redacted_tool_output_real_server_journey: PASS");

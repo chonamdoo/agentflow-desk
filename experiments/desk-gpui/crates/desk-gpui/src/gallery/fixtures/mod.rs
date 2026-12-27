@@ -10,6 +10,7 @@ pub mod bot_avatars;
 pub mod bot_import_views;
 pub mod bots_chat;
 pub mod channels_ops;
+pub mod completion_check;
 pub mod composer;
 pub mod connect_wizard_modal;
 pub mod connections_overview;

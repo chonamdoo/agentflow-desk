@@ -383,6 +383,42 @@ struct ConfigEvaluation {
     unavailable_reason: Option<&'static str>,
 }
 
+pub fn project_check_commands_and_hash_for_actor(
+    project: &ProjectRecord,
+    data_dir: &Path,
+    is_owner: bool,
+) -> (Option<String>, Vec<String>, bool) {
+    let eval = evaluate_project_checks_config(project);
+    let commands = eval
+        .checks
+        .iter()
+        .map(|check| check_command_str(check).to_string())
+        .collect();
+    if is_owner {
+        return (eval.current_hash, commands, true);
+    }
+    let setting =
+        read_project_completion_checks_setting(&read_settings_json(data_dir), &project.id);
+    let approved = setting.enabled
+        && setting.approved_hash.is_some()
+        && setting.approved_hash == eval.current_hash;
+    if approved {
+        (eval.current_hash, commands, true)
+    } else {
+        (eval.current_hash, Vec::new(), false)
+    }
+}
+
+pub fn project_check_commands_and_hash(project: &ProjectRecord) -> (Option<String>, Vec<String>) {
+    let eval = evaluate_project_checks_config(project);
+    let commands = eval
+        .checks
+        .iter()
+        .map(|check| check_command_str(check).to_string())
+        .collect();
+    (eval.current_hash, commands)
+}
+
 fn evaluate_project_checks_config(project: &ProjectRecord) -> ConfigEvaluation {
     if is_remote_project(project) {
         return ConfigEvaluation {
@@ -1883,11 +1919,30 @@ async fn run_started_check(
     if !checks.register_active_check(&chain.id, cancel_tx, done_rx) {
         return;
     }
+    let before_fp = compute_code_fingerprint(cwd).await.ok();
     let end = execute_checks(env, chain, project, cwd, &mut signals).await;
+    let after_fp = compute_code_fingerprint(cwd).await.ok();
+    let stable_fp = match (before_fp, after_fp) {
+        (Some(before), Some(after)) if before == after => Some(before),
+        _ => None,
+    };
     if !checks.is_shutting_down() {
         match end {
-            ChecksEnd::Close(close) => close_check(env, chain, close),
-            ChecksEnd::Failed(failures) => return_failures(env, chain, &failures),
+            ChecksEnd::Close(close) => {
+                let close = if matches!(
+                    close.status,
+                    af_desk_db::completion_checks::STATUS_PASSED
+                        | af_desk_db::completion_checks::STATUS_FAILED
+                ) {
+                    close.with_code_fingerprint(stable_fp.as_deref())
+                } else {
+                    close
+                };
+                close_check(env, chain, close);
+            }
+            ChecksEnd::Failed(failures) => {
+                return_failures(env, chain, &failures, stable_fp.as_deref());
+            }
         }
         env.publish().await;
     }
@@ -1996,12 +2051,23 @@ async fn execute_checks(
     ChecksEnd::Failed(failures)
 }
 
-fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures: &[CheckFailure]) {
+fn return_failures(
+    env: &CheckEnv,
+    chain: &CompletionCheckChainRecord,
+    failures: &[CheckFailure],
+    stable_fp: Option<&str>,
+) {
     let summaries: Vec<CompletionCheckFailureSummary> = failures
         .iter()
         .map(|(summary, _)| summary.clone())
         .collect();
-    let fail = |reason| close_check(env, chain, CompletionCheckClose::failed(reason, &summaries));
+    let fail = |reason| {
+        close_check(
+            env,
+            chain,
+            CompletionCheckClose::failed(reason, &summaries).with_code_fingerprint(stable_fp),
+        );
+    };
     let failure_signature = compute_failure_signature(&summaries);
     let pending = env
         .db
@@ -2033,6 +2099,7 @@ fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures:
             CompletionCheckClose {
                 stop_detail: Some(detail),
                 ..CompletionCheckClose::failed(REASON_RETRY_UNAVAILABLE, &summaries)
+                    .with_code_fingerprint(stable_fp)
             },
         );
     };
@@ -2070,6 +2137,7 @@ fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures:
                 stopped_by: Some(stopped_by),
                 stop_detail: Some(detail),
                 ..CompletionCheckClose::failed(REASON_STOPPED, &summaries)
+                    .with_code_fingerprint(stable_fp)
             },
         );
         return;
@@ -2081,6 +2149,7 @@ fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures:
             chain_id: &chain.id,
             expected_returned_count: chain.returned_count,
             code_fingerprint,
+            stable_code_fingerprint: stable_fp,
             failure_signature: &failure_signature,
             failures: &summaries,
             prompt: &prompt,
@@ -2301,5 +2370,222 @@ mod tests {
             assert_eq!(!tail.contains('x'), dropped_first_line);
         }
         std::fs::remove_file(&path).expect("remove log");
+    }
+
+    #[tokio::test]
+    async fn run_started_check_stores_code_fingerprint_only_when_stable_during_execution() {
+        use af_desk_db::completion_checks::{
+            CreateCompletionCheckChainInput, STATE_REPORTED, STATUS_FAILED, STATUS_PASSED,
+            TryStartCheckOutcome, parse_last_result,
+        };
+        use af_desk_db::project_config::ProjectCheckConfig;
+        use af_desk_db::write_sessions::TurnOrigin;
+        use af_desk_db::{DeskDb, UsageInitiatorKind};
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-check-fp-test-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".agentflow")).expect("mkdir .agentflow");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "init\n").expect("write readme");
+        let cfg_path = repo.join(".agentflow/project.json");
+        std::fs::write(&cfg_path, r#"{"checks":["true"]}"#).expect("write config");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let db = Arc::new(
+            DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let (project, _) = db
+            .create_project(&json!({
+                "id": "p-fp",
+                "name": "p-fp",
+                "path": repo.to_string_lossy(),
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "role": "agent",
+                    "startedBy": { "kind": "user" },
+                    "purpose": "fp check test",
+                    "provider": "codex",
+                    "cwd": repo.to_string_lossy(),
+                    "baseBranch": "main",
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let turn_a = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "turn a" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn a");
+        let tid_a = turn_a["turnId"].as_str().expect("tid a").to_string();
+        let thid_a = turn_a["threadId"].as_str().expect("thid a").to_string();
+
+        let state = Arc::new(SessionRuntimeState::new(Arc::new(
+            crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            )),
+        )));
+        state.completion_checks.set_capability_enabled(true);
+        let realtime = Arc::new(Batch4State::default());
+        let env = CheckEnv {
+            db: Arc::clone(&db),
+            state,
+            realtime,
+            data_dir: base.clone(),
+        };
+
+        let hash_pass = compute_commands_hash(
+            ".agentflow/project.json",
+            &[ProjectCheckConfig::Command("true".to_string())],
+        );
+        db.save_project_completion_checks(&base, &project.id, true, Some(&hash_pass))
+            .expect("approve pass");
+        let expected_fp = compute_code_fingerprint(&repo).await.expect("expected fp");
+        let chain_pass = db
+            .create_completion_check_chain(CreateCompletionCheckChainInput {
+                project_id: &project.id,
+                session_id: &session.id,
+                origin_turn_id: &tid_a,
+                origin_thread_id: &thid_a,
+                commands_hash: &hash_pass,
+                code_fingerprint: Some(&expected_fp),
+                origin_elevation_grant: "owner",
+                origin_autonomy: "read_only",
+                initial_close: None,
+            })
+            .expect("create pass chain")
+            .expect("pass chain");
+        let TryStartCheckOutcome::Started(started_pass) = db
+            .try_start_completion_check(&chain_pass.id, None)
+            .expect("start pass")
+        else {
+            panic!("expected started pass chain");
+        };
+        run_started_check(&env, &started_pass, &project, &repo).await;
+        let saved_pass = db
+            .get_completion_check_chain(&chain_pass.id)
+            .expect("load pass")
+            .expect("saved pass");
+        assert_eq!(saved_pass.state, STATE_REPORTED);
+        assert_eq!(saved_pass.status.as_deref(), Some(STATUS_PASSED));
+        assert_eq!(
+            parse_last_result(&saved_pass).code_fingerprint.as_deref(),
+            Some(expected_fp.as_str())
+        );
+
+        let mutate_cmd = "echo dirty >> README.md";
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({ "checks": [mutate_cmd] }).to_string(),
+        )
+        .expect("write mutate config");
+        let hash_mutate = compute_commands_hash(
+            ".agentflow/project.json",
+            &[ProjectCheckConfig::Command(mutate_cmd.to_string())],
+        );
+        db.save_project_completion_checks(&base, &project.id, true, Some(&hash_mutate))
+            .expect("approve mutate");
+        let chain_mutate = db
+            .create_completion_check_chain(CreateCompletionCheckChainInput {
+                project_id: &project.id,
+                session_id: &session.id,
+                origin_turn_id: "turn-mutate",
+                origin_thread_id: &thid_a,
+                commands_hash: &hash_mutate,
+                code_fingerprint: Some(&expected_fp),
+                origin_elevation_grant: "owner",
+                origin_autonomy: "read_only",
+                initial_close: None,
+            })
+            .expect("create mutate chain")
+            .expect("mutate chain");
+        let TryStartCheckOutcome::Started(started_mutate) = db
+            .try_start_completion_check(&chain_mutate.id, None)
+            .expect("start mutate")
+        else {
+            panic!("expected started mutate chain");
+        };
+        run_started_check(&env, &started_mutate, &project, &repo).await;
+        let saved_mutate = db
+            .get_completion_check_chain(&chain_mutate.id)
+            .expect("load mutate")
+            .expect("saved mutate");
+        assert_eq!(saved_mutate.status.as_deref(), Some(STATUS_PASSED));
+        assert_eq!(parse_last_result(&saved_mutate).code_fingerprint, None);
+
+        let fail_cmd = "false";
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({ "checks": [fail_cmd] }).to_string(),
+        )
+        .expect("write fail config");
+        let hash_fail = compute_commands_hash(
+            ".agentflow/project.json",
+            &[ProjectCheckConfig::Command(fail_cmd.to_string())],
+        );
+        db.save_project_completion_checks(&base, &project.id, true, Some(&hash_fail))
+            .expect("approve fail");
+        let fp_before_fail = compute_code_fingerprint(&repo)
+            .await
+            .expect("fp before fail");
+        let chain_fail = db
+            .create_completion_check_chain(CreateCompletionCheckChainInput {
+                project_id: &project.id,
+                session_id: &session.id,
+                origin_turn_id: "turn-fail",
+                origin_thread_id: &thid_a,
+                commands_hash: &hash_fail,
+                code_fingerprint: Some(&fp_before_fail),
+                origin_elevation_grant: "owner",
+                origin_autonomy: "read_only",
+                initial_close: None,
+            })
+            .expect("create fail chain")
+            .expect("fail chain");
+        let TryStartCheckOutcome::Started(started_fail) = db
+            .try_start_completion_check(&chain_fail.id, None)
+            .expect("start fail")
+        else {
+            panic!("expected started fail chain");
+        };
+        run_started_check(&env, &started_fail, &project, &repo).await;
+        let saved_fail = db
+            .get_completion_check_chain(&chain_fail.id)
+            .expect("load fail")
+            .expect("saved fail");
+        assert_eq!(saved_fail.status.as_deref(), Some(STATUS_FAILED));
+        assert_eq!(
+            parse_last_result(&saved_fail).code_fingerprint.as_deref(),
+            Some(fp_before_fail.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

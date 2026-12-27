@@ -40,6 +40,7 @@ pub use af_desk_routes::decision_evidence;
 pub use af_desk_routes::decision_grounding;
 pub use af_desk_routes::decision_grounding_scalars;
 pub use af_desk_routes::decision_metrics;
+pub use af_desk_routes::diff_risk_briefing;
 pub use af_desk_routes::direct_api;
 pub use af_desk_routes::disk_guard;
 pub(crate) use af_desk_routes::durable_json;
@@ -156,6 +157,7 @@ pub use af_desk_routes::wake_coalesce;
 pub use af_desk_routes::work_items;
 pub use af_desk_routes::workflow_runtime;
 pub use af_desk_routes::workspace_isolation;
+pub use af_desk_routes::worktree_conflict;
 pub use af_desk_routes::worktree_identity;
 #[cfg(test)]
 mod tests;

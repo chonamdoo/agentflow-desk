@@ -129,9 +129,19 @@ test("personal management uses a local owner and rechecks authorizations", async
     await page.waitForRequest(isAccountsPoll, { timeout: 7_000 });
     await setDocumentHidden(page, true);
     await expect(page.waitForRequest(isAccountsPoll, { timeout: 6_000 })).rejects.toThrow();
-    const resumedPoll = page.waitForRequest(isAccountsPoll, { timeout: 3_000 });
+    const resumedResponse = page.waitForResponse(
+      (response) => isAccountsPoll(response.request()) && response.status() === 200,
+      { timeout: 3_000 },
+    );
     await setDocumentHidden(page, false);
-    await resumedPoll;
+    const pollResp = await resumedResponse;
+    await pollResp.json();
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
     await expect(panel.getByText("업무", { exact: true })).toBeVisible();
     await expect(panel.getByText("연결 상태가 바뀌었습니다. 다시 확인하세요.")).toHaveCount(0);
 

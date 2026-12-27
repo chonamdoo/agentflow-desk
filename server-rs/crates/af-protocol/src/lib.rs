@@ -23,6 +23,7 @@ pub mod session_todos;
 pub use af_policy::{image_engines, policy_scalars, providers, swarm_scalars};
 pub mod settings;
 pub mod usage;
+pub mod workbench;
 
 pub use a2ui_express::{
     A2UI_ALLOWED_EXPRESSION_FUNCTIONS, A2UI_ALLOWED_LEGACY_KINDS, A2UI_CATALOG_ID,
@@ -176,3 +177,4 @@ pub use usage::{
     RateLimitObservationSource, RateLimitWindowStatus, SessionCompactionPolicySummary,
     SessionContextUsageSummary, UsageHeadroomValidationError, UsageValidity,
 };
+pub use workbench::{RestoreFilesRequest, RestoreFilesResponse};

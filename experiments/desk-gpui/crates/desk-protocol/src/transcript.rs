@@ -637,6 +637,51 @@ pub struct SendMessageResponse {
     pub queued_message_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub duplicate: bool,
+}
+
+impl SendMessageResponse {
+    pub fn is_accepted_delivery(&self) -> bool {
+        self.duplicate
+            || matches!(
+                self.status,
+                SendMessageStatus::Sent | SendMessageStatus::Steered | SendMessageStatus::Queued
+            )
+    }
+}
+
+pub fn new_review_client_message_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(nanos);
+    h1.write_u32(pid);
+    h1.write_u64(seq);
+    let hi = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(hi);
+    h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let lo = h2.finish();
+
+    let a = (hi >> 32) as u32;
+    let b = (hi >> 16) as u16;
+    let c = ((hi as u16) & 0x0fff) | 0x4000;
+    let d = (((lo >> 48) as u16) & 0x3fff) | 0x8000;
+    let e = lo & 0x0000_ffff_ffff_ffff;
+    format!("review-{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
