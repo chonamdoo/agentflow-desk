@@ -92,17 +92,6 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
         .expect("query item_search live row");
     assert_eq!(live_count, 1);
 
-    let fts_count: i64 = db
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM item_search_fts WHERE item_search_fts MATCH '\"G21\"'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .expect("query item_search_fts row");
-    assert_eq!(fts_count, 1);
-
     let comp = db
         .complete_session_turn(
             &s1.id,
@@ -126,17 +115,6 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
         })
         .expect("query assistant item_search live row");
     assert_eq!(comp_live_count, 1);
-
-    let comp_fts_count: i64 = db
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM item_search_fts WHERE item_search_fts MATCH '\"G21\"'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .expect("query assistant item_search_fts row");
-    assert_eq!(comp_fts_count, 2);
 
     let t2 = db
         .append_session_turn_message(
@@ -652,4 +630,182 @@ fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
         .expect("paused search succeeds");
     drop(db);
     drop(dir);
+}
+
+#[test]
+fn drop_unused_item_search_fts_migration_removes_fts_and_preserves_search() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDirGuard(
+        std::env::temp_dir().join(format!("af-drop-fts-mig-{}", uuid::Uuid::new_v4())),
+    );
+    let pre_dir = dir.0.join("pre_migrations");
+    std::fs::create_dir_all(&pre_dir).expect("mkdir pre_migrations");
+    let all_dir = af_desk_db::test_support::migrations_dir();
+    let target_mig = "20261227230000_drop_unused_item_search_fts";
+    for entry in std::fs::read_dir(&all_dir).expect("read migrations") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+            continue;
+        }
+        let dst = pre_dir.join(&name);
+        std::fs::create_dir_all(&dst).expect("mkdir dst");
+        std::fs::copy(
+            entry.path().join("migration.sql"),
+            dst.join("migration.sql"),
+        )
+        .expect("copy migration.sql");
+    }
+
+    let db_path = dir.0.join("desk.sqlite");
+    let (session_id, u1_id, a1_id) = {
+        let pre_db = DeskDb::open(&db_path, Some(&pre_dir)).expect("open pre-migration db");
+        let (fts_before, triggers_before): (i64, i64) = pre_db
+            .with_conn(|conn| {
+                let fts: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'item_search_fts'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let triggers: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'item_search'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((fts, triggers))
+            })
+            .expect("inspect pre-migration schema");
+        assert_eq!(fts_before, 1);
+        assert_eq!(triggers_before, 3);
+
+        let (s1, _) = pre_db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let t1 = pre_db
+            .append_session_turn_message(
+                &s1.id,
+                "messages",
+                &json!({ "text": "upgrade keeps FTS_DROP_NEEDLE user" }),
+                TurnOrigin::Host,
+            )
+            .expect("append user msg");
+        let u1 = t1["itemId"].as_str().expect("u1 itemId").to_string();
+        let comp = pre_db
+            .complete_session_turn(
+                &s1.id,
+                t1["threadId"].as_str().expect("threadId"),
+                t1["turnId"].as_str().expect("turnId"),
+                "upgrade keeps FTS_DROP_NEEDLE assistant",
+                None,
+                None,
+            )
+            .expect("complete turn");
+        let a1 = comp["itemId"].as_str().expect("a1 itemId").to_string();
+        pre_db.close().expect("close pre-migration db");
+        (s1.id, u1, a1)
+    };
+
+    let db = DeskDb::open(&db_path, Some(&all_dir)).expect("upgrade db");
+    let (fts_objects, triggers_after, table_after, index_after, search_rows): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = db
+        .with_conn(|conn| {
+            let fts: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'item_search_fts%'",
+                [],
+                |r| r.get(0),
+            )?;
+            let triggers: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'item_search'",
+                [],
+                |r| r.get(0),
+            )?;
+            let table: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'item_search'",
+                [],
+                |r| r.get(0),
+            )?;
+            let index: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'item_search_item'",
+                [],
+                |r| r.get(0),
+            )?;
+            let rows: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM item_search WHERE session_id = ?1",
+                [&session_id],
+                |r| r.get(0),
+            )?;
+            Ok((fts, triggers, table, index, rows))
+        })
+        .expect("inspect post-migration schema");
+    assert_eq!(fts_objects, 0);
+    assert_eq!(triggers_after, 0);
+    assert_eq!(table_after, 1);
+    assert_eq!(index_after, 1);
+    assert_eq!(search_rows, 2);
+
+    let before_write = db
+        .search_transcripts(
+            "fts_drop_needle",
+            af_desk_db::TranscriptSearchScope {
+                session_id: Some(&session_id),
+                ..Default::default()
+            },
+            10,
+            None,
+        )
+        .expect("search after migration");
+    let before_ids: Vec<&str> = before_write
+        .hits
+        .iter()
+        .map(|h| h.item_id.as_str())
+        .collect();
+    assert_eq!(before_ids, vec![a1_id.as_str(), u1_id.as_str()]);
+
+    let t2 = db
+        .append_session_turn_message(
+            &session_id,
+            "messages",
+            &json!({ "text": "post-migration FTS_DROP_NEEDLE user" }),
+            TurnOrigin::Host,
+        )
+        .expect("append post-migration msg");
+    let u2_id = t2["itemId"].as_str().expect("u2 itemId").to_string();
+
+    let after_write = db
+        .search_transcripts(
+            "fts_drop_needle",
+            af_desk_db::TranscriptSearchScope {
+                session_id: Some(&session_id),
+                ..Default::default()
+            },
+            10,
+            None,
+        )
+        .expect("search after post-migration write");
+    let after_ids: Vec<&str> = after_write
+        .hits
+        .iter()
+        .map(|h| h.item_id.as_str())
+        .collect();
+    assert_eq!(
+        after_ids,
+        vec![u2_id.as_str(), a1_id.as_str(), u1_id.as_str()]
+    );
+
+    db.close().expect("close upgraded db");
 }

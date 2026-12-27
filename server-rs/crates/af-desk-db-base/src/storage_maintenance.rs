@@ -22,6 +22,7 @@ struct RestoreHooks<'a> {
 use af_desk_db_core::{append_event_on_conn, now_millis, with_write_tx};
 
 pub use af_desk_db_core::MAINTENANCE_BATCH_ROWS;
+pub const EVENTS_PRUNE_BATCH_ROWS: usize = 500;
 pub const EVENTS_MIN_RETAIN_ROWS: i64 = 10_000;
 pub const EVENTS_MIN_RETAIN_DAYS: i64 = 7;
 pub const IDLE_SHRINK_MS: i64 = 30_000;
@@ -1866,7 +1867,7 @@ impl BaseDb<'_> {
         })
     }
 
-    /// Prunes at most `batch_limit` (capped at 50) old `events` rows while preserving recent 7 days, latest 10,000 rows, broadcast watermark, and required `projection_mark` consumers.
+    /// Prunes at most `batch_limit` (capped at 500) old `events` rows while preserving recent 7 days, latest 10,000 rows, broadcast watermark, and required `projection_mark` consumers.
     pub fn prune_events_batch(
         &self,
         cutoff_iso: &str,
@@ -1880,7 +1881,7 @@ impl BaseDb<'_> {
                 safe_watermark: None,
             });
         }
-        let cap = batch_limit.clamp(1, MAINTENANCE_BATCH_ROWS);
+        let cap = batch_limit.clamp(1, EVENTS_PRUNE_BATCH_ROWS);
         let res = self.try_with_conn_maintenance(|conn| {
             with_write_tx(conn, |tx| {
                 let mut watermark = max_broadcast_seq;
@@ -2472,5 +2473,150 @@ impl BaseDb<'_> {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use af_desk_db_core::DbHandle;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use rusqlite::{Connection, params};
+
+    use super::{EVENTS_MIN_RETAIN_DAYS, EVENTS_MIN_RETAIN_ROWS, EVENTS_PRUNE_BATCH_ROWS};
+    use crate::BaseDb;
+
+    fn open_events_handle() -> DbHandle {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );
+            CREATE TABLE projection_mark (
+                consumer TEXT PRIMARY KEY NOT NULL,
+                through_seq INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                CONSTRAINT projection_mark_seq_chk CHECK(through_seq >= 0)
+            );",
+        )
+        .expect("create schema");
+        DbHandle::new(conn, None)
+    }
+
+    #[test]
+    fn prune_events_batch_caps_at_500_and_enforces_retention_boundaries() {
+        let handle = open_events_handle();
+        let db = BaseDb(&handle);
+        let now = Utc::now();
+        let old_iso = (now - ChronoDuration::days(EVENTS_MIN_RETAIN_DAYS + 3)).to_rfc3339();
+        let within_window_iso =
+            (now - ChronoDuration::days(EVENTS_MIN_RETAIN_DAYS - 2)).to_rfc3339();
+        let cutoff_iso = (now - ChronoDuration::days(EVENTS_MIN_RETAIN_DAYS)).to_rfc3339();
+        let recent_iso = now.to_rfc3339();
+
+        let old_count = 1_200usize;
+        let within_window_count = 50usize;
+        let recent_count = (EVENTS_MIN_RETAIN_ROWS as usize) - within_window_count;
+        let total = old_count + within_window_count + recent_count;
+        handle
+            .with_conn(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                for i in 0..total {
+                    let ts = if i < old_count {
+                        &old_iso
+                    } else if i < old_count + within_window_count {
+                        &within_window_iso
+                    } else {
+                        &recent_iso
+                    };
+                    conn.execute(
+                        "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'test.ev', '{}', ?1)",
+                        params![ts],
+                    )?;
+                }
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            })
+            .expect("seed events");
+
+        let head = i64::try_from(total).expect("total seq");
+
+        let blocked = db
+            .prune_events_batch(&cutoff_iso, head, &["realtime_hub"], 1_000)
+            .expect("prune without consumer mark");
+        assert_eq!(blocked.deleted_rows, 0);
+        assert_eq!(blocked.safe_watermark, None);
+
+        db.record_projection_mark("realtime_hub", 250)
+            .expect("record consumer mark");
+        let consumer_capped = db
+            .prune_events_batch(&cutoff_iso, head, &["realtime_hub"], 1_000)
+            .expect("prune capped by consumer watermark");
+        assert_eq!(consumer_capped.deleted_rows, 250);
+        assert_eq!(consumer_capped.safe_watermark, Some(250));
+
+        db.record_projection_mark("realtime_hub", head)
+            .expect("advance consumer mark");
+        let locked_outcome = {
+            let _guard = handle.lock_raw().expect("hold connection lock");
+            db.prune_events_batch(&cutoff_iso, head, &["realtime_hub"], 1_000)
+                .expect("prune while locked returns non-blocking noop")
+        };
+        assert_eq!(locked_outcome.deleted_rows, 0);
+        assert_eq!(locked_outcome.safe_watermark, None);
+
+        let batch_capped = db
+            .prune_events_batch(&cutoff_iso, head, &["realtime_hub"], 1_000)
+            .expect("prune capped at EVENTS_PRUNE_BATCH_ROWS");
+        assert_eq!(batch_capped.deleted_rows, EVENTS_PRUNE_BATCH_ROWS);
+        assert_eq!(EVENTS_PRUNE_BATCH_ROWS, 500);
+
+        let drained = db
+            .prune_events_batch(&cutoff_iso, head, &["realtime_hub"], 1_000)
+            .expect("prune remaining old rows");
+        assert_eq!(drained.deleted_rows, 450);
+
+        let floor_held = db
+            .prune_events_batch(&cutoff_iso, head, &["realtime_hub"], 1_000)
+            .expect("retain minimum 10k rows");
+        assert_eq!(floor_held.deleted_rows, 0);
+
+        let remaining: i64 = handle
+            .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?))
+            .expect("count remaining events");
+        assert_eq!(remaining, EVENTS_MIN_RETAIN_ROWS);
+
+        let window_handle = open_events_handle();
+        let window_db = BaseDb(&window_handle);
+        let window_total = EVENTS_MIN_RETAIN_ROWS as usize + 120;
+        window_handle
+            .with_conn(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                for i in 0..window_total {
+                    let ts = if i < 120 {
+                        &within_window_iso
+                    } else {
+                        &recent_iso
+                    };
+                    conn.execute(
+                        "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'test.ev', '{}', ?1)",
+                        params![ts],
+                    )?;
+                }
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            })
+            .expect("seed within-window events");
+        let window_head = i64::try_from(window_total).expect("window head");
+        window_db
+            .record_projection_mark("realtime_hub", window_head)
+            .expect("record window mark");
+        let window_kept = window_db
+            .prune_events_batch(&cutoff_iso, window_head, &["realtime_hub"], 1_000)
+            .expect("preserve rows newer than 7-day cutoff");
+        assert_eq!(window_kept.deleted_rows, 0);
     }
 }

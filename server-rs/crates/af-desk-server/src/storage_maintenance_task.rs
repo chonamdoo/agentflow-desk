@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use af_desk_db::storage_maintenance::{
-    EVENTS_MIN_RETAIN_DAYS, IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES, MAINTENANCE_BATCH_ROWS,
+    EVENTS_MIN_RETAIN_DAYS, EVENTS_PRUNE_BATCH_ROWS, IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES,
+    MAINTENANCE_BATCH_ROWS,
 };
 use af_desk_db::{DbError, DeskDb};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -85,7 +86,7 @@ pub async fn run_storage_maintenance_tick(
             &cutoff_iso,
             broadcast_seq,
             &consumers,
-            MAINTENANCE_BATCH_ROWS,
+            EVENTS_PRUNE_BATCH_ROWS,
         )
     })
     .await
