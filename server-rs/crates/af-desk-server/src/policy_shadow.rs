@@ -1629,37 +1629,28 @@ pub fn enrich_session_events_effective_autonomy(
             "session.created" | "session.updated" | "session.archived"
         ) && let Some(session_val) = ev.payload.get("session").filter(|v| v.is_object())
         {
-            let payload_sid = session_val
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let ev_sid = ev
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let (Some(p), Some(e)) = (payload_sid, ev_sid)
-                && p != e
-            {
+            let payload_sid = session_val.get("id").and_then(Value::as_str);
+            let ev_sid = ev.session_id.as_deref();
+            let sid = match (payload_sid, ev_sid) {
+                (Some(p), Some(e)) if p == e => p,
+                (Some(p), None) => p,
+                (None, Some(e)) => e,
+                _ => {
+                    targets.push((idx, None, None));
+                    continue;
+                }
+            };
+            if sid.is_empty() || sid.contains(char::is_whitespace) {
                 targets.push((idx, None, None));
                 continue;
             }
-            let sid = payload_sid.or(ev_sid).map(ToString::to_string);
-            let parsed = if let Some(expected_sid) = sid.as_deref() {
-                serde_json::from_value::<SessionRecord>(session_val.clone())
-                    .ok()
-                    .filter(|snap| snap.id.trim() == expected_sid)
-            } else {
-                None
-            };
-            if parsed.is_some()
-                && let Some(sid_ref) = sid.as_deref()
-                && seen.insert(sid_ref.to_string())
-            {
-                unique_ids.push(sid_ref.to_string());
+            let parsed = serde_json::from_value::<SessionRecord>(session_val.clone())
+                .ok()
+                .filter(|snap| snap.id == sid);
+            if parsed.is_some() && seen.insert(sid.to_string()) {
+                unique_ids.push(sid.to_string());
             }
-            targets.push((idx, sid, parsed));
+            targets.push((idx, Some(sid.to_string()), parsed));
         }
     }
     if targets.is_empty() {
@@ -5247,6 +5238,9 @@ mod tests {
         })
         .unwrap();
 
+        let mut padded_payload_val =
+            af_desk_db::models::serialize_session_record_value(&active_full).unwrap();
+        padded_payload_val["id"] = json!(format!(" {} ", active_full.id));
         let mut events = vec![
             af_desk_db::models::EventRecord {
                 seq: 1,
@@ -5284,6 +5278,33 @@ mod tests {
                 }),
                 ts: "2026-12-27T00:03:00Z".to_string(),
             },
+            af_desk_db::models::EventRecord {
+                seq: 5,
+                session_id: Some(" ".to_string()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": af_desk_db::models::serialize_session_record_value(&active_full).unwrap()
+                }),
+                ts: "2026-12-27T00:03:10Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 6,
+                session_id: Some(active_full.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": padded_payload_val.clone()
+                }),
+                ts: "2026-12-27T00:03:20Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 7,
+                session_id: None,
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": padded_payload_val
+                }),
+                ts: "2026-12-27T00:03:30Z".to_string(),
+            },
         ];
         enrich_session_events_effective_autonomy(&db, &dir, &mut events, false);
         assert_eq!(
@@ -5299,6 +5320,18 @@ mod tests {
             "read_only"
         );
         assert_eq!(events[3].payload["session"]["effectiveAutonomy"], "full");
+        assert_eq!(
+            events[4].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[5].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[6].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
 
         db.with_conn(|conn| {
             conn.execute_batch(

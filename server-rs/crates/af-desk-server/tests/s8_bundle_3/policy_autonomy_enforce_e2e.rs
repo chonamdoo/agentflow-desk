@@ -4026,19 +4026,54 @@ async fn atomic_turn_provenance_enriches_live_session_updated_without_window() {
         key: &rb_key,
         value: &rb_val,
     };
-    let seq_before_rb = db.head_seq().expect("head before rb");
-    let err = db.append_session_turn_message_with_provenance(
-        &rb_sid,
-        "messages",
-        &json!({ "text": "SHOULD_ROLL_BACK" }),
-        TurnOrigin::Host,
-        &rb_prov,
+    let (turns_before_rb, events_before_rb): (i64, i64) = db
+        .with_conn(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            Ok((turns, events))
+        })
+        .expect("count rows before rb");
+    let err = db
+        .append_session_turn_message_with_provenance(
+            &rb_sid,
+            "messages",
+            &json!({ "text": "SHOULD_ROLL_BACK" }),
+            TurnOrigin::Host,
+            &rb_prov,
+        )
+        .expect_err("expected trigger failure to abort tx");
+    assert!(
+        err.to_string().contains("simulated prov insert failure"),
+        "unexpected rollback error: {err}"
     );
-    assert!(err.is_err(), "expected trigger failure to abort tx");
-    let head_after_rb = db.head_seq().expect("head after rb");
+    let (turns_after_rb, events_after_rb): (i64, i64) = db
+        .with_conn(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            Ok((turns, events))
+        })
+        .expect("count rows after rb");
+    assert_eq!(turns_after_rb, turns_before_rb, "turn row must roll back");
+    assert_eq!(turns_after_rb, 0, "target session must have zero turns");
     assert_eq!(
-        seq_before_rb, head_after_rb,
-        "session.updated must roll back with failed provenance write"
+        events_after_rb, events_before_rb,
+        "session events must roll back with failed provenance write"
     );
     assert_eq!(
         db.get_session(&rb_sid).expect("rb session").status,
