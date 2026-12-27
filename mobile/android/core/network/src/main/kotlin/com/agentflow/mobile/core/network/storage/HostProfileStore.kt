@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.runSuspendCatching
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
@@ -100,7 +101,7 @@ class EncryptedHostProfileStore @Inject constructor(
 
     override val profilesFlow: Flow<List<HostProfile>> = context.agentFlowHostStore.data.map { prefs ->
         val raw = prefs[profilesKey] ?: return@map emptyList()
-        runCatching { json.decodeFromString(ListSerializer(HostProfile.serializer()), raw) }
+        runSuspendCatching { json.decodeFromString(ListSerializer(HostProfile.serializer()), raw) }
             .getOrDefault(emptyList())
     }
 

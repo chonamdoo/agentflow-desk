@@ -227,10 +227,8 @@ fn find_live_override<'a>(
                     alias_match = Some(ov);
                 }
             }
-            (_, None) => {
-                if account_fallback.is_none() {
-                    account_fallback = Some(ov);
-                }
+            (_, None) if account_fallback.is_none() => {
+                account_fallback = Some(ov);
             }
             _ => {}
         }

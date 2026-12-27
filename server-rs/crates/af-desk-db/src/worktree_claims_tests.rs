@@ -377,7 +377,7 @@ fn worktree_claim_keeps_a_waiting_message_from_being_sent_now() {
     let send_now = || {
         fixture
             .db
-            .put_queued_owner_turn_first(&chat, &turn(&waiting))
+            .put_queued_owner_turn_first_checked(&chat, &turn(&waiting), true)
     };
     let status = |sent: &Value| {
         fixture

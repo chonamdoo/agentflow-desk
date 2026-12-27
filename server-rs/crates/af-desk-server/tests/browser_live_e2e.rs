@@ -1206,7 +1206,7 @@ fn decode_test_base64(encoded: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((raw.len() / 4) * 3);
-    for chunk in raw.chunks_exact(4) {
+    for chunk in raw.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

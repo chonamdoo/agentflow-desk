@@ -40,6 +40,9 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.appendQuotedReply
 import com.agentflow.mobile.core.model.formatReplyQuote
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
+import com.agentflow.mobile.data.mapper.SideChatCapabilityMapper
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.resolveStartupDestination
@@ -893,6 +896,71 @@ class SideChatAndReplyQuoteTest {
         compose.runOnIdle { darkTheme = true }
         compose.waitForIdle()
         savePng(renderView { hostView }, File(outDir, "side-chat-dark-320.png"))
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h640dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun projectSessionSideChatEntryFollowsCapabilitySchemaAt320dpLightAndDark() {
+        var capabilities by mutableStateOf<CapabilitiesSnapshotDto?>(null)
+        var darkTheme by mutableStateOf(false)
+        var hostView: View? = null
+        val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/side-chat")
+        fun snapshot(schema: Int, state: String) = CapabilitiesSnapshotDto(
+            schema = schema,
+            items = mapOf(SideChatCapabilityMapper.CAPABILITY to CapabilityEntryDto(state = state)),
+        )
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                hostView = LocalView.current
+                com.agentflow.mobile.ui.screens.ProjectSessionScreen(
+                    state = com.agentflow.mobile.viewmodel.ProjectSessionUiState(
+                        sessionId = "s-main",
+                        projectName = "proj",
+                        session = ProjectSessionSummary(
+                            sessionId = "s-main",
+                            projectId = "p-1",
+                            title = "메인 대화",
+                            status = "idle",
+                            role = "agent",
+                        ),
+                        messages = persistentListOf(
+                            ProjectSessionMessage("m-1", BotChatRole.ASSISTANT, "스키마 확인 답변"),
+                        ),
+                    ),
+                    scope = com.agentflow.mobile.core.model.MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = com.agentflow.mobile.core.model.HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    sideChatAvailable = SideChatCapabilityMapper.isAvailable(capabilities),
+                    providerSupportsReadOnly = true,
+                    onOpenSideChat = {},
+                )
+            }
+        }
+
+        listOf(null, snapshot(0, "available"), snapshot(2, "available"), snapshot(1, "unavailable")).forEach { closed ->
+            compose.runOnIdle { capabilities = closed }
+            compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
+            compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+            compose.onNodeWithText("답변 복사").performClick()
+        }
+
+        compose.runOnIdle { capabilities = snapshot(1, "available") }
+        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
+        compose.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertIsDisplayed()
+        compose.onNodeWithText("답변 복사").performClick()
+
+        savePng(renderView { hostView }, File(outDir, "project-session-side-chat-light-320.png"))
+        compose.runOnIdle { darkTheme = true }
+        compose.waitForIdle()
+        savePng(renderView { hostView }, File(outDir, "project-session-side-chat-dark-320.png"))
     }
 
     private fun renderView(provider: () -> View?): Bitmap {

@@ -147,9 +147,8 @@ fn compact_batch_id(batch_id: &str, narrow: bool) -> String {
         .rev()
         .nth(suffix_len - 1)
         .map_or(0, |(idx, _)| idx);
-    let mut out = String::with_capacity(
-        prefix_end + '…'.len_utf8() + (batch_id.len() - suffix_start),
-    );
+    let mut out =
+        String::with_capacity(prefix_end + '…'.len_utf8() + (batch_id.len() - suffix_start));
     out.push_str(&batch_id[..prefix_end]);
     out.push('…');
     out.push_str(&batch_id[suffix_start..]);
@@ -160,15 +159,22 @@ fn question_scope_key(session_id: &str, request_id: &str) -> String {
     format!("{session_id}\0{request_id}")
 }
 
+type SwarmUiCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+type SwarmBatchSelectCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+type SwarmDecisionCallback =
+    Arc<dyn Fn(String, String, SwarmBatchDecisionAction, &mut Window, &mut App) + Send + Sync>;
+type SwarmToggleRetryCallback = Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
+type SwarmRetrySelectedCallback =
+    Arc<dyn Fn(String, Vec<String>, &mut Window, &mut App) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SwarmViewCallbacks {
-    pub on_refresh: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
-    pub on_select_batch: Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>,
-    pub on_decide:
-        Arc<dyn Fn(String, String, SwarmBatchDecisionAction, &mut Window, &mut App) + Send + Sync>,
-    pub on_toggle_retry_ref: Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>,
-    pub on_retry_selected: Arc<dyn Fn(String, Vec<String>, &mut Window, &mut App) + Send + Sync>,
-    pub on_open_inbox: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    pub on_refresh: SwarmUiCallback,
+    pub on_select_batch: SwarmBatchSelectCallback,
+    pub on_decide: SwarmDecisionCallback,
+    pub on_toggle_retry_ref: SwarmToggleRetryCallback,
+    pub on_retry_selected: SwarmRetrySelectedCallback,
+    pub on_open_inbox: SwarmUiCallback,
 }
 
 pub(crate) struct SwarmQuestionCardContext<'a, V: 'static> {
@@ -235,11 +241,7 @@ fn render_tone_pill(
         .child(label)
 }
 
-fn render_notice_well(
-    text: String,
-    tone: StatusTone,
-    palette: &'static ThemePalette,
-) -> Div {
+fn render_notice_well(text: String, tone: StatusTone, palette: &'static ThemePalette) -> Div {
     let (fg, bg, border) = palette.badge_colors(tone);
     div()
         .w_full()
@@ -260,7 +262,7 @@ fn render_action_button(
     primary: bool,
     enabled: bool,
     palette: &'static ThemePalette,
-    on_click: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    on_click: SwarmUiCallback,
 ) -> impl IntoElement {
     let (bg, fg, border) = if primary {
         if enabled {
@@ -903,11 +905,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
             );
         }
 
-        let mut list = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U));
+        let mut list = div().w_full().flex().flex_col().gap(px(space::S1_5U));
 
         let row_ctx = SliceRowContext {
             batch: selected_batch,
@@ -1106,7 +1104,12 @@ mod tests {
         session_question_submit_id,
     };
 
-    fn sample_meta(inbox_id: &str, session_id: &str, request_id: &str, item_id: &str) -> SessionQuestionMeta {
+    fn sample_meta(
+        inbox_id: &str,
+        session_id: &str,
+        request_id: &str,
+        item_id: &str,
+    ) -> SessionQuestionMeta {
         SessionQuestionMeta {
             inbox_id: inbox_id.to_string(),
             session_id: session_id.to_string(),
@@ -1198,8 +1201,8 @@ mod tests {
         let shared = Arc::new(Mutex::new(HashSet::new()));
         let mut swarm_store = SessionQuestionDraftStore::with_shared_in_flight(shared.clone());
         let mut inbox_store = SessionQuestionDraftStore::with_shared_in_flight(shared);
-        let dispatched: Arc<Mutex<Vec<(String, String, String, RuntimeResponse)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type DispatchedResponses = Arc<Mutex<Vec<(String, String, String, RuntimeResponse)>>>;
+        let dispatched: DispatchedResponses = Arc::new(Mutex::new(Vec::new()));
         let dispatched_cb = Arc::clone(&dispatched);
         let on_respond: SessionQuestionRespondHandler =
             Arc::new(move |inbox_id, sid, req_id, response| {
@@ -1352,7 +1355,10 @@ mod tests {
         let mut swarm_store = SessionQuestionDraftStore::with_shared_in_flight(shared.clone());
         let inbox_store = SessionQuestionDraftStore::with_shared_in_flight(shared);
         let on_respond: SessionQuestionRespondHandler = Arc::new(|_, _, _, _| {
-            Err("서버 연결 근거가 사라졌거나 질문이 이미 종료되어 응답을 보낼 수 없습니다.".to_string())
+            Err(
+                "서버 연결 근거가 사라졌거나 질문이 이미 종료되어 응답을 보낼 수 없습니다."
+                    .to_string(),
+            )
         });
 
         let key = q.draft_key();
@@ -1461,8 +1467,8 @@ mod tests {
         let shared = Arc::new(Mutex::new(HashSet::new()));
         let mut swarm_store = SessionQuestionDraftStore::with_shared_in_flight(shared.clone());
         let mut inbox_store = SessionQuestionDraftStore::with_shared_in_flight(shared);
-        let dispatched: Arc<Mutex<Vec<(String, String, String, RuntimeResponse)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type DispatchedResponses = Arc<Mutex<Vec<(String, String, String, RuntimeResponse)>>>;
+        let dispatched: DispatchedResponses = Arc::new(Mutex::new(Vec::new()));
         let dispatched_cb = Arc::clone(&dispatched);
         let on_respond: SessionQuestionRespondHandler =
             Arc::new(move |inbox_id, sid, req_id, response| {

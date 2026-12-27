@@ -202,6 +202,7 @@ public struct HostResourcesState: Sendable, Equatable {
     public var isSheetOpen: Bool
     public var lastUpdatedAt: Date?
     public var errorMessage: String?
+    public var pressureSnooze: HostPressureSnooze?
 
     public init(
         hostId: String? = nil,
@@ -211,7 +212,8 @@ public struct HostResourcesState: Sendable, Equatable {
         isOffline: Bool = false,
         isSheetOpen: Bool = false,
         lastUpdatedAt: Date? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        pressureSnooze: HostPressureSnooze? = nil
     ) {
         self.hostId = hostId
         self.hostResources = hostResources
@@ -221,6 +223,7 @@ public struct HostResourcesState: Sendable, Equatable {
         self.isSheetOpen = isSheetOpen
         self.lastUpdatedAt = lastUpdatedAt
         self.errorMessage = errorMessage
+        self.pressureSnooze = pressureSnooze
     }
 
     public var activePressureKind: HostPressureKind? {
@@ -228,8 +231,22 @@ public struct HostResourcesState: Sendable, Equatable {
         return HostResourcesFormatter.resolvePressureKind(hostResources)
     }
 
-    public var showPressureCard: Bool {
-        !isOffline && activePressureKind != nil
+    public func isPressureSnoozed(now: Date = Date()) -> Bool {
+        guard let activePressureKind, let pressureSnooze else { return false }
+        return pressureSnooze.hides(activePressureKind, now: now)
+    }
+
+    public func visiblePressureKind(now: Date = Date()) -> HostPressureKind? {
+        guard isPressureSnoozed(now: now) else { return activePressureKind }
+        return hostResources?.diskLow == true ? .disk : nil
+    }
+
+    mutating func updateSnooze(now: Date) -> [HostResourcesEffect] {
+        guard let hostId, !isOffline, let current = pressureSnooze else { return [] }
+        let updated = current.observing(activePressureKind, now: now)
+        guard updated != current else { return [] }
+        pressureSnooze = updated
+        return [.saveSnooze(hostId: hostId, snooze: updated)]
     }
 
     public func isStale(now: Date) -> Bool {
@@ -247,16 +264,16 @@ public struct HostResourcesState: Sendable, Equatable {
         )
     }
 
-    public func showServerEntry(currentProjectId: String?) -> Bool {
+    public func showServerEntry(currentProjectId: String?, now: Date = Date()) -> Bool {
         !isOffline
-            && activePressureKind == nil
+            && visiblePressureKind(now: now) == nil
             && serversLoaded
             && !visibleProjectServers(currentProjectId: currentProjectId).isEmpty
     }
 
     public func deckEntries(now: Date = Date()) -> [HostResourcesDeckEntry] {
-        guard !isOffline,
-              let alert = HostResourcesFormatter.formatPressureAlert(hostResources, compact: true) else {
+        guard let kind = visiblePressureKind(now: now),
+              let alert = HostResourcesFormatter.formatPressureAlert(hostResources, kind: kind, compact: true) else {
             return []
         }
         return [
@@ -294,10 +311,15 @@ public enum HostResourcesIntent: Sendable, Equatable {
     case loadFailed(String)
     case openSheet
     case closeSheet
+    case snoozeRestored(hostId: String, snooze: HostPressureSnooze?)
+    case snoozePressure(HostPressureSnoozeChoice, now: Date = Date())
+    case showPressureAgain
 }
 
 public enum HostResourcesEffect: Sendable, Equatable {
     case fetchStatus
+    case restoreSnooze(hostId: String)
+    case saveSnooze(hostId: String, snooze: HostPressureSnooze?)
 }
 
 public struct HostResourcesReducer: MviReducer {
@@ -318,7 +340,7 @@ public struct HostResourcesReducer: MviReducer {
             }
             return ReduceResult(
                 state: HostResourcesState(hostId: hostId, isOffline: state.isOffline),
-                effects: state.isOffline ? [] : [.fetchStatus]
+                effects: [.restoreSnooze(hostId: hostId)] + (state.isOffline ? [] : [.fetchStatus])
             )
 
         case .resetForConnectionChange:
@@ -363,7 +385,8 @@ public struct HostResourcesReducer: MviReducer {
             }
             next.lastUpdatedAt = receivedAt
             next.errorMessage = nil
-            return ReduceResult(state: next)
+            let effects = resources == nil ? [] : next.updateSnooze(now: receivedAt)
+            return ReduceResult(state: next, effects: effects)
 
         case .realtimeChanged(let hostId, let payload, let receivedAt):
             if let currentHost = state.hostId, let hostId, currentHost != hostId {
@@ -385,13 +408,15 @@ public struct HostResourcesReducer: MviReducer {
             }
             next.lastUpdatedAt = receivedAt
             next.errorMessage = nil
-            return ReduceResult(state: next)
+            let effects = next.updateSnooze(now: receivedAt)
+            return ReduceResult(state: next, effects: effects)
 
         case .checkStaleness(let now):
+            let effects = next.updateSnooze(now: now)
             guard !state.isOffline, state.isStale(now: now) else {
-                return ReduceResult(state: state)
+                return ReduceResult(state: next, effects: effects)
             }
-            return ReduceResult(state: state, effects: [.fetchStatus])
+            return ReduceResult(state: next, effects: effects + [.fetchStatus])
 
         case .unauthorized:
             return ReduceResult(state: HostResourcesState(hostId: nil, isOffline: state.isOffline))
@@ -408,6 +433,26 @@ public struct HostResourcesReducer: MviReducer {
         case .closeSheet:
             next.isSheetOpen = false
             return ReduceResult(state: next)
+
+        case .snoozeRestored(let hostId, let snooze):
+            guard state.hostId == hostId else { return ReduceResult(state: state) }
+            next.pressureSnooze = snooze
+            return ReduceResult(state: next)
+
+        case .snoozePressure(let choice, let now):
+            guard let hostId = state.hostId,
+                  let kind = state.activePressureKind,
+                  let snooze = HostPressureSnooze(kind: kind, choice: choice, now: now) else {
+                return ReduceResult(state: state)
+            }
+            next.pressureSnooze = snooze
+            next.isSheetOpen = false
+            return ReduceResult(state: next, effects: [.saveSnooze(hostId: hostId, snooze: snooze)])
+
+        case .showPressureAgain:
+            guard let hostId = state.hostId, state.pressureSnooze != nil else { return ReduceResult(state: state) }
+            next.pressureSnooze = nil
+            return ReduceResult(state: next, effects: [.saveSnooze(hostId: hostId, snooze: nil)])
         }
     }
 }
@@ -430,9 +475,10 @@ public enum HostResourcesFormatter {
 
     public static func formatPressureAlert(
         _ resources: HostResourcesSnapshot?,
+        kind requestedKind: HostPressureKind? = nil,
         compact: Bool = false
     ) -> FormattedHostPressureAlert? {
-        guard let resources, let kind = resolvePressureKind(resources) else {
+        guard let resources, let kind = requestedKind ?? resolvePressureKind(resources) else {
             return nil
         }
         switch kind {

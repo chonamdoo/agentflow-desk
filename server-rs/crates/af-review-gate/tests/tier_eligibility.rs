@@ -1231,6 +1231,11 @@ fn tier_classification_matrix_paths_renames_secrets_integrity_and_custom_policy(
         "design/model/src/bin/review_gate_model.rs",
         "Design/model/x.md",
         "server-rs/crates/af-desk-server/src/auth/jwt.rs",
+        "server-rs/crates/af-desk-server/src/auth.rs",
+        "auth.rs",
+        "src/auth.ts",
+        "auth_middleware.rs",
+        "src/auth-guard.ts",
         "server-rs/crates/af-desk-server/src/security/guard.rs",
         "server-rs/crates/af-skills-sync/trusted_keys.txt",
         "mobile/ios/AgentFlowApp/AgentFlow.entitlements",
@@ -1254,6 +1259,28 @@ fn tier_classification_matrix_paths_renames_secrets_integrity_and_custom_policy(
             "expected HumanRequired for {path}"
         );
     }
+
+    for non_auth_path in [
+        "author.rs",
+        "authority.rs",
+        "src/authors/list.rs",
+        "server-rs/crates/af-desk-server/src/authorship.rs",
+    ] {
+        let diff = single_file_diff(non_auth_path, "changed");
+        let manifest = build_manifest_for(&diff, "head-std", &policy);
+        let outcome = classify_tier(&manifest, &policy);
+        assert_eq!(
+            outcome.tier,
+            RiskTier::Standard,
+            "expected Standard (no auth false positive) for {non_auth_path}"
+        );
+    }
+    let authors_doc_diff = single_file_diff("docs/authors.md", "changed");
+    let authors_doc_manifest = build_manifest_for(&authors_doc_diff, "head-doc", &policy);
+    assert_eq!(
+        classify_tier(&authors_doc_manifest, &policy).tier,
+        RiskTier::Low
+    );
 
     let secret_diff = single_file_diff("config/.env", "API_KEY=redacted");
     let secret_manifest = build_manifest_for(&secret_diff, "head-sec", &policy);

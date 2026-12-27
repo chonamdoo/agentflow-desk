@@ -2962,11 +2962,24 @@ mod tests {
             serde_json::to_string(&retro_payload).expect("retro json"),
         )
         .expect("write retro fixture");
+        let state_root_dir = af_setup_root.join("state-root");
+        fs::create_dir_all(&state_root_dir).expect("create state-root");
+        let state_root_json_path = af_setup_root.join("state-root.json");
+        fs::write(
+            &state_root_json_path,
+            serde_json::to_string(&json!({
+                "resolved": state_root_dir.display().to_string(),
+                "source": "env",
+            }))
+            .expect("state root json"),
+        )
+        .expect("write state root fixture");
         let fake_af = af_setup_root.join("fake-af.sh");
         fs::write(
             &fake_af,
             format!(
-                "#!/bin/sh\nset -eu\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+                "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+                state_root_json_path.display(),
                 calls_log.display(),
                 retro_json_path.display()
             ),

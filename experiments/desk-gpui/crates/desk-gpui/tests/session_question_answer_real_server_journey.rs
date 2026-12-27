@@ -982,11 +982,11 @@ fn select_option_via_keyboard(
     app_entity: &Entity<DeskApp>,
     surface: &str,
     meta: &SessionQuestionMeta,
-    question_index: usize,
-    option_index: usize,
+    indices: (usize, usize),
     trigger_key: &str,
     cx: &mut AsyncApp,
 ) -> Result<FocusHandle, String> {
+    let (question_index, option_index) = indices;
     let q = meta.questions.get(question_index).ok_or_else(|| {
         format!(
             "missing question_index {question_index} for {surface}/{}",
@@ -1387,11 +1387,11 @@ async fn run_journey(
     app_entity: &Entity<DeskApp>,
     backend: &Arc<BackendController>,
     ui_tx: &async_channel::Sender<BackendMsg>,
-    base_url: &str,
-    project_id: &str,
-    workspace_dir: &Path,
-    logs_dir: &Path,
+    endpoint: (&str, &str),
+    dirs: (&Path, &Path),
 ) -> Result<(), String> {
+    let (base_url, project_id) = endpoint;
+    let (workspace_dir, logs_dir) = dirs;
     let sid_other =
         create_supervised_session(base_url, project_id, workspace_dir, "미접촉 대조 세션")?;
     let sid_keep =
@@ -1562,8 +1562,7 @@ async fn run_journey(
         app_entity,
         "inbox-detail",
         &keep_meta,
-        0,
-        0,
+        (0, 0),
         "space",
         cx,
     )?;
@@ -1766,8 +1765,7 @@ async fn run_journey(
         app_entity,
         "thread",
         &change_meta,
-        0,
-        1,
+        (0, 1),
         "enter",
         cx,
     )?;
@@ -1827,8 +1825,7 @@ async fn run_journey(
         app_entity,
         "thread",
         &second_meta,
-        0,
-        0,
+        (0, 0),
         "space",
         cx,
     )?;
@@ -1956,8 +1953,7 @@ async fn run_journey(
         app_entity,
         "thread",
         &custom_meta,
-        0,
-        0,
+        (0, 0),
         "space",
         cx,
     )?;
@@ -2624,10 +2620,8 @@ pub fn run() {
                     &app_entity,
                     &backend_task,
                     &ui_tx,
-                    &base_url,
-                    &project_id,
-                    &workspace_dir,
-                    &logs_dir,
+                    (&base_url, &project_id),
+                    (&workspace_dir, &logs_dir),
                 )
                 .await;
                 if let Err(err) = outcome {

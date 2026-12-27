@@ -551,14 +551,14 @@ impl ConnectionsPane {
 
     fn render_section(
         &self,
-        title: &'static str,
-        subtitle: &'static str,
+        header: (&'static str, &'static str),
         items: &[&ExternalConnectorStatus],
         default_kind: ExternalConnectorKind,
         gate_blocked: bool,
         cx: &mut Context<Self>,
         palette: &'static ThemePalette,
     ) -> gpui::Div {
+        let (title, subtitle) = header;
         let on_add = self.callbacks.on_open_wizard.clone();
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
         let mut section = render_fixed_column_md().child(
@@ -927,8 +927,10 @@ impl Render for ConnectionsPane {
         body_col = body_col
             .child(self.personal_view.clone())
             .child(self.render_section(
-                "메신저 채널",
-                "외부 포트를 열지 않고 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",
+                (
+                    "메신저 채널",
+                    "외부 포트를 열지 않고 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",
+                ),
                 &messenger_items,
                 ExternalConnectorKind::Slack,
                 gate_blocked,
@@ -936,8 +938,10 @@ impl Render for ConnectionsPane {
                 palette,
             ))
             .child(self.render_section(
-                "이메일 · 소셜",
-                "Gmail OAuth · IMAP/SMTP TLS · X · Threads · LinkedIn 연동 및 발송 미리보기 승인 게이트.",
+                (
+                    "이메일 · 소셜",
+                    "Gmail OAuth · IMAP/SMTP TLS · X · Threads · LinkedIn 연동 및 발송 미리보기 승인 게이트.",
+                ),
                 &email_social_items,
                 ExternalConnectorKind::Gmail,
                 gate_blocked,

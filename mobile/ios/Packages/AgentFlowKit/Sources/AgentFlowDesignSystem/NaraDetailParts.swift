@@ -249,6 +249,7 @@ public struct NaraNum: View {
     private let ratio: Double?
     private let sampledAt: String?
     private let failed: Bool
+    private let isAtLimit: Bool
 
     public init(
         label: String,
@@ -257,7 +258,8 @@ public struct NaraNum: View {
         comparison: String? = nil,
         ratio: Double? = nil,
         sampledAt: String? = nil,
-        failed: Bool = false
+        failed: Bool = false,
+        isAtLimit: Bool = false
     ) {
         self.label = label
         self.value = value
@@ -266,6 +268,7 @@ public struct NaraNum: View {
         self.ratio = ratio
         self.sampledAt = sampledAt
         self.failed = failed
+        self.isAtLimit = isAtLimit
     }
 
     public static func displayText(value: String?, failed: Bool) -> String {
@@ -284,7 +287,7 @@ public struct NaraNum: View {
             HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1) {
                 Text(verbatim: Self.displayText(value: value, failed: failed))
                     .font(AgentFlowFont.h2)
-                    .foregroundStyle(failed ? palette.failed : ((value?.isEmpty ?? true) ? palette.fg3 : palette.fg))
+                    .foregroundStyle(failed || isAtLimit ? palette.failed : ((value?.isEmpty ?? true) ? palette.fg3 : palette.fg))
                 if !failed, !(value?.isEmpty ?? true), let unit, !unit.isEmpty {
                     Text(verbatim: unit)
                         .font(AgentFlowFont.xxs)
@@ -295,9 +298,10 @@ public struct NaraNum: View {
                 let clamped = min(1, max(0, ratio))
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
-                        Capsule(style: .continuous).fill(palette.s2)
                         Capsule(style: .continuous)
-                            .fill(palette.fg2)
+                            .fill(isAtLimit ? palette.failed.opacity(AgentFlowOpacity.tintBorder) : palette.s2)
+                        Capsule(style: .continuous)
+                            .fill(isAtLimit ? palette.failed : palette.fg2)
                             .frame(width: proxy.size.width * clamped)
                     }
                 }

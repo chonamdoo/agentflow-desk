@@ -15,9 +15,9 @@ use crate::theme::{StatusTone, ThemePalette, radius, space, type_scale};
 
 pub(crate) const HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MSG: &str = "PM 직접 요청에는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 보내거나 프로젝트 PM 대화에서 보내 주세요.";
 
-#[cfg(any(test, feature = "gallery", feature = "test-support"))]
+#[cfg(any(test, feature = "gallery"))]
 pub(crate) const MAX_VISIBLE_HOME_TARGET_CHIPS: usize = 6;
-#[cfg(any(test, feature = "gallery", feature = "test-support"))]
+#[cfg(any(test, feature = "gallery"))]
 const TARGET_CHIP_LABEL_MAX_WIDTH_PX: f32 = 150.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,7 +366,7 @@ pub(crate) fn parse_home_project_directive(text: &str) -> Option<ParsedHomeProje
     })
 }
 
-#[cfg(any(test, feature = "gallery", feature = "test-support"))]
+#[cfg(any(test, feature = "gallery"))]
 pub(crate) fn select_visible_home_targets<'a>(
     targets: &'a [HomeProjectTarget],
     selected_project_id: Option<&str>,
@@ -444,7 +444,7 @@ pub(crate) fn format_home_project_request_error_ko(raw: &str) -> String {
     }
 }
 
-#[cfg(any(test, feature = "gallery", feature = "test-support"))]
+#[cfg(any(test, feature = "gallery"))]
 pub(crate) fn render_home_target_bar(
     targets: &[HomeProjectTarget],
     selected_project_id: Option<&str>,

@@ -106,6 +106,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                 let bar = render_project_header_tab_bar(
                     ProjectHeaderBarProps {
                         palette,
+                        lang: crate::ui_components::nara::NaraDisplayLang::Ko,
                         active_tab: ProjectHeaderTab::Chat,
                         task_count: 12,
                         branch: Some(case.branch),
@@ -332,6 +333,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
             let bar = render_project_header_tab_bar(
                 ProjectHeaderBarProps {
                     palette,
+                    lang: crate::ui_components::nara::NaraDisplayLang::Ko,
                     active_tab: ProjectHeaderTab::Chat,
                     task_count: 12,
                     branch: None,
@@ -388,6 +390,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
             let empty_bar = render_project_header_tab_bar(
                 ProjectHeaderBarProps {
                     palette,
+                    lang: crate::ui_components::nara::NaraDisplayLang::Ko,
                     active_tab: ProjectHeaderTab::Chat,
                     task_count: 12,
                     branch: Some(""),
@@ -463,6 +466,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
         let narrow_bar = render_project_header_tab_bar(
             ProjectHeaderBarProps {
                 palette,
+                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
                 active_tab: ProjectHeaderTab::Chat,
                 task_count: 12,
                 branch: Some(narrow_branch),

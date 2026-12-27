@@ -443,6 +443,7 @@ public struct EditRoomMembersSheetView: View {
 public struct RoomDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.naraMotionPausedAt) private var linkPausedAt
     private let roomId: String
     private let initialRoomName: String
     private let store: RoomDetailStore
@@ -1653,18 +1654,28 @@ public struct RoomDetailView: View {
             }
 
             if isOfflineError && store.state.pending == nil {
-                ConversationDisconnectedNote(
-                    reason: hasDraft ? "쓰던 글은 그대로 남아 있어요." : nil,
-                    actionIdentifier: "room-offline-reconnect",
-                    onReconnect: reconnect
-                )
-                .padding(.horizontal, AgentFlowSpace.u3_5)
-                .padding(.top, AgentFlowSpace.u2)
-            } else if isReconnecting {
+                if linkPausedAt == nil {
+                    ConversationDisconnectedNote(
+                        reason: hasDraft ? "쓰던 글은 그대로 남아 있어요." : nil,
+                        actionIdentifier: "room-offline-reconnect",
+                        onReconnect: reconnect
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
+                    .padding(.top, AgentFlowSpace.u2)
+                } else {
+                    Text("글은 남겨 두고, 이어지면 보낼 수 있어요")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.top, AgentFlowSpace.u2)
+                }
+            } else if isReconnecting && linkPausedAt == nil {
                 ConversationConnectionLine(connection: .reconnecting)
                     .padding(.top, AgentFlowSpace.u2)
             }
 
+            let isComposerDisconnected = linkPausedAt != nil || isOfflineError
             UnifiedChatComposer(
                 text: Binding(
                     get: { store.state.composerText },
@@ -1683,11 +1694,12 @@ public struct RoomDetailView: View {
                     sendMode: store.state.selectedSendMode
                 ),
                 isSending: store.state.isSending,
-                canSend: canSendNow,
+                canSend: canSendNow && !isComposerDisconnected,
                 isInputDisabled: !canCompose,
+                isDisconnected: isComposerDisconnected,
                 isRunning: store.state.isRunning || store.state.awaitingReplySince != nil,
                 isStopping: store.state.isStopping,
-                onStop: (canMutate && !store.state.isStopping) ? { store.send(.stopRoom) } : nil,
+                onStop: (canMutate && !isComposerDisconnected && !store.state.isStopping) ? { store.send(.stopRoom) } : nil,
                 isFocused: $composerFocused,
                 quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
                 onQuickAction: { _ in openMaterialPicker?() },

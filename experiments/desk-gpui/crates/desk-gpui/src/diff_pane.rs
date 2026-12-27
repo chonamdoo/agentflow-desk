@@ -192,6 +192,7 @@ pub struct DiffPaneCallbacks {
 pub struct DiffPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub display_lang: NaraDisplayLang,
     pub session_id: Option<String>,
     pub displayed_session_id: Option<String>,
     pub active_tab: InspectorTab,
@@ -312,6 +313,7 @@ impl DiffPane {
         let pane = Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
             session_id: None,
             displayed_session_id: None,
             active_tab: InspectorTab::Files,
@@ -842,6 +844,7 @@ impl DiffPane {
         self.sync_workbench_git(cx);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_browser_update(
         &mut self,
         id: u64,
@@ -3462,7 +3465,7 @@ impl DiffPane {
             nara_view_with_slots(
                 selected_path.to_string(),
                 view_state,
-                NaraDisplayLang::Ko,
+                self.display_lang,
                 false,
                 Some(header_trailing),
                 viewer_body.into_any_element(),
@@ -5498,8 +5501,8 @@ mod tests {
 
     #[test]
     fn git_mutated_refresh_reads_latest_scope_and_turn_id() {
-        let recorded: Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type RecordedRefreshes = Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>>;
+        let recorded: RecordedRefreshes = Arc::new(Mutex::new(Vec::new()));
         let recorded_cb = Arc::clone(&recorded);
         let scope_slot = Arc::new(Mutex::new((DiffScopeChoice::Session, None)));
         let on_git_mutated = build_git_mutated_callback(

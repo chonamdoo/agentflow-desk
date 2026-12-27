@@ -217,15 +217,31 @@ pub(crate) fn sent_item_verify_label(
     gate_blocked: bool,
     has_verify_handler: bool,
 ) -> Option<&'static str> {
+    sent_item_verify_label_for_lang(
+        status,
+        session_id,
+        gate_blocked,
+        has_verify_handler,
+        NaraDisplayLang::Ko,
+    )
+}
+
+pub(crate) fn sent_item_verify_label_for_lang(
+    status: NaraSentStatus,
+    session_id: Option<&str>,
+    gate_blocked: bool,
+    has_verify_handler: bool,
+    lang: NaraDisplayLang,
+) -> Option<&'static str> {
     if gate_blocked || !has_verify_handler || normalize_sent_session_id(session_id).is_none() {
         return None;
     }
     match status {
-        NaraSentStatus::Unknown => status.action_label(NaraDisplayLang::Ko),
+        NaraSentStatus::Unknown => status.action_label(lang),
         NaraSentStatus::Sent
         | NaraSentStatus::Read
         | NaraSentStatus::Resolved
-        | NaraSentStatus::Queued => Some("확인"),
+        | NaraSentStatus::Queued => Some(lang.text("확인", "Verify")),
         NaraSentStatus::Sending | NaraSentStatus::Failed | NaraSentStatus::Recalled => None,
     }
 }
@@ -481,6 +497,7 @@ pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub english: bool,
+    pub display_lang: NaraDisplayLang,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
     pub tool_approvals: Vec<SessionToolApprovalRecord>,
@@ -533,6 +550,7 @@ impl InboxPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             english: false,
+            display_lang: NaraDisplayLang::Ko,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
             tool_approvals: Vec::new(),
@@ -1287,7 +1305,9 @@ impl Render for InboxPane {
         }
 
         if combined_total == 0 {
-            return root.child(header).child(render_empty_inbox(palette));
+            return root
+                .child(header)
+                .child(render_empty_inbox(self.display_lang, palette));
         }
 
         let selected_detail = self.selected_detail_item().cloned();
@@ -1394,7 +1414,7 @@ impl Render for InboxPane {
                             } else {
                                 PartState::Waiting
                             },
-                            lang: NaraDisplayLang::Ko,
+                            lang: self.display_lang,
                         },
                         false,
                         sift_actions,
@@ -1474,6 +1494,7 @@ fn render_sent_items_view(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Div {
+    let lang = pane.display_lang;
     if pane.sent_items.is_empty() {
         return div()
             .flex_1()
@@ -1488,13 +1509,16 @@ fn render_sent_items_view(
                     .text_size(px(type_scale::BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child("아직 보낸 것이 없습니다"),
+                    .child(lang.text("아직 보낸 것이 없습니다", "Nothing sent yet")),
             )
             .child(
                 div()
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
-                    .child("처리한 항목과 세션 확인 상태가 여기에 표시됩니다."),
+                    .child(lang.text(
+                        "처리한 항목과 세션 확인 상태가 여기에 표시됩니다.",
+                        "Handled items and session verification states appear here.",
+                    )),
             );
     }
 
@@ -1518,11 +1542,12 @@ fn render_sent_items_view(
         };
         let session_id = pane.sent_sessions.get(&item.id).map(String::as_str);
         let item_id = item.id.clone();
-        let action_slot = sent_item_verify_label(
+        let action_slot = sent_item_verify_label_for_lang(
             item.status,
             session_id,
             pane.gate_blocked,
             pane.on_verify_sent.is_some(),
+            lang,
         )
         .map(|text| {
             nara_action_button(("inbox-sent-verify", ix), text, false, false, palette)
@@ -1535,7 +1560,13 @@ fn render_sent_items_view(
         });
         let blocked = item.blocked_reason.clone().or_else(|| {
             if item.status == NaraSentStatus::Unknown {
-                Some("전송 결과를 알 수 없어 다시 보내기를 숨겼습니다.".to_string())
+                Some(
+                    lang.text(
+                        "전송 결과를 알 수 없어 다시 보내기를 숨겼습니다.",
+                        "Delivery outcome is unknown, so resend is hidden.",
+                    )
+                    .to_string(),
+                )
             } else {
                 None
             }
@@ -1544,7 +1575,7 @@ fn render_sent_items_view(
             NaraSentRow {
                 recipient: format!("{} · {}", item.recipient, item.sent_at),
                 summary: item.summary.clone(),
-                delivery_status: item.status.label(NaraDisplayLang::Ko).to_string(),
+                delivery_status: item.status.label(lang).to_string(),
                 action_label: String::new(),
                 state,
             },
@@ -1568,7 +1599,7 @@ fn render_sent_items_view(
         ))
 }
 
-fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
+fn render_empty_inbox(lang: NaraDisplayLang, palette: &'static ThemePalette) -> gpui::Div {
     let (done_fg, done_bg, done_border) = palette.badge_colors(StatusTone::Done);
     div()
         .flex_1()
@@ -1598,13 +1629,16 @@ fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
                 .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child("확인이 필요한 항목이 없습니다"),
+                .child(lang.text("확인이 필요한 항목이 없습니다", "Nothing needs review")),
         )
         .child(
             div()
                 .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
-                .child("승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다."),
+                .child(lang.text(
+                    "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다.",
+                    "Approval requests and agent notices appear here.",
+                )),
         )
 }
 
@@ -3510,6 +3544,26 @@ mod tests {
 
     #[test]
     fn sent_verify_button_omitted_without_session_id() {
+        assert_eq!(
+            sent_item_verify_label_for_lang(
+                NaraSentStatus::Resolved,
+                Some("sess-1"),
+                false,
+                true,
+                NaraDisplayLang::En
+            ),
+            Some("Verify")
+        );
+        assert_eq!(
+            sent_item_verify_label_for_lang(
+                NaraSentStatus::Unknown,
+                Some("sess-4"),
+                false,
+                true,
+                NaraDisplayLang::En
+            ),
+            Some("Verify first")
+        );
         assert_eq!(
             sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), false, true),
             Some("확인")

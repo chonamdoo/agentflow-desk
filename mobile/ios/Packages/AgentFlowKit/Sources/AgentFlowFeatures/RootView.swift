@@ -66,6 +66,7 @@ public struct RootView: View {
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
+    @State private var streamAttempt = 0
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -78,7 +79,19 @@ public struct RootView: View {
         guard stores.shouldPoll, let profileId = stores.connection.state.activeProfile?.id else {
             return nil
         }
-        return "\(profileId):\(stores.connection.state.pairedGeneration)"
+        return "\(profileId):\(stores.connection.state.pairedGeneration):\(streamAttempt)"
+    }
+
+    private var isHostLinkLineVisible: Bool {
+        stores.connection.state.activeProfile != nil
+            && !stores.connection.state.requiresRepair
+            && stores.hostLink.phase != .connected
+    }
+
+    private func retryHostLink() {
+        stores.hostLink.retry()
+        streamAttempt += 1
+        stores.refreshAll()
     }
 
     private var workspaceStreamTaskId: String? {
@@ -110,6 +123,7 @@ public struct RootView: View {
         .environment(projectNotes)
         .environment(\.deskRealtimeSignals, stores.realtimeSignals.snapshot)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(\.naraMotionPausedAt, isHostLinkLineVisible ? stores.hostLink.pausedAt : nil)
         .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .environment(
             \.projectWorkspaceContext,
@@ -122,6 +136,7 @@ public struct RootView: View {
             )
         )
         .providerDirectory(from: stores.connection)
+        .modifier(HostLinkTracking(stores: stores))
         .onChange(of: HostDraftScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope {
                 router.reconcileProjects([])
@@ -559,8 +574,10 @@ public struct RootView: View {
         }
         .task(id: hostResourcesStreamKey) {
             guard stores.shouldPoll, let hostId = stores.connection.state.activeProfile?.id else { return }
-            var sawInitialHostResync = false
+            var sawInitialHostResync = streamAttempt > 0
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
+                if Task.isCancelled { break }
+                stores.hostLink.receive(event)
                 Self.handleHostResourcesEvent(
                     event,
                     hostId: hostId,
@@ -657,18 +674,13 @@ public struct RootView: View {
                     .padding(.vertical, AgentFlowSpace.u1_5)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("connection-expired-note")
-                } else if !stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil {
-                    NaraNote(
-                        message: NaraCopy.offline,
-                        tone: .offline,
-                        actionTitle: NaraCopy.reconnect,
-                        actionIdentifier: "connection-offline-retry",
-                        onAction: { stores.refreshAll() }
+                } else if isHostLinkLineVisible {
+                    HostLinkLine(
+                        hostName: hostLinkName,
+                        phase: stores.hostLink.phase,
+                        lastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
+                        onRetry: retryHostLink
                     )
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .padding(.vertical, AgentFlowSpace.u1_5)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("connection-offline-note")
                 }
                 HostModeBannerView(
                     state: stores.hostMode.state,
@@ -697,9 +709,15 @@ public struct RootView: View {
         )
     }
 
+    private var hostLinkName: String {
+        [stores.hostResources.state.hostResources?.hostName, stores.connection.state.activeProfile?.label]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "컴퓨터"
+    }
+
     private var hasTopShellBanner: Bool {
         stores.connection.state.requiresRepair
-            || (!stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil)
+            || isHostLinkLineVisible
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive

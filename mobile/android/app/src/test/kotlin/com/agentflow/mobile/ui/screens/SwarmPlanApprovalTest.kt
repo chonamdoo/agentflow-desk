@@ -750,6 +750,7 @@ class SwarmPlanApprovalTest {
 
     private fun newRealtimeSettingsViewModel(
         events: Flow<DeskRealtimeEvent>,
+        loadFailover: suspend () -> Result<AccountFailoverSnapshot> = { Result.success(AccountFailoverSnapshot()) },
     ): SettingsViewModel {
         val context = RuntimeEnvironment.getApplication()
         val profile = host("h-sync-cancel")
@@ -773,7 +774,7 @@ class SwarmPlanApprovalTest {
             notifier = OngoingStatusNotifier(context),
             approvalNotifier = com.agentflow.mobile.notification.ApprovalNotifier(context),
             accountFailoverRepository = object : AccountFailoverRepository {
-                override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
+                override suspend fun load(): Result<AccountFailoverSnapshot> = loadFailover()
                 override suspend fun patchPolicy(
                     provider: ProviderId,
                     autoSwitchOnLimit: Boolean?,
@@ -799,6 +800,19 @@ class SwarmPlanApprovalTest {
                 currentZoneId = ZoneId::systemDefault,
             ),
         )
+    }
+
+    @Test
+    fun settingsViewModelHostSwitchCancellationClearsLoadingWithoutErrorBanner() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val vm = newRealtimeSettingsViewModel(emptyFlow()) {
+            throw kotlinx.coroutines.CancellationException("Host changed before 401 response arrived")
+        }
+        vm.loadAccountFailover()
+        advanceUntilIdle()
+
+        assertFalse(vm.accountFailover.value.isLoading)
+        assertNull(vm.accountFailover.value.errorMessage)
     }
 
     @Test

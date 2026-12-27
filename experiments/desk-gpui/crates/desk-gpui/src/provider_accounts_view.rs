@@ -263,7 +263,7 @@ pub fn normalize_alias_nfc(input: &str) -> String {
                     continue;
                 }
             } else if (S_BASE..S_BASE + S_COUNT).contains(&prev_code)
-                && (prev_code - S_BASE) % T_COUNT == 0
+                && (prev_code - S_BASE).is_multiple_of(T_COUNT)
                 && (T_BASE + 1..T_BASE + T_COUNT).contains(&code)
             {
                 let t_idx = code - T_BASE;
@@ -4932,11 +4932,13 @@ exit 1
 
     #[test]
     fn account_scoped_auth_expiry_does_not_taint_other_accounts_or_provider() {
-        let mut state = ProviderAccountsViewState::default();
-        state.accounts = vec![
-            mk_acct("cx-1", "codex", "계정 1", AccountAuthState::Ready, true),
-            mk_acct("cx-2", "codex", "계정 2", AccountAuthState::Ready, true),
-        ];
+        let mut state = ProviderAccountsViewState {
+            accounts: vec![
+                mk_acct("cx-1", "codex", "계정 1", AccountAuthState::Ready, true),
+                mk_acct("cx-2", "codex", "계정 2", AccountAuthState::Ready, true),
+            ],
+            ..Default::default()
+        };
         state.mark_account_auth_expired("cx-2");
         assert!(state.is_account_auth_expired("cx-2"));
         assert!(!state.is_account_auth_expired("cx-1"));

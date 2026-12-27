@@ -249,7 +249,7 @@ path = "tests/entrypoints/run_project_home_layout_real_server_journey.rs"
 harness = false
 
 [[test]]
-name = "pm_batch_real_server_journey"
+name = "pm_batch_swarm_real_server_journey"
 path = "tests/entrypoints/run_pm_batch_swarm_real_server_journey.rs"
 harness = false
 
@@ -328,4 +328,9 @@ harness = false
 [[test]]
 name = "archive_restore_real_server_journey"
 path = "tests/entrypoints/run_archive_restore_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "keep_work_on_close_real_server_journey"
+path = "tests/entrypoints/run_keep_work_on_close_real_server_journey.rs"
 harness = false

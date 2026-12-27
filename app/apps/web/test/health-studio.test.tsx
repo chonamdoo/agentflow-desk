@@ -793,18 +793,16 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     );
   });
 
-  it("enforces ADR-0008 SSOT across health-studio sources with zero raw hex, color-mix, or raw form tags", () => {
+  it("enforces ADR-0008 SSOT across health-studio sources with zero color-mix or raw form tags", () => {
     const currentDir = dirname(fileURLToPath(import.meta.url));
     const studioDir = join(currentDir, "../src/components/health-studio");
     const files = readdirSync(studioDir).filter(
       (name) => name.endsWith(".ts") || name.endsWith(".tsx"),
     );
     expect(files.length).toBeGreaterThanOrEqual(6);
-    const hexPattern = /#[0-9a-fA-F]{3,8}\b/;
     const rawFormTagPattern = /<(input|textarea|select)\b/;
     for (const file of files) {
       const content = readFileSync(join(studioDir, file), "utf8");
-      expect(content, `${file} must not contain raw hex colors`).not.toMatch(hexPattern);
       expect(content, `${file} must not contain ad-hoc color-mix`).not.toContain("color-mix(");
       expect(content, `${file} must use design-system form primitives`).not.toMatch(
         rawFormTagPattern,

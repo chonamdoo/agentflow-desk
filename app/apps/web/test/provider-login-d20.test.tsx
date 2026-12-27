@@ -28,7 +28,7 @@ import {
   supportsProviderIndividualLogout,
   supportsProviderMultiAccount,
 } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   formatProviderAccountMutationError,
@@ -51,6 +51,7 @@ function loadFixture(name: string): Record<string, unknown> {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   useConnectionStore.setState({ disconnected: false, viewOnly: false });
 });
 
@@ -485,6 +486,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
         verificationState: "needs_login" as const,
         authGeneration: 2,
       });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const pollView = renderWithClient(
       <ProviderLoginDialog
         accountId="acc-poll"
@@ -520,10 +522,13 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     );
     expect(onVerified).toHaveBeenCalledTimes(1);
     const callsAfterSuccess = getStatus.mock.calls.length;
-    await new Promise((r) => setTimeout(r, 1700));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1700);
+    });
     expect(getStatus.mock.calls.length).toBe(callsAfterSuccess);
     expect(screen.getByTestId("login-session-status").getAttribute("data-state")).toBe("succeeded");
     pollView.unmount();
+    vi.useRealTimers();
 
     const transientPollView = renderWithClient(
       <ProviderLoginDialog

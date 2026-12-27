@@ -93,6 +93,7 @@ use crate::theme::{
     badge_for_session_status, danger_pill_colors, primary_action_style, radius, space, spacing,
     status_badge, status_pill, thread_layout, type_scale,
 };
+use crate::todo_list::{self, TodoList};
 use crate::ui_components::{
     BotMentionCandidate, ChildLayoutProbe, HoverPausableTimer, MentionSegment,
     UserMessageBubbleStyle, apply_at_mention, explain_inbox_approval_reason_ko,
@@ -192,13 +193,14 @@ pub struct ThreadItemView {
     pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadRoleKind {
     User,
     Assistant,
     Tool,
     HookSummary,
     Error,
+    TodoList(Arc<TodoList>),
     Other,
 }
 
@@ -2462,6 +2464,7 @@ impl FollowupSuggestionState {
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub display_lang: crate::ui_components::nara::NaraDisplayLang,
     pub show_header: bool,
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
@@ -2709,6 +2712,7 @@ impl ThreadPane {
         Self {
             focus_handle: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
+            display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
             show_header: false,
             new_task_draft: false,
             new_task_project_name: None,
@@ -9918,6 +9922,7 @@ impl Render for ThreadPane {
                                 on_open_loopback_url,
                                 workspace_root,
                                 streaming_md_cache,
+                                layout_probe,
                             ) = {
                                 let pane = pane_entity.read(cx);
                                 let pair = pane.visible_item_at(visible_ix);
@@ -9979,6 +9984,7 @@ impl Render for ThreadPane {
                                     pane.on_open_loopback_url.clone(),
                                     pane.workspace_root.clone(),
                                     pane.streaming_md_cache.clone(),
+                                    pane.layout_probe.clone(),
                                 )
                             };
                             let Some(item) = item_opt else {
@@ -10067,6 +10073,7 @@ impl Render for ThreadPane {
                                 &streaming_md_cache,
                                 evidence_row,
                                 report_group,
+                                layout_probe.as_ref(),
                             );
                             if show_unread {
                                 div()
@@ -10433,7 +10440,7 @@ impl Render for ThreadPane {
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .when_some(autonomy_level, |d, level| {
-                    let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+                    let lang = self.display_lang;
                     d.child(
                         div()
                             .id("thread-autonomy-badge")
@@ -11660,8 +11667,9 @@ fn render_thread_item(
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
     report_group: Option<Div>,
+    layout_probe: Option<&crate::bots_pane::LayoutProbe>,
 ) -> AnyElement {
-    match item.role_kind {
+    match &item.role_kind {
         ThreadRoleKind::User => render_user_message(
             ix,
             item,
@@ -11704,6 +11712,9 @@ fn render_thread_item(
             pane,
             evidence_row,
         ),
+        ThreadRoleKind::TodoList(list) => {
+            render_todo_row(ix, item, list, palette, pane, layout_probe)
+        }
         ThreadRoleKind::Other => render_other_row(
             ix,
             item,
@@ -11714,6 +11725,38 @@ fn render_thread_item(
             pane,
         ),
     }
+}
+
+fn render_todo_row(
+    ix: usize,
+    item: &ThreadItemView,
+    list: &TodoList,
+    palette: &'static ThemePalette,
+    pane: Entity<ThreadPane>,
+    layout_probe: Option<&crate::bots_pane::LayoutProbe>,
+) -> AnyElement {
+    let message_text = item.body.clone();
+    let item_id = item.id.clone();
+    centered_reading_row(
+        div().w_full().py(px(space::S1U)).child(
+            todo_list::render_card(list, palette, layout_probe)
+                .id(("thread-todo", ix))
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let target = ContextMenuTarget {
+                        position: event.position,
+                        message_text: message_text.clone(),
+                        item_id: item_id.clone(),
+                    };
+                    pane.update(cx, |this, cx| {
+                        this.focus_handle.focus(window);
+                        this.context_menu = Some(target);
+                        cx.notify();
+                    });
+                }),
+        ),
+    )
+    .into_any_element()
 }
 
 fn render_unread_divider(palette: &'static ThemePalette) -> Div {
@@ -13449,7 +13492,7 @@ pub(crate) fn build_thread_working_card_data(
     let mut failed_tools = 0;
 
     for item in turn_items {
-        match item.role_kind {
+        match &item.role_kind {
             ThreadRoleKind::Tool => {
                 let tool_text = working_card_tool_text(item);
                 let is_read = is_file_read_tool_item(item);
@@ -13535,7 +13578,10 @@ pub(crate) fn build_thread_working_card_data(
                     has_streaming_reply = true;
                 }
             }
-            ThreadRoleKind::User | ThreadRoleKind::HookSummary | ThreadRoleKind::Other => {}
+            ThreadRoleKind::User
+            | ThreadRoleKind::HookSummary
+            | ThreadRoleKind::TodoList(_)
+            | ThreadRoleKind::Other => {}
         }
     }
 
@@ -14190,8 +14236,54 @@ fn thread_now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn should_cancel_queue_edit_after_load(
+    editing_id: Option<&str>,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id.is_some_and(|edit_id| !next_messages.iter().any(|m| m.id == edit_id))
+}
+
+fn should_cancel_queue_edit_after_action(
+    editing_id: Option<&str>,
+    action_message_id: &str,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id == Some(action_message_id)
+        || should_cancel_queue_edit_after_load(editing_id, next_messages)
+}
+
+fn restore_queue_edit_draft(
+    editing_id: &mut Option<String>,
+    saved_text: &mut Option<String>,
+    composer: &mut ComposerBuffer,
+) {
+    *editing_id = None;
+    if let Some(saved) = saved_text.take() {
+        composer.clear();
+        composer.replace_text_in_range(None, &saved);
+    }
+}
+
+pub(crate) fn should_apply_queue_load(
+    current_seq: u64,
+    request_seq: u64,
+    active_session_id: Option<&str>,
+    target_session_id: &str,
+) -> bool {
+    request_seq == current_seq && active_session_id == Some(target_session_id)
+}
+
+pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded: bool) {
+    if succeeded {
+        *current_seq = current_seq.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::genui_view::parse_inline_a2ui_block;
+
     #[test]
     fn context_popup_only_exempts_its_own_toggle_from_outside_clicks() {
         let bounds = Bounds::new(
@@ -14210,9 +14302,6 @@ mod tests {
         }
         assert!(!crate::composer::context_toggle_hit(None, bounds.center()));
     }
-
-    use super::*;
-    use crate::genui_view::parse_inline_a2ui_block;
 
     #[test]
     fn a2ui_submit_marks_done_only_on_success_and_keeps_selection_on_failure() {
@@ -18312,7 +18401,7 @@ mod tests {
 
         let over_limit = format!(
             "{}\n```a2ui\n{{\"kind\":\"choice_list\",\"title\":\"유지\",\"content\":{{\"options\":[{{\"id\":\"a\",\"title\":\"A\"}}]}}}}\n```",
-            vec!["<a2ui>root = Card(Text(\"x\"))</a2ui>"; 9].join("\n")
+            ["<a2ui>root = Card(Text(\"x\"))</a2ui>"; 9].join("\n")
         );
         let over_blocks = parse_message_blocks(&over_limit);
         assert_eq!(
@@ -18917,48 +19006,5 @@ mod tests {
         ));
         assert!(should_apply_queue_load(seq, seq, Some("s-1"), "s-1"));
         assert!(!should_apply_queue_load(seq, seq, Some("s-2"), "s-1"));
-    }
-}
-
-pub(crate) fn should_apply_queue_load(
-    current_seq: u64,
-    request_seq: u64,
-    active_session_id: Option<&str>,
-    target_session_id: &str,
-) -> bool {
-    request_seq == current_seq && active_session_id == Some(target_session_id)
-}
-
-pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded: bool) {
-    if succeeded {
-        *current_seq = current_seq.wrapping_add(1);
-    }
-}
-
-fn should_cancel_queue_edit_after_load(
-    editing_id: Option<&str>,
-    next_messages: &[QueuedMessageRecord],
-) -> bool {
-    editing_id.is_some_and(|edit_id| !next_messages.iter().any(|m| m.id == edit_id))
-}
-
-fn should_cancel_queue_edit_after_action(
-    editing_id: Option<&str>,
-    action_message_id: &str,
-    next_messages: &[QueuedMessageRecord],
-) -> bool {
-    editing_id == Some(action_message_id)
-        || should_cancel_queue_edit_after_load(editing_id, next_messages)
-}
-
-fn restore_queue_edit_draft(
-    editing_id: &mut Option<String>,
-    saved_text: &mut Option<String>,
-    composer: &mut ComposerBuffer,
-) {
-    *editing_id = None;
-    if let Some(saved) = saved_text.take() {
-        composer.clear();
-        composer.replace_text_in_range(None, &saved);
     }
 }

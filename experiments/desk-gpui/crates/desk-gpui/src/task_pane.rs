@@ -1,7 +1,7 @@
 use crate::theme::{component_size, nara_layout};
 use crate::ui_components::nara::{
     ConversationFilter, ConversationFilterFlags, FilterCapsuleCounts, NaraDisplayLang, RowState,
-    apply_nara_row_style,
+    UiCopyKey, apply_nara_row_style,
 };
 use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
@@ -1835,7 +1835,11 @@ impl TaskListPane {
                             let on_open_search = self.on_open_search.clone();
                             kbd_chip(
                                 palette,
-                                format!("전체 {}", crate::theme::SHORTCUT_SEARCH_HINT),
+                                format!(
+                                    "{} {}",
+                                    UiCopyKey::SidebarSearchAll.text(self.display_lang),
+                                    crate::theme::SHORTCUT_SEARCH_HINT
+                                ),
                             )
                             .id("tasks-filter-kbd")
                             .cursor_pointer()
@@ -1855,21 +1859,22 @@ impl TaskListPane {
         let on_settings = self.callbacks.on_select_settings.clone();
         let on_open_web = self.callbacks.on_open_web.clone();
         let on_toggle_theme = self.callbacks.on_toggle_theme.clone();
+        let lang = self.display_lang;
         let theme_label = match self.theme_mode {
-            ThemeMode::Dark => "라이트 테마",
-            ThemeMode::Light => "다크 테마",
+            ThemeMode::Dark => UiCopyKey::SidebarThemeLight.text(lang),
+            ThemeMode::Light => UiCopyKey::SidebarThemeDark.text(lang),
         };
         let utilities = crate::ui_components::choice_menu::ChoiceMenu {
             id: "sidebar-utilities",
             trigger: crate::ui_components::render_toolbar_icon_button(
                 "sidebar-footer-more",
                 IconName::Dots,
-                "추가 작업",
+                UiCopyKey::SidebarMoreActions.text(lang),
                 palette,
             ),
             items: vec![
                 crate::ui_components::choice_menu::Entry {
-                    label: "웹으로 열기".into(),
+                    label: UiCopyKey::SidebarOpenInWeb.text(lang).into(),
                     action: Rc::new(move |_, _| on_open_web()),
                 },
                 crate::ui_components::choice_menu::Entry {
@@ -1918,7 +1923,7 @@ impl TaskListPane {
             .child(
                 crate::ui_components::render_navigation_item(
                     "sidebar-footer-settings",
-                    "설정",
+                    UiCopyKey::ShellSettings.text(lang),
                     IconName::Settings,
                     settings_active,
                     palette,
@@ -1936,7 +1941,7 @@ impl TaskListPane {
                     crate::ui_components::render_toolbar_icon_button(
                         "sidebar-footer-history",
                         IconName::History,
-                        "대화 기록 검색",
+                        UiCopyKey::SidebarSearchHistory.text(lang),
                         palette,
                     )
                     .on_click(move |_, _, _| handler()),
@@ -2060,7 +2065,7 @@ impl TaskListPane {
             .child(render_primary_sidebar_row(
                 "sidebar-nav-home",
                 IconName::Home,
-                "홈",
+                UiCopyKey::ShellHome.text(lang),
                 home_active,
                 None,
                 palette,
@@ -2069,7 +2074,7 @@ impl TaskListPane {
             .child(render_primary_sidebar_row(
                 "sidebar-nav-confirm",
                 IconName::Check,
-                "확인",
+                UiCopyKey::ShellConfirm.text(lang),
                 confirm_active,
                 if confirm_count > 0 {
                     Some((confirm_count.min(99).to_string(), StatusTone::Needs))
@@ -2082,7 +2087,7 @@ impl TaskListPane {
             .child(render_primary_sidebar_row(
                 "sidebar-nav-connections",
                 IconName::Link,
-                "연결 · 채널",
+                UiCopyKey::ShellConnections.text(lang),
                 connections_active,
                 None,
                 palette,
@@ -2091,7 +2096,7 @@ impl TaskListPane {
             .child(render_primary_sidebar_row(
                 "sidebar-nav-workflows",
                 IconName::Sessions,
-                "작업 흐름",
+                UiCopyKey::ProjectWorkflows.text(lang),
                 false,
                 None,
                 palette,
@@ -2100,7 +2105,7 @@ impl TaskListPane {
             .child(render_primary_sidebar_row(
                 "sidebar-nav-schedule",
                 IconName::Calendar,
-                "일정",
+                UiCopyKey::ShellSchedule.text(lang),
                 schedule_active,
                 None,
                 palette,
@@ -2110,7 +2115,7 @@ impl TaskListPane {
                 this.child(render_primary_sidebar_row(
                     "sidebar-nav-health-studio",
                     IconName::Sparkles,
-                    "운영 점검",
+                    UiCopyKey::ShellHealthStudio.text(lang),
                     health_studio_active,
                     None,
                     palette,
@@ -2185,7 +2190,7 @@ impl TaskListPane {
                         )
                         .into_any_element()
                 } else {
-                    render_empty_sidebar(true, palette, cx).into_any_element()
+                    render_empty_sidebar(true, lang, palette, cx).into_any_element()
                 }
             } else {
                 div()
@@ -3884,20 +3889,27 @@ fn render_sidebar_project_task_row(
 
 fn render_empty_sidebar(
     has_query: bool,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Div {
     let (icon, title, helper) = if has_query {
         (
             IconName::Search,
-            "검색에 맞는 결과가 없습니다",
-            "다른 키워드로 검색하거나 필터를 지워 보세요.",
+            lang.text("검색에 맞는 결과가 없습니다", "No matching results"),
+            lang.text(
+                "다른 키워드로 검색하거나 필터를 지워 보세요.",
+                "Try another keyword or clear your filters.",
+            ),
         )
     } else {
         (
             IconName::Folder,
-            "열린 작업이 없습니다",
-            "새 작업을 시작하면 이곳에 표시됩니다.",
+            lang.text("열린 작업이 없습니다", "No open tasks"),
+            lang.text(
+                "새 작업을 시작하면 이곳에 표시됩니다.",
+                "Start a new task to see it here.",
+            ),
         )
     };
 

@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
@@ -277,7 +278,7 @@ class DeviceRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : DeviceRepository {
 
-    override suspend fun load(): Result<DeviceOverview> = runCatching {
+    override suspend fun load(): Result<DeviceOverview> = runSuspendCatching {
         hostRepository.requireActiveHost()
         val response = api.getMobileDevices()
         val body = response.body()
@@ -300,7 +301,7 @@ class DeviceRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun revokeCurrent(): Result<Unit> = runCatching {
+    override suspend fun revokeCurrent(): Result<Unit> = runSuspendCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val response = api.revokeCurrentDevice()
         if (response.code() != 401 && (!response.isSuccessful || response.body()?.revoked != true)) {
@@ -332,7 +333,7 @@ class PushRegistrationRepositoryImpl @Inject constructor(
     override suspend fun registerFcmToken(
         token: String,
         quietHours: PushQuietHours?,
-    ): Result<Boolean> = runCatching {
+    ): Result<Boolean> = runSuspendCatching {
         val binding = requireBinding()
         val response = api.registerPushToken(
             PushTokenRequestDto(
@@ -357,7 +358,7 @@ class PushRegistrationRepositoryImpl @Inject constructor(
         body.serverPushEnabled
     }
 
-    override suspend fun remove(): Result<Unit> = runCatching {
+    override suspend fun remove(): Result<Unit> = runSuspendCatching {
         val binding = requireBinding()
         val response = api.removePushToken(binding)
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -371,7 +372,7 @@ class EvidenceImageRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : EvidenceImageRepository {
 
-    override suspend fun load(visual: VisualEvidence): Result<EvidenceImage> = runCatching {
+    override suspend fun load(visual: VisualEvidence): Result<EvidenceImage> = runSuspendCatching {
         hostRepository.requireActiveHost()
         val response = api.getQaEvidenceImage(visual.evidenceId, visual.artifactId)
         val body = response.body()
@@ -404,7 +405,7 @@ class BiometricKeyRepositoryImpl @Inject constructor(
     private val signer: BiometricSigner,
 ) : BiometricKeyRepository {
 
-    override suspend fun register(): Result<Unit> = runCatching {
+    override suspend fun register(): Result<Unit> = runSuspendCatching {
         hostRepository.requireActiveHost()
         val publicKey = keys.publicKeyBase64()
             ?: throw IllegalStateException("이 기기에 지문이 등록돼 있지 않아 키를 만들 수 없습니다. 설정 앱에서 지문을 등록하세요")
@@ -491,13 +492,13 @@ class BotChatRepositoryImpl @Inject constructor(
         Result.failure(e)
     }
 
-    override suspend fun loadModels(botId: String) = runCatching {
+    override suspend fun loadModels(botId: String) = runSuspendCatching {
         hostRepository.requireActiveHost()
         api.getBotChatModels(botId).chatModels()
     }
 
     override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireActiveHost()
             val response = api.getBotMessages(
                 botId = botId,
@@ -505,7 +506,7 @@ class BotChatRepositoryImpl @Inject constructor(
                 limit = BoundedPaging.clampLimit(BoundedPaging.DEFAULT_MESSAGE_LIMIT),
             )
             if (response.code() == 404) {
-                return@runCatching BotChatThread(conversationId = conversationId, messages = emptyList())
+                return@runSuspendCatching BotChatThread(conversationId = conversationId, messages = emptyList())
             }
             val body = response.body()
             if (!response.isSuccessful || body == null) {
@@ -541,7 +542,7 @@ class BotChatRepositoryImpl @Inject constructor(
         selection: ChatModelOption?,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         deepDrill: Boolean?,
-    ): Result<BotChatSendResult> = runCatching {
+    ): Result<BotChatSendResult> = runSuspendCatching {
         hostRepository.requireActiveHost()
         val trimmed = prompt.trim()
         require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "보낼 메시지나 첨부 파일을 입력하세요" }
@@ -568,7 +569,7 @@ class BotChatRepositoryImpl @Inject constructor(
             ),
         )
         if (selection == null && attachments.isEmpty() && (response.code() == 404 || response.code() == 405)) {
-            return@runCatching sendViaRunsFallback(botId, trimmed, conversationId, clientMessageId)
+            return@runSuspendCatching sendViaRunsFallback(botId, trimmed, conversationId, clientMessageId)
         }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
@@ -647,7 +648,7 @@ class BotChatRepositoryImpl @Inject constructor(
     }
 
     override suspend fun loadMcpPreview(projectId: String?, botId: String?): Result<List<McpPreviewServer>> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireActiveHost()
             val response = api.getMcpPreview(
                 projectId = projectId?.takeIf { it.isNotBlank() },
@@ -655,7 +656,7 @@ class BotChatRepositoryImpl @Inject constructor(
             )
             if (response.code() == 401) throw com.agentflow.mobile.domain.repository.UnauthorizedSessionException()
             if (response.code() == 404 || response.code() == 405) {
-                return@runCatching emptyList()
+                return@runSuspendCatching emptyList()
             }
             val body = response.body()
             if (!response.isSuccessful || body == null) {
@@ -668,7 +669,7 @@ class BotChatRepositoryImpl @Inject constructor(
             body.servers.map(DeskMappers::mapMcpPreviewServer)
         }
 
-    override suspend fun loadMcpInstalls(): Result<List<McpInstallSummary>> = runCatching {
+    override suspend fun loadMcpInstalls(): Result<List<McpInstallSummary>> = runSuspendCatching {
         hostRepository.requireActiveHost()
         val response = api.getMcpInstalls()
         val body = response.body()
@@ -686,7 +687,7 @@ class BotChatRepositoryImpl @Inject constructor(
         installId: String,
         botId: String,
         enabled: Boolean,
-    ): Result<McpInstallSummary> = runCatching {
+    ): Result<McpInstallSummary> = runSuspendCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         if (active.scope == "mobile:readonly") {
             throw IllegalStateException("읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다 (mobile_forbidden)")

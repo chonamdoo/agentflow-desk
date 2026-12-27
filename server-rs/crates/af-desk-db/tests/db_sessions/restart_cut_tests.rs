@@ -71,7 +71,7 @@ fn waiting_messages_that_never_ran_do_not_hide_the_cut_turn() {
     assert!(db.session_cut_by_restart(&sid).expect("cut"));
 
     let turn_id = waiting["turnId"].as_str().expect("queued turn");
-    db.change_queued_owner_turn(&sid, turn_id, None)
+    db.change_queued_owner_turn_checked(&sid, turn_id, None, true)
         .expect("remove waiting message");
     assert!(db.session_cut_by_restart(&sid).expect("cut"));
 
@@ -94,10 +94,17 @@ fn waiting_messages_that_never_ran_do_not_hide_the_cut_turn() {
                 .next_queued_session_turn_with_attachments(&sid)
                 .expect("queue")
                 .expect("waiting turn");
-            assert!(
-                db.start_queued_session_turn(&sid, &thread_id, &turn_id)
-                    .expect("start waiting turn")
-            );
+            assert!(matches!(
+                db.start_queued_session_turn_checked(
+                    (&sid, &thread_id, &turn_id),
+                    false,
+                    &std::collections::HashSet::new(),
+                    false,
+                    None,
+                )
+                .expect("start waiting turn"),
+                (af_desk_db::PreStartTurnOutcome::Ready, _)
+            ));
         }
         db.append_session_turn_message(&sid, "interrupt", &json!({}), TurnOrigin::Owner)
             .expect("stop");

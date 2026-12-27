@@ -691,7 +691,15 @@ pub async fn handle(
         let removal_id = if op == "project-remove"
             && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
         {
-            match run_db(ctx.db, move |db| Registry::removal_id(db, target)).await {
+            match run_db(ctx.db, move |db| {
+                let id = Registry::removal_id(db, target)?;
+                if let Some(ref pid) = id {
+                    db.ensure_project_archivable_no_held(pid)?;
+                }
+                Ok(id)
+            })
+            .await
+            {
                 Ok(id) => id,
                 Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
             }
@@ -733,6 +741,16 @@ pub async fn handle(
             && let Ok(ref out) = res
             && should_reconcile_project_remove(out, force_cleanup)
         {
+            if let Some(ref pid) = removal_id {
+                let pid_check = pid.clone();
+                if let Err(err) = run_db(ctx.db, move |db| {
+                    db.ensure_project_archivable_no_held(&pid_check)
+                })
+                .await
+                {
+                    return Some(db_error_response(err, &ctx.as_batch1()));
+                }
+            }
             let reconcile_argv = vec!["reconcile".to_string()];
             let _ = invoke_af_with_options(AfInvokeOptions {
                 home_dir: ctx.data_dir,
@@ -746,6 +764,16 @@ pub async fn handle(
                 publish_credential: publish_cred,
             })
             .await;
+            if let Some(ref pid) = removal_id {
+                let pid_check = pid.clone();
+                if let Err(err) = run_db(ctx.db, move |db| {
+                    db.ensure_project_archivable_no_held(&pid_check)
+                })
+                .await
+                {
+                    return Some(db_error_response(err, &ctx.as_batch1()));
+                }
+            }
             res = invoke_af_with_options(AfInvokeOptions {
                 home_dir: ctx.data_dir,
                 cwd: &cwd,
@@ -4859,10 +4887,10 @@ mod tests {
 
     #[test]
     fn is_uuidv7_requires_the_rfc_variant_nibble() {
-        for variant in [b'8', b'9', b'a', b'b'] {
+        for variant in *b"89ab" {
             assert!(super::is_uuidv7(&with_byte(RUN, 19, variant)));
         }
-        for variant in [b'0', b'7', b'c', b'f', b'A'] {
+        for variant in *b"07cfA" {
             let run = with_byte(RUN, 19, variant);
             assert!(!super::is_uuidv7(&run), "{run}");
             let err = build_af_op_argv("abort-run", &json!({"project": "p1", "run": run}))

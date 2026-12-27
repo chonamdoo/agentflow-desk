@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.model.PersonalQueryKind
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.PersonalWebHandoffStatusModel
 import com.agentflow.mobile.core.model.SelectedContactShare
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -841,7 +842,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
 
     private fun mapErrorResponse(
         response: Response<*>,
-        rawBody: String = runCatching { response.errorBody()?.string() }.getOrNull().orEmpty(),
+        rawBody: String = runSuspendCatching { response.errorBody()?.string() }.getOrNull().orEmpty(),
     ): PersonalAssistResult<Nothing> {
         val errorObj = runCatching {
             Json.parseToJsonElement(rawBody).jsonObject["error"]?.jsonObject

@@ -103,6 +103,7 @@ pub(crate) mod task_pane;
 mod test_server_bin;
 pub mod theme;
 pub(crate) mod thread_pane;
+pub(crate) mod todo_list;
 mod ui_components;
 mod usage_settings_save;
 pub(crate) mod workbench_git_pane;
@@ -356,7 +357,6 @@ enum SettingsPage {
 struct SettingsLink {
     group: &'static str,
     title: &'static str,
-    detail: &'static str,
     page: SettingsPage,
 }
 
@@ -368,11 +368,94 @@ impl SettingsLink {
             .expect("settings page")
     }
 
+    fn group_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.group {
+            "개인 설정" => UiCopyKey::SettingsGroupPersonal.text(lang),
+            "작업 공간" => UiCopyKey::SettingsGroupWorkspace.text(lang),
+            "시스템" => UiCopyKey::SettingsGroupSystem.text(lang),
+            other => other,
+        }
+    }
+
+    fn title_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.page {
+            SettingsPage::Native(SettingsTab::General) => {
+                UiCopyKey::SettingsLinkGeneralTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Media) => {
+                UiCopyKey::SettingsLinkMediaTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Shortcuts) => {
+                UiCopyKey::SettingsLinkShortcutsTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Models) => {
+                UiCopyKey::SettingsLinkModelsTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::CodeReview) => {
+                UiCopyKey::SettingsLinkCodeReviewTitle.text(lang)
+            }
+            SettingsPage::ReviewOutcomes => UiCopyKey::SettingsLinkReviewOutcomesTitle.text(lang),
+            SettingsPage::Native(SettingsTab::Environment) => {
+                UiCopyKey::SettingsLinkEnvironmentTitle.text(lang)
+            }
+            SettingsPage::Bots => UiCopyKey::SettingsLinkBotsTitle.text(lang),
+            SettingsPage::Flow => UiCopyKey::SettingsLinkFlowTitle.text(lang),
+            SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsTitle.text(lang),
+            SettingsPage::Usage => UiCopyKey::SettingsLinkUsageTitle.text(lang),
+            SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
+                UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
+            }
+        }
+    }
+
+    fn detail_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.page {
+            SettingsPage::Native(SettingsTab::General) => {
+                UiCopyKey::SettingsLinkGeneralDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Media) => {
+                UiCopyKey::SettingsLinkMediaDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Shortcuts) => {
+                UiCopyKey::SettingsLinkShortcutsDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Models) => {
+                UiCopyKey::SettingsLinkModelsDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::CodeReview) => {
+                UiCopyKey::SettingsLinkCodeReviewDetail.text(lang)
+            }
+            SettingsPage::ReviewOutcomes => UiCopyKey::SettingsLinkReviewOutcomesDetail.text(lang),
+            SettingsPage::Native(SettingsTab::Environment) => {
+                UiCopyKey::SettingsLinkEnvironmentDetail.text(lang)
+            }
+            SettingsPage::Bots => UiCopyKey::SettingsLinkBotsDetail.text(lang),
+            SettingsPage::Flow => UiCopyKey::SettingsLinkFlowDetail.text(lang),
+            SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsDetail.text(lang),
+            SettingsPage::Usage => UiCopyKey::SettingsLinkUsageDetail.text(lang),
+            SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
+                UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
+            }
+        }
+    }
+
     fn heading(&self) -> String {
+        self.heading_for(ui_components::nara::NaraDisplayLang::Ko)
+    }
+
+    fn heading_for(&self, lang: ui_components::nara::NaraDisplayLang) -> String {
+        use ui_components::nara::UiCopyKey;
         if self.page == SettingsPage::Native(SettingsTab::Models) {
-            format!("설정 / {}", self.group)
+            format!(
+                "{} / {}",
+                UiCopyKey::ShellSettings.text(lang),
+                self.group_label(lang)
+            )
         } else {
-            format!("{} · {}", self.group, self.title)
+            format!("{} · {}", self.group_label(lang), self.title_label(lang))
         }
     }
 
@@ -409,73 +492,61 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
     SettingsLink {
         group: "개인 설정",
         title: "일반",
-        detail: "테마와 색상, 대화 방식과 앱 정보",
         page: SettingsPage::Native(SettingsTab::General),
     },
     SettingsLink {
         group: "개인 설정",
         title: "알림과 음성",
-        detail: "알림음, 받아쓰기, 음성 읽기와 이미지 생성",
         page: SettingsPage::Native(SettingsTab::Media),
     },
     SettingsLink {
         group: "개인 설정",
         title: "단축키",
-        detail: "화면 이동, 패널과 작성기 키보드 조작",
         page: SettingsPage::Native(SettingsTab::Shortcuts),
     },
     SettingsLink {
         group: "작업 공간",
         title: "모델 · 계정",
-        detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
         page: SettingsPage::Native(SettingsTab::Models),
     },
     SettingsLink {
         group: "작업 공간",
         title: "코드 리뷰",
-        detail: "병렬 리뷰, 계정별 리뷰어 슬롯, 대체 순서와 라운드",
         page: SettingsPage::Native(SettingsTab::CodeReview),
     },
     SettingsLink {
         group: "작업 공간",
         title: "코드 리뷰 평가",
-        detail: "프로젝트별 후속 수정과 모델별 리뷰 결과",
         page: SettingsPage::ReviewOutcomes,
     },
     SettingsLink {
         group: "작업 공간",
         title: "권한과 프로젝트",
-        detail: "실행 권한, 프로젝트 환경, 시크릿과 GitHub",
         page: SettingsPage::Native(SettingsTab::Environment),
     },
     SettingsLink {
         group: "작업 공간",
         title: "봇 관리",
-        detail: "프로필, 색상과 자동화",
         page: SettingsPage::Bots,
     },
     SettingsLink {
         group: "작업 공간",
         title: "작업 흐름과 에이전트",
-        detail: "프로젝트 지침, 작업 단계, 팩토리와 예약 작업",
         page: SettingsPage::Flow,
     },
     SettingsLink {
         group: "작업 공간",
         title: "연결과 채널",
-        detail: "MCP 서버, 도구와 메시지 수신",
         page: SettingsPage::Connections,
     },
     SettingsLink {
         group: "시스템",
         title: "사용량과 예산",
-        detail: "리포트, 비용, 예산 알림과 CSV 내보내기",
         page: SettingsPage::Usage,
     },
     SettingsLink {
         group: "시스템",
         title: "기기와 업데이트",
-        detail: "네트워크, 모바일 연결과 문제 해결 정보",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
     },
 ];
@@ -2541,6 +2612,8 @@ struct BotUsageFetch {
     settled_replies: HashSet<String>,
 }
 
+pub type QuestionRespondQueues = Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>;
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -2728,6 +2801,7 @@ pub struct DeskApp {
     thread_draft_origin: Option<thread_pane::chat_send::Origin>,
     _draft_owner_subscriptions: Vec<gpui::Subscription>,
     _question_tab_entry_subscription: gpui::Subscription,
+    _settings_pane_subscription: gpui::Subscription,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -2751,7 +2825,7 @@ pub struct DeskApp {
     thread_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     thread_question_notice_session_id: Option<String>,
     pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>>,
-    pending_question_respond_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    pending_question_respond_queues: QuestionRespondQueues,
     shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
@@ -4231,7 +4305,7 @@ impl DeskApp {
         let backend_for_question_respond = backend.clone();
         let pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_question_respond_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>> =
+        let pending_question_respond_queues: QuestionRespondQueues =
             Arc::new(Mutex::new(HashMap::new()));
         let shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>> =
             Arc::new(Mutex::new(HashSet::new()));
@@ -5671,6 +5745,9 @@ impl DeskApp {
                 }
                 this.handle_unfocused_question_tab_entry(event, window, cx);
             });
+        let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        });
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5872,6 +5949,7 @@ impl DeskApp {
             thread_draft_origin: None,
             _draft_owner_subscriptions: Vec::new(),
             _question_tab_entry_subscription: question_tab_entry_subscription,
+            _settings_pane_subscription: settings_pane_subscription,
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -5967,10 +6045,6 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
-        cx.observe(&app.settings_pane, |this, _, cx| {
-            this.sync_display_lang(cx);
-        })
-        .detach();
         app.sync_display_lang(cx);
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
@@ -7154,7 +7228,7 @@ impl DeskApp {
             .cloned()
             .collect();
         let notice = (self.thread_question_notice_session_id.as_deref() == Some(active_sid))
-            .then(|| self.thread_question_drafts.status_notice.as_deref())
+            .then_some(self.thread_question_drafts.status_notice.as_deref())
             .flatten();
         if active_questions.is_empty() && notice.is_none() {
             return None;
@@ -9080,6 +9154,7 @@ impl DeskApp {
     }
 
     fn find_settings(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let parallel_review_ok = desk_protocol::is_capability_available(
             self.capabilities.as_ref(),
             desk_protocol::CapabilityId::AfParallelReview,
@@ -9091,12 +9166,12 @@ impl DeskApp {
             })
             .map(|link| DirectoryEntry {
                 id: link.title.into(),
-                title: link.title.into(),
-                detail: format!("{} · {}", link.group, link.detail),
+                title: link.title_label(lang).into(),
+                detail: format!("{} · {}", link.group_label(lang), link.detail_label(lang)),
             })
             .collect();
         self.open_directory(
-            "설정 검색",
+            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
             entries,
             |this, id, _, cx| {
                 if let Some(link) = SETTINGS_LINKS.iter().find(|link| link.title == id) {
@@ -9173,14 +9248,16 @@ impl DeskApp {
                     on_toggle_theme: Arc::new(move || {
                         let _ = b_theme.try_send(BackendMsg::ToggleTheme);
                     }),
-                    on_patch_settings: Arc::new(move |patch| {
+                    on_patch_settings: Arc::new(|_| false),
+                    on_patch_settings_with_lang_seq: Some(Arc::new(move |patch, lang_seq| {
                         if patch_connection.load(Ordering::Acquire) == connection {
-                            b_patch.patch_settings_document(connection, patch);
+                            b_patch
+                                .patch_settings_document_with_lang_seq(connection, patch, lang_seq);
                             true
                         } else {
                             false
                         }
-                    }),
+                    })),
                     on_patch_project: Arc::new(move |pid, patch| {
                         b_proj.patch_project_settings(pid, patch);
                     }),
@@ -9581,19 +9658,8 @@ impl DeskApp {
             self.self_improvement_settings_busy = false;
             self.self_improvement_settings_error = None;
             self.self_improvement_project_state = None;
-            let active_tab = self.settings_pane.read(cx).active_tab;
             self.sync_factory_stop(cx);
-            self.settings_pane = Self::new_settings_pane(
-                &self.backend,
-                generation,
-                &self.settings_document_connection,
-                self.factory_stop.clone(),
-                cx,
-            );
-            self.settings_pane.update(cx, |p, _| {
-                p.active_tab = active_tab;
-                p.theme_mode = self.theme_mode;
-            });
+            self.replace_settings_pane_for_reconnect(generation, cx);
             self.refreshing_usage = false;
             self.provider_registry = Default::default();
             *self
@@ -11443,18 +11509,6 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::OncallReproPlanCreated(result) => {
-                self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.apply_plan_created(result, cx);
-                });
-                cx.notify();
-            }
-            BackendMsg::OncallReproPlanDecided(result) => {
-                self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.apply_plan_decided(result, cx);
-                });
-                cx.notify();
-            }
             BackendMsg::HillClimbRunStarted(result) => {
                 self.health_studio_pane.update(cx, |pane, cx| {
                     pane.apply_hill_climb_started(result, cx);
@@ -12443,7 +12497,6 @@ impl DeskApp {
                 }
             }
             BackendMsg::SessionQuestionRespondResult {
-                inbox_id: _,
                 session_id,
                 request_id,
                 result,
@@ -12885,10 +12938,6 @@ impl DeskApp {
             BackendMsg::CloseImagePreview => {
                 self.right_panel.close_image_preview();
                 cx.notify();
-            }
-            BackendMsg::QaBrowserUpdated(id, result) => {
-                self.diff_pane
-                    .update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
             }
             BackendMsg::ToggleDiffPane => {
                 let next = self.right_panel.toggle_diff_pane();
@@ -16722,6 +16771,7 @@ impl DeskApp {
             BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch,
+                lang_seq,
                 factory_request,
                 self_improvement_request,
                 result,
@@ -16744,7 +16794,7 @@ impl DeskApp {
                     });
                     let policy_changed = self.settings_pane.update(cx, |p, cx| {
                         let previous = p.confirmed_compaction_threshold();
-                        p.apply_settings_document(*doc, from_patch, cx);
+                        p.apply_settings_document_for_language_seq(*doc, from_patch, lang_seq, cx);
                         p.notify_sidebar_update_notice();
                         if !from_patch {
                             let _ = p.maybe_trigger_initial_app_update_check(cx);
@@ -16790,7 +16840,12 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
-                        p.apply_settings_error(err.clone(), from_patch, cx);
+                        p.apply_settings_error_for_language_seq(
+                            err.clone(),
+                            from_patch,
+                            lang_seq,
+                            cx,
+                        );
                     });
                     if !from_patch {
                         let mut notified = false;
@@ -16892,11 +16947,6 @@ impl DeskApp {
                     p.apply_computer_status(res, cx);
                 });
             }
-            BackendMsg::ComputerPermissionsActionDone(res) => {
-                self.settings_pane.update(cx, |p, cx| {
-                    p.apply_computer_action_result(res, cx);
-                });
-            }
             BackendMsg::BotComputerActionDone(result) => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.finish_computer_action(result.err(), cx);
@@ -16925,15 +16975,6 @@ impl DeskApp {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(notes) => p.update_notes = Some(notes),
-                        Err(err) => p.notice = Some((err, true)),
-                    }
-                    cx.notify();
-                });
-            }
-            BackendMsg::UpdateActionDone(res) => {
-                self.settings_pane.update(cx, |p, cx| {
-                    match res {
-                        Ok(msg) => p.notice = Some((msg, false)),
                         Err(err) => p.notice = Some((err, true)),
                     }
                     cx.notify();
@@ -19359,13 +19400,59 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
+    pub(crate) fn replace_settings_pane_for_reconnect(
+        &mut self,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let active_tab = self.settings_pane.read(cx).active_tab;
+        let preserved_lang = self.display_lang;
+        self.settings_pane = Self::new_settings_pane(
+            &self.backend,
+            generation,
+            &self.settings_document_connection,
+            self.factory_stop.clone(),
+            cx,
+        );
+        self.settings_pane.update(cx, |p, _| {
+            p.active_tab = active_tab;
+            p.theme_mode = self.theme_mode;
+            p.preserve_display_lang(preserved_lang);
+        });
+        self.install_settings_pane_observer(cx);
+    }
+
+    fn install_settings_pane_observer(&mut self, cx: &mut Context<Self>) {
+        self._settings_pane_subscription = cx.observe(&self.settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        });
+    }
+
     fn sync_display_lang(&mut self, cx: &mut Context<Self>) {
-        let resolved = ui_components::nara::NaraDisplayLang::from_code(Some(
-            self.settings_pane.read(cx).settings.effective_language(),
-        ));
+        let resolved = self.settings_pane.read(cx).display_lang;
         if self.display_lang != resolved {
             self.display_lang = resolved;
             self.task_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.factory_stop.update(cx, |ctrl, cx| {
+                ctrl.display_lang = resolved;
+                cx.notify();
+            });
+            self.diff_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.inbox_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.reports_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.thread_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
             });
@@ -19454,13 +19541,15 @@ impl DeskApp {
         let project_name = active_proj.map(|p| p.name.as_str());
         let project_branch = active_proj.and_then(|p| p.branch.clone());
         let bot_title = self.bots_pane.read(cx).active_bot_title();
-        let context_label = resolve_context_label(
+        let lang = self.display_lang;
+        let context_label = resolve_context_label_for_lang(
             self.center_mode,
             project_name,
             bot_title.as_deref(),
             session_title.as_deref(),
             self.active_session_id.as_deref(),
             confirm_count,
+            lang,
         );
         let in_home = self.center_mode == CenterMode::Home;
         let in_project = self.center_mode == CenterMode::Project;
@@ -19468,7 +19557,18 @@ impl DeskApp {
         let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
-        let (status_glyph, status_label, status_tone) = self.header_status(cx).spec();
+        let header_status = self.header_status(cx);
+        let (status_glyph, _, status_tone) = header_status.spec();
+        let status_label = match header_status {
+            HeaderStatus::EmergencyStop => {
+                ui_components::nara::UiCopyKey::ShellStatusAllStopped.text(lang)
+            }
+            HeaderStatus::Reconnecting => {
+                ui_components::nara::UiCopyKey::ShellStatusReconnecting.text(lang)
+            }
+            HeaderStatus::Running => ui_components::nara::UiCopyKey::ShellStatusRunning.text(lang),
+            HeaderStatus::Ready => ui_components::nara::UiCopyKey::ShellStatusReady.text(lang),
+        };
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
@@ -19504,7 +19604,7 @@ impl DeskApp {
             let close = ui_components::render_toolbar_icon_button(
                 "settings-header-close",
                 IconName::Close,
-                "설정 닫기",
+                ui_components::nara::UiCopyKey::ShellSettingsClose.text(lang),
                 palette,
             )
             .on_click(cx.listener(|this, _, window, cx| {
@@ -19538,9 +19638,15 @@ impl DeskApp {
                         .overflow_hidden()
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.fg3))
-                        .child("설정")
+                        .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang))
                         .child("/")
-                        .child(div().flex_1().min_w_0().truncate().child(settings.group)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(settings.group_label(lang)),
+                        ),
                 )
                 .when(!sidebar_open, |row| {
                     row.child(self.settings_find_button(palette, cx))
@@ -19702,7 +19808,7 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.text_disabled))
-                    .child("프로젝트 진행 상황과 최근 실행 결과 물어보기"),
+                    .child(ui_components::nara::UiCopyKey::ShellHomePromptHint.text(lang)),
             );
         } else if in_project
             && !compact
@@ -19766,7 +19872,7 @@ impl DeskApp {
                             12.0,
                             Hsla::from(rgb(palette.text_primary)),
                         ))
-                        .child("QA · 기기 닫기"),
+                        .child(ui_components::nara::UiCopyKey::ShellQaDeviceClose.text(lang)),
                 );
             } else {
                 let qa_fg = rgb(palette.text_secondary);
@@ -19797,7 +19903,7 @@ impl DeskApp {
                             cx.notify();
                         }))
                         .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(qa_fg)))
-                        .child("QA · 기기"),
+                        .child(ui_components::nara::UiCopyKey::ShellQaDevice.text(lang)),
                 );
             }
         }
@@ -21606,16 +21712,16 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         use ui_components::nara::{
-            NaraDisplayLang, NaraHead, NaraNote, NaraNumCard, PartState, nara_head, nara_note,
-            nara_num,
+            NaraHead, NaraNote, NaraNumCard, PartState, nara_head, nara_note, nara_num,
         };
+        let lang = self.display_lang;
         let settings = self.settings_pane.read(cx);
         let source = settings.projects.iter().find(|p| p.id == project.id);
         let section_label = match detail {
-            ProjectDetail::Overview => "개요",
-            ProjectDetail::Environment => "실행 환경",
-            ProjectDetail::Connections => "연결",
-            ProjectDetail::Manager => "담당 PM",
+            ProjectDetail::Overview => lang.text("개요", "Overview"),
+            ProjectDetail::Environment => lang.text("실행 환경", "Environment"),
+            ProjectDetail::Connections => lang.text("연결", "Connections"),
+            ProjectDetail::Manager => lang.text("담당 PM", "Manager"),
         };
         let header = nara_head(
             NaraHead {
@@ -21692,10 +21798,10 @@ impl DeskApp {
                         .gap(px(space::S2U))
                         .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
                             NaraNumCard {
-                                label: "진행".to_owned(),
+                                label: lang.text("진행", "Running").to_owned(),
                                 value: Some(project.working_count.to_string()),
-                                unit: "개".to_owned(),
-                                comparison: "현재 작업".to_owned(),
+                                unit: lang.text("개", "").to_owned(),
+                                comparison: lang.text("현재 작업", "Active tasks").to_owned(),
                                 measured_at: None,
                                 state: if project.working_count > 0 {
                                     PartState::Running
@@ -21703,16 +21809,16 @@ impl DeskApp {
                                     PartState::Idle
                                 },
                                 limit_ratio: None,
-                                lang: NaraDisplayLang::Ko,
+                                lang,
                             },
                             palette,
                         )))
                         .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
                             NaraNumCard {
-                                label: "병합 준비".to_owned(),
+                                label: lang.text("병합 준비", "Ready").to_owned(),
                                 value: Some(project.merge_ready_count.to_string()),
-                                unit: "개".to_owned(),
-                                comparison: "확인 대기 PR".to_owned(),
+                                unit: lang.text("개", "").to_owned(),
+                                comparison: lang.text("확인 대기 PR", "PRs waiting").to_owned(),
                                 measured_at: None,
                                 state: if project.merge_ready_count > 0 {
                                     PartState::Waiting
@@ -21720,7 +21826,7 @@ impl DeskApp {
                                     PartState::Idle
                                 },
                                 limit_ratio: None,
-                                lang: NaraDisplayLang::Ko,
+                                lang,
                             },
                             palette,
                         ))),
@@ -22018,6 +22124,7 @@ impl DeskApp {
         let tab_bar = project_header_bar::render_project_header_tab_bar(
             project_header_bar::ProjectHeaderBarProps {
                 palette,
+                lang: self.display_lang,
                 active_tab,
                 task_count,
                 branch: project.as_ref().and_then(|p| p.branch.as_deref()),
@@ -22196,8 +22303,7 @@ impl DeskApp {
                                     &current_project.name,
                                     layout_probe.as_ref(),
                                     workspace_width,
-                                    problem.as_ref().map(|problem| &problem.hint),
-                                    active_undo,
+                                    (problem.as_ref().map(|problem| &problem.hint), active_undo),
                                     palette,
                                     project_home_starters::StarterSurfaceCallbacks {
                                         on_select_starter: Arc::new(move |starter, _, cx| {
@@ -23251,6 +23357,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let page = self.settings_page;
         let head = div()
             .w_full()
@@ -23262,7 +23369,7 @@ impl DeskApp {
             .child(
                 ui_components::render_navigation_item(
                     "settings-workspace",
-                    "작업으로 돌아가기",
+                    ui_components::nara::UiCopyKey::ShellSettingsBack.text(lang),
                     IconName::Home,
                     false,
                     palette,
@@ -23285,12 +23392,12 @@ impl DeskApp {
                     .px(px(space::S2U))
                     .text_size(px(type_scale::H2))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("설정"),
+                    .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang)),
             )
             .child(
                 ui_components::render_navigation_item(
                     "settings-rail-find",
-                    "설정 검색",
+                    ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
                     IconName::Search,
                     false,
                     palette,
@@ -23333,13 +23440,13 @@ impl DeskApp {
                         .px(px(space::S2U))
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.text_secondary))
-                        .child(group),
+                        .child(link.group_label(lang)),
                 );
             }
             nav = nav.child(
                 ui_components::render_navigation_item(
                     link.title,
-                    link.title,
+                    link.title_label(lang),
                     link.icon(),
                     page == link.page,
                     palette,
@@ -23403,8 +23510,12 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button("settings-find", "설정 검색", palette)
-            .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
+        ui_components::render_settings_button(
+            "settings-find",
+            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(self.display_lang),
+            palette,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
     }
 
     fn settings_back_button(
@@ -23412,11 +23523,14 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button("settings-back", "돌아가기", palette).on_click(
-            cx.listener(|this, _, window, cx| {
-                this.back_from_settings(window, cx);
-            }),
+        ui_components::render_settings_button(
+            "settings-back",
+            self.display_lang.text("돌아가기", "Back"),
+            palette,
         )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.back_from_settings(window, cx);
+        }))
     }
 
     fn render_settings_body(
@@ -23458,7 +23572,7 @@ impl DeskApp {
                     .truncate()
                     .text_color(rgb(palette.fg))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(current.heading()),
+                    .child(current.heading_for(self.display_lang)),
             )
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
                 row.child(self.settings_find_button(palette, cx))
@@ -23625,7 +23739,7 @@ impl DeskApp {
                                 type_scale::H2
                             }))
                             .font_weight(FontWeight::BOLD)
-                            .child(current.title),
+                            .child(current.title_label(self.display_lang)),
                     )
                     .child(
                         div()
@@ -23639,7 +23753,10 @@ impl DeskApp {
                             } else {
                                 space::S4U
                             }))
-                            .child("기본 모델, 프로바이더와 계정 전환"),
+                            .child(
+                                ui_components::nara::UiCopyKey::SettingsLinkModelsDetail
+                                    .text(self.display_lang),
+                            ),
                     )
                     .child(self.settings_pane.update(cx, |pane, cx| {
                         pane.render_primary_roles(palette, wide_content, cx)
@@ -23650,13 +23767,15 @@ impl DeskApp {
                             .flex_col()
                             .w_full()
                             .child(
-                                ui_components::render_settings_section("계정", palette).pt(px(
-                                    if wide_content {
-                                        theme::SHELL_METRICS.settings.section_inset()
-                                    } else {
-                                        space::S3U
-                                    },
-                                )),
+                                ui_components::render_settings_section(
+                                    self.display_lang.text("계정", "Accounts"),
+                                    palette,
+                                )
+                                .pt(px(if wide_content {
+                                    theme::SHELL_METRICS.settings.section_inset()
+                                } else {
+                                    space::S3U
+                                })),
                             )
                             .children(self.settings_subscriptions(palette, cx))
                             .child(self.render_account_controls(view_generation, palette, cx)),
@@ -25089,6 +25208,7 @@ fn is_human_readable_title(candidate: &str, active_session_id: Option<&str>) -> 
     true
 }
 
+#[cfg(test)]
 fn resolve_context_label(
     mode: CenterMode,
     project_name: Option<&str>,
@@ -25097,31 +25217,55 @@ fn resolve_context_label(
     active_session_id: Option<&str>,
     confirm_count: usize,
 ) -> String {
+    resolve_context_label_for_lang(
+        mode,
+        project_name,
+        bot_title,
+        session_title,
+        active_session_id,
+        confirm_count,
+        ui_components::nara::NaraDisplayLang::Ko,
+    )
+}
+
+fn resolve_context_label_for_lang(
+    mode: CenterMode,
+    project_name: Option<&str>,
+    bot_title: Option<&str>,
+    session_title: Option<&str>,
+    active_session_id: Option<&str>,
+    confirm_count: usize,
+    lang: ui_components::nara::NaraDisplayLang,
+) -> String {
+    use ui_components::nara::UiCopyKey;
     match mode {
-        CenterMode::Home => "홈".to_string(),
+        CenterMode::Home => UiCopyKey::ShellHome.text(lang).to_string(),
         CenterMode::WorkspaceEmpty => "Nara".to_string(),
-        CenterMode::Setup => "초기 설정".to_string(),
+        CenterMode::Setup => UiCopyKey::ShellSetup.text(lang).to_string(),
         CenterMode::Confirm => {
             if confirm_count > 0 {
-                format!("확인 · {confirm_count}건")
+                match lang {
+                    ui_components::nara::NaraDisplayLang::Ko => format!("확인 · {confirm_count}건"),
+                    ui_components::nara::NaraDisplayLang::En => format!("Review · {confirm_count}"),
+                }
             } else {
-                "확인".to_string()
+                UiCopyKey::ShellConfirm.text(lang).to_string()
             }
         }
         CenterMode::Bots => bot_title
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("대화")
+            .unwrap_or(UiCopyKey::ShellChat.text(lang))
             .to_string(),
-        CenterMode::Connections => "연결 · 채널".to_string(),
-        CenterMode::Schedule => "일정".to_string(),
-        CenterMode::HealthStudio => "운영 점검".to_string(),
-        CenterMode::Reports => "사용량 · 리포트".to_string(),
-        CenterMode::Automations => "자동화 관리".to_string(),
-        CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),
-        CenterMode::StudiosThink => "스튜디오 · 생각".to_string(),
-        CenterMode::Settings => "설정".to_string(),
-        CenterMode::AgentConfig => "에이전트 구성".to_string(),
+        CenterMode::Connections => UiCopyKey::ShellConnections.text(lang).to_string(),
+        CenterMode::Schedule => UiCopyKey::ShellSchedule.text(lang).to_string(),
+        CenterMode::HealthStudio => UiCopyKey::ShellHealthStudio.text(lang).to_string(),
+        CenterMode::Reports => UiCopyKey::ShellReports.text(lang).to_string(),
+        CenterMode::Automations => UiCopyKey::ShellAutomations.text(lang).to_string(),
+        CenterMode::FactoryIncidents => UiCopyKey::ShellFactoryIncidents.text(lang).to_string(),
+        CenterMode::StudiosThink => UiCopyKey::ShellStudiosThink.text(lang).to_string(),
+        CenterMode::Settings => UiCopyKey::ShellSettings.text(lang).to_string(),
+        CenterMode::AgentConfig => UiCopyKey::ShellAgentConfig.text(lang).to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
                 return name.to_string();
@@ -25131,7 +25275,7 @@ fn resolve_context_label(
             {
                 return title.trim().to_string();
             }
-            "프로젝트".to_string()
+            UiCopyKey::ShellProject.text(lang).to_string()
         }
     }
 }
@@ -25656,7 +25800,7 @@ impl ActiveSessionUsageSyncState {
     }
 }
 
-fn is_settled_turn_item_role(role_kind: thread_pane::ThreadRoleKind) -> bool {
+fn is_settled_turn_item_role(role_kind: &thread_pane::ThreadRoleKind) -> bool {
     matches!(
         role_kind,
         thread_pane::ThreadRoleKind::Assistant | thread_pane::ThreadRoleKind::Error
@@ -25674,11 +25818,11 @@ fn has_new_settled_turn_item(
     }
     let previous_ids: HashSet<&str> = previous_items
         .iter()
-        .filter(|prev| is_settled_turn_item_role(prev.role_kind))
+        .filter(|prev| is_settled_turn_item_role(&prev.role_kind))
         .map(|prev| prev.id.as_str())
         .collect();
     next_items.iter().any(|item| {
-        is_settled_turn_item_role(item.role_kind) && !previous_ids.contains(item.id.as_str())
+        is_settled_turn_item_role(&item.role_kind) && !previous_ids.contains(item.id.as_str())
     })
 }
 
@@ -26494,7 +26638,7 @@ impl Render for DeskApp {
                     palette,
                     probe,
                     Arc::new(move |app| {
-                        let _ = settings_for_close.update(app, |this, cx| {
+                        settings_for_close.update(app, |this, cx| {
                             this.close_app_update_guide(cx);
                         });
                     }),
@@ -26660,6 +26804,9 @@ pub fn run() -> Result<()> {
     #[cfg(feature = "gallery")]
     if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
+    }
+    if let Some(home) = server_host::leftover::watched_home(std::env::args_os()) {
+        return server_host::leftover::watch(&home);
     }
     let app_started_at = Instant::now();
     let mut args = Args::parse();
@@ -26844,12 +26991,14 @@ pub fn run() -> Result<()> {
             cx.on_window_closed(move |cx| {
                 if cx.windows().is_empty() {
                     bench_close.lock().expect("bench").flush();
-                    backend_close.shutdown_managed_server();
+                    backend_close.leave_managed_server_running();
                     backend_close.shutdown();
                     cx.quit();
                 }
             })
             .detach();
+            #[cfg(all(unix, feature = "test-support"))]
+            scenarios::keep_work_on_close_real_server_journey::follow_commands(cx);
 
             let bounds = Bounds::centered(
                 None,
@@ -26944,7 +27093,7 @@ fn filter_session_pending_questions(
 
 fn record_shared_session_question_respond_epoch(
     pending_epochs: &Arc<Mutex<HashMap<(String, String), u64>>>,
-    pending_queues: &Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    pending_queues: &QuestionRespondQueues,
     expected_gen: u64,
     live_gen: u64,
     sid: &str,
@@ -26971,7 +27120,7 @@ fn record_shared_session_question_respond_epoch(
 struct SharedQuestionRespondTargets {
     backend: Arc<BackendController>,
     pending_epochs: Arc<Mutex<HashMap<(String, String), u64>>>,
-    pending_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    pending_queues: QuestionRespondQueues,
 }
 
 impl SharedQuestionRespondTargets {
@@ -28168,8 +28317,7 @@ mod tests {
     fn shared_question_respond_epoch_rejects_stale_connection_and_records_live_generation() {
         let epochs: Arc<Mutex<HashMap<(String, String), u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let queues: QuestionRespondQueues = Arc::new(Mutex::new(HashMap::new()));
 
         assert!(
             record_shared_session_question_respond_epoch(&epochs, &queues, 2, 3, "sess-1", "req-1")
@@ -28282,7 +28430,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            Some(&[meta_other.clone()]),
+            Some(std::slice::from_ref(&meta_other)),
             (
                 meta_active.session_id.as_str(),
                 meta_active.request_id.as_str(),
@@ -28299,7 +28447,7 @@ mod tests {
             &mut drafts,
             &shared,
             false,
-            Some(&[meta_other.clone()]),
+            Some(std::slice::from_ref(&meta_other)),
             ("run-foreign", "act-foreign"),
             false,
             &Err(crate::backend::SwarmDecisionAnswerError::plain(
@@ -32857,7 +33005,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            Some(&[meta_other.clone()]),
+            Some(std::slice::from_ref(&meta_other)),
             (
                 meta_other.session_id.as_str(),
                 meta_other.request_id.as_str(),
@@ -33442,7 +33590,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-active",
@@ -33452,7 +33600,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-standalone",
@@ -33462,7 +33610,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-archived",
@@ -33472,7 +33620,7 @@ mod tests {
         assert_eq!(
             resolve_restorable_startup_session(
                 &sessions,
-                &[active_proj.clone()],
+                std::slice::from_ref(&active_proj),
                 &archived_projects,
                 &pending_archiving,
                 "s-in-archived-proj",

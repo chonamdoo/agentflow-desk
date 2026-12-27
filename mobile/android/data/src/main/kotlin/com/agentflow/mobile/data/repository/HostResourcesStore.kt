@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
 import com.agentflow.mobile.core.network.dto.HostResourcesChangedEvent
@@ -60,7 +61,7 @@ class HostResourcesStore @Inject constructor(
         return true
     }
 
-    suspend fun refresh(): Result<HostStatusDto> = runCatching {
+    suspend fun refresh(): Result<HostStatusDto> = runSuspendCatching {
         val requested = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val response = api.getHostStatus()
         if (response.code() == 401) {

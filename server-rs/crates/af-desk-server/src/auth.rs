@@ -147,6 +147,37 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMobileDevice {
+    pub session_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileDeviceVerifyError {
+    Unauthorized,
+    InvalidScope,
+}
+
+pub fn verified_mobile_device_for_caller(
+    actor: &str,
+    bearer_token: Option<&str>,
+    verify: impl FnOnce(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
+) -> Result<Option<VerifiedMobileDevice>, MobileDeviceVerifyError> {
+    if !actor.starts_with("mobile:") {
+        return Ok(None);
+    }
+    let token = bearer_token.ok_or(MobileDeviceVerifyError::Unauthorized)?;
+    let session = verify(token).ok_or(MobileDeviceVerifyError::Unauthorized)?;
+    if !crate::http_primitives::is_valid_mobile_scope(&session.scope) {
+        return Err(MobileDeviceVerifyError::InvalidScope);
+    }
+    Ok(Some(VerifiedMobileDevice {
+        session_id: session.session_id,
+        label: session.label,
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEndReason {
     Revoked,
@@ -1335,6 +1366,7 @@ pub fn is_cds_denied_path_with_flags(
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")
             || (*method == Method::POST && is_live_surface_ticket_path(path))
+            || (*method == Method::POST && is_session_diff_path(path))
             || matches!(
                 path,
                 "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
@@ -1432,6 +1464,20 @@ fn is_live_surface_ticket_path(path: &str) -> bool {
         return false;
     };
     !surface_id.is_empty() && !surface_id.contains('/')
+}
+
+fn is_session_diff_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix("/diff") else {
+        return false;
+    };
+    if id.is_empty() || id.contains('/') || id == "." || id == ".." {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    !lower.contains("%2f") && !lower.contains("%252f")
 }
 
 fn is_live_surface_mutation_path(method: &Method, path: &str) -> bool {
@@ -2931,7 +2977,7 @@ mod cds_denied_path_tests {
     }
 
     #[test]
-    fn mobile_readonly_allows_exact_push_token_toggle_and_keeps_diff_denied() {
+    fn mobile_readonly_allows_exact_push_token_toggle() {
         for method in [Method::POST, Method::DELETE] {
             for scope in ["mobile:readonly", "mobile:standard"] {
                 assert!(
@@ -2961,11 +3007,40 @@ mod cds_denied_path_tests {
             "/api/mobile/push-token",
             "mobile:readonly"
         ));
+    }
+
+    #[test]
+    fn mobile_readonly_allows_single_segment_session_diff_only() {
+        for scope in ["mobile:readonly", "mobile:standard"] {
+            assert!(
+                !is_cds_denied_path(&Method::POST, "/api/sessions/sess-1/diff", scope),
+                "{scope} must allow POST /api/sessions/:id/diff"
+            );
+        }
         assert!(is_cds_denied_path(
             &Method::POST,
             "/api/sessions/sess-1/diff",
-            "mobile:readonly"
+            "qa:node"
         ));
+        for path in [
+            "/api/sessions//diff",
+            "/api/sessions/a/b/diff",
+            "/api/sessions/sess-1/diff/",
+            "/api/sessions/./diff",
+            "/api/sessions/../diff",
+            "/api/sessions/a%2Fb/diff",
+            "/api/sessions/a%2fb/diff",
+            "/api/sessions/a%252Fb/diff",
+            "/api/sessions/a%252fb/diff",
+            "/api/sessions/sess-1/diff/extra",
+            "/api/sessions/sess-1/restore",
+            "/api/sessions/sess-1/git/commit",
+        ] {
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "mobile:readonly"),
+                "mobile:readonly must deny POST {path}"
+            );
+        }
     }
 
     #[test]
@@ -3086,5 +3161,55 @@ mod cds_denied_path_tests {
             "/api/sessions/sess-1/work-items/todos",
             "mobile:readonly"
         ));
+    }
+
+    #[test]
+    fn verified_mobile_device_for_caller_fails_closed_on_missing_or_invalid_session() {
+        use crate::auth::{
+            MobileDeviceVerifyError, VerifiedMobileDevice, verified_mobile_device_for_caller,
+        };
+        let valid = |scope: &str| crate::http_primitives::VerifiedMobileSession {
+            session_id: "dev-1".to_string(),
+            label: "Phone".to_string(),
+            scope: scope.to_string(),
+            bound_host: "localhost".to_string(),
+            node_id: None,
+            allowed_project_ids: vec![],
+            project_scope_restricted: false,
+            allowed_platforms: vec![],
+        };
+        assert_eq!(
+            verified_mobile_device_for_caller("owner", None, |_| unreachable!()),
+            Ok(None)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("bot:worker", None, |_| unreachable!()),
+            Ok(None)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", None, |_| Some(valid(
+                "mobile:standard"
+            ))),
+            Err(MobileDeviceVerifyError::Unauthorized)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", Some("tok"), |_| None),
+            Err(MobileDeviceVerifyError::Unauthorized)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", Some("tok"), |_| Some(valid(
+                "invalid:scope"
+            ))),
+            Err(MobileDeviceVerifyError::InvalidScope)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", Some("tok"), |_| Some(valid(
+                "mobile:standard"
+            ))),
+            Ok(Some(VerifiedMobileDevice {
+                session_id: "dev-1".to_string(),
+                label: "Phone".to_string(),
+            }))
+        );
     }
 }

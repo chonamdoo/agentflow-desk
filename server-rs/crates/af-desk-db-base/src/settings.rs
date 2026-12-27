@@ -1413,6 +1413,15 @@ pub fn read_sessions_settings(settings: &Value) -> SessionsSettingsData {
     }
 }
 
+pub fn read_desktop_keep_awake(settings: &Value) -> bool {
+    settings
+        .get("desktop")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("keepAwake"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 fn is_forbidden_http_endpoint_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
         || [

@@ -373,7 +373,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 
     let (accounts, artifacts) = match run_db(ctx.db, |db| {
         let accounts = db.list_provider_accounts()?;
-        let artifacts = db.list_artifacts(None, None)?;
+        let artifacts = db.list_image_engine_artifacts()?;
         Ok((accounts, artifacts))
     })
     .await

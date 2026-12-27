@@ -2149,6 +2149,7 @@ async fn run_connected_journey(
             BackendMsg::SettingsDocumentLoaded {
                 connection: gen_id,
                 from_patch: false,
+                lang_seq: None,
                 factory_request: 0,
                 self_improvement_request: 0,
                 result: Ok(Box::new(persisted_settings_full.clone())),
@@ -2215,6 +2216,7 @@ async fn run_connected_journey(
             BackendMsg::SettingsDocumentLoaded {
                 connection: gen_id,
                 from_patch: true,
+                lang_seq: None,
                 factory_request: 0,
                 self_improvement_request: 0,
                 result: Ok(Box::new(real_settings_auto_2)),

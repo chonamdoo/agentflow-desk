@@ -609,6 +609,7 @@ impl ServerState {
                     {
                         eprintln!("Default bot skill backfill warning: {err}");
                     }
+                    opened.backfill_held_queued_turns_on_startup()?;
                 }
                 (Some(Arc::new(opened)), Some(dir.clone()))
             }
@@ -833,6 +834,9 @@ impl ServerState {
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
+        if let Some(dir) = &data_dir {
+            power_gate.sync_keep_awake_from_settings(dir);
+        }
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
@@ -995,6 +999,19 @@ impl ServerState {
             if startup_plan.allows(StartupStep::LoadMobileSessions) {
                 executed_startup_steps.push(StartupStep::LoadMobileSessions);
                 batch2_state.load_mobile_sessions(dir);
+                if let Some(ref open_db) = db {
+                    let revoked = open_db.list_revoked_mobile_device_ids()?;
+                    batch2_state.drop_revoked_mobile_sessions(&revoked);
+                    crate::routes_batch2::network_mobile_config::flush_expired_mobile_devices(
+                        open_db,
+                        &batch2_state,
+                        dir,
+                        bound_port,
+                        Some(&batch4_state),
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?;
+                }
             }
             if startup_plan.allows(StartupStep::ReconcileTailscaleServe) {
                 executed_startup_steps.push(StartupStep::ReconcileTailscaleServe);
@@ -1916,6 +1933,14 @@ impl RunningServer {
             .batch3_state
             .completion_checks
             .set_capability_enabled(enabled);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_human_checks_enabled(&self, enabled: bool) {
+        self.state
+            .batch3_state
+            .human_checks_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3854,6 +3879,72 @@ fn bearer_token(parts: &http::request::Parts) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+async fn block_project_removal_if_held(
+    method: &Method,
+    path: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let (target, is_af_remove) = if *method == Method::DELETE {
+        (
+            path.strip_prefix("/api/projects/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+                .map(ToString::to_string)?,
+            false,
+        )
+    } else if *method == Method::POST && path == "/api/af/project-remove" {
+        let body = ctx.parse_json_or_empty().ok()?;
+        (
+            body.get("id")
+                .or_else(|| body.get("project"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)?,
+            true,
+        )
+    } else {
+        return None;
+    };
+    let scope =
+        match crate::approved_recall::recall_scope_for_bearer(ctx.actor, ctx.bearer_token, |tok| {
+            ctx.b2.verify_cds_token(tok)
+        }) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+    let target_for_err = target.clone();
+    let check = crate::routes_batch1::run_db(ctx.db, move |db| {
+        let Some(project_id) =
+            crate::features::read_api::registry::Registry::removal_id(db, target)?
+        else {
+            return Ok(());
+        };
+        let allowed = scope.project_filter(db)?(&project_id);
+        if !allowed {
+            return Err(if is_af_remove {
+                af_desk_db::DbError::Forbidden {
+                    code: "project_forbidden",
+                    message: "This session is not permitted to access this project.".to_string(),
+                }
+            } else {
+                af_desk_db::DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No such project {target_for_err}"),
+                }
+            });
+        }
+        db.ensure_project_archivable_no_held(&project_id)
+    })
+    .await;
+    match check {
+        Ok(()) => None,
+        Err(err) => Some(crate::routes_batch1::db_error_response(
+            err,
+            &ctx.as_batch1(),
+        )),
+    }
+}
+
 async fn handle_http_request(
     mut req: Request<Incoming>,
     req_id: u64,
@@ -4087,6 +4178,30 @@ async fn handle_http_request(
                     )
                     .await;
                     return Ok(finalize_local_response(denial, is_head));
+                }
+                if resp.status() == StatusCode::UNAUTHORIZED
+                    && let (Some(open_db), Some(dir)) = (state.db.as_ref(), state.data_dir.as_ref())
+                    && let Err(err) =
+                        crate::routes_batch2::network_mobile_config::flush_expired_mobile_devices(
+                            open_db,
+                            &state.batch2_state,
+                            dir,
+                            state.auth.port,
+                            Some(&state.batch4_state),
+                        )
+                        .await
+                {
+                    eprintln!("Expired mobile device hold failed on 401: {err}");
+                    return Ok(finalize_local_response(
+                        crate::routes_wave0::json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "멈춘 말 상태를 저장하지 못했어요.",
+                            csp_host,
+                            skip_csp,
+                        ),
+                        is_head,
+                    ));
                 }
                 return Ok(finalize_local_response(resp, is_head));
             }
@@ -4749,6 +4864,17 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
             },
         )
+        .with_human_checks_state(
+            if state
+                .batch3_state
+                .human_checks_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
         .with_direct_api(state.direct_api.probe_snapshot(
             state.db.as_deref(),
             state.data_dir.as_deref(),
@@ -4922,6 +5048,7 @@ async fn dispatch_in_request_scope(
                 row.capability,
                 capability::Capability::PersonalDeviceQuery
                     | capability::Capability::SessionsCompletionChecks
+                    | capability::Capability::SessionsHumanChecks
             )
         }) {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)
@@ -5274,6 +5401,14 @@ async fn dispatch_in_request_scope(
             raw_query: parts.uri.query(),
             body: &body_bytes,
         };
+        if let Some(resp) =
+            block_project_removal_if_held(&parts.method, &decoded_path, &batch3_ctx).await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                false,
+            ));
+        }
         if let Some(resp) =
             stop_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
         {

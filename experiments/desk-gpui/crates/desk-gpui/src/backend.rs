@@ -4,7 +4,7 @@ mod chat_transport;
 mod inbox_recheck;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -68,7 +68,6 @@ use crate::add_bot_modal::{
 use crate::bot_import_views::BotImportPreviewOutcome;
 use crate::bot_subagent_save::{BotPatch, PatchedBot};
 use crate::cli::Args;
-use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
@@ -77,12 +76,14 @@ use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workfl
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
+use crate::server_host::leftover::keep_or_replace;
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
 use crate::thread_pane::{
     ThreadExportFormat, ThreadItemView, ThreadRoleKind, WorkItemOpError, WorkItemsUpdateKind,
 };
+use crate::todo_list::TodoList;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -485,8 +486,6 @@ pub enum BackendMsg {
         request_gen: u64,
         snapshot: desk_protocol::HealthStudioSnapshot,
     },
-    OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
-    OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
     HillClimbRunStarted(Result<desk_protocol::StartHillClimbResponse, String>),
     ScheduleCalendarLoaded {
         request_gen: u64,
@@ -601,7 +600,6 @@ pub enum BackendMsg {
         result: Result<Vec<desk_protocol::InboxItem>, String>,
     },
     SessionQuestionRespondResult {
-        inbox_id: String,
         session_id: String,
         request_id: String,
         result: Result<
@@ -726,7 +724,6 @@ pub enum BackendMsg {
     ImagePreviewNext,
     ImagePreviewSelect(usize),
     CloseImagePreview,
-    QaBrowserUpdated(u64, Box<Result<BrowserUpdate, String>>),
     SessionStarted(Result<StartSessionOutcome, String>),
     DiffLoaded {
         session_id: String,
@@ -1291,6 +1288,7 @@ pub enum BackendMsg {
     SettingsDocumentLoaded {
         connection: u64,
         from_patch: bool,
+        lang_seq: Option<u64>,
         factory_request: u64,
         self_improvement_request: u64,
         result: Result<Box<SettingsDocument>, String>,
@@ -1304,7 +1302,6 @@ pub enum BackendMsg {
     },
     AfStateLoaded(Result<AfState, String>),
     ComputerStatusLoaded(Result<ComputerStatusDto, String>),
-    ComputerPermissionsActionDone(Result<String, String>),
     BotComputerActionDone(Result<String, String>),
     BotComputerStreamUpdate(ActiveComputerSessionDto),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
@@ -1314,7 +1311,6 @@ pub enum BackendMsg {
         result: Result<UpdateStatusResponse, String>,
     },
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
-    UpdateActionDone(Result<String, String>),
     ImageEnginesLoaded(Result<ImageEnginesResponse, String>),
     ImageTestDone(Result<ImageTestResponse, String>),
     VoiceLocalLoaded(Result<VoiceInventoryResponse, String>),
@@ -1734,9 +1730,9 @@ impl ScopedTx {
     pub(crate) async fn send(
         &self,
         msg: BackendMsg,
-    ) -> std::result::Result<(), async_channel::SendError<BackendMsg>> {
+    ) -> std::result::Result<(), Box<async_channel::SendError<BackendMsg>>> {
         match self.scope(msg) {
-            Some(msg) => self.tx.send(msg).await,
+            Some(msg) => self.tx.send(msg).await.map_err(Box::new),
             None => Ok(()),
         }
     }
@@ -1744,9 +1740,9 @@ impl ScopedTx {
     pub(crate) fn try_send(
         &self,
         msg: BackendMsg,
-    ) -> std::result::Result<(), async_channel::TrySendError<BackendMsg>> {
+    ) -> std::result::Result<(), Box<async_channel::TrySendError<BackendMsg>>> {
         match self.scope(msg) {
-            Some(msg) => self.tx.try_send(msg),
+            Some(msg) => self.tx.try_send(msg).map_err(Box::new),
             None => Ok(()),
         }
     }
@@ -2184,7 +2180,13 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         || ctx.tx.is_closed();
                     if cancelled {
                         if let Some(mut server) = restarted.managed_server.take() {
-                            let _ = tokio::task::spawn_blocking(move || server.shutdown()).await;
+                            if server.is_adopted() {
+                                let _ = tokio::task::spawn_blocking(move || server.leave_running())
+                                    .await;
+                            } else {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || server.shutdown()).await;
+                            }
                         }
                         return;
                     }
@@ -2897,6 +2899,15 @@ impl BackendController {
         }
     }
 
+    pub(crate) fn leave_managed_server_running(&self) {
+        self.stop_managed_server_supervisor();
+        if let Ok(mut slot) = self.managed_server_slot.lock()
+            && let Some(server) = slot.take()
+        {
+            server.leave_running();
+        }
+    }
+
     pub fn current_base_url(&self) -> Option<String> {
         let guard = self.client_slot.lock().expect("client slot");
         let client = guard.as_ref()?;
@@ -3234,12 +3245,14 @@ impl BackendController {
                     return;
                 }
             };
+            let mut found_pid = None;
             let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
                 explicit_local_connection(url, token).await
             } else {
                 let launch_opts = launch_options_from_args(&args);
                 match ensure_local_desk_running(&launch_opts).await {
                     Ok((discovered, managed_server)) => {
+                        found_pid = Some(discovered.server_pid);
                         build_from_discovered(&args, explicit_token, discovered, managed_server)
                     }
                     Err(err) => Err(err),
@@ -3249,7 +3262,14 @@ impl BackendController {
                 Ok(ResolvedConnection::Connected(mut conn)) => {
                     if *shutdown_rx.borrow() || shutdown_rx.has_changed().unwrap_or(false) {
                         if let Some(mut managed) = conn.managed_server.take() {
-                            let _ = tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                            if managed.is_adopted() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || managed.leave_running())
+                                        .await;
+                            } else {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                            }
                         }
                         return;
                     }
@@ -3258,14 +3278,17 @@ impl BackendController {
                         auto_discovered,
                         managed_server,
                         remote_tunnel: _,
-                        connection_mode,
+                        mut connection_mode,
                         initial_host_mode,
                     } = *conn;
-                    let has_managed = managed_server.is_some();
-                    let prev_managed = {
-                        let mut guard = managed_slot.lock().expect("managed server slot");
-                        std::mem::replace(&mut *guard, managed_server)
+                    let (has_managed, prev_managed) = {
+                        let mut guard = managed_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        let replaced = keep_or_replace(&mut guard, managed_server, found_pid);
+                        (guard.is_some(), replaced)
                     };
+                    if let ConnectionMode::Local { is_standalone, .. } = &mut connection_mode {
+                        *is_standalone = has_managed;
+                    }
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
@@ -4314,7 +4337,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4332,7 +4354,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4350,7 +4371,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4365,7 +4385,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4390,7 +4409,6 @@ impl BackendController {
             }
             let _ = tx
                 .send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: res,
@@ -6351,6 +6369,7 @@ impl BackendController {
         });
     }
 
+    #[cfg(test)]
     pub fn refresh_factory_settings(&self) {
         let connection = self.connection_generation();
         let Some((client, request, mut turn)) =
@@ -6402,30 +6421,6 @@ impl BackendController {
                 .await;
         });
         true
-    }
-
-    pub fn refresh_self_improvement_settings(&self) {
-        let connection = self.connection_generation();
-        let Some((client, request, mut turn)) =
-            self.ordered_settings_client(connection, Some(&self.self_improvement_settings_gen))
-        else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            turn.wait().await;
-            let res = client
-                .get_self_improvement_settings()
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx
-                .send(BackendMsg::SelfImprovementSettingsLoaded {
-                    connection,
-                    request,
-                    result: res,
-                })
-                .await;
-        });
     }
 
     pub fn update_self_improvement_settings(
@@ -6641,6 +6636,7 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: false,
+                    lang_seq: None,
                     factory_request,
                     self_improvement_request,
                     result: res,
@@ -6650,10 +6646,20 @@ impl BackendController {
     }
 
     pub fn patch_settings_document(&self, connection: u64, patch: serde_json::Value) {
+        self.patch_settings_document_with_lang_seq(connection, patch, None);
+    }
+
+    pub fn patch_settings_document_with_lang_seq(
+        &self,
+        connection: u64,
+        patch: serde_json::Value,
+        lang_seq: Option<u64>,
+    ) {
         let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
             let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch: true,
+                lang_seq,
                 factory_request: 0,
                 self_improvement_request: 0,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
@@ -6683,6 +6689,7 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: true,
+                    lang_seq,
                     factory_request: 0,
                     self_improvement_request: 0,
                     result: res,
@@ -15218,13 +15225,13 @@ fn format_other_item(
 
     let lower_kind = kind.trim().to_ascii_lowercase();
     if lower_kind == "todo_list"
-        && let Some(todo_summary) = format_codex_todo_list_summary(v)
+        && let Some(list) = TodoList::from_item(v, turn_ended)
     {
         return Some(ThreadItemView {
             id,
-            badge: "할 일".to_string(),
-            role_kind: ThreadRoleKind::Other,
-            body: truncate_inline(&todo_summary, MAX_INLINE_SUMMARY_CHARS),
+            badge: list.title(),
+            body: list.plain_text(),
+            role_kind: ThreadRoleKind::TodoList(Arc::new(list)),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -15388,41 +15395,6 @@ fn summarize_output_text(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
-fn format_codex_todo_list_summary(v: &serde_json::Value) -> Option<String> {
-    let items = v.get("items").and_then(serde_json::Value::as_array)?;
-    let formatted: Vec<String> = items
-        .iter()
-        .filter_map(|entry| {
-            let text = entry
-                .get("text")
-                .or_else(|| entry.get("title"))
-                .or_else(|| entry.get("summary"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(clean_non_json_inline)?;
-            let done = entry
-                .get("completed")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let marker = if done { "[✓]" } else { "[ ]" };
-            Some(format!("{marker} {text}"))
-        })
-        .collect();
-    if formatted.is_empty() {
-        return None;
-    }
-    let total = formatted.len();
-    let preview = formatted
-        .into_iter()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if total > 3 {
-        Some(format!("{preview} 외 {}건", total - 3))
-    } else {
-        Some(preview)
-    }
-}
-
 fn format_codex_plan_summary(v: &serde_json::Value) -> Option<String> {
     if let Some(text) = v
         .get("text")
@@ -15584,9 +15556,6 @@ fn summarize_json_value_depth(
                 for_output,
             ) {
                 return Some(target);
-            }
-            if let Some(todo) = format_codex_todo_list_summary(val) {
-                return Some(todo);
             }
             None
         }
@@ -17405,7 +17374,10 @@ Idle: 2
         }
 
         assert_eq!(
-            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.role_kind.clone())
+                .collect::<Vec<_>>(),
             [
                 ThreadRoleKind::HookSummary,
                 ThreadRoleKind::User,
@@ -21517,6 +21489,69 @@ Idle: 2
     }
 
     #[test]
+    fn a_todo_list_shows_the_same_for_every_provider() {
+        let reply = || {
+            make_record(
+                "t1",
+                1,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "assistant_message",
+                    "id": "m1",
+                    "text": "답변",
+                    "status": "completed"
+                }))
+                .expect("assistant message"),
+            )
+        };
+        let todo = || {
+            make_record(
+                "t1",
+                2,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "todo_list",
+                    "id": "todo-1",
+                    "status": "in_progress",
+                    "todos": [
+                        { "text": "읽기", "status": "completed" },
+                        { "text": "고치기", "status": "in_progress" }
+                    ]
+                }))
+                .expect("todo list"),
+            )
+        };
+        let lists_for = |provider: &str, items: Vec<ItemRecord>| {
+            let mut session = sample_session();
+            session.provider = provider.to_string();
+            build_thread_items(&SessionSnapshot {
+                seq: 1,
+                session,
+                project_archived: false,
+                threads: vec![],
+                turns: vec![],
+                items,
+                work_items: vec![],
+                earlier_turns: 0,
+                has_more_turns: None,
+                focused: None,
+            })
+            .into_iter()
+            .filter_map(|view| match view.role_kind {
+                ThreadRoleKind::TodoList(list) => Some((view.badge, list)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        for provider in ["claude", "codex", "agy", "local-llm-added-later"] {
+            let shown = lists_for(provider, vec![reply(), todo()]);
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].0, "할 일 1/2", "{provider}");
+            assert_eq!(shown[0].1.entries.len(), 2, "{provider}");
+            assert!(lists_for(provider, vec![reply()]).is_empty(), "{provider}");
+        }
+    }
+
+    #[test]
     fn item_to_view_formats_codex_tool_calls_todo_list_plan_and_reasoning() {
         let mut days = HashSet::new();
         let mk_record = |item: Item| ItemRecord {
@@ -21533,17 +21568,25 @@ Idle: 2
             &mk_record(Item::Other(serde_json::json!({
                 "id": "todo-1",
                 "kind": "todo_list",
-                "items": [
-                    { "text": "Inspect providers", "completed": true },
-                    { "text": "Wire WorkingCard", "completed": false }
+                "status": "in_progress",
+                "todos": [
+                    { "text": "Inspect providers", "status": "completed" },
+                    { "text": "Wire WorkingCard", "status": "in_progress" }
                 ]
             }))),
             None,
             &mut days,
         )
         .expect("todo_list view");
-        assert_eq!(todo.badge, "할 일");
-        assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
+        assert_eq!(todo.badge, "할 일 1/2");
+        assert_eq!(
+            todo.body,
+            "- Inspect providers (완료)\n- Wire WorkingCard (진행 중)"
+        );
+        let ThreadRoleKind::TodoList(list) = &todo.role_kind else {
+            panic!("todo_list must render as a list, got {:?}", todo.role_kind);
+        };
+        assert_eq!(list.entries.len(), 2);
 
         let plan = item_to_view(
             &mk_record(Item::Other(serde_json::json!({

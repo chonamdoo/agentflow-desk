@@ -449,10 +449,30 @@ impl DeskDb {
         &self,
         ids: &[String],
     ) -> Result<Vec<SessionRecord>, DbError> {
+        self.list_sessions_for_permission_cap_inner(ids, true)
+    }
+
+    pub fn list_active_sessions_for_permission_cap(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        self.list_sessions_for_permission_cap_inner(ids, false)
+    }
+
+    fn list_sessions_for_permission_cap_inner(
+        &self,
+        ids: &[String],
+        include_deleted: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+        let deleted_clause = if include_deleted {
+            ""
+        } else {
+            "deleted_at IS NULL AND "
+        };
         self.with_conn(|conn| {
             let mut out = Vec::new();
             for chunk in ids.chunks(500) {
@@ -460,7 +480,7 @@ impl DeskDb {
                     .map(|i| format!("?{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let sql = format!("{any_session} WHERE id IN ({placeholders})");
+                let sql = format!("{any_session} WHERE {deleted_clause}id IN ({placeholders})");
                 let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(args), row_to_session)?;

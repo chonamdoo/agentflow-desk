@@ -105,6 +105,7 @@ fn header(fx: &mut FixtureCx, state: HeaderState) -> GalleryView {
         render_project_header_tab_bar(
             ProjectHeaderBarProps {
                 palette,
+                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
                 active_tab: state.active_tab,
                 task_count: state.task_count,
                 branch: state.branch,

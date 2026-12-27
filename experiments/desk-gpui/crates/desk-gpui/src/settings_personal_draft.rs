@@ -199,6 +199,8 @@ fn filled(text: &str) -> ComposerBuffer {
     buffer
 }
 
+type HeldDraftAction = Box<dyn FnOnce(&mut Drafting)>;
+
 #[derive(Default)]
 pub(super) struct Drafting {
     pub(super) request: ComposerBuffer,
@@ -211,7 +213,7 @@ pub(super) struct Drafting {
     draft: Option<OpenDraft>,
     run: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
-    held: Option<Box<dyn FnOnce(&mut Drafting)>>,
+    held: Option<HeldDraftAction>,
 }
 
 impl Drafting {

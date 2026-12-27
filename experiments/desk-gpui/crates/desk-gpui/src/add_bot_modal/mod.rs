@@ -8424,8 +8424,10 @@ mod tests {
             .iter()
             .find(|item| item["listing"]["templateId"] == "writing-editor")
             .unwrap();
-        let mut state = AddBotModalState::default();
-        state.selected_category = PickerCategory::PlanningDocs;
+        let mut state = AddBotModalState {
+            selected_category: PickerCategory::PlanningDocs,
+            ..Default::default()
+        };
         state.search_composer.replace_text_in_range(None, "퇴고");
         let tpl = state
             .filtered_templates()

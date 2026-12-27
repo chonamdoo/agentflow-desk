@@ -428,7 +428,7 @@ mod tests {
             &sid,
             &json!({ "text": "지울 요청", "materialRef": material("m-deleted") }),
         );
-        db.change_queued_owner_turn(&sid, &queued, None)
+        db.change_queued_owner_turn_checked(&sid, &queued, None, true)
             .expect("delete queued");
         assert!(db.turn_material(&sid, &queued).expect("deleted").is_none());
         let recovery = recover(&db, &sid);

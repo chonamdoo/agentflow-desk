@@ -248,11 +248,11 @@ fn verify_pane_crate_snapshots_from_server(
     inbox: &[InboxItem],
     bots_estop: bool,
     created_session_id: &str,
-    claude_ro_id: &str,
-    agy_ro_id: &str,
-    claude_repo_id: &str,
-    agy_repo_id: &str,
+    ro_ids: (&str, &str),
+    repo_ids: (&str, &str),
 ) {
+    let (claude_ro_id, agy_ro_id) = ro_ids;
+    let (claude_repo_id, agy_repo_id) = repo_ids;
     let chat = desk_pane_chat::ChatSnapshot::from_protocol(
         ConnectionState::Open,
         snapshot,
@@ -428,10 +428,8 @@ pub fn run() {
             &inbox,
             bots_status.estop,
             &created_session_id,
-            &claude_ro.bot_id,
-            &agy_ro.bot_id,
-            &claude_repo.bot_id,
-            &agy_repo.bot_id,
+            (&claude_ro.bot_id, &agy_ro.bot_id),
+            (&claude_repo.bot_id, &agy_repo.bot_id),
         );
         (claude_ro, agy_ro, claude_repo, agy_repo)
     });

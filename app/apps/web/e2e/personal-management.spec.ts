@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { expect, test } from "@playwright/test";
+import { expect, type Request, test } from "@playwright/test";
+import { setDocumentHidden } from "./support/tab-visibility";
 
 test.use({ trace: "off", screenshot: "off" });
 test("personal management uses a local owner and rechecks authorizations", async ({ page }) => {
@@ -121,6 +122,18 @@ test("personal management uses a local owner and rechecks authorizations", async
     await panel.getByLabel("이 기기의 별칭").fill("업무");
     await button("별칭 저장").click();
     await expect(panel.getByText("업무", { exact: true })).toBeVisible();
+
+    const isAccountsPoll = (request: Request) =>
+      request.method() === "GET" &&
+      new URL(request.url()).pathname === "/api/personal-connections/management";
+    await page.waitForRequest(isAccountsPoll, { timeout: 7_000 });
+    await setDocumentHidden(page, true);
+    await expect(page.waitForRequest(isAccountsPoll, { timeout: 6_000 })).rejects.toThrow();
+    const resumedPoll = page.waitForRequest(isAccountsPoll, { timeout: 3_000 });
+    await setDocumentHidden(page, false);
+    await resumedPoll;
+    await expect(panel.getByText("업무", { exact: true })).toBeVisible();
+    await expect(panel.getByText("연결 상태가 바뀌었습니다. 다시 확인하세요.")).toHaveCount(0);
 
     await button("Gmail 연결").click();
     await consent("private-alpha", false);

@@ -18,6 +18,8 @@ use desk_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod leftover;
+
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(18);
@@ -107,13 +109,15 @@ pub struct ManagedDeskServer {
     grace_period: Duration,
     owns_process_group: bool,
     home_dir: Option<PathBuf>,
+    adopted: Option<leftover::AdoptedServer>,
+    owner_lock: Option<File>,
 }
 
 impl fmt::Debug for ManagedDeskServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManagedDeskServer")
             .field("pid", &self.pid)
-            .field("active", &self.child.is_some())
+            .field("active", &self.has_child())
             .finish()
     }
 }
@@ -136,12 +140,15 @@ impl ManagedDeskServer {
         home_dir: Option<PathBuf>,
     ) -> Self {
         let pid = child.id();
+        let owner_lock = home_dir.as_deref().and_then(leftover::claim_ownership);
         Self {
             child: Some(child),
             pid,
             grace_period,
             owns_process_group,
             home_dir,
+            adopted: None,
+            owner_lock,
         }
     }
 
@@ -152,6 +159,11 @@ impl ManagedDeskServer {
 
     /// Gracefully terminates the managed child process (`SIGTERM` -> wait -> `SIGKILL`) and reaps it.
     pub fn shutdown(&mut self) {
+        let _owner_lock = self.owner_lock.take();
+        if let Some(adopted) = self.adopted.take() {
+            adopted.stop(self.grace_period);
+            return;
+        }
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -189,6 +201,13 @@ impl ManagedDeskServer {
 
     /// Polls whether the managed server child process has exited without blocking.
     pub fn try_wait_exit(&mut self) -> Result<Option<ExitStatus>> {
+        if let Some(adopted) = self.adopted.as_mut() {
+            if !adopted.has_exited() {
+                return Ok(None);
+            }
+            self.adopted = None;
+            return Ok(Some(ExitStatus::default()));
+        }
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
@@ -206,7 +225,46 @@ impl ManagedDeskServer {
 
     /// Returns true while a managed child handle is still held.
     pub fn has_child(&self) -> bool {
-        self.child.is_some()
+        self.child.is_some() || self.adopted.is_some()
+    }
+
+    pub(crate) fn is_adopted(&self) -> bool {
+        self.adopted.is_some()
+    }
+
+    pub(crate) fn leave_running(mut self) {
+        let Some(home) = self.home_dir.clone() else {
+            return;
+        };
+        let recorded = leftover::recorded_server(&home);
+        self.child = None;
+        self.adopted = None;
+        self.owner_lock = None;
+        match recorded {
+            leftover::RecordedServer::Matched(record) if record.pid == self.pid => {
+                if let Err(err) = leftover::spawn_watcher(&home) {
+                    eprintln!("Nara server {} keeps running unwatched: {err:#}", self.pid);
+                }
+            }
+            leftover::RecordedServer::Matched(record) => {
+                eprintln!(
+                    "Nara server {} kept running without watcher: backend.json points to pid {}",
+                    self.pid, record.pid
+                );
+            }
+            leftover::RecordedServer::MissingOrMismatch => {
+                eprintln!(
+                    "Nara server {} kept running unwatched: backend record missing or mismatched",
+                    self.pid
+                );
+            }
+            leftover::RecordedServer::LookupFailed(err) => {
+                eprintln!(
+                    "Nara server {} kept running unwatched: failed to verify backend record: {err:#}",
+                    self.pid
+                );
+            }
+        }
     }
 }
 
@@ -345,7 +403,11 @@ pub fn desktop_backend_path(home_dir: &Path) -> PathBuf {
 
 /// Inspects a running OS process (`uid`, `state`, `start_time`, `command_line`).
 pub fn inspect_process(pid: u32) -> Option<ProcessIdentity> {
-    inspect_os_process(pid).ok().flatten()
+    try_inspect_process(pid).ok().flatten()
+}
+
+pub(crate) fn try_inspect_process(pid: u32) -> Result<Option<ProcessIdentity>> {
+    inspect_os_process(pid).map_err(anyhow::Error::new)
 }
 
 /// Reads and parses `<home>/desktop/backend.json` if present and valid.
@@ -427,7 +489,7 @@ pub fn record_desktop_backend(
     if is_protected_pid(pid) {
         return Ok(None);
     }
-    let Some(identity) = inspect_process(pid) else {
+    let Some(identity) = try_inspect_process(pid)? else {
         return Ok(None);
     };
     let record = DesktopBackendRecord {
@@ -536,18 +598,22 @@ fn port_candidates_for(opts: &ServerLaunchOptions) -> Vec<u16> {
 pub async fn ensure_local_desk_running(
     opts: &ServerLaunchOptions,
 ) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
-    match discover_local_desk(opts.home.as_deref()).await {
-        Ok(discovered) => return Ok((discovered, None)),
-        Err(err) if !opts.autostart => return Err(anyhow::Error::new(err)),
-        Err(_) => {}
+    if !opts.autostart {
+        return Ok((discover_local_desk(opts.home.as_deref()).await?, None));
     }
 
     let home_dir =
         resolve_desk_home(opts.home.as_deref()).context("failed to resolve Nara home directory")?;
+    let _startup_turn = leftover::wait_for_startup_turn(&home_dir).await;
+    if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
+        let adopted = leftover::adopt(&home_dir, &discovered);
+        return Ok((discovered, adopted));
+    }
     match recover_orphaned_backend(&home_dir, RecoveryOptions::default()).await {
         RecoveryOutcome::Healthy { .. } => {
             if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
-                return Ok((discovered, None));
+                let adopted = leftover::adopt(&home_dir, &discovered);
+                return Ok((discovered, adopted));
             }
         }
         RecoveryOutcome::StillAlive { pid } => {
@@ -581,7 +647,8 @@ pub async fn ensure_local_desk_running(
         .await;
     }
 
-    let rust_server_bin = resolve_rust_server_binary(explicit_entry)?;
+    let resolved = resolve_rust_server_binary(explicit_entry)?;
+    let rust_server_bin = fs::canonicalize(&resolved).unwrap_or(resolved);
     let migrations_dir = resolve_migrations_dir();
     let web_dir = resolve_web_dir();
     spawn_and_wait_for_server_with_ports(
@@ -804,7 +871,14 @@ async fn spawn_and_wait_for_server_with_ports(
                     return Ok((discovered, None));
                 }
                 let actual_port = discovered.config.base_url().port().unwrap_or(port);
-                let _ = record_desktop_backend(home_dir, managed.pid(), actual_port, backend_entry);
+                if let Err(err) =
+                    record_desktop_backend(home_dir, managed.pid(), actual_port, backend_entry)
+                {
+                    eprintln!(
+                        "failed to record desktop backend for pid {}: {err:#}",
+                        managed.pid()
+                    );
+                }
                 return Ok((discovered, Some(managed)));
             }
 
@@ -1728,10 +1802,10 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -2179,7 +2253,8 @@ pub fn verify_backend_identity(
     let entry_matches = has_command_fragment(&live.command_line, &record.entry.to_string_lossy())
         || fs::canonicalize(&record.entry).ok().is_some_and(|canon| {
             has_command_fragment(&live.command_line, &canon.to_string_lossy())
-        });
+        })
+        || has_linked_entry(&live.command_line, &record.entry);
     if !entry_matches {
         return false;
     }
@@ -2206,7 +2281,31 @@ fn has_home_arg(command_line: &str, record_home: &Path, expected_home: &Path) ->
     candidates.into_iter().any(|home| {
         has_command_fragment(command_line, &format!("--home {home}"))
             || has_command_fragment(command_line, &format!("--home={home}"))
+    }) || has_linked_home(command_line, record_home)
+}
+
+fn has_linked_home(command_line: &str, record_home: &Path) -> bool {
+    let command = normalize_ws(command_line);
+    command.match_indices(" --home").any(|(start, flag)| {
+        let rest = &command[start + flag.len()..];
+        rest.strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('='))
+            .map(|value| value.split_once(" --").map_or(value, |(value, _)| value))
+            .is_some_and(|value| paths_equivalent(Path::new(value), record_home))
     })
+}
+
+fn has_linked_entry(command_line: &str, entry: &Path) -> bool {
+    let Ok(target) = fs::canonicalize(entry) else {
+        return false;
+    };
+    let command = normalize_ws(command_line);
+    let program = command
+        .split_once(" --")
+        .map_or(command.as_str(), |(program, _)| program);
+    std::iter::once(0)
+        .chain(program.match_indices(' ').map(|(space, _)| space + 1))
+        .any(|start| fs::canonicalize(&program[start..]).is_ok_and(|path| path == target))
 }
 
 fn has_command_fragment(command_line: &str, fragment: &str) -> bool {

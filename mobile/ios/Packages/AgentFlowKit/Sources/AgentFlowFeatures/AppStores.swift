@@ -235,6 +235,7 @@ public final class AppStores {
     public let accountFailover: AccountFailoverStore
     public let appUpdates: AppUpdateStore
     public let networkReachability: NetworkReachabilityObserver
+    public let hostLink: HostLinkMonitor
 
     public let notificationTaps = NotificationTapInbox()
 
@@ -1209,6 +1210,8 @@ public final class AppStores {
             var materialPreview: Task<Void, Never>?
         }
         let requests = ProjectRequests()
+        let hostLink = HostLinkMonitor()
+        self.hostLink = hostLink
         let projectsStore = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
             let scope = HostScope(currentHost)
             switch effect {
@@ -1218,10 +1221,12 @@ public final class AppStores {
                     do {
                         let loaded = try await projectRepo.fetchProjectsWithCapabilities()
                         guard !Task.isCancelled, scope.isCurrent else { return }
+                        hostLink.confirm()
                         dispatch(.loadedWithCapabilities(loaded.projects, loaded.capabilities))
                     } catch {
                         guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)
+                        hostLink.loadFailed(error)
                         dispatch(.loadFailed(Self.errorMessage(error)))
                     }
                 }
@@ -2147,15 +2152,20 @@ public final class AppStores {
     static func makeHostResourcesStore(
         hostModeRepo: any HostModeRepository,
         currentHost: @escaping @MainActor () -> String?,
-        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
+        snoozeStore: HostPressureSnoozeStore = HostPressureSnoozeStore()
     ) -> HostResourcesStore {
         HostResourcesStore(initialState: HostResourcesState(), reducer: HostResourcesReducer()) { effect, send in
             let scope = HostScope(currentHost)
             let dispatch = scope.limit(send)
             let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
-            Task {
-                switch effect {
-                case .fetchStatus:
+            switch effect {
+            case .restoreSnooze(let hostId):
+                send(.snoozeRestored(hostId: hostId, snooze: snoozeStore.load(hostId: hostId)))
+            case .saveSnooze(let hostId, let snooze):
+                snoozeStore.save(snooze, hostId: hostId)
+            case .fetchStatus:
+                Task {
                     let requestedHost = currentHost()
                     do {
                         let status = try await hostModeRepo.fetchHostStatus()

@@ -162,7 +162,7 @@ async fn personal_access_attach_revocation_routes_end_sessions_under_the_access_
             held: Mutex::new(None),
         });
         let waker = std::task::Waker::from(Arc::clone(&probe));
-        let mut watched = Box::pin(
+        let mut watched = std::pin::pin!(
             attach
                 .session_subscription(id)
                 .unwrap()

@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.QaNode
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
@@ -36,7 +37,7 @@ class HostModeRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : HostModeRepository {
 
-    override suspend fun fetchStatus(): Result<HostStatus> = runCatching {
+    override suspend fun fetchStatus(): Result<HostStatus> = runSuspendCatching {
         if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
         val response = api.getHostStatus()
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -50,7 +51,7 @@ class HostModeRepositoryImpl @Inject constructor(
         DeskMappers.mapHostStatus(body)
     }
 
-    override suspend fun resume(): Result<HostResumeResult> = runCatching {
+    override suspend fun resume(): Result<HostResumeResult> = runSuspendCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         if (!MobileScope.isMobileOwner(active.scope)) {
             throw IllegalStateException("거부 — 읽기 전용 모바일 세션에서는 호스트를 재개할 수 없습니다 (mobile_scope_denied)")
@@ -59,7 +60,7 @@ class HostModeRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (response.isSuccessful && body != null) {
-            return@runCatching DeskMappers.mapHostResume(body)
+            return@runSuspendCatching DeskMappers.mapHostResume(body)
         }
         val error = parseApiError(response.errorBody()?.string())
         val code = error?.code
@@ -84,7 +85,7 @@ class QaRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : QaRepository {
 
-    override suspend fun listRequests(projectId: String?, afRun: String?): Result<List<QaRequest>> = runCatching {
+    override suspend fun listRequests(projectId: String?, afRun: String?): Result<List<QaRequest>> = runSuspendCatching {
         requireHost()
         val response = api.getQaRequests(projectId = projectId, afRun = afRun)
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -95,7 +96,7 @@ class QaRepositoryImpl @Inject constructor(
         body.requests.map(DeskMappers::mapQaRequest)
     }
 
-    override suspend fun getRequest(requestId: String): Result<QaRequest> = runCatching {
+    override suspend fun getRequest(requestId: String): Result<QaRequest> = runSuspendCatching {
         requireHost()
         val response = api.getQaRequest(requestId)
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -107,7 +108,7 @@ class QaRepositoryImpl @Inject constructor(
     }
 
     override suspend fun approveRequest(requestId: String, expectedPayloadSha256: String): Result<QaRequest> =
-        runCatching {
+        runSuspendCatching {
             requireMobileOwner("QA 승인")
             val response = api.approveQaRequest(requestId, QaApproveRequestDto(expectedPayloadSha256))
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -119,7 +120,7 @@ class QaRepositoryImpl @Inject constructor(
         }
 
     override suspend fun discardRequest(requestId: String): Result<QaRequest> =
-        runCatching {
+        runSuspendCatching {
             requireMobileOwner("QA 초안 버리기")
             val response = api.discardQaRequest(requestId, EmptyJsonBodyDto())
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -131,7 +132,7 @@ class QaRepositoryImpl @Inject constructor(
         }
 
     override suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int): Result<QaAttempt> =
-        runCatching {
+        runSuspendCatching {
             requireMobileOwner("QA 취소")
             val response = api.cancelQaAttempt(requestId, platform.wire, attempt, EmptyJsonBodyDto())
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -143,7 +144,7 @@ class QaRepositoryImpl @Inject constructor(
         }
 
     override suspend fun rerunPlatform(requestId: String, platform: QaPlatform): Result<QaAttempt> =
-        runCatching {
+        runSuspendCatching {
             requireMobileOwner("QA 다시 실행")
             val response = api.rerunQaPlatform(requestId, platform.wire, EmptyJsonBodyDto())
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -159,7 +160,7 @@ class QaRepositoryImpl @Inject constructor(
         platform: QaPlatform,
         attempt: Int,
         artifact: QaArtifact,
-    ): Result<EvidenceImage> = runCatching {
+    ): Result<EvidenceImage> = runSuspendCatching {
         requireHost()
         val response = api.downloadQaArtifact(requestId, platform.wire, attempt, artifact.artifactId)
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -181,11 +182,11 @@ class QaRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun listNodes(): Result<List<QaNode>> = runCatching {
+    override suspend fun listNodes(): Result<List<QaNode>> = runSuspendCatching {
         requireHost()
         val response = api.getQaNodes()
         if (response.code() == 401) throw UnauthorizedSessionException()
-        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        if (response.code() == 404 || response.code() == 405) return@runSuspendCatching emptyList()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             throw IllegalStateException(qaError("QA 노드 목록 조회 실패", response.code(), response.errorBody()?.string()))
