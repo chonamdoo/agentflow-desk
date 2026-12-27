@@ -6069,6 +6069,12 @@ impl DeskDb {
                         "UPDATE sessions SET resume_token = ?2, updated_at = ?3 WHERE id = ?1",
                         params![sid, tok, now_iso()],
                     )?;
+                    if matches!(
+                        compact_focus_delivery,
+                        Some(CompactFocusDelivery::Delivered(_))
+                    ) {
+                        clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
+                    }
                 }
                 Ok(())
             })
@@ -8487,6 +8493,44 @@ mod tests {
                 .resume_token
                 .as_deref(),
             Some("tok-current-empty")
+        );
+        assert!(
+            !db.has_session_manual_compact_handoff_pending(&empty_sess.id)
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_session_manual_compact_focus(&empty_sess.id).unwrap(),
+            None
+        );
+        let t_resumed = db
+            .append_session_turn_message(
+                &empty_sess.id,
+                "messages",
+                &json!({ "text": "resumed after empty token save" }),
+                TurnOrigin::Host,
+            )
+            .expect("append resumed turn");
+        db.complete_session_turn_with_focus_delivery(
+            CompleteSessionTurnParams {
+                session_id: &empty_sess.id,
+                thread_id: t_resumed["threadId"].as_str().unwrap(),
+                turn_id: t_resumed["turnId"].as_str().unwrap(),
+                assistant_text: "resumed reply",
+                resume_token: Some("tok-after-empty-resume"),
+                file_evidence: None,
+                genui_blocks: Vec::new(),
+                expected_provider: None,
+                expected_account_id: None,
+            },
+            CompactFocusDelivery::NotDelivered,
+        )
+        .expect("complete resumed turn");
+        assert_eq!(
+            db.get_session(&empty_sess.id)
+                .unwrap()
+                .resume_token
+                .as_deref(),
+            Some("tok-after-empty-resume")
         );
     }
 
