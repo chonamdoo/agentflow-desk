@@ -3861,7 +3861,9 @@ impl DeskDb {
                 if archived {
                     crate::held_queue::ensure_session_archivable_no_held_on_tx(tx, &sid)?;
                 }
-                if !archived {
+                if !archived
+                    && is_session_archived_state(current.archived_at.as_deref(), &current.status)
+                {
                     crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                 }
                 tx.execute(

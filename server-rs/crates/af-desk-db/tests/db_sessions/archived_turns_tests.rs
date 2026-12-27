@@ -585,6 +585,172 @@ fn pre_upgrade_archived_session_and_restored_project_park_unmarked_queues() {
         held_state_of_queued_message(&db, &psess.id, &active_qm.id),
         (None, None)
     );
+
+    let (active_sess, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "cwd": "/tmp", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("active sess");
+    let _active_run = db
+        .append_session_turn_message(
+            &active_sess.id,
+            "messages",
+            &json!({ "text": "active running" }),
+            TurnOrigin::Owner,
+        )
+        .expect("active running");
+    let active_owner_queued = db
+        .append_session_turn_message(
+            &active_sess.id,
+            "messages",
+            &json!({ "text": "active owner queued" }),
+            TurnOrigin::Owner,
+        )
+        .expect("active owner queued");
+    let active_owner_tid = active_owner_queued["turnId"].as_str().expect("owner tid");
+    let active_host_queued = db
+        .append_session_turn_message(
+            &active_sess.id,
+            "messages",
+            &json!({ "text": "active host queued" }),
+            TurnOrigin::Host,
+        )
+        .expect("active host queued");
+    let active_host_tid = active_host_queued["turnId"].as_str().expect("host tid");
+    db.set_session_archived(&active_sess.id, false)
+        .expect("noop unarchive active session");
+    assert_eq!(
+        held_state_of_turn(&db, &active_sess.id, active_owner_tid),
+        (None, None)
+    );
+    assert_eq!(
+        held_state_of_turn(&db, &active_sess.id, active_host_tid),
+        (None, None)
+    );
+    let active_host_status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![&active_sess.id, active_host_tid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("host status");
+    assert_eq!(active_host_status, "queued");
+}
+
+#[test]
+fn recovery_material_excludes_archived_leftover_turns_and_project_archive_recomputes_status() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let mat = |id: &str| {
+        json!({
+            "id": id,
+            "projectId": "proj-mat",
+            "sha256": format!("sha-{id}"),
+            "kind": "file"
+        })
+    };
+    let (project, _) = db
+        .create_project(&json!({ "id": "proj-mat", "name": "MatProj", "path": "/tmp/mat-proj" }))
+        .expect("project");
+    let (session, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "cwd": "/tmp/mat-proj", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("session");
+    let kept = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "first with material", "materialRef": mat("m-kept") }),
+            TurnOrigin::Owner,
+        )
+        .expect("kept");
+    let kept_tid = kept["turnId"].as_str().expect("kept tid");
+    let leftover = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "leftover with material", "materialRef": mat("m-leftover") }),
+            TurnOrigin::Owner,
+        )
+        .expect("leftover");
+    let leftover_tid = leftover["turnId"].as_str().expect("leftover tid");
+
+    db.set_session_archived(&session.id, true).expect("archive");
+    db.set_session_archived(&session.id, false)
+        .expect("unarchive");
+    let rec = db
+        .resume_session_recovery(&session.id)
+        .expect("resume recovery");
+    let rec_tid = rec["turnId"].as_str().expect("rec tid");
+    let picked_id = db
+        .turn_material(&session.id, rec_tid)
+        .expect("turn material")
+        .map(|delivery| delivery.material.id);
+    assert_eq!(picked_id.as_deref(), Some("m-kept"));
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM turns WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&session.id, rec_tid],
+        )?;
+        Ok(())
+    })
+    .expect("delete rec");
+    let rec_explicit = db
+        .resume_session_recovery_for_turn(&session.id, Some(kept_tid))
+        .expect("recovery for kept turn");
+    let rec_explicit_tid = rec_explicit["turnId"].as_str().expect("explicit tid");
+    assert_eq!(
+        db.turn_material(&session.id, rec_explicit_tid)
+            .expect("explicit material")
+            .map(|d| d.material.id)
+            .as_deref(),
+        Some("m-kept")
+    );
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, leftover_tid)
+            .0
+            .as_deref(),
+        Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER)
+    );
+
+    let (status_sess, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "cwd": "/tmp/mat-proj", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("status sess");
+    let status_turn = db
+        .append_session_turn_message(
+            &status_sess.id,
+            "messages",
+            &json!({ "text": "host only" }),
+            TurnOrigin::Host,
+        )
+        .expect("status turn");
+    let status_tid = status_turn["turnId"].as_str().expect("status tid");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE turns SET status = 'queued' WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&status_sess.id, status_tid],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET status = 'queued' WHERE id = ?1",
+            [&status_sess.id],
+        )?;
+        Ok(())
+    })
+    .expect("seed queued host session");
+    db.archive_project(&project.id).expect("archive project");
+    assert_eq!(
+        db.get_session(&status_sess.id)
+            .expect("get status sess")
+            .status,
+        "idle"
+    );
 }
 
 #[test]

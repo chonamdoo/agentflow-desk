@@ -825,7 +825,7 @@ fn collect_unheld_device_targets_on_tx(
 
 const OWNER_QUEUED_TURN_PREDICATE_SQL: &str = "\
     status = 'queued' \
-    AND kind = 'messages' \
+    AND COALESCE(kind, '') = 'messages' \
     AND EXISTS ( \
         SELECT 1 FROM items u \
         WHERE u.rowid = ( \
@@ -844,7 +844,7 @@ fn interrupt_non_owner_queued_turns_in_scope_on_tx(
     scope_sql: &str,
     scope_param: &str,
     now: &str,
-) -> Result<(), DbError> {
+) -> Result<BTreeSet<String>, DbError> {
     let sql = format!(
         "UPDATE turns \
          SET status = 'interrupted', \
@@ -898,10 +898,10 @@ fn interrupt_non_owner_queued_turns_in_scope_on_tx(
         )?;
         touched_sessions.insert(session_id);
     }
-    for session_id in touched_sessions {
-        finalize_aborted_subagents_on_conn(tx, Some(&session_id), now)?;
+    for session_id in &touched_sessions {
+        finalize_aborted_subagents_on_conn(tx, Some(session_id), now)?;
     }
-    Ok(())
+    Ok(touched_sessions)
 }
 
 pub(crate) fn park_queued_for_archive_on_tx(
@@ -923,7 +923,8 @@ pub(crate) fn park_queued_for_archive_on_tx(
             HELD_REASON_SESSION_ARCHIVED
         ],
     )?;
-    interrupt_non_owner_queued_turns_in_scope_on_tx(tx, "session_id = ?1", session_id, now)?;
+    let _ =
+        interrupt_non_owner_queued_turns_in_scope_on_tx(tx, "session_id = ?1", session_id, now)?;
     tx.execute(
         "UPDATE queued_messages SET held_state = ?2, held_reason = ?3
          WHERE session_id = ?1
@@ -948,17 +949,24 @@ pub(crate) fn park_queued_for_archive_in_project_on_tx(
         "UPDATE turns SET held_state = ?2, held_reason = ?3 \
          WHERE {scope_sql} \
            AND held_state IS NULL \
-           AND ({OWNER_QUEUED_TURN_PREDICATE_SQL})"
+           AND ({OWNER_QUEUED_TURN_PREDICATE_SQL}) \
+         RETURNING session_id"
     );
-    tx.execute(
-        &park_sql,
-        params![
-            project_id,
-            HELD_STATE_ARCHIVED_LEFTOVER,
-            HELD_REASON_SESSION_ARCHIVED
-        ],
-    )?;
-    interrupt_non_owner_queued_turns_in_scope_on_tx(tx, scope_sql, project_id, now)?;
+    let mut park_stmt = tx.prepare(&park_sql)?;
+    let mut touched: BTreeSet<String> = park_stmt
+        .query_map(
+            params![
+                project_id,
+                HELD_STATE_ARCHIVED_LEFTOVER,
+                HELD_REASON_SESSION_ARCHIVED
+            ],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    drop(park_stmt);
+    touched.extend(interrupt_non_owner_queued_turns_in_scope_on_tx(
+        tx, scope_sql, project_id, now,
+    )?);
     tx.execute(
         "UPDATE queued_messages SET held_state = ?2, held_reason = ?3
          WHERE session_id IN (
@@ -971,6 +979,9 @@ pub(crate) fn park_queued_for_archive_in_project_on_tx(
             HELD_REASON_SESSION_ARCHIVED
         ],
     )?;
+    for session_id in touched {
+        recompute_session_status_after_remove_on_tx(tx, &session_id, now)?;
+    }
     Ok(())
 }
 
