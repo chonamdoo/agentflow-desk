@@ -3484,6 +3484,7 @@ impl DeskApp {
                             false
                         }
                         RemoteAttachAttemptEvent::Failed(failure) => {
+                            app.previous_problems.reset_connection();
                             app.surface_state
                                 .on_transport_closed(failure.reason.clone());
                             app.factory_stop
@@ -9386,6 +9387,7 @@ impl DeskApp {
                 .clear();
             self.pending_archiving_session_ids.clear();
             self.pending_archiving_session_snapshots.clear();
+            self.previous_problems.reset_connection();
             self.reset_home_draft_controls();
             self.project_target_epochs.clear();
             let next_scope = self
@@ -9550,7 +9552,6 @@ impl DeskApp {
                 self.self_improvement_settings_busy = false;
                 self.self_improvement_settings_error = None;
                 self.self_improvement_project_state = None;
-                self.previous_problems.reset_connection();
                 self.server_error = None;
                 self.remote_attach_progress = None;
                 self.is_standalone_server = matches!(
@@ -10797,12 +10798,16 @@ impl DeskApp {
                 epoch,
                 seq,
                 hiding_key,
+                request_connection,
+                request_project_id,
                 ok,
             } => {
                 let (was_hide, follow_up) =
                     self.previous_problems
                         .finish_save(epoch, seq, hiding_key, ok);
-                if was_hide {
+                let same_context = request_connection == Some(self.backend.connection_generation())
+                    && request_project_id == self.active_project_id;
+                if was_hide && same_context {
                     if ok {
                         self.pending_thread_focus = true;
                     } else {
@@ -20292,7 +20297,9 @@ impl DeskApp {
     }
 
     fn hide_previous_problem(&mut self, key: String, cx: &mut Context<Self>) {
-        match self.previous_problems.begin_hide(key) {
+        let connection = self.backend.connection_generation();
+        let project_id = self.active_project_id.clone();
+        match self.previous_problems.begin_hide(key, connection, project_id) {
             previous_problem::HideOutcome::Save(save) => {
                 self.backend.save_hidden_problems(save);
                 cx.notify();
@@ -24248,8 +24255,7 @@ impl DeskApp {
             };
         let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
         let footer_height = status_bar_height(
-            self.server_error.is_some()
-                || !self.surface_state.connection.connected
+            self.reconnecting()
                 || self.connection_mode.is_remote()
                 || self.bots_estop
                 || self.surface_state.show_quarantine_banner()

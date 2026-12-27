@@ -415,6 +415,8 @@ pub enum BackendMsg {
         epoch: u64,
         seq: u64,
         hiding_key: Option<String>,
+        request_connection: Option<u64>,
+        request_project_id: Option<String>,
         ok: bool,
     },
     SwarmBatchesLoaded {
@@ -4396,6 +4398,8 @@ impl BackendController {
         let epoch = save.epoch;
         let seq = save.seq;
         let hiding_key = save.hiding_key;
+        let request_connection = save.request_connection;
+        let request_project_id = save.request_project_id;
         let path = save.path;
         let hidden = save.hidden;
         self.runtime.spawn(async move {
@@ -4409,6 +4413,8 @@ impl BackendController {
                     epoch,
                     seq,
                     hiding_key,
+                    request_connection,
+                    request_project_id,
                     ok,
                 })
                 .await;

@@ -46,6 +46,8 @@ pub(crate) struct HiddenSave {
     pub seq: u64,
     pub hidden: Vec<String>,
     pub hiding_key: Option<String>,
+    pub request_connection: Option<u64>,
+    pub request_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,12 +130,67 @@ fn push_hidden_key(hidden: &mut Vec<String>, key: String) {
     hidden.drain(..extra);
 }
 
-fn check_not_symlink_dir(dir: &Path) -> std::io::Result<()> {
+#[cfg(unix)]
+fn no_follow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+}
+
+#[cfg(unix)]
+fn node_id(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn node_id(_meta: &fs::Metadata) {}
+
+#[cfg(unix)]
+type NodeId = (u64, u64);
+
+#[cfg(not(unix))]
+type NodeId = ();
+
+fn check_regular_dir(dir: &Path) -> std::io::Result<NodeId> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "hidden problems parent is not a regular directory",
+        ));
+    }
+    Ok(node_id(&meta))
+}
+
+fn verify_same_dir(dir: &Path, expected: NodeId) -> std::io::Result<()> {
+    let current = check_regular_dir(dir)?;
+    if current != expected {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "hidden problems parent changed during access",
         ));
     }
     Ok(())
@@ -155,9 +212,29 @@ fn check_not_symlink_file_if_present(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn remove_temp_if_same(tmp: &Path, expected: NodeId) {
+    if let Ok(meta) = fs::symlink_metadata(tmp)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && node_id(&meta) == expected
+    {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+fn key_matches_current(key: &str, conversations: &[Conversation]) -> bool {
+    match key.split_once('@') {
+        Some((id, mark)) => conversations
+            .iter()
+            .find(|known| known.id == id)
+            .is_none_or(|known| status_mark(known.status) == mark),
+        None => true,
+    }
+}
+
 pub(crate) fn read_hidden_file(path: &Path) -> std::io::Result<Vec<String>> {
-    if let Some(parent) = path.parent() {
-        match fs::symlink_metadata(parent) {
+    let parent_id = match path.parent() {
+        Some(parent) => match fs::symlink_metadata(parent) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(Error::new(
@@ -165,15 +242,35 @@ pub(crate) fn read_hidden_file(path: &Path) -> std::io::Result<Vec<String>> {
                         "hidden problems parent is not a regular directory",
                     ));
                 }
+                Some((parent, node_id(&meta)))
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err),
-        }
+        },
+        None => None,
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(no_follow_flag());
     }
-    if !check_not_symlink_file_if_present(path)? {
-        return Ok(Vec::new());
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "hidden problems path is not a regular file",
+        ));
     }
-    let file = fs::File::open(path)?;
+    if let Some((parent, expected)) = parent_id {
+        verify_same_dir(parent, expected)?;
+    }
     let mut raw = Vec::new();
     file.take(MAX_HIDDEN_FILE_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_HIDDEN_FILE_BYTES {
@@ -199,7 +296,7 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
         builder.mode(0o700);
     }
     builder.recursive(true).create(parent)?;
-    check_not_symlink_dir(parent)?;
+    let parent_id = check_regular_dir(parent)?;
     let _ = check_not_symlink_file_if_present(path)?;
     let payload = serde_json::to_vec(hidden)
         .map_err(|err| Error::new(ErrorKind::InvalidData, err.to_string()))?;
@@ -217,19 +314,37 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(no_follow_flag());
     }
     let mut file = options.open(&tmp)?;
+    let tmp_meta = file.metadata()?;
+    if !tmp_meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "hidden problems temp path is not a regular file",
+        ));
+    }
+    let tmp_id = node_id(&tmp_meta);
     let result = (|| -> std::io::Result<()> {
         file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
-        check_not_symlink_dir(parent)?;
+        verify_same_dir(parent, parent_id)?;
+        let current_tmp = fs::symlink_metadata(&tmp)?;
+        if current_tmp.file_type().is_symlink()
+            || !current_tmp.is_file()
+            || node_id(&current_tmp) != tmp_id
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "hidden problems temp file changed before rename",
+            ));
+        }
         let _ = check_not_symlink_file_if_present(path)?;
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        remove_temp_if_same(&tmp, tmp_id);
     }
     result
 }
@@ -243,6 +358,7 @@ pub(crate) struct PreviousProblems {
     load_epoch: u64,
     saving: bool,
     hiding: bool,
+    pending_hide_key: Option<String>,
     save_seq: u64,
     dirty: bool,
     conversations: Vec<Conversation>,
@@ -275,6 +391,7 @@ impl PreviousProblems {
         self.hidden.clear();
         self.saving = false;
         self.hiding = false;
+        self.pending_hide_key = None;
         self.dirty = false;
         self.loaded = self.file.is_none();
         self.pending_load()
@@ -286,7 +403,7 @@ impl PreviousProblems {
     }
 
     pub(crate) fn is_hiding(&self) -> bool {
-        self.hiding
+        !self.loaded || self.saving
     }
 
     pub(crate) fn reset_connection(&mut self) {
@@ -349,20 +466,29 @@ impl PreviousProblems {
     fn prune_hidden(&mut self) -> Option<HiddenSave> {
         let before = self.hidden.len();
         let conversations = &self.conversations;
-        self.hidden.retain(|key| match key.split_once('@') {
-            Some((id, mark)) => conversations
-                .iter()
-                .find(|known| known.id == id)
-                .is_none_or(|known| status_mark(known.status) == mark),
-            None => true,
-        });
+        self.hidden
+            .retain(|key| key_matches_current(key, conversations));
+        if self
+            .pending_hide_key
+            .as_deref()
+            .is_some_and(|key| !key_matches_current(key, conversations))
+        {
+            self.pending_hide_key = None;
+            self.dirty = true;
+        }
         if self.hidden.len() == before {
             return None;
         }
-        self.enqueue_save(self.hidden.clone(), None)
+        self.enqueue_save(self.hidden.clone(), None, None, None)
     }
 
-    fn enqueue_save(&mut self, hidden: Vec<String>, hiding_key: Option<String>) -> Option<HiddenSave> {
+    fn enqueue_save(
+        &mut self,
+        hidden: Vec<String>,
+        hiding_key: Option<String>,
+        request_connection: Option<u64>,
+        request_project_id: Option<String>,
+    ) -> Option<HiddenSave> {
         let path = self.file.clone()?;
         if self.saving {
             self.dirty = true;
@@ -370,6 +496,7 @@ impl PreviousProblems {
         }
         self.saving = true;
         self.hiding = hiding_key.is_some();
+        self.pending_hide_key = hiding_key.clone();
         self.save_seq = self.save_seq.saturating_add(1);
         Some(HiddenSave {
             path,
@@ -377,6 +504,8 @@ impl PreviousProblems {
             seq: self.save_seq,
             hidden,
             hiding_key,
+            request_connection,
+            request_project_id,
         })
     }
 
@@ -466,7 +595,12 @@ impl PreviousProblems {
         }
     }
 
-    pub(crate) fn begin_hide(&mut self, key: String) -> HideOutcome {
+    pub(crate) fn begin_hide(
+        &mut self,
+        key: String,
+        connection: u64,
+        project_id: Option<String>,
+    ) -> HideOutcome {
         if !self.loaded || self.saving {
             return HideOutcome::Ignored;
         }
@@ -476,7 +610,7 @@ impl PreviousProblems {
         }
         let mut next = self.hidden.clone();
         push_hidden_key(&mut next, key.clone());
-        match self.enqueue_save(next, Some(key)) {
+        match self.enqueue_save(next, Some(key), Some(connection), project_id) {
             Some(save) => HideOutcome::Save(save),
             None => HideOutcome::Ignored,
         }
@@ -494,16 +628,23 @@ impl PreviousProblems {
         }
         self.saving = false;
         let was_hide = std::mem::take(&mut self.hiding);
+        let pending_hide = self.pending_hide_key.take();
         if !ok {
             self.dirty = false;
             return (was_hide, None);
         }
         if let Some(key) = hiding_key {
-            push_hidden_key(&mut self.hidden, key);
+            if pending_hide.as_deref() == Some(key.as_str())
+                && key_matches_current(&key, &self.conversations)
+            {
+                push_hidden_key(&mut self.hidden, key);
+            } else {
+                self.dirty = true;
+            }
         }
         let follow_up = if self.dirty {
             self.dirty = false;
-            self.enqueue_save(self.hidden.clone(), None)
+            self.enqueue_save(self.hidden.clone(), None, None, None)
         } else {
             None
         };
@@ -685,7 +826,8 @@ mod tests {
     }
 
     fn hide_sync(problems: &mut PreviousProblems, key: String) -> std::io::Result<()> {
-        let HideOutcome::Save(save) = problems.begin_hide(key) else {
+        let HideOutcome::Save(save) = problems.begin_hide(key, 1, Some(PROJECT.to_string()))
+        else {
             return Ok(());
         };
         let written = write_hidden_file_atomic(&save.path, &save.hidden);
@@ -859,13 +1001,21 @@ mod tests {
     fn duplicate_hide_is_ignored_while_save_is_in_flight() {
         let home = std::env::temp_dir().join(format!("af-hidden-busy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
+        let mut unloaded = PreviousProblems::new(Some(&home));
+        assert!(unloaded.is_hiding());
+        assert_eq!(
+            unloaded.begin_hide("turn-1".to_string(), 1, Some(PROJECT.to_string())),
+            HideOutcome::Ignored
+        );
         let mut problems = load_from_disk(&home);
-        let HideOutcome::Save(save) = problems.begin_hide("turn-1".to_string()) else {
+        let HideOutcome::Save(save) =
+            problems.begin_hide("turn-1".to_string(), 1, Some(PROJECT.to_string()))
+        else {
             panic!("expected save");
         };
         assert!(problems.is_hiding());
         assert_eq!(
-            problems.begin_hide("turn-1".to_string()),
+            problems.begin_hide("turn-1".to_string(), 1, Some(PROJECT.to_string())),
             HideOutcome::Ignored
         );
         let (was_hide, follow_up) = problems.finish_save(save.epoch, save.seq, save.hiding_key, true);
@@ -873,6 +1023,47 @@ mod tests {
         assert!(follow_up.is_none());
         assert!(!problems.is_hiding());
         assert_eq!(problems.hidden, vec!["turn-1".to_string()]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn busy_guard_blocks_hide_during_prune_save_and_drops_stale_in_flight_hide() {
+        let home = std::env::temp_dir().join(format!("af-hidden-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let mut problems = load_from_disk(&home);
+        remember(&mut problems, &[session("one", "waiting", 1)]);
+        let HideOutcome::Save(hide_save) =
+            problems.begin_hide("one@waiting".to_string(), 1, Some(PROJECT.to_string()))
+        else {
+            panic!("expected hide save");
+        };
+        assert!(problems.is_hiding());
+        assert!(
+            problems
+                .remember([session("one", "running", 2)].iter().map(|s| (s, s.id.clone())))
+                .is_none()
+        );
+        write_hidden_file_atomic(&hide_save.path, &hide_save.hidden).expect("write stale hide");
+        let (was_hide, follow_up) =
+            problems.finish_save(hide_save.epoch, hide_save.seq, hide_save.hiding_key, true);
+        assert!(was_hide);
+        assert!(!problems.hidden.contains(&"one@waiting".to_string()));
+        let follow_up = follow_up.expect("expected follow-up prune save");
+        assert!(follow_up.hidden.is_empty());
+        assert!(problems.is_hiding());
+        assert_eq!(
+            problems.begin_hide("one@waiting".to_string(), 1, Some(PROJECT.to_string())),
+            HideOutcome::Ignored
+        );
+        write_hidden_file_atomic(&follow_up.path, &follow_up.hidden).expect("write follow-up");
+        let (follow_was_hide, next) =
+            problems.finish_save(follow_up.epoch, follow_up.seq, follow_up.hiding_key, true);
+        assert!(!follow_was_hide);
+        assert!(next.is_none());
+        assert!(!problems.is_hiding());
+        assert!(read_hidden_file(&follow_up.path).expect("read").is_empty());
+        remember(&mut problems, &[session("one", "waiting", 3)]);
+        assert!(shown(&problems).is_some());
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -896,6 +1087,7 @@ mod tests {
         assert!(write_hidden_file_atomic(&link_file, &["turn-1".to_string()]).is_err());
         assert!(read_hidden_file(&link_dir.join(HIDDEN_FILE)).is_err());
         assert!(write_hidden_file_atomic(&link_dir.join(HIDDEN_FILE), &["turn-1".to_string()]).is_err());
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "[]");
 
         fs::remove_dir_all(&root).expect("clean up");
     }
