@@ -273,6 +273,22 @@ fn classify_send_error(error: DeskError) -> SendFailure {
     if let Some(reason) = crate::global_search_modal::recall::rejection(&error) {
         return SendFailure::Rejected(reason.into());
     }
+    if let DeskError::HttpStatus {
+        status: 400,
+        ref message,
+    } = error
+        && is_attachment_http_error(message)
+    {
+        let detail = message.trim();
+        return if detail.is_empty() {
+            SendFailure::Files("첨부 파일을 확인해 주세요.".into())
+        } else {
+            SendFailure::Files(format!("첨부 파일을 보낼 수 없어요: {detail}"))
+        };
+    }
+    if let Some(reason) = error.refusal_message() {
+        return SendFailure::Rejected(reason);
+    }
     match error {
         DeskError::InvalidConfig(_) | DeskError::SessionRevoked => SendFailure::ConnectionChanged,
         DeskError::HttpStatus {
@@ -293,17 +309,6 @@ fn classify_send_error(error: DeskError) -> SendFailure {
                 SendFailure::Files("지원하지 않는 첨부 파일 형식이에요.".into())
             } else {
                 SendFailure::Files(format!("지원하지 않는 첨부 파일 형식이에요: {detail}"))
-            }
-        }
-        DeskError::HttpStatus {
-            status: 400,
-            message,
-        } if is_attachment_http_error(&message) => {
-            let detail = message.trim();
-            if detail.is_empty() {
-                SendFailure::Files("첨부 파일을 확인해 주세요.".into())
-            } else {
-                SendFailure::Files(format!("첨부 파일을 보낼 수 없어요: {detail}"))
             }
         }
         DeskError::HttpStatus { status, .. } if (400..500).contains(&status) && status != 408 => {

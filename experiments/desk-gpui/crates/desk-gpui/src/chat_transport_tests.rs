@@ -1255,3 +1255,49 @@ fn a_refused_message_never_moves_even_when_the_answer_names_another_chat() {
         x.no_more();
     });
 }
+
+#[test]
+fn classify_send_error_shows_the_words_of_a_refusal_and_keeps_its_own_without_them() {
+    let rejected = |status: u16, body: &str| {
+        classify_send_error(desk_protocol::DeskError::HttpStatus {
+            status,
+            message: body.to_string(),
+        })
+    };
+    assert_eq!(
+        rejected(
+            403,
+            r#"{"error":{"code":"protected_path","message":"이 폴더는 쓸 수 없어요."}}"#
+        ),
+        SendFailure::Rejected("이 폴더는 쓸 수 없어요.".into())
+    );
+    assert_eq!(
+        rejected(
+            409,
+            r#"{"error":{"code":"invalid_session_cwd","message":"이 프로젝트 폴더의 실제 위치를 확인할 수 없어요."}}"#
+        ),
+        SendFailure::Rejected("이 프로젝트 폴더의 실제 위치를 확인할 수 없어요.".into())
+    );
+    assert!(matches!(
+        rejected(
+            400,
+            r#"{"error":{"code":"too_many_attachments","message":"At most 4 attachments"}}"#
+        ),
+        SendFailure::Files(msg) if msg.contains("too_many_attachments")
+    ));
+    for body in [
+        "",
+        r#"{"error":{"code":"protected_path"}}"#,
+        r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#,
+    ] {
+        assert_eq!(
+            rejected(403, body),
+            SendFailure::Rejected("이 대화에 메시지를 보낼 권한이 없어요.".into()),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        rejected(409, r#"{"error":{"code":"conflict"}}"#),
+        SendFailure::Rejected("서버가 메시지를 받지 않았어요 (HTTP 409).".into())
+    );
+}

@@ -1516,6 +1516,172 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
 }
 
 #[test]
+fn refused_new_session_shows_the_words_the_server_sent() {
+    use crate::backend::{BackendController, BackendMsg};
+    use crate::new_session_modal::NewSessionSubmit;
+    use crate::thread_pane::chat_send::{Chat, Origin, SendContent, SendFailure, SendOutbox};
+
+    let (root, data, home) = isolated_workspace();
+    let token = "l09-refused-start-token-0123456789abcdef";
+    let (base_url, _server) = start_local_desk_server(&root.0, &data, &home, token);
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("local server config"))
+        .expect("desktop client");
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+
+    let missing_folder = root.0.join("deleted-working-folder");
+    let host_port = base_url
+        .strip_prefix("http://")
+        .unwrap_or(&base_url)
+        .trim_end_matches('/');
+    let missing_body = serde_json::to_vec(&serde_json::json!({
+        "role": "worker",
+        "cwd": missing_folder.display().to_string(),
+        "text": "missing folder check",
+    }))
+    .expect("serialize missing folder request");
+    let mut stream = TcpStream::connect(host_port).expect("connect local af-desk-server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP write timeout");
+    let head = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        missing_body.len()
+    );
+    stream.write_all(head.as_bytes()).expect("write HTTP head");
+    stream.write_all(&missing_body).expect("write HTTP body");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read HTTP response");
+    let (resp_head, resp_body) = raw.split_once("\r\n\r\n").expect("HTTP response separator");
+    let status_line = resp_head.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains(" 409 "),
+        "expected 409 missing folder refusal, got {status_line} body={resp_body}"
+    );
+    let missing_json: Value = serde_json::from_str(resp_body).expect("missing folder JSON");
+    assert_eq!(missing_json["error"]["code"], "invalid_session_cwd");
+    let missing_words = missing_json["error"]["message"]
+        .as_str()
+        .expect("missing folder message")
+        .to_string();
+    assert_eq!(
+        desk_protocol::DeskError::HttpStatus {
+            status: 409,
+            message: resp_body.to_string(),
+        }
+        .refusal_message(),
+        Some(missing_words)
+    );
+
+    let request = desk_protocol::StartSessionRequest {
+        text: Some("refused while stopped".into()),
+        ..Default::default()
+    };
+    let (existing_session_id, error) = runtime.block_on(async {
+        let existing_session_id = match client
+            .start_session(&desk_protocol::StartSessionRequest::default())
+            .await
+            .expect("create session before stop")
+        {
+            desk_protocol::StartSessionOutcome::Started { session_id, .. } => session_id,
+            other => panic!("expected started session: {other:?}"),
+        };
+        client.set_bots_estop(true).await.expect("stop the server");
+        let error = client
+            .start_session(&request)
+            .await
+            .expect_err("a stopped server refuses a new session");
+        (existing_session_id, error)
+    });
+    let desk_protocol::DeskError::HttpStatus {
+        status: 403,
+        message,
+    } = &error
+    else {
+        panic!("expected a 403 refusal: {error:?}");
+    };
+    let sent: Value = serde_json::from_str(message).expect("refusal body");
+    assert_eq!(sent["error"]["code"], "estop_active");
+    let words = sent["error"]["message"]
+        .as_str()
+        .expect("refusal words")
+        .to_string();
+
+    let (tx, rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(runtime.clone(), tx));
+    backend.connect_client(client.clone());
+    backend.start_session(NewSessionSubmit {
+        project_id: None,
+        provider: None,
+        model: None,
+        effort: None,
+        account_id: None,
+        text: "refused while stopped".into(),
+        attachments: Vec::new(),
+    });
+    let shown = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let BackendMsg::SessionStarted(result) =
+                    rx.recv().await.expect("backend message")
+                {
+                    break result.expect_err("refused start");
+                }
+            }
+        })
+        .await
+        .expect("start result")
+    });
+    assert_eq!(shown, words);
+
+    let generation = backend.connection_generation();
+    let server = backend
+        .draft_connection_scope(generation)
+        .expect("draft connection scope");
+    let mut outbox = SendOutbox::default();
+    outbox.generation = generation;
+    outbox.active = Some(Origin {
+        server,
+        chat: Chat::New(1),
+    });
+    for (chat, start) in [
+        (Chat::New(1), Some(request)),
+        (Chat::Existing(Arc::from(existing_session_id)), None),
+    ] {
+        outbox.active.as_mut().expect("active origin").chat = chat;
+        let intent = outbox
+            .capture(Arc::new(SendContent {
+                text: gpui::SharedString::new("refused while stopped"),
+                files: Vec::new(),
+                start,
+                model_selection: None,
+            }))
+            .expect("captured send intent");
+        backend.send_chat(intent.clone());
+        let failure = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let BackendMsg::ChatSendFinished {
+                        request: req_id,
+                        result,
+                    } = rx.recv().await.expect("backend message")
+                        && req_id == intent.id
+                    {
+                        break result.expect_err("refused send");
+                    }
+                }
+            })
+            .await
+            .expect("send result")
+        });
+        assert_eq!(failure, SendFailure::Rejected(words.clone()));
+        outbox.finish(intent.id, Some(failure));
+    }
+}
+
+#[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
     use crate::backend::{BackendController, BackendMsg};
 
