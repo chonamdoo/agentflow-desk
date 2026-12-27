@@ -102,6 +102,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTopBarMetrics
 import com.agentflow.mobile.core.model.StatusTone
 
 fun Modifier.innerTopHighlight(
@@ -138,7 +139,7 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
 }
 
 internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
-    if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
+    if (screenHeightDp <= 760 && screenWidthDp <= 760) AgentFlowTopBarMetrics.compactMinHeight else AgentFlowTopBarMetrics.minHeight
 
 @Composable
 fun LayerHeader(

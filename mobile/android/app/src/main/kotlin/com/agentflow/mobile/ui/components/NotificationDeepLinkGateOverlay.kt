@@ -19,13 +19,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
@@ -99,7 +99,7 @@ fun NotificationDeepLinkGateOverlay(
                                 onClick = onDismiss,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
+                                    .defaultMinSize(minHeight = AgentFlowComponentSize.controlMd)
                                     .testTag("notif-deeplink-dismiss-btn"),
                             )
                         }
@@ -128,7 +128,7 @@ fun NotificationDeepLinkGateOverlay(
                                 icon = DsIcons.Fingerprint,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
+                                    .defaultMinSize(minHeight = AgentFlowComponentSize.controlMd)
                                     .testTag("notif-deeplink-auth-btn"),
                             )
                             SecondaryActionButton(
@@ -136,7 +136,7 @@ fun NotificationDeepLinkGateOverlay(
                                 onClick = onDismiss,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
+                                    .defaultMinSize(minHeight = AgentFlowComponentSize.controlMd)
                                     .testTag("notif-deeplink-dismiss-btn"),
                             )
                         }
@@ -163,7 +163,7 @@ fun NotificationDeepLinkGateOverlay(
                                     icon = DsIcons.Fingerprint,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 48.dp)
+                                        .defaultMinSize(minHeight = AgentFlowComponentSize.controlMd)
                                         .testTag("notif-deeplink-retry-auth-btn"),
                                 )
                             }
@@ -172,7 +172,7 @@ fun NotificationDeepLinkGateOverlay(
                                 onClick = onDismiss,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
+                                    .defaultMinSize(minHeight = AgentFlowComponentSize.controlMd)
                                     .testTag("notif-deeplink-dismiss-btn"),
                             )
                         }

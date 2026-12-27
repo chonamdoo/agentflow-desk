@@ -39,7 +39,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
@@ -55,6 +54,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLetterSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -161,7 +161,7 @@ fun BotBrowserActivityCard(
                     Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd))
                     Text(
                         text = "NARA 검증 요약 · 내장 브라우저",
-                        style = MaterialTheme.typography.labelLarge.copy(letterSpacing = 0.8.sp),
+                        style = MaterialTheme.typography.labelLarge.copy(letterSpacing = AgentFlowLetterSpacing.label),
                         color = tokens.fg2,
                     )
                 }

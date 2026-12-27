@@ -50,7 +50,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiStreamState
@@ -102,6 +101,7 @@ import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowConversationMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -1529,7 +1529,7 @@ internal fun WorkflowRunCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
+                .height(AgentFlowSpacing.s1_5u)
                 .clip(barShape)
                 .background(tokens.sunk, barShape)
                 .border(AgentFlowBorder.hairline, tokens.line, barShape),
@@ -1537,7 +1537,7 @@ internal fun WorkflowRunCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth(run.progressFraction.coerceAtLeast(0.04f))
-                    .height(6.dp)
+                    .height(AgentFlowSpacing.s1_5u)
                     .background(tokens.toneColor(run.status.tone), barShape),
             )
         }
@@ -1933,7 +1933,7 @@ private fun BotChatMessageItem(
             ) {
                 Box(
                     modifier = Modifier
-                        .widthIn(max = 312.dp)
+                        .widthIn(max = AgentFlowConversationMetrics.userBubbleMaxWidth)
                         .clip(bubbleShape)
                         .background(tokens.s2, bubbleShape)
                         .innerTopHighlight(
@@ -2132,7 +2132,7 @@ private fun BotThreadInlineQaCard(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(14.dp))
+                Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowSpacing.s3_5u))
                 Text(
                     text = "Nara가 만든 카드",
                     style = MaterialTheme.typography.labelLarge,

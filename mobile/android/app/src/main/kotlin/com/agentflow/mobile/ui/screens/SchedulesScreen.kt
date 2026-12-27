@@ -35,7 +35,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -53,6 +52,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -863,7 +863,7 @@ private fun ScheduleChoiceChip(
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
     Box(
         modifier = Modifier
-            .heightIn(min = 34.dp)
+            .heightIn(min = AgentFlowComponentSize.pillSm)
             .clip(shape)
             .background(if (selected) tokens.fg else tokens.s2, shape)
             .border(AgentFlowBorder.hairline, if (selected) tokens.fg else tokens.line, shape)

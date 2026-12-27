@@ -52,7 +52,7 @@ internal object ScrollToEndMetrics {
     val revealDistance = 160.dp
     val hideDistance = 48.dp
     val minimumViewport = 160.dp
-    val pillHeight = 36.dp
+    val pillHeight = AgentFlowComponentSize.pillMd
     val touchHeight = AgentFlowComponentSize.controlMd
     val bottomInset = AgentFlowSpacing.s2u - (touchHeight - pillHeight) / 2
 }

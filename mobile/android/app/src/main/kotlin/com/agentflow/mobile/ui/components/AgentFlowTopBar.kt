@@ -22,9 +22,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTopBarMetrics
 
 @Composable
 internal fun OpenBotsButton(modifier: Modifier = Modifier) {
@@ -35,7 +35,7 @@ internal fun OpenBotsButton(modifier: Modifier = Modifier) {
 }
 
 internal fun tabTopBarMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
-    if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
+    if (screenHeightDp <= 760 && screenWidthDp <= 760) AgentFlowTopBarMetrics.compactMinHeight else AgentFlowTopBarMetrics.minHeight
 
 @Composable
 fun AgentFlowTopBar(

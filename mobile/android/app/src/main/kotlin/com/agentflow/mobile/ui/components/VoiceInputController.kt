@@ -94,6 +94,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowVoiceMetrics
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -728,14 +729,14 @@ internal fun VoiceMicButton(
         if (isListening) {
             Box(
                 modifier = Modifier
-                    .size(42.dp)
+                    .size(AgentFlowVoiceMetrics.activeHalo)
                     .clip(CircleShape)
                     .background(tokens.s3, CircleShape),
             )
         }
         Box(
             modifier = Modifier
-                .size(36.dp)
+                .size(AgentFlowComponentSize.pillMd)
                 .clip(CircleShape)
                 .background(fillColor, CircleShape)
                 .then(
@@ -751,7 +752,7 @@ internal fun VoiceMicButton(
                 imageVector = if (isListening) DsIcons.Stop else Icons.Outlined.Mic,
                 contentDescription = null,
                 tint = iconColor,
-                modifier = Modifier.size(if (isListening) 15.dp else 18.dp),
+                modifier = Modifier.size(if (isListening) AgentFlowLegacySpacing.dp15 else AgentFlowLegacySpacing.dp18),
             )
         }
     }
@@ -768,7 +769,7 @@ internal fun RowScope.VoiceToolbar(
 ) {
     val tokens = AgentFlowTokens.colors.voiceComposer
     val control = Modifier
-        .size(44.dp)
+        .size(AgentFlowComponentSize.composerButton)
         .clip(CircleShape)
     val outline = control.border(AgentFlowBorder.hairline, tokens.line, CircleShape)
     Box(
@@ -799,20 +800,20 @@ internal fun RowScope.VoiceToolbar(
             modifier = Modifier
                 .weight(1f)
                 .padding(horizontal = AgentFlowSpacing.s3u)
-                .heightIn(min = 34.dp)
+                .heightIn(min = AgentFlowComponentSize.pillSm)
                 .testTag("composer-voice-wave")
                 .semantics { contentDescription = "음성 받아쓰기 중" },
         ) {
             Canvas(Modifier.matchParentSize()) {
-                val step = 5.5.dp.toPx()
+                val step = AgentFlowVoiceMetrics.waveStep.toPx()
                 repeat((size.width / step).toInt()) { i ->
                     val half = (0.5f + 10f * abs(sin(i * 0.45f + phase) * cos(i * 0.17f))).dp.toPx()
-                    val x = i * step + 1.25.dp.toPx()
+                    val x = i * step + AgentFlowVoiceMetrics.waveInset.toPx()
                     drawLine(
                         color = tokens.sub.copy(alpha = 0.82f * (minOf(x, size.width - x) / (size.width * 0.06f)).coerceIn(0f, 1f)),
                         start = Offset(x, center.y - half),
                         end = Offset(x, center.y + half),
-                        strokeWidth = 2.5.dp.toPx(),
+                        strokeWidth = AgentFlowVoiceMetrics.waveStroke.toPx(),
                         cap = StrokeCap.Round,
                     )
                 }
@@ -832,8 +833,8 @@ internal fun RowScope.VoiceToolbar(
         Box(
             modifier = Modifier
                 .padding(start = AgentFlowSpacing.s0_5u)
-                .widthIn(min = 62.dp)
-                .heightIn(min = 44.dp)
+                .widthIn(min = AgentFlowVoiceMetrics.taskStopMinWidth)
+                .heightIn(min = AgentFlowComponentSize.composerButton)
                 .clip(CircleShape)
                 .border(AgentFlowBorder.hairline, tokens.line, CircleShape)
                 .testTag("composer-voice-task-stop")
@@ -896,7 +897,7 @@ internal fun VoiceStatusBanner(
                     imageVector = Icons.Outlined.Mic,
                     contentDescription = null,
                     tint = accentColor,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                 )
                 Text(
                     text = message,
@@ -906,7 +907,7 @@ internal fun VoiceStatusBanner(
                 )
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(AgentFlowComponentSize.composerButton)
                         .clip(CircleShape)
                         .clickable(role = Role.Button, onClickLabel = "안내 닫기", onClick = onDismiss),
                     contentAlignment = Alignment.Center,
@@ -915,7 +916,7 @@ internal fun VoiceStatusBanner(
                         imageVector = DsIcons.Close,
                         contentDescription = "안내 닫기",
                         tint = tokens.fg3,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                     )
                 }
             }
@@ -927,7 +928,7 @@ internal fun VoiceStatusBanner(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = AgentFlowComponentSize.composerButton)
                             .testTag("composer-voice-open-settings")
                             .clip(pillShape)
                             .clickable(

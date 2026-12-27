@@ -117,6 +117,11 @@ object AgentFlowLegacyTypeScale {
     val size28 = 28.sp
 }
 
+object AgentFlowLetterSpacing {
+    val label = 0.8.sp
+    val code = 4.sp
+}
+
 object AgentFlowOpacity {
     const val TINT_BG = GeneratedAgentFlowOpacity.TINT_BG
     const val TINT_BORDER = GeneratedAgentFlowOpacity.TINT_BORDER
@@ -140,6 +145,40 @@ object AgentFlowComponentSize {
     val composerButton = GeneratedAgentFlowComponentSize.composerButton
     val composerCompactButton = GeneratedAgentFlowComponentSize.composerCompactButton
     val composerPanel = GeneratedAgentFlowComponentSize.composerPanel
+    val pillSm = 34.dp
+    val pillMd = 36.dp
+}
+
+object AgentFlowTopBarMetrics {
+    val compactMinHeight = 62.dp
+    val minHeight = 74.dp
+}
+
+object AgentFlowConversationMetrics {
+    val userBubbleMaxWidth = 312.dp
+}
+
+object AgentFlowModelPickerMetrics {
+    val optionMinHeight = 54.dp
+    val modelListMaxHeight = 460.dp
+    val effortListMaxHeight = 380.dp
+}
+
+object AgentFlowVoiceMetrics {
+    val activeHalo = 42.dp
+    val taskStopMinWidth = 62.dp
+    val waveStep = 5.5.dp
+    val waveStroke = 2.5.dp
+    val waveInset = waveStroke / 2
+}
+
+object AgentFlowAppUpdateMetrics {
+    val rowMinHeight = 68.dp
+    val summaryMinHeight = 46.dp
+    val entryTile = 34.dp
+    val entryIcon = 19.dp
+    val statusMark = 46.dp
+    val alertTile = 30.dp
 }
 
 object AgentFlowDrawerMetrics {
@@ -216,6 +255,8 @@ object AgentFlowComposerMetrics {
     val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
     val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
     val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
+    val directoryMaxHeight = 220.dp
+    val attachmentNameMaxWidth = 160.dp
 }
 
 object AgentFlowWorkingCardMetrics {
