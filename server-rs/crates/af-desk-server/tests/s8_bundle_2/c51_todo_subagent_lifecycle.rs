@@ -1375,47 +1375,29 @@ async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Chil
 }
 
 #[cfg(unix)]
-fn stop_recorded_pids(pid_file: &Path) {
-    let Ok(raw) = fs::read_to_string(pid_file) else {
+async fn shutdown_subagent_server(child: &mut tokio::process::Child) {
+    let pid = child.id().expect("server pid");
+    let term = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send sigterm");
+    assert!(term.success(), "kill -TERM {pid} failed: {term}");
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("graceful shutdown timeout")
+        .expect("wait for server exit");
+    assert!(exit.success(), "expected clean exit on SIGTERM, got {exit}");
+}
+
+fn collect_remaining_entries(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let pids: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()))
-        .map(ToString::to_string)
-        .collect();
-    let is_alive = |pid: &str| {
-        std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let wait_dead = |pid: &str, timeout: Duration| {
-        let deadline = std::time::Instant::now() + timeout;
-        while is_alive(pid) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    for pid in &pids {
-        if !is_alive(pid) {
-            continue;
-        }
-        wait_dead(pid, Duration::from_millis(500));
-        if is_alive(pid) {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", pid])
-                .stderr(std::process::Stdio::null())
-                .status();
-            wait_dead(pid, Duration::from_secs(2));
-        }
-        if is_alive(pid) {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", pid])
-                .stderr(std::process::Stdio::null())
-                .status();
-            wait_dead(pid, Duration::from_secs(2));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        out.push(path.clone());
+        if path.is_dir() {
+            collect_remaining_entries(&path, out);
         }
     }
 }
@@ -1434,7 +1416,6 @@ async fn subagent_snapshot_tracks_failure_interrupt_and_restart() {
         write_executable(
             &cli,
             r#"#!/bin/sh
-printf '%s\n' "$$" >> "$0.pids"
 for id in done a b; do
     printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"use-%s","name":"Agent","input":{"description":"Worker %s"}}]}}\n' "$id" "$id"
     printf '{"type":"system","subtype":"task_started","task_id":"task-%s","tool_use_id":"use-%s","task_type":"local_agent"}\n' "$id" "$id"
@@ -1512,13 +1493,21 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"D
         fs::write(cli.with_extension("release"), action).expect("release");
         let snap = wait_for_session_idle(port, sid).await;
         let actual = children(&snap);
-        server.kill().await.expect("stop server");
+        shutdown_subagent_server(&mut server).await;
         let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
             .expect("reopen");
         let events = db.list_events_after(0, 1000).expect("replay");
         db.close().expect("close");
-        stop_recorded_pids(&cli.with_extension("pids"));
-        fs::remove_dir_all(root).expect("cleanup");
+        if let Err(err) = fs::remove_dir_all(&root) {
+            let mut remaining = Vec::new();
+            collect_remaining_entries(&root, &mut remaining);
+            remaining.sort();
+            panic!(
+                "cleanup failed for {}: kind={:?}, err={err}, remaining={remaining:?}",
+                root.display(),
+                err.kind()
+            );
+        }
         if action == "complete" {
             for item in &mut initial[1..] {
                 item["summary"] = json!("Done");

@@ -253,22 +253,27 @@ async fn wait_until_async(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-async fn wait_until_progress(af: &FakeAf, what: &str, mut check: impl FnMut() -> bool) {
+async fn wait_until_progress(
+    af: &FakeAf,
+    progress_verb: (&str, &str),
+    what: &str,
+    mut check: impl FnMut() -> bool,
+) {
     let hard_deadline = Instant::now() + WAIT_LIMIT;
-    let calls_log = af.state.join("calls.log");
-    let current_len = || fs::metadata(&calls_log).map(|m| m.len()).unwrap_or(0);
-    let mut last_len = current_len();
+    let mut last_count = af.calls_of(progress_verb).len();
     let mut stall_deadline = Instant::now() + STALL_LIMIT;
     while !check() {
-        let len = current_len();
-        if len != last_len {
-            last_len = len;
+        let count = af.calls_of(progress_verb).len();
+        if count != last_count {
+            last_count = count;
             stall_deadline = Instant::now() + STALL_LIMIT;
         }
         let now = Instant::now();
         assert!(
             now < stall_deadline,
-            "stalled waiting for {what} (no af activity for {STALL_LIMIT:?}, log_bytes={last_len})"
+            "stalled waiting for {what} (no af {} {} activity for {STALL_LIMIT:?}, count={last_count})",
+            progress_verb.0,
+            progress_verb.1
         );
         assert!(now < hard_deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2070,6 +2075,7 @@ async fn attach_delegation_done_only_via_attach() {
 
     wait_until_progress(
         &fx_on.af,
+        ("scope", "exec"),
         "t6 with attach loop reaches DONE_VERIFIED",
         || {
             fx_on
@@ -2099,9 +2105,12 @@ async fn attach_delegation_done_only_via_attach() {
         .expect("run id")
         .to_string();
 
-    wait_until_progress(&fx_off.af, "t6 twin poller runs at least twice", || {
-        fx_off.af.calls_of(("status", "")).len() >= 2
-    })
+    wait_until_progress(
+        &fx_off.af,
+        ("status", ""),
+        "t6 twin poller runs at least twice",
+        || fx_off.af.calls_of(("status", "")).len() >= 2,
+    )
     .await;
     assert_eq!(fx_off.af.board_run(&run_off)["turns"], 0);
     assert!(fx_off.af.calls_of(("scope", "exec")).is_empty());
@@ -3032,6 +3041,7 @@ async fn attach_host_preset_resolves_bot_autonomy_into_af_start_exec_args() {
     attach.notify_start(None, None);
     wait_until_progress(
         &fx.af,
+        ("scope", "exec"),
         "both owner-configured bot delegations finish",
         || {
             let db = fx.open_db();

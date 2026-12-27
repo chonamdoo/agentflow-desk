@@ -3976,7 +3976,6 @@ mod tests {
             let large_input = format!("{padding}{tail_canary}");
             let mut small_min = Duration::MAX;
             let mut large_min = Duration::MAX;
-            let mut verdict = SecretVerdict::Clean;
             for _ in 0..3 {
                 let small_start = Instant::now();
                 let small_verdict =
@@ -3991,7 +3990,10 @@ mod tests {
                 let large_verdict =
                     std::hint::black_box(inspect_text_for_persistence(&large_input));
                 large_min = large_min.min(large_start.elapsed());
-                verdict = large_verdict;
+                assert!(
+                    matches!(large_verdict, SecretVerdict::Sensitive { .. }),
+                    "missed tail canary '{tail_canary}': got {large_verdict:?}"
+                );
             }
             assert!(
                 large_min < Duration::from_secs(5),
@@ -4000,10 +4002,6 @@ mod tests {
             assert!(
                 large_min < small_min.saturating_mul(64),
                 "expected linear scaling for '{tail_canary}': small={small_min:?}, large={large_min:?}"
-            );
-            assert!(
-                matches!(verdict, SecretVerdict::Sensitive { .. }),
-                "missed tail canary '{tail_canary}': got {verdict:?}"
             );
         }
 
