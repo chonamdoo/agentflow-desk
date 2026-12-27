@@ -255,7 +255,6 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "model_switch_and_realtime_fixes"
   "no_comment_policy_e2e"
   "pm_session_perf_and_display"
-  "pr_feedback_fix_turn_e2e"
   "proc_profiles_hardening"
   "progress_heartbeats_e2e"
   "project_add_diagnostic"

@@ -21,6 +21,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "../support/child_server.rs"]
+mod child_server;
+
 const TEST_TOKEN: &str = "pr-feedback-fix-test-token-0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1295,83 +1298,102 @@ async fn pr_feedback_fix_turn_reserves_prefix_and_allows_retry_reopen_round() {
 
 #[tokio::test]
 async fn pr_feedback_fix_turn_class_b_off_fails_closed() {
-    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
-        let exe = std::env::current_exe().expect("exe");
-        let out = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "pr_feedback_fix_turn_class_b_off_fails_closed",
-                "--nocapture",
-            ])
-            .env("AFDESK_B_OFF", "1")
-            .output()
-            .expect("spawn child");
-        assert!(
-            out.status.success(),
-            "child failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return;
-    }
-
     let root = TempDirGuard::new("boff");
     let repo = root.path().join("repo");
     init_git_repo(&repo);
-    let (srv, fake_state) = spawn_test_server(root.path(), "boff").await;
-    let port = srv.port();
-    let ss = srv.state();
-    let db = ss.db.as_ref().expect("db");
+    let child = child_server::ChildServer::start("pffb-off", true).await;
 
-    let (st, proj) = http_call(
-        port,
-        Method::POST,
-        "/api/projects",
-        Some(json!({ "name": "BOFF", "path": repo, "kind": "repo" })),
-    )
-    .await;
+    let (snap_st, snap) = child
+        .send(
+            Method::GET,
+            "/api/snapshot",
+            Some(child_server::TEST_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(snap_st, StatusCode::OK, "{snap}");
+    assert_eq!(
+        snap["capabilities"]["items"]["sessions.pr_feedback"],
+        json!({ "state": "unavailable", "reason": "disabled" }),
+        "{snap}"
+    );
+
+    let (st, proj) = child
+        .send(
+            Method::POST,
+            "/api/projects",
+            Some(child_server::TEST_TOKEN),
+            Some(json!({ "name": "BOFF", "path": repo, "kind": "repo" })),
+        )
+        .await;
     assert_eq!(st, StatusCode::CREATED, "{proj}");
     let pid = proj["project"]["id"].as_str().expect("pid").to_string();
 
-    let (st, sess) = http_call(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({ "provider": "claude", "role": "worker", "projectId": pid, "cwd": repo, "title": "BOFF" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{sess}");
-    let sid = sess["session"]["id"].as_str().expect("sid").to_string();
+    let db_path = child.root.join("data").join("agentflow.db");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db = af_desk_db::DeskDb::open(&db_path, Some(&migrations)).expect("open child db");
+    let (sess, _) = db
+        .create_session(
+            &json!({ "provider": "claude", "role": "worker", "projectId": pid, "cwd": repo, "title": "BOFF" }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("seed session");
+    let sid = sess.id;
+    db.bind_session_verified_pr(&BindSessionPrLinkInput {
+        session_id: &sid,
+        repository: "acme/boff",
+        pr_number: 99,
+        server_verified: true,
+    })
+    .expect("bind pr");
+    let outcome = db
+        .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+            session_id: &sid,
+            repository: "acme/boff",
+            pr_number: 99,
+            head_sha: "sha-boff",
+            category: SessionPrFeedbackCategory::CiFailure,
+            project_id: Some(&pid),
+            title: "[PR #42] 체크 실패: Fix widget",
+            body: Some("실패한 체크: ci/test"),
+            pr_json: &json!({
+                "repository": "acme/boff",
+                "number": 99,
+                "url": "https://github.com/acme/boff/pull/99",
+                "state": "open",
+                "title": "Fix widget",
+                "headSha": "sha-boff",
+            }),
+            summary_json: &json!({
+                "category": "ci_failure",
+                "checksState": "failure",
+                "failingChecks": ["lint"],
+                "changesRequested": [],
+                "inlineComments": [],
+                "issueComments": [],
+                "reviewIds": [],
+                "commentIds": [],
+                "untrustedExternal": true,
+                "autoMutate": false,
+                "dispatchState": "pending",
+            }),
+            max_notifications_per_pr: None,
+        })
+        .expect("record feedback");
+    let item_id = match outcome {
+        SessionPrFeedbackOutcome::Created { inbox_item_id, .. } => inbox_item_id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    db.close().expect("close child db");
 
-    let item_id = seed_pr_feedback_item(
-        &srv,
-        &sid,
-        Some(&pid),
-        "acme/boff",
-        99,
-        "sha-boff",
-        json!({
-            "category": "ci_failure",
-            "checksState": "failure",
-            "failingChecks": ["lint"],
-            "changesRequested": [],
-            "inlineComments": [],
-            "issueComments": [],
-            "reviewIds": [],
-            "commentIds": [],
-            "untrustedExternal": true,
-            "autoMutate": false,
-            "dispatchState": "pending",
-        }),
-    );
-
-    let (st, resp) = http_call(
-        port,
-        Method::POST,
-        &format!("/api/inbox/{item_id}/pr-feedback/fix"),
-        Some(json!({ "requestId": "boff-1" })),
-    )
-    .await;
+    let (st, resp) = child
+        .send(
+            Method::POST,
+            &format!("/api/inbox/{item_id}/pr-feedback/fix"),
+            Some(child_server::TEST_TOKEN),
+            Some(json!({ "requestId": "boff-1" })),
+        )
+        .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
     assert_eq!(resp["error"]["code"], "capability_unavailable", "{resp}");
     assert_eq!(
@@ -1379,8 +1401,21 @@ async fn pr_feedback_fix_turn_class_b_off_fails_closed() {
         "{resp}"
     );
     assert_eq!(resp["error"]["reason"], "disabled", "{resp}");
-    assert_eq!(call_count(&fake_state), 0);
+
+    let db = af_desk_db::DeskDb::open(&db_path, Some(&migrations)).expect("reopen child db");
     assert_eq!(db.get_inbox_item(&item_id).expect("item").status, "open");
+    let total_turns: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count turns");
+    assert_eq!(total_turns, 0);
+    db.close().expect("close child db");
 }
 
 fn install_universal_recording_provider(
