@@ -986,6 +986,31 @@ pub async fn handle(
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
                     }
+                    if detect_current_host_kind() == "cloud_vm"
+                        && let Some(raw_val) = body.get("profileDir")
+                        && !raw_val.is_null()
+                    {
+                        let Some(raw_dir) = raw_val.as_str() else {
+                            return Some(profile_dir_error_response(
+                                ProfileDirError::Invalid("profileDir must be a string".to_string()),
+                                ctx,
+                            ));
+                        };
+                        match resolve_isolated_profile_components(ctx.data_dir, raw_dir) {
+                            Ok((_, rel_components))
+                                if rel_components.len() >= 2 && rel_components[0] == "profiles" => {
+                            }
+                            Ok(_) => {
+                                return Some(profile_dir_error_response(
+                                    ProfileDirError::Invalid(
+                                        "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                    ),
+                                    ctx,
+                                ));
+                            }
+                            Err(err) => return Some(profile_dir_error_response(err, ctx)),
+                        }
+                    }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
                         Ok(PatchApiKey::Provided(v)) => Some(v),
@@ -5224,6 +5249,13 @@ fn ensure_isolated_profile_dir(
         ));
     };
     let (canonical_data_dir, rel_components) = resolve_isolated_profile_components(data_dir, raw)?;
+    if detect_current_host_kind() == "cloud_vm"
+        && (rel_components.len() < 2 || rel_components[0] != "profiles")
+    {
+        return Err(ProfileDirError::Invalid(
+            "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+        ));
+    }
     let isolated_agy = account
         .get("providerKind")
         .and_then(Value::as_str)
@@ -5355,9 +5387,8 @@ fn build_login_spec_from_payload(
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| raw_binary.to_string());
     let setup = &provider.descriptor().setup;
-    let is_remote_login = actor.starts_with("ssh_attach:")
-        || is_mobile_standard_actor(actor)
-        || detect_current_host_kind() == "cloud_vm";
+    let is_remote_login =
+        actor.starts_with("ssh_attach:") || detect_current_host_kind() == "cloud_vm";
     let login_args = if is_remote_login && !setup.remote_login_args.is_empty() {
         setup
             .remote_login_args
@@ -7931,6 +7962,22 @@ exit 1
             assert_eq!(
                 remote_spec.allowed_device_verification_origins.len(),
                 setup.device_verification_origins.len()
+            );
+
+            let mobile_spec = super::build_login_spec_from_payload(
+                provider,
+                &fallback_payload,
+                &dir,
+                false,
+                "mobile:standard:dev-1",
+                None,
+                false,
+            )
+            .expect("mobile login spec");
+            assert_eq!(mobile_spec.login_args, vec!["login".to_owned()]);
+            assert_eq!(
+                mobile_spec.interaction,
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser
             );
         }
 

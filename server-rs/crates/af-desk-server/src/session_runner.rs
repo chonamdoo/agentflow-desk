@@ -11036,7 +11036,6 @@ pub fn spawn_session_turn_with_provenance(
         let pre_turn_account_id = pre_turn_switched_account
             .clone()
             .or_else(|| session.account_id.clone());
-        let _ = turn;
         if let Some(new_acct) = pre_turn_switched_account {
             session.account_id = Some(new_acct);
             session.resume_token = None;
