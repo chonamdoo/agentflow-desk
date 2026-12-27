@@ -3059,3 +3059,686 @@ fn r3_holdout_trailing_slash_symlink_and_case_alias() {
         );
     }
 }
+
+#[test]
+fn cd_g5_regrade_consistency_gate_and_runner_block() {
+    let first = vec![
+        gates::GradeOutcome {
+            case_id: s("c1::k1"),
+            passed: true,
+        },
+        gates::GradeOutcome {
+            case_id: s("c2::k1"),
+            passed: false,
+        },
+    ];
+    let ok = gates::evaluate_regrade_consistency(&first, &first);
+    assert!(ok.passed);
+    assert_eq!(ok.reason, constants::REASON_GRADER_CONSISTENT);
+    assert_eq!(ok.total_cases, 2);
+    assert_eq!(ok.agreed_cases, 2);
+    assert_eq!(ok.disagreed_cases, 0);
+    assert!((ok.consistency_rate - 1.0).abs() < 1e-9);
+    assert!(ok.disagreed_case_ids.is_empty());
+
+    let second = vec![
+        gates::GradeOutcome {
+            case_id: s("c1::k1"),
+            passed: true,
+        },
+        gates::GradeOutcome {
+            case_id: s("c2::k1"),
+            passed: true,
+        },
+        gates::GradeOutcome {
+            case_id: s("c3::k1"),
+            passed: true,
+        },
+    ];
+    let bad = gates::evaluate_regrade_consistency(&first, &second);
+    assert!(!bad.passed);
+    assert_eq!(bad.reason, constants::REASON_GRADER_INCONSISTENT);
+    assert_eq!(bad.total_cases, 3);
+    assert_eq!(bad.agreed_cases, 1);
+    assert_eq!(bad.disagreed_cases, 2);
+    assert_eq!(bad.disagreed_case_ids, vec![s("c2::k1"), s("c3::k1")]);
+    assert!((bad.consistency_rate - (1.0 / 3.0)).abs() < 1e-6);
+
+    let dup_conflict = vec![
+        gates::GradeOutcome {
+            case_id: s("c1::k1"),
+            passed: true,
+        },
+        gates::GradeOutcome {
+            case_id: s("c1::k1"),
+            passed: false,
+        },
+    ];
+    let dup_verdict = gates::evaluate_regrade_consistency(&dup_conflict, &first[..1]);
+    assert!(!dup_verdict.passed);
+    assert_eq!(dup_verdict.disagreed_case_ids, vec![s("c1::k1")]);
+
+    let empty = gates::evaluate_regrade_consistency(&[], &[]);
+    assert!(!empty.passed);
+    assert_eq!(empty.reason, constants::REASON_GRADER_EMPTY);
+    assert_eq!(empty.total_cases, 0);
+
+    let items = ["a", "b"];
+    let checked = gates::run_regrade_check(&items, |pass, item| gates::GradeOutcome {
+        case_id: (*item).to_string(),
+        passed: !(*item == "b" && pass == 1),
+    });
+    assert!(!checked.passed);
+    assert_eq!(checked.reason, constants::REASON_GRADER_INCONSISTENT);
+    assert_eq!(checked.disagreed_case_ids, vec![s("b")]);
+    assert!((checked.consistency_rate - 0.5).abs() < 1e-9);
+
+    let tmp = ScopedTmp::new("af-sel-cd-g5-regrade");
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "c1", "kind": "content_assertion", "required_substrings": ["TOK_A"]},
+                {"id": "c2", "kind": "content_assertion", "required_substrings": ["TOK_B"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "regrade-skill",
+        "Verify double re-grade consistency blocks flaky grader promotions deterministically.",
+        "# Regrade Skill\n\n## Workflow\n\nBaseline contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let passing = write_skill(
+        &tmp.path.join("pass"),
+        "regrade-skill",
+        "Verify double re-grade consistency blocks flaky grader promotions deterministically.",
+        "# Regrade Skill\n\n## Workflow\n\nCandidate contains TOK_A and TOK_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+
+    let flaky_res = runner::run_hill_climb_with_regrader(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 1,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer(vec![passing.clone()])),
+        Some(|pass: usize, report: &Value| {
+            let mut out = gates::extract_grade_outcomes_from_report(report);
+            if pass == 1
+                && let Some(first_item) = out.first_mut()
+            {
+                first_item.passed = !first_item.passed;
+            }
+            out
+        }),
+        None,
+        None,
+    )
+    .expect("flaky run");
+    assert_eq!(
+        flaky_res["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(flaky_res["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        flaky_res["rounds"][0]["reason"],
+        json!(constants::REASON_GRADER_INCONSISTENT)
+    );
+    assert_eq!(flaky_res["rounds"][0]["shouldMutateSkill"], json!(false));
+    assert_eq!(
+        flaky_res["rounds"][0]["regradeConsistency"]["passed"],
+        json!(false)
+    );
+    assert_eq!(
+        flaky_res["rounds"][0]["regradeConsistency"]["disagreedCases"],
+        json!(1)
+    );
+
+    let baseline_flaky = runner::run_hill_climb_with_regrader(
+        &passing,
+        &bench,
+        &runner::HillClimbConfig::default(),
+        None::<fn(usize, &Value) -> Option<runner::CandidateProposal>>,
+        Some(|pass: usize, report: &Value| {
+            let mut out = gates::extract_grade_outcomes_from_report(report);
+            if pass == 1
+                && let Some(last_item) = out.last_mut()
+            {
+                last_item.passed = !last_item.passed;
+            }
+            out
+        }),
+        None,
+        None,
+    )
+    .expect("baseline flaky");
+    assert_eq!(
+        baseline_flaky["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(
+        baseline_flaky["nextAction"],
+        json!(constants::REASON_GRADER_INCONSISTENT)
+    );
+    assert_eq!(baseline_flaky["regradeConsistency"]["passed"], json!(false));
+
+    let consistent_res = runner::run_hill_climb_with_regrader(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig::default(),
+        Some(runner::make_candidate_list_proposer(vec![passing])),
+        Some(|_pass: usize, report: &Value| gates::extract_grade_outcomes_from_report(report)),
+        None,
+        None,
+    )
+    .expect("consistent run");
+    assert_eq!(consistent_res["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(
+        consistent_res["rounds"][0]["regradeConsistency"]["passed"],
+        json!(true)
+    );
+    assert_eq!(
+        consistent_res["rounds"][0]["regradeConsistency"]["consistencyRate"],
+        json!(1.0)
+    );
+}
+
+#[test]
+fn cd_g5_infra_noise_separation_timeout_and_truncated() {
+    let traces = json!({
+        "cases": {
+            "c1": {"status": "timeout"},
+            "c2": {"finishReason": "max_tokens"},
+            "c3": {"status": "failed"},
+            "c4": {"timedOut": true},
+            "c5": {"truncated": true},
+            "c6": {"outcome": "passed"}
+        },
+        "outcomes": [
+            {"caseId": "c7", "stop_reason": "output_truncated"}
+        ]
+    });
+    let summary = gates::classify_trace_outcomes(Some(&traces));
+    assert_eq!(summary.total_outcomes, 7);
+    assert_eq!(summary.infra_noise_count, 5);
+    assert_eq!(summary.model_quality_count, 2);
+    assert_eq!(summary.timeout_count, 2);
+    assert_eq!(summary.truncated_count, 3);
+    assert_eq!(
+        summary.infra_noise_case_ids,
+        vec![s("c1"), s("c2"), s("c4"), s("c5"), s("c7")]
+    );
+    assert!(gates::is_infra_noise_status("TIMEOUT"));
+    assert!(gates::is_infra_noise_status("truncated"));
+    assert!(!gates::is_infra_noise_status("assertion_failed"));
+
+    let tmp = ScopedTmp::new("af-sel-cd-g5-infra");
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "c1", "kind": "content_assertion", "required_substrings": ["TOK_A"]},
+                {"id": "c2", "kind": "content_assertion", "required_substrings": ["TOK_B"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "infra-noise-skill",
+        "Verify timeout and truncated outcomes are isolated inside infra_noise bucket.",
+        "# Infra Noise Skill\n\n## Workflow\n\nBaseline contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let noisy_cand = write_skill(
+        &tmp.path.join("noisy"),
+        "infra-noise-skill",
+        "Verify timeout and truncated outcomes are isolated inside infra_noise bucket.",
+        "# Infra Noise Skill\n\n## Workflow\n\nNoisy candidate contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let noisy_trace = json!({
+        "cases": {
+            "c1": {"status": "timeout"},
+            "c2": {"status": "truncated"}
+        }
+    });
+    let res = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer_with_traces(
+            vec![noisy_cand.clone(), noisy_cand],
+            vec![Some(noisy_trace.clone()), Some(noisy_trace)],
+        )),
+        None,
+        None,
+    )
+    .expect("infra noise run");
+    assert_eq!(res["verdict"], json!(constants::VERDICT_ESCALATE_STEP_BACK));
+    assert_eq!(
+        res["rounds"][0]["failureBucket"],
+        json!(constants::BUCKET_INFRA_NOISE)
+    );
+    assert_eq!(
+        res["rounds"][0]["reason"],
+        json!(constants::BUCKET_INFRA_NOISE)
+    );
+    assert_eq!(res["rounds"][0]["shouldMutateSkill"], json!(false));
+    assert_eq!(res["rounds"][0]["infraNoise"]["timeoutCount"], json!(1));
+    assert_eq!(res["rounds"][0]["infraNoise"]["truncatedCount"], json!(1));
+    assert_eq!(res["stallDiagnosis"]["stalled"], json!(true));
+    assert_eq!(
+        res["stallDiagnosis"]["rootCauses"],
+        json!([constants::STALL_ROOT_CAUSE_INFRA_NOISE])
+    );
+}
+
+#[test]
+fn cd_g5_saturation_warning_at_95_percent() {
+    let below = gates::evaluate_saturation(0.9499, None);
+    assert!(!below.saturated);
+    assert_eq!(below.warning, None);
+    assert_eq!(below.recommendation, None);
+
+    let at_threshold = gates::evaluate_saturation(0.95, None);
+    assert!(at_threshold.saturated);
+    assert_eq!(
+        at_threshold.warning,
+        Some(constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY)
+    );
+    assert_eq!(
+        at_threshold.recommendation,
+        Some(constants::RECOMMENDATION_SHIFT_TO_COST_LATENCY)
+    );
+
+    let full = gates::evaluate_saturation(1.0, None);
+    assert!(full.saturated);
+    assert_eq!(
+        full.warning,
+        Some(constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY)
+    );
+
+    let tmp = ScopedTmp::new("af-sel-cd-g5-sat");
+    let mut cases = Vec::new();
+    for idx in 1..=9 {
+        cases.push(json!({
+            "id": format!("c{idx}"),
+            "kind": "content_assertion",
+            "required_substrings": ["SHARED_OK"]
+        }));
+    }
+    cases.push(json!({
+        "id": "c10",
+        "kind": "content_assertion",
+        "required_substrings": ["FINAL_TOKEN"]
+    }));
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({ "cases": cases }),
+        true,
+    );
+    let cand_95 = write_skill(
+        &tmp.path.join("c95"),
+        "sat-skill",
+        "Verify pass rate at or above 95 percent emits cost and latency shift warning.",
+        "# Sat Skill\n\n## Workflow\n\nSkill body includes SHARED_OK with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let res = runner::run_hill_climb(
+        &cand_95,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer(vec![
+            cand_95.clone(),
+            cand_95.clone(),
+        ])),
+        None,
+        None,
+    )
+    .expect("sat run");
+    assert_eq!(res["rounds"][0]["saturation"]["saturated"], json!(true));
+    assert_eq!(
+        res["rounds"][0]["saturation"]["warning"],
+        json!(constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY)
+    );
+    assert_eq!(res["rounds"][0]["shouldMutateSkill"], json!(false));
+    assert_eq!(
+        res["rounds"][0]["warnings"],
+        json!([constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY])
+    );
+    assert_eq!(
+        res["warnings"],
+        json!([constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY])
+    );
+    assert_eq!(
+        res["stallDiagnosis"]["rootCauses"],
+        json!([constants::STALL_ROOT_CAUSE_SATURATION])
+    );
+}
+
+#[test]
+fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
+    let flat = gates::evaluate_overfit(0.5, 0.9, 0.6, 0.6);
+    assert!(flat.overfit);
+    assert!(flat.should_revert);
+    assert_eq!(flat.verdict, constants::VERDICT_REVERTED_OVERFIT);
+    assert_eq!(flat.reason, constants::REASON_OVERFIT_REVERTED);
+    assert!(flat.train_delta > 0.0);
+    assert!(flat.holdout_delta <= 0.0);
+
+    let drop = gates::evaluate_overfit(0.5, 1.0, 0.8, 0.4);
+    assert!(drop.overfit);
+    assert!(drop.should_revert);
+    assert_eq!(drop.verdict, constants::VERDICT_REVERTED_OVERFIT);
+
+    let generalize = gates::evaluate_overfit(0.5, 1.0, 0.6, 0.9);
+    assert!(!generalize.overfit);
+    assert!(!generalize.should_revert);
+    assert_eq!(generalize.verdict, constants::VERDICT_PASS);
+
+    let no_train_gain = gates::evaluate_overfit(0.8, 0.8, 0.6, 0.4);
+    assert!(!no_train_gain.overfit);
+    assert!(!no_train_gain.should_revert);
+
+    let invalid = gates::evaluate_overfit(f64::NAN, 1.0, 0.5, 0.5);
+    assert!(invalid.should_revert);
+    assert_eq!(invalid.reason, constants::REASON_OVERFIT_INVALID_INPUT);
+
+    let tmp = ScopedTmp::new("af-sel-cd-g5-overfit-train");
+    let ext_tmp = ScopedTmp::new("af-sel-cd-g5-overfit-holdout");
+    let holdout_dir = ext_tmp.path.join("holdout-10");
+    fs::create_dir_all(&holdout_dir).expect("mkdir holdout");
+    let mut manifest_lines = Vec::new();
+    for idx in 1..=10 {
+        let fname = format!("case-{idx:02}.json");
+        let token = if idx <= 5 { "HOLDOUT_A" } else { "HOLDOUT_B" };
+        let payload = json!({
+            "cases": [{
+                "id": format!("h{idx:02}"),
+                "kind": "content_assertion",
+                "required_substrings": [token]
+            }]
+        });
+        let fpath = holdout_dir.join(&fname);
+        fs::write(
+            &fpath,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&payload).expect("json")
+            ),
+        )
+        .expect("write holdout case");
+        let digest = sealed::sha256_file(&fpath).expect("sha256");
+        manifest_lines.push(format!("{digest}  {fname}"));
+    }
+    let manifest_path = holdout_dir.join("manifest.sha256");
+    fs::write(&manifest_path, format!("{}\n", manifest_lines.join("\n"))).expect("manifest");
+
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "t1", "kind": "content_assertion", "required_substrings": ["TRAIN_A"]},
+                {"id": "t2", "kind": "content_assertion", "required_substrings": ["TRAIN_B"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "overfit-skill",
+        "Verify overfitted candidates auto-revert when holdout does not improve.",
+        "# Overfit Skill\n\n## Workflow\n\nBaseline contains TRAIN_A and HOLDOUT_A with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let overfit_cand = write_skill(
+        &tmp.path.join("overfit"),
+        "overfit-skill",
+        "Verify overfitted candidates auto-revert when holdout does not improve.",
+        "# Overfit Skill\n\n## Workflow\n\nOverfit candidate contains TRAIN_A and TRAIN_B only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let good_cand = write_skill(
+        &tmp.path.join("good"),
+        "overfit-skill",
+        "Verify overfitted candidates auto-revert when holdout does not improve.",
+        "# Overfit Skill\n\n## Workflow\n\nGeneralizing candidate contains TRAIN_A TRAIN_B HOLDOUT_A HOLDOUT_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+
+    let cfg = runner::HillClimbConfig {
+        max_rounds: 1,
+        external_holdout_dir: Some(holdout_dir.clone()),
+        holdout_manifest: Some(manifest_path.clone()),
+        require_sealed_holdout: true,
+        repo_root: Some(repo_root()),
+        ..Default::default()
+    };
+    let reverted = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &cfg,
+        Some(runner::make_candidate_list_proposer(vec![overfit_cand])),
+        None,
+        None,
+    )
+    .expect("overfit run");
+    assert_eq!(
+        reverted["verdict"],
+        json!(constants::VERDICT_REVERTED_OVERFIT)
+    );
+    assert_eq!(
+        reverted["exitCode"],
+        json!(constants::EXIT_REVERTED_OVERFIT)
+    );
+    assert_eq!(reverted["patchAllowed"], json!(false));
+    assert_eq!(
+        reverted["incumbentSkillPath"],
+        json!(baseline.display().to_string())
+    );
+    assert_eq!(
+        reverted["revertedToSkillPath"],
+        json!(baseline.display().to_string())
+    );
+    assert_eq!(reverted["finalScore"], reverted["baselineScore"]);
+    assert_eq!(reverted["revertedCandidateScore"], json!(1.0));
+    assert_eq!(reverted["overfitVerdict"]["overfit"], json!(true));
+    assert!(
+        reverted["overfitVerdict"]["trainDelta"]
+            .as_f64()
+            .expect("td")
+            > 0.0
+    );
+    assert!(
+        reverted["overfitVerdict"]["holdoutDelta"]
+            .as_f64()
+            .expect("hd")
+            < 0.0
+    );
+
+    let promoted = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &cfg,
+        Some(runner::make_candidate_list_proposer(vec![good_cand])),
+        None,
+        None,
+    )
+    .expect("generalizing run");
+    assert_eq!(promoted["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(promoted["overfitVerdict"]["overfit"], json!(false));
+
+    let partial_bench = write_benchmark(
+        &tmp.path.join("partial-bench.json"),
+        &json!({
+            "cases": [
+                {"id": "t1", "kind": "content_assertion", "required_substrings": ["TRAIN_A"]},
+                {"id": "t2", "kind": "content_assertion", "required_substrings": ["TRAIN_B"]},
+                {"id": "t3", "kind": "content_assertion", "required_substrings": ["TRAIN_C"]}
+            ]
+        }),
+        true,
+    );
+    let partial_overfit = write_skill(
+        &tmp.path.join("partial-overfit"),
+        "overfit-skill",
+        "Verify overfitted candidates auto-revert when holdout does not improve.",
+        "# Overfit Skill\n\n## Workflow\n\nPartial candidate contains TRAIN_A TRAIN_B HOLDOUT_A with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let partial_reverted = runner::run_hill_climb(
+        &baseline,
+        &partial_bench,
+        &cfg,
+        Some(runner::make_candidate_list_proposer(vec![partial_overfit])),
+        None,
+        None,
+    )
+    .expect("partial overfit run");
+    assert_eq!(
+        partial_reverted["verdict"],
+        json!(constants::VERDICT_REVERTED_OVERFIT)
+    );
+    assert_eq!(
+        partial_reverted["incumbentSkillPath"],
+        json!(baseline.display().to_string())
+    );
+    assert_eq!(
+        partial_reverted["overfitVerdict"]["holdoutDelta"],
+        json!(0.0)
+    );
+}
+
+#[test]
+fn cd_g5_stall_non_edit_root_cause_bucketing() {
+    let not_stalled = gates::classify_stall_root_causes(&gates::StallSignals {
+        consecutive_stalls: 1,
+        ..Default::default()
+    });
+    assert!(!not_stalled.stalled);
+    assert_eq!(not_stalled.primary_root_cause, "none");
+    assert!(not_stalled.root_causes.is_empty());
+
+    let stale_only = gates::classify_stall_root_causes(&gates::StallSignals {
+        consecutive_stalls: 2,
+        ..Default::default()
+    });
+    assert!(stale_only.stalled);
+    assert_eq!(
+        stale_only.primary_root_cause,
+        constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR
+    );
+    assert_eq!(
+        stale_only.root_causes,
+        vec![constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR]
+    );
+
+    let combined = gates::classify_stall_root_causes(&gates::StallSignals {
+        consecutive_stalls: 3,
+        has_infra_noise: true,
+        saturated: true,
+        grader_inconsistent: true,
+        stale_model_prior_detected: true,
+        non_edit_stall_threshold: 2,
+    });
+    assert!(combined.stalled);
+    assert_eq!(
+        combined.primary_root_cause,
+        constants::STALL_ROOT_CAUSE_GRADER_INCONSISTENT
+    );
+    assert_eq!(
+        combined.root_causes,
+        vec![
+            constants::STALL_ROOT_CAUSE_GRADER_INCONSISTENT,
+            constants::STALL_ROOT_CAUSE_INFRA_NOISE,
+            constants::STALL_ROOT_CAUSE_SATURATION,
+            constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR,
+        ]
+    );
+
+    assert!(gates::extract_stale_model_prior_flag(Some(&json!({
+        "staleModelPrior": true
+    }))));
+    assert!(gates::extract_stale_model_prior_flag(Some(&json!({
+        "metrics": { "stale_model_prior": true }
+    }))));
+    assert!(!gates::extract_stale_model_prior_flag(Some(&json!({}))));
+
+    let tmp = ScopedTmp::new("af-sel-cd-g5-stall");
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "c1", "kind": "content_assertion", "required_substrings": ["TOK_A"]},
+                {"id": "c2", "kind": "content_assertion", "required_substrings": ["TOK_B"]},
+                {"id": "c3", "kind": "content_assertion", "required_substrings": ["TOK_C"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "stall-skill",
+        "Verify unexplained consecutive stalls are bucketed as stale_model_prior.",
+        "# Stall Skill\n\n## Workflow\n\nBaseline contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let res = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer(vec![
+            baseline.clone(),
+            baseline.clone(),
+        ])),
+        None,
+        None,
+    )
+    .expect("stall run");
+    assert_eq!(res["verdict"], json!(constants::VERDICT_ESCALATE_STEP_BACK));
+    assert_eq!(res["stallDiagnosis"]["stalled"], json!(true));
+    assert_eq!(res["stallDiagnosis"]["consecutiveStalls"], json!(2));
+    assert_eq!(
+        res["stallDiagnosis"]["rootCauses"],
+        json!([constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR])
+    );
+    assert_eq!(
+        res["stallDiagnosis"]["primaryRootCause"],
+        json!(constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR)
+    );
+}

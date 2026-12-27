@@ -10,17 +10,22 @@ use serde_json::{Map, Value, json};
 use crate::eval_golden::round_decimals;
 
 use super::constants::{
-    DEFAULT_MIN_HOLDOUT_CASES, EXIT_ARCH_OR_CI_GAP, EXIT_BENCHMARK_TAMPERED, EXIT_BUDGET_EXCEEDED,
-    EXIT_ESCALATE_STEP_BACK, EXIT_OK, EXIT_USAGE_ERROR, LEDGER_SCHEMA_VERSION, MAX_HILL_ROUNDS,
-    SCHEMA_VERSION, VERDICT_BENCHMARK_TAMPERED, VERDICT_BLOCKED_ARCH_GAP, VERDICT_BUDGET_EXCEEDED,
-    VERDICT_ESCALATE_STEP_BACK, VERDICT_PASS,
+    BUCKET_INFRA_NOISE, BUCKET_MODEL_QUALITY, DEFAULT_MIN_HOLDOUT_CASES, DEFAULT_STALL_THRESHOLD,
+    EXIT_ARCH_OR_CI_GAP, EXIT_BENCHMARK_TAMPERED, EXIT_BUDGET_EXCEEDED, EXIT_ESCALATE_STEP_BACK,
+    EXIT_OK, EXIT_REVERTED_OVERFIT, EXIT_USAGE_ERROR, LEDGER_SCHEMA_VERSION, MAX_HILL_ROUNDS,
+    REASON_GRADER_INCONSISTENT, SCHEMA_VERSION, VERDICT_BENCHMARK_TAMPERED,
+    VERDICT_BLOCKED_ARCH_GAP, VERDICT_BUDGET_EXCEEDED, VERDICT_ESCALATE_STEP_BACK, VERDICT_PASS,
+    VERDICT_REVERTED_OVERFIT,
 };
 use super::evaluator::evaluate_skill_bundle;
 use super::gates::{
-    EvalCostMetrics, ExtractedCostMetrics, evaluate_cost_parity_with_cases, evaluate_noise_floor,
-    extract_cost_metrics_with_cases_mode, extract_trial_scores_mode,
-    invalid_cost_parity_public_verdict, invalid_noise_floor_public_verdict, validate_cost_ratio,
-    validate_min_delta, validate_noise_floor_multiplier,
+    EvalCostMetrics, ExtractedCostMetrics, GradeOutcome, StallSignals, classify_stall_root_causes,
+    classify_trace_outcomes, evaluate_cost_parity_with_cases, evaluate_noise_floor,
+    evaluate_overfit, evaluate_regrade_consistency, evaluate_saturation,
+    extract_cost_metrics_with_cases_mode, extract_grade_outcomes_from_report,
+    extract_stale_model_prior_flag, extract_trial_scores_mode, invalid_cost_parity_public_verdict,
+    invalid_noise_floor_public_verdict, validate_cost_ratio, validate_min_delta,
+    validate_noise_floor_multiplier,
 };
 use super::sealed::{
     BenchmarkSeal, BenchmarkTamperedError, HoldoutDirSeal, HoldoutValidationError,
@@ -497,11 +502,27 @@ fn attach_holdout_verdict(report: &mut Value, verdict: Option<Value>) {
     }
 }
 
+fn attach_saturation(report: &mut Value, pass_rate: f64) -> bool {
+    let sat = evaluate_saturation(pass_rate, None);
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("saturation".to_string(), sat.to_json());
+        if let Some(warn) = sat.warning {
+            let entry = obj
+                .entry("warnings".to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = entry.as_array_mut() {
+                arr.push(json!(warn));
+            }
+        }
+    }
+    sat.saturated
+}
+
 fn verify_and_evaluate_holdout(
     incumbent_path: &Path,
     holdout_seal: &HoldoutDirSeal,
     min_cases: usize,
-) -> Result<(Value, bool), BenchmarkTamperedError> {
+) -> Result<(Value, bool, Option<f64>), BenchmarkTamperedError> {
     verify_external_holdout_dir_seal(holdout_seal)?;
     let outcome = evaluate_skill_bundle(incumbent_path, Some(&holdout_seal.benchmark_doc), None)
         .map_err(|err| {
@@ -519,7 +540,52 @@ fn verify_and_evaluate_holdout(
         .unwrap_or(false);
     let score = outcome.report.get("score").and_then(Value::as_f64);
     let verdict = holdout_verdict_from_dir_seal(holdout_seal, min_cases, Some(passed), score);
-    Ok((verdict, passed))
+    Ok((verdict, passed, score))
+}
+
+struct RevertedOverfitReport<'a> {
+    seal: &'a BenchmarkSeal,
+    initial_incumbent_path: &'a Path,
+    initial_incumbent_report: &'a Value,
+    baseline_score: f64,
+    candidate_train_score: f64,
+    overfit_json: Value,
+    holdout_verdict: Value,
+    rounds_history: &'a [Value],
+    max_rounds: usize,
+    prior_rounds_used: usize,
+    spent_usd: f64,
+}
+
+fn reverted_overfit_report(ctx: RevertedOverfitReport<'_>) -> Value {
+    let cumulative_now = ctx.prior_rounds_used + ctx.rounds_history.len();
+    let mut report = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "verdict": VERDICT_REVERTED_OVERFIT,
+        "exitCode": EXIT_REVERTED_OVERFIT,
+        "maxRounds": ctx.max_rounds,
+        "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+        "priorRoundsUsed": ctx.prior_rounds_used,
+        "roundsExecuted": ctx.rounds_history.len(),
+        "cumulativeRoundsUsed": cumulative_now,
+        "paidLlmCalls": 0,
+        "patchAllowed": false,
+        "nextAction": "revert_overfit_candidate_do_not_promote",
+        "spentUsd": round_decimals(ctx.spent_usd, 6),
+        "benchmarkPath": ctx.seal.benchmark_path.display().to_string(),
+        "benchmarkSha256": ctx.seal.digest_sha256,
+        "baselineScore": ctx.baseline_score,
+        "finalScore": ctx.baseline_score,
+        "revertedCandidateScore": ctx.candidate_train_score,
+        "revertedToSkillPath": ctx.initial_incumbent_path.display().to_string(),
+        "incumbentSkillPath": ctx.initial_incumbent_path.display().to_string(),
+        "incumbent": ctx.initial_incumbent_report,
+        "overfitVerdict": ctx.overfit_json,
+        "rounds": ctx.rounds_history,
+    });
+    attach_holdout_verdict(&mut report, Some(ctx.holdout_verdict));
+    attach_saturation(&mut report, ctx.baseline_score);
+    report
 }
 
 fn finalize_non_pass_with_holdout(
@@ -564,12 +630,36 @@ pub fn run_hill_climb<F>(
     skill_path: &Path,
     benchmark_path: &Path,
     config: &HillClimbConfig,
-    mut proposer: Option<F>,
+    proposer: Option<F>,
     manifest_path: Option<&Path>,
     baseline_traces: Option<&Value>,
 ) -> Result<Value, String>
 where
     F: FnMut(usize, &Value) -> Option<CandidateProposal>,
+{
+    run_hill_climb_with_regrader::<F, fn(usize, &Value) -> Vec<GradeOutcome>>(
+        skill_path,
+        benchmark_path,
+        config,
+        proposer,
+        None,
+        manifest_path,
+        baseline_traces,
+    )
+}
+
+pub fn run_hill_climb_with_regrader<F, G>(
+    skill_path: &Path,
+    benchmark_path: &Path,
+    config: &HillClimbConfig,
+    mut proposer: Option<F>,
+    mut regrader: Option<G>,
+    manifest_path: Option<&Path>,
+    baseline_traces: Option<&Value>,
+) -> Result<Value, String>
+where
+    F: FnMut(usize, &Value) -> Option<CandidateProposal>,
+    G: FnMut(usize, &Value) -> Vec<GradeOutcome>,
 {
     config.validate().map_err(|e| e.to_string())?;
     let max_rounds = config.max_rounds as usize;
@@ -641,6 +731,9 @@ where
     let mut incumbent_trial_scores =
         extract_trial_scores_mode(baseline_traces, noise_floor_requested)?;
     let mut incumbent_path = skill_path.to_path_buf();
+    let initial_incumbent_path = skill_path.to_path_buf();
+    let initial_incumbent_report = incumbent_outcome.report.clone();
+    let mut baseline_holdout_score: Option<f64> = None;
     let baseline_score = incumbent_outcome
         .report
         .get("score")
@@ -666,11 +759,55 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
+        let baseline_regrade = if let Some(grader) = regrader.as_mut() {
+            let first = grader(0, &incumbent_outcome.report);
+            let second = grader(1, &incumbent_outcome.report);
+            Some(evaluate_regrade_consistency(&first, &second))
+        } else {
+            let first = extract_grade_outcomes_from_report(&incumbent_outcome.report);
+            let second = extract_grade_outcomes_from_report(&incumbent_outcome.report);
+            (!first.is_empty()).then(|| evaluate_regrade_consistency(&first, &second))
+        };
+        if let Some(ref rg) = baseline_regrade
+            && !rg.passed
+        {
+            let mut report = json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "verdict": VERDICT_ESCALATE_STEP_BACK,
+                "exitCode": EXIT_ESCALATE_STEP_BACK,
+                "maxRounds": max_rounds,
+                "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+                "priorRoundsUsed": prior_rounds_used,
+                "roundsExecuted": 0,
+                "cumulativeRoundsUsed": prior_rounds_used,
+                "paidLlmCalls": 0,
+                "patchAllowed": false,
+                "nextAction": REASON_GRADER_INCONSISTENT,
+                "benchmarkPath": seal.benchmark_path.display().to_string(),
+                "benchmarkSha256": seal.digest_sha256,
+                "baselineScore": baseline_score,
+                "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+                "incumbentSkillPath": incumbent_path.display().to_string(),
+                "incumbent": incumbent_outcome.report,
+                "regradeConsistency": rg.to_json(),
+                "rounds": rounds_history,
+            });
+            attach_saturation(&mut report, baseline_score);
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                &incumbent_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            ));
+        }
         let mut holdout_verdict = None;
         let mut holdout_passed = true;
         if let Some(ref hseal) = holdout_seal {
             match verify_and_evaluate_holdout(&incumbent_path, hseal, min_holdout_cases) {
-                Ok((hv, ok)) => {
+                Ok((hv, ok, _score)) => {
                     holdout_verdict = Some(hv);
                     holdout_passed = ok;
                 }
@@ -737,6 +874,19 @@ where
                 "rounds": rounds_history,
             })
         };
+        if let Some(ref rg) = baseline_regrade
+            && let Some(obj) = report.as_object_mut()
+        {
+            obj.insert("regradeConsistency".to_string(), rg.to_json());
+        }
+        attach_saturation(
+            &mut report,
+            incumbent_outcome
+                .report
+                .get("score")
+                .and_then(Value::as_f64)
+                .unwrap_or(baseline_score),
+        );
         attach_holdout_verdict(&mut report, holdout_verdict);
         return Ok(report);
     }
@@ -847,6 +997,11 @@ where
 
     let mut spent_usd = 0.0_f64;
     let bounded_limit = max_rounds.min(remaining_rounds);
+    let mut consecutive_stalls = 0usize;
+    let mut saw_infra_noise_in_stall = false;
+    let mut saw_grader_inconsistent_in_stall = false;
+    let mut saw_saturation_in_stall = false;
+    let mut saw_stale_model_prior_flag = false;
 
     for round_number in 1..=bounded_limit {
         if let Err(err) = verify_benchmark_seal(&seal) {
@@ -1100,6 +1255,36 @@ where
             reason = cp.reason.to_string();
         }
 
+        let regrade_verdict = if let Some(grader) = regrader.as_mut() {
+            let first = grader(0, &candidate_outcome.report);
+            let second = grader(1, &candidate_outcome.report);
+            Some(evaluate_regrade_consistency(&first, &second))
+        } else {
+            let first = extract_grade_outcomes_from_report(&candidate_outcome.report);
+            let second = extract_grade_outcomes_from_report(&candidate_outcome.report);
+            (!first.is_empty()).then(|| evaluate_regrade_consistency(&first, &second))
+        };
+        let regrade_passed = regrade_verdict.as_ref().is_none_or(|rg| rg.passed);
+        if let Some(ref rg) = regrade_verdict
+            && !rg.passed
+        {
+            improved = false;
+            reason = rg.reason.to_string();
+        }
+
+        let infra_noise = classify_trace_outcomes(candidate_traces);
+        let has_infra_noise = infra_noise.infra_noise_count > 0;
+        let stale_prior_flag = extract_stale_model_prior_flag(candidate_traces);
+        if has_infra_noise && !improved && reason.starts_with("no_strict_score_improvement") {
+            reason = BUCKET_INFRA_NOISE.to_string();
+        }
+
+        let failure_bucket = if has_infra_noise {
+            BUCKET_INFRA_NOISE
+        } else {
+            BUCKET_MODEL_QUALITY
+        };
+
         let mut round_entry = json!({
             "round": round_number,
             "cumulativeRound": prior_rounds_used + round_number,
@@ -1110,9 +1295,12 @@ where
             "scoreDelta": round_decimals(score_delta, 4),
             "decision": if improved { "keep" } else { "discard" },
             "reason": reason,
+            "failureBucket": failure_bucket,
+            "shouldMutateSkill": !has_infra_noise && regrade_passed,
             "candidatePassed": candidate_outcome.report.get("passed").cloned().unwrap_or(json!(false)),
             "taxonomySummary": candidate_outcome.report.get("taxonomySummary").cloned().unwrap_or(Value::Null),
         });
+        let cand_saturated = attach_saturation(&mut round_entry, cand_score);
         if let Some(obj) = round_entry.as_object_mut() {
             if let Some(ref nf) = noise_floor_verdict {
                 obj.insert("noiseFloor".to_string(), nf.to_json());
@@ -1120,6 +1308,28 @@ where
             if let Some(ref cp) = cost_parity_verdict {
                 obj.insert("costParity".to_string(), cp.to_json());
             }
+            if let Some(ref rg) = regrade_verdict {
+                obj.insert("regradeConsistency".to_string(), rg.to_json());
+            }
+            if has_infra_noise {
+                obj.insert("infraNoise".to_string(), infra_noise.to_json());
+            }
+            if cand_saturated {
+                obj.insert("shouldMutateSkill".to_string(), json!(false));
+            }
+        }
+        if improved {
+            consecutive_stalls = 0;
+            saw_infra_noise_in_stall = false;
+            saw_grader_inconsistent_in_stall = false;
+            saw_saturation_in_stall = false;
+            saw_stale_model_prior_flag = false;
+        } else {
+            consecutive_stalls += 1;
+            saw_infra_noise_in_stall |= has_infra_noise;
+            saw_grader_inconsistent_in_stall |= !regrade_passed;
+            saw_saturation_in_stall |= cand_saturated;
+            saw_stale_model_prior_flag |= stale_prior_flag;
         }
         rounds_history.push(round_entry);
 
@@ -1137,9 +1347,51 @@ where
             {
                 let mut holdout_verdict = None;
                 let mut holdout_passed = true;
+                let mut overfit_verdict = None;
+                let cand_train_score = incumbent_outcome
+                    .report
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 if let Some(ref hseal) = holdout_seal {
+                    if baseline_holdout_score.is_none() {
+                        match verify_and_evaluate_holdout(
+                            &initial_incumbent_path,
+                            hseal,
+                            min_holdout_cases,
+                        ) {
+                            Ok((_hv, _ok, base_h)) => baseline_holdout_score = base_h,
+                            Err(err) => {
+                                let mut report = tampered_report(
+                                    &incumbent_path,
+                                    &hseal.holdout_dir,
+                                    &err,
+                                    &rounds_history,
+                                    max_rounds,
+                                    prior_rounds_used,
+                                );
+                                attach_holdout_verdict(
+                                    &mut report,
+                                    Some(holdout_verdict_from_error(
+                                        &hseal.holdout_dir,
+                                        &HoldoutValidationError::Tampered(err),
+                                        min_holdout_cases,
+                                    )),
+                                );
+                                return Ok(report);
+                            }
+                        }
+                    }
                     match verify_and_evaluate_holdout(&incumbent_path, hseal, min_holdout_cases) {
-                        Ok((hv, ok)) => {
+                        Ok((hv, ok, cand_h)) => {
+                            if let (Some(base_h), Some(cand_h)) = (baseline_holdout_score, cand_h) {
+                                overfit_verdict = Some(evaluate_overfit(
+                                    baseline_score,
+                                    cand_train_score,
+                                    base_h,
+                                    cand_h,
+                                ));
+                            }
                             holdout_verdict = Some(hv);
                             holdout_passed = ok;
                         }
@@ -1163,6 +1415,32 @@ where
                             return Ok(report);
                         }
                     }
+                }
+                if let Some(ref ov) = overfit_verdict
+                    && ov.should_revert
+                {
+                    let cumulative_now = prior_rounds_used + rounds_history.len();
+                    write_ledger_rounds_used(
+                        config.ledger_path.as_deref(),
+                        &skill_id,
+                        &seal.digest_sha256,
+                        cumulative_now,
+                        VERDICT_REVERTED_OVERFIT,
+                    )?;
+                    let report = reverted_overfit_report(RevertedOverfitReport {
+                        seal: &seal,
+                        initial_incumbent_path: &initial_incumbent_path,
+                        initial_incumbent_report: &initial_incumbent_report,
+                        baseline_score,
+                        candidate_train_score: cand_train_score,
+                        overfit_json: ov.to_json(),
+                        holdout_verdict: holdout_verdict.unwrap_or(Value::Null),
+                        rounds_history: &rounds_history,
+                        max_rounds,
+                        prior_rounds_used,
+                        spent_usd,
+                    });
+                    return Ok(report);
                 }
                 let cumulative_now = prior_rounds_used + rounds_history.len();
                 let (verdict, exit_code) = if holdout_passed {
@@ -1203,7 +1481,109 @@ where
                         json!("holdout_failed_do_not_promote"),
                     );
                 }
+                if let Some(ref ov) = overfit_verdict
+                    && let Some(obj) = report.as_object_mut()
+                {
+                    obj.insert("overfitVerdict".to_string(), ov.to_json());
+                }
+                attach_saturation(&mut report, cand_train_score);
                 attach_holdout_verdict(&mut report, holdout_verdict);
+                return Ok(report);
+            }
+        }
+    }
+
+    let final_train_score = incumbent_outcome
+        .report
+        .get("score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let stall_diagnosis = classify_stall_root_causes(&StallSignals {
+        consecutive_stalls,
+        has_infra_noise: saw_infra_noise_in_stall,
+        saturated: saw_saturation_in_stall
+            || evaluate_saturation(final_train_score, None).saturated,
+        grader_inconsistent: saw_grader_inconsistent_in_stall,
+        stale_model_prior_detected: saw_stale_model_prior_flag,
+        non_edit_stall_threshold: DEFAULT_STALL_THRESHOLD,
+    });
+    if let Some(ref hseal) = holdout_seal
+        && final_train_score > baseline_score
+    {
+        if baseline_holdout_score.is_none() {
+            match verify_and_evaluate_holdout(&initial_incumbent_path, hseal, min_holdout_cases) {
+                Ok((_hv, _ok, base_h)) => baseline_holdout_score = base_h,
+                Err(err) => {
+                    let mut report = tampered_report(
+                        &incumbent_path,
+                        &hseal.holdout_dir,
+                        &err,
+                        &rounds_history,
+                        max_rounds,
+                        prior_rounds_used,
+                    );
+                    attach_holdout_verdict(
+                        &mut report,
+                        Some(holdout_verdict_from_error(
+                            &hseal.holdout_dir,
+                            &HoldoutValidationError::Tampered(err),
+                            min_holdout_cases,
+                        )),
+                    );
+                    return Ok(report);
+                }
+            }
+        }
+        match verify_and_evaluate_holdout(&incumbent_path, hseal, min_holdout_cases) {
+            Ok((hv, _ok, cand_h)) => {
+                if let (Some(base_h), Some(cand_h)) = (baseline_holdout_score, cand_h) {
+                    let ov = evaluate_overfit(baseline_score, final_train_score, base_h, cand_h);
+                    if ov.should_revert {
+                        let cumulative_final = prior_rounds_used + rounds_history.len();
+                        write_ledger_rounds_used(
+                            config.ledger_path.as_deref(),
+                            &skill_id,
+                            &seal.digest_sha256,
+                            cumulative_final,
+                            VERDICT_REVERTED_OVERFIT,
+                        )?;
+                        let mut report = reverted_overfit_report(RevertedOverfitReport {
+                            seal: &seal,
+                            initial_incumbent_path: &initial_incumbent_path,
+                            initial_incumbent_report: &initial_incumbent_report,
+                            baseline_score,
+                            candidate_train_score: final_train_score,
+                            overfit_json: ov.to_json(),
+                            holdout_verdict: hv,
+                            rounds_history: &rounds_history,
+                            max_rounds,
+                            prior_rounds_used,
+                            spent_usd,
+                        });
+                        if let Some(obj) = report.as_object_mut() {
+                            obj.insert("stallDiagnosis".to_string(), stall_diagnosis.to_json());
+                        }
+                        return Ok(report);
+                    }
+                }
+            }
+            Err(err) => {
+                let mut report = tampered_report(
+                    &incumbent_path,
+                    &hseal.holdout_dir,
+                    &err,
+                    &rounds_history,
+                    max_rounds,
+                    prior_rounds_used,
+                );
+                attach_holdout_verdict(
+                    &mut report,
+                    Some(holdout_verdict_from_error(
+                        &hseal.holdout_dir,
+                        &HoldoutValidationError::Tampered(err),
+                        min_holdout_cases,
+                    )),
+                );
                 return Ok(report);
             }
         }
@@ -1217,7 +1597,7 @@ where
         cumulative_final,
         VERDICT_ESCALATE_STEP_BACK,
     )?;
-    let report = json!({
+    let mut report = json!({
         "schemaVersion": SCHEMA_VERSION,
         "verdict": VERDICT_ESCALATE_STEP_BACK,
         "exitCode": EXIT_ESCALATE_STEP_BACK,
@@ -1236,8 +1616,10 @@ where
         "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
         "incumbentSkillPath": incumbent_path.display().to_string(),
         "incumbent": incumbent_outcome.report,
+        "stallDiagnosis": stall_diagnosis.to_json(),
         "rounds": rounds_history,
     });
+    attach_saturation(&mut report, final_train_score);
     Ok(finalize_non_pass_with_holdout(
         report,
         &incumbent_path,

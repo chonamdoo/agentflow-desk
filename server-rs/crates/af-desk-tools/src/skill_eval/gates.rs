@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -6,10 +6,16 @@ use serde_json::{Value, json};
 use crate::eval_golden::round_decimals;
 
 use super::constants::{
-    DEFAULT_MAX_COST_RATIO, DEFAULT_NOISE_FLOOR_MULTIPLIER, REASON_BELOW_NOISE_FLOOR,
+    BUCKET_INFRA_NOISE, BUCKET_MODEL_QUALITY, DEFAULT_MAX_COST_RATIO,
+    DEFAULT_NOISE_FLOOR_MULTIPLIER, DEFAULT_STALL_THRESHOLD, REASON_BELOW_NOISE_FLOOR,
     REASON_COST_PARITY_DATA_MISSING, REASON_COST_PARITY_EXCEEDED, REASON_COST_PARITY_INVALID_INPUT,
-    REASON_COST_PARITY_OK, REASON_NOISE_FLOOR_INSUFFICIENT_TRIALS,
-    REASON_NOISE_FLOOR_INVALID_INPUT, REASON_NOISE_FLOOR_OK,
+    REASON_COST_PARITY_OK, REASON_GRADER_CONSISTENT, REASON_GRADER_EMPTY,
+    REASON_GRADER_INCONSISTENT, REASON_NOISE_FLOOR_INSUFFICIENT_TRIALS,
+    REASON_NOISE_FLOOR_INVALID_INPUT, REASON_NOISE_FLOOR_OK, REASON_OVERFIT_INVALID_INPUT,
+    REASON_OVERFIT_NONE, REASON_OVERFIT_REVERTED, RECOMMENDATION_SHIFT_TO_COST_LATENCY,
+    SATURATION_PASS_RATE_THRESHOLD, STALL_ROOT_CAUSE_GRADER_INCONSISTENT,
+    STALL_ROOT_CAUSE_INFRA_NOISE, STALL_ROOT_CAUSE_SATURATION, STALL_ROOT_CAUSE_STALE_MODEL_PRIOR,
+    VERDICT_PASS, VERDICT_REVERTED_OVERFIT, WARNING_SATURATED_SHIFT_TO_COST_LATENCY,
 };
 
 const FLOAT_EPS: f64 = 1e-9;
@@ -714,4 +720,537 @@ pub fn evaluate_noise_floor(
         baseline_stats,
         candidate_stats,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeOutcome {
+    pub case_id: String,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegradeConsistencyVerdict {
+    pub enforced: bool,
+    pub passed: bool,
+    pub reason: &'static str,
+    pub total_cases: usize,
+    pub agreed_cases: usize,
+    pub disagreed_cases: usize,
+    pub consistency_rate: f64,
+    pub disagreed_case_ids: Vec<String>,
+}
+
+impl RegradeConsistencyVerdict {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "enforced": self.enforced,
+            "passed": self.passed,
+            "reason": self.reason,
+            "totalCases": self.total_cases,
+            "agreedCases": self.agreed_cases,
+            "disagreedCases": self.disagreed_cases,
+            "consistencyRate": round_decimals(self.consistency_rate, 6),
+            "disagreedCaseIds": self.disagreed_case_ids,
+        })
+    }
+}
+
+fn index_grade_outcomes(outcomes: &[GradeOutcome]) -> (BTreeMap<&str, bool>, BTreeSet<&str>) {
+    let mut map: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut conflicts: BTreeSet<&str> = BTreeSet::new();
+    for entry in outcomes {
+        let key = entry.case_id.as_str();
+        if let Some(&prev) = map.get(key) {
+            if prev != entry.passed {
+                conflicts.insert(key);
+            }
+        } else {
+            map.insert(key, entry.passed);
+        }
+    }
+    (map, conflicts)
+}
+
+pub fn evaluate_regrade_consistency(
+    first_pass: &[GradeOutcome],
+    second_pass: &[GradeOutcome],
+) -> RegradeConsistencyVerdict {
+    let (first_map, first_conflicts) = index_grade_outcomes(first_pass);
+    let (second_map, second_conflicts) = index_grade_outcomes(second_pass);
+    let mut all_ids: BTreeSet<&str> = BTreeSet::new();
+    all_ids.extend(first_map.keys().copied());
+    all_ids.extend(second_map.keys().copied());
+    if all_ids.is_empty() {
+        return RegradeConsistencyVerdict {
+            enforced: true,
+            passed: false,
+            reason: REASON_GRADER_EMPTY,
+            total_cases: 0,
+            agreed_cases: 0,
+            disagreed_cases: 0,
+            consistency_rate: 0.0,
+            disagreed_case_ids: Vec::new(),
+        };
+    }
+    let mut agreed_cases = 0usize;
+    let mut disagreed_case_ids = Vec::new();
+    for case_id in &all_ids {
+        let has_conflict = first_conflicts.contains(case_id) || second_conflicts.contains(case_id);
+        let agreed = !has_conflict
+            && match (first_map.get(case_id), second_map.get(case_id)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+        if agreed {
+            agreed_cases += 1;
+        } else {
+            disagreed_case_ids.push((*case_id).to_string());
+        }
+    }
+    let total_cases = all_ids.len();
+    let disagreed_cases = disagreed_case_ids.len();
+    let consistency_rate = agreed_cases as f64 / total_cases as f64;
+    let passed = disagreed_cases == 0;
+    RegradeConsistencyVerdict {
+        enforced: true,
+        passed,
+        reason: if passed {
+            REASON_GRADER_CONSISTENT
+        } else {
+            REASON_GRADER_INCONSISTENT
+        },
+        total_cases,
+        agreed_cases,
+        disagreed_cases,
+        consistency_rate,
+        disagreed_case_ids,
+    }
+}
+
+pub fn run_regrade_check<T, G>(items: &[T], mut grader: G) -> RegradeConsistencyVerdict
+where
+    G: FnMut(usize, &T) -> GradeOutcome,
+{
+    let first_pass: Vec<GradeOutcome> = items.iter().map(|item| grader(0, item)).collect();
+    let second_pass: Vec<GradeOutcome> = items.iter().map(|item| grader(1, item)).collect();
+    evaluate_regrade_consistency(&first_pass, &second_pass)
+}
+
+pub fn extract_grade_outcomes_from_report(report: &Value) -> Vec<GradeOutcome> {
+    let Some(checks) = report.get("checks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    checks
+        .iter()
+        .map(|entry| {
+            let case_id = entry.get("caseId").and_then(Value::as_str).unwrap_or("");
+            let check_id = entry.get("checkId").and_then(Value::as_str).unwrap_or("");
+            let passed = entry
+                .get("passed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            GradeOutcome {
+                case_id: format!("{case_id}::{check_id}"),
+                passed,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeBucket {
+    ModelQuality,
+    InfraNoise,
+}
+
+impl OutcomeBucket {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelQuality => BUCKET_MODEL_QUALITY,
+            Self::InfraNoise => BUCKET_INFRA_NOISE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeClassification {
+    pub case_id: String,
+    pub status: String,
+    pub bucket: OutcomeBucket,
+    pub is_infra_noise: bool,
+}
+
+impl OutcomeClassification {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "caseId": self.case_id,
+            "status": self.status,
+            "bucket": self.bucket.as_str(),
+            "isInfraNoise": self.is_infra_noise,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfraNoiseSummary {
+    pub total_outcomes: usize,
+    pub infra_noise_count: usize,
+    pub model_quality_count: usize,
+    pub timeout_count: usize,
+    pub truncated_count: usize,
+    pub infra_noise_rate: f64,
+    pub classifications: Vec<OutcomeClassification>,
+    pub infra_noise_case_ids: Vec<String>,
+}
+
+impl InfraNoiseSummary {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "totalOutcomes": self.total_outcomes,
+            "infraNoiseCount": self.infra_noise_count,
+            "modelQualityCount": self.model_quality_count,
+            "timeoutCount": self.timeout_count,
+            "truncatedCount": self.truncated_count,
+            "infraNoiseRate": round_decimals(self.infra_noise_rate, 6),
+            "infraNoiseCaseIds": self.infra_noise_case_ids,
+            "classifications": self.classifications.iter().map(OutcomeClassification::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn is_timeout_status(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "timeout" | "timed_out" | "timeout_error" | "deadline_exceeded"
+    )
+}
+
+fn is_truncated_status(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "truncated" | "output_truncated" | "context_truncated" | "length_truncated" | "max_tokens"
+    )
+}
+
+pub fn is_infra_noise_status(status: &str) -> bool {
+    let normalized = status.trim().to_ascii_lowercase();
+    is_timeout_status(&normalized)
+        || is_truncated_status(&normalized)
+        || normalized == BUCKET_INFRA_NOISE
+}
+
+pub fn classify_outcome_status(case_id: &str, status: &str) -> OutcomeClassification {
+    let normalized = status.trim().to_ascii_lowercase();
+    let is_infra_noise = is_infra_noise_status(&normalized);
+    OutcomeClassification {
+        case_id: case_id.to_string(),
+        status: normalized,
+        bucket: if is_infra_noise {
+            OutcomeBucket::InfraNoise
+        } else {
+            OutcomeBucket::ModelQuality
+        },
+        is_infra_noise,
+    }
+}
+
+fn detect_case_status(case_obj: &Value) -> Option<String> {
+    let bool_true = |key: &str| case_obj.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if bool_true("timedOut") || bool_true("timed_out") || bool_true("timeout") {
+        return Some("timeout".to_string());
+    }
+    if bool_true("truncated") {
+        return Some("truncated".to_string());
+    }
+    for key in [
+        "status",
+        "outcome",
+        "finishReason",
+        "finish_reason",
+        "stopReason",
+        "stop_reason",
+    ] {
+        if let Some(raw) = case_obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+pub fn classify_trace_outcomes(traces: Option<&Value>) -> InfraNoiseSummary {
+    let mut classifications = Vec::new();
+    if let Some(doc) = traces {
+        if let Some(cases) = doc.get("cases").and_then(Value::as_object) {
+            let mut keys: Vec<&str> = cases.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for case_id in keys {
+                if let Some(case_val) = cases.get(case_id)
+                    && let Some(status) = detect_case_status(case_val)
+                {
+                    classifications.push(classify_outcome_status(case_id, &status));
+                }
+            }
+        }
+        if let Some(outcomes) = doc.get("outcomes").and_then(Value::as_array) {
+            for (idx, item) in outcomes.iter().enumerate() {
+                let fallback_id = format!("outcome-{idx}");
+                let case_id = item
+                    .get("caseId")
+                    .or_else(|| item.get("case_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&fallback_id);
+                if let Some(status) = detect_case_status(item) {
+                    classifications.push(classify_outcome_status(case_id, &status));
+                }
+            }
+        }
+    }
+    let mut timeout_count = 0usize;
+    let mut truncated_count = 0usize;
+    let mut infra_noise_case_set = BTreeSet::new();
+    let mut infra_noise_count = 0usize;
+    for item in &classifications {
+        if is_timeout_status(&item.status) {
+            timeout_count += 1;
+        } else if is_truncated_status(&item.status) {
+            truncated_count += 1;
+        }
+        if item.is_infra_noise {
+            infra_noise_count += 1;
+            infra_noise_case_set.insert(item.case_id.clone());
+        }
+    }
+    let total_outcomes = classifications.len();
+    let model_quality_count = total_outcomes.saturating_sub(infra_noise_count);
+    let infra_noise_rate = if total_outcomes > 0 {
+        infra_noise_count as f64 / total_outcomes as f64
+    } else {
+        0.0
+    };
+    InfraNoiseSummary {
+        total_outcomes,
+        infra_noise_count,
+        model_quality_count,
+        timeout_count,
+        truncated_count,
+        infra_noise_rate,
+        classifications,
+        infra_noise_case_ids: infra_noise_case_set.into_iter().collect(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaturationVerdict {
+    pub saturated: bool,
+    pub pass_rate: f64,
+    pub threshold: f64,
+    pub warning: Option<&'static str>,
+    pub recommendation: Option<&'static str>,
+}
+
+impl SaturationVerdict {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "saturated": self.saturated,
+            "passRate": self.pass_rate.is_finite().then(|| round_decimals(self.pass_rate, 6)),
+            "threshold": self.threshold.is_finite().then(|| round_decimals(self.threshold, 6)),
+            "warning": self.warning,
+            "recommendation": self.recommendation,
+        })
+    }
+}
+
+pub fn evaluate_saturation(pass_rate: f64, threshold: Option<f64>) -> SaturationVerdict {
+    let thresh = threshold.unwrap_or(SATURATION_PASS_RATE_THRESHOLD);
+    let saturated = pass_rate.is_finite()
+        && thresh.is_finite()
+        && thresh >= 0.0
+        && pass_rate + FLOAT_EPS >= thresh;
+    SaturationVerdict {
+        saturated,
+        pass_rate,
+        threshold: thresh,
+        warning: saturated.then_some(WARNING_SATURATED_SHIFT_TO_COST_LATENCY),
+        recommendation: saturated.then_some(RECOMMENDATION_SHIFT_TO_COST_LATENCY),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverfitVerdict {
+    pub enforced: bool,
+    pub overfit: bool,
+    pub should_revert: bool,
+    pub verdict: &'static str,
+    pub reason: &'static str,
+    pub train_baseline_score: f64,
+    pub train_candidate_score: f64,
+    pub train_delta: f64,
+    pub holdout_baseline_score: f64,
+    pub holdout_candidate_score: f64,
+    pub holdout_delta: f64,
+}
+
+impl OverfitVerdict {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "enforced": self.enforced,
+            "overfit": self.overfit,
+            "shouldRevert": self.should_revert,
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "trainBaselineScore": self.train_baseline_score.is_finite().then(|| round_decimals(self.train_baseline_score, 6)),
+            "trainCandidateScore": self.train_candidate_score.is_finite().then(|| round_decimals(self.train_candidate_score, 6)),
+            "trainDelta": self.train_delta.is_finite().then(|| round_decimals(self.train_delta, 6)),
+            "holdoutBaselineScore": self.holdout_baseline_score.is_finite().then(|| round_decimals(self.holdout_baseline_score, 6)),
+            "holdoutCandidateScore": self.holdout_candidate_score.is_finite().then(|| round_decimals(self.holdout_candidate_score, 6)),
+            "holdoutDelta": self.holdout_delta.is_finite().then(|| round_decimals(self.holdout_delta, 6)),
+        })
+    }
+}
+
+pub fn evaluate_overfit(
+    train_baseline_score: f64,
+    train_candidate_score: f64,
+    holdout_baseline_score: f64,
+    holdout_candidate_score: f64,
+) -> OverfitVerdict {
+    if !train_baseline_score.is_finite()
+        || !train_candidate_score.is_finite()
+        || !holdout_baseline_score.is_finite()
+        || !holdout_candidate_score.is_finite()
+    {
+        return OverfitVerdict {
+            enforced: true,
+            overfit: false,
+            should_revert: true,
+            verdict: VERDICT_REVERTED_OVERFIT,
+            reason: REASON_OVERFIT_INVALID_INPUT,
+            train_baseline_score,
+            train_candidate_score,
+            train_delta: f64::NAN,
+            holdout_baseline_score,
+            holdout_candidate_score,
+            holdout_delta: f64::NAN,
+        };
+    }
+    let train_delta = train_candidate_score - train_baseline_score;
+    let holdout_delta = holdout_candidate_score - holdout_baseline_score;
+    let overfit = train_delta > FLOAT_EPS && holdout_delta <= FLOAT_EPS;
+    OverfitVerdict {
+        enforced: true,
+        overfit,
+        should_revert: overfit,
+        verdict: if overfit {
+            VERDICT_REVERTED_OVERFIT
+        } else {
+            VERDICT_PASS
+        },
+        reason: if overfit {
+            REASON_OVERFIT_REVERTED
+        } else {
+            REASON_OVERFIT_NONE
+        },
+        train_baseline_score,
+        train_candidate_score,
+        train_delta,
+        holdout_baseline_score,
+        holdout_candidate_score,
+        holdout_delta,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StallSignals {
+    pub consecutive_stalls: usize,
+    pub has_infra_noise: bool,
+    pub saturated: bool,
+    pub grader_inconsistent: bool,
+    pub stale_model_prior_detected: bool,
+    pub non_edit_stall_threshold: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StallDiagnosis {
+    pub stalled: bool,
+    pub consecutive_stalls: usize,
+    pub root_causes: Vec<&'static str>,
+    pub primary_root_cause: &'static str,
+    pub summary: String,
+}
+
+impl StallDiagnosis {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "stalled": self.stalled,
+            "consecutiveStalls": self.consecutive_stalls,
+            "rootCauses": self.root_causes,
+            "primaryRootCause": self.primary_root_cause,
+            "summary": self.summary,
+        })
+    }
+}
+
+pub fn extract_stale_model_prior_flag(traces: Option<&Value>) -> bool {
+    let Some(doc) = traces else {
+        return false;
+    };
+    let flag_in = |obj: &Value| {
+        obj.get("staleModelPrior")
+            .or_else(|| obj.get("stale_model_prior"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    doc.get("metrics").is_some_and(flag_in) || flag_in(doc)
+}
+
+pub fn classify_stall_root_causes(signals: &StallSignals) -> StallDiagnosis {
+    let threshold = if signals.non_edit_stall_threshold == 0 {
+        DEFAULT_STALL_THRESHOLD
+    } else {
+        signals.non_edit_stall_threshold
+    };
+    if signals.consecutive_stalls < threshold {
+        return StallDiagnosis {
+            stalled: false,
+            consecutive_stalls: signals.consecutive_stalls,
+            root_causes: Vec::new(),
+            primary_root_cause: "none",
+            summary: "not_stalled".to_string(),
+        };
+    }
+    let mut root_causes = Vec::new();
+    if signals.grader_inconsistent {
+        root_causes.push(STALL_ROOT_CAUSE_GRADER_INCONSISTENT);
+    }
+    if signals.has_infra_noise {
+        root_causes.push(STALL_ROOT_CAUSE_INFRA_NOISE);
+    }
+    if signals.saturated {
+        root_causes.push(STALL_ROOT_CAUSE_SATURATION);
+    }
+    if signals.stale_model_prior_detected || root_causes.is_empty() {
+        root_causes.push(STALL_ROOT_CAUSE_STALE_MODEL_PRIOR);
+    }
+    let primary_root_cause = root_causes[0];
+    let summary = format!(
+        "stalled_after_{}_rounds:{}",
+        signals.consecutive_stalls,
+        root_causes.join(",")
+    );
+    StallDiagnosis {
+        stalled: true,
+        consecutive_stalls: signals.consecutive_stalls,
+        root_causes,
+        primary_root_cause,
+        summary,
+    }
 }

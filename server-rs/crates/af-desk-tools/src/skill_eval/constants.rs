@@ -12,6 +12,7 @@ pub const EXIT_ESCALATE_STEP_BACK: i32 = 3;
 pub const EXIT_ARCH_OR_CI_GAP: i32 = 4;
 pub const EXIT_BENCHMARK_TAMPERED: i32 = 5;
 pub const EXIT_BUDGET_EXCEEDED: i32 = 6;
+pub const EXIT_REVERTED_OVERFIT: i32 = 7;
 
 pub const SIGNAL_TRIGGER_MISS: &str = "trigger_miss";
 pub const SIGNAL_CONTRACT_VIOLATION: &str = "contract_violation";
@@ -42,6 +43,7 @@ pub const VERDICT_ESCALATE_STEP_BACK: &str = "escalate_step_back";
 pub const VERDICT_BLOCKED_ARCH_GAP: &str = "blocked_arch_or_ci_gap";
 pub const VERDICT_BENCHMARK_TAMPERED: &str = "benchmark_tampered";
 pub const VERDICT_BUDGET_EXCEEDED: &str = "budget_exceeded";
+pub const VERDICT_REVERTED_OVERFIT: &str = "reverted_overfit";
 
 pub const MIN_DESCRIPTION_CHARS: usize = 24;
 pub const MAX_DESCRIPTION_CHARS: usize = 1024;
@@ -52,6 +54,8 @@ pub const MAX_SKILL_MD_LINES: usize = 600;
 pub const DEFAULT_MAX_COST_RATIO: f64 = 1.10;
 pub const DEFAULT_NOISE_FLOOR_MULTIPLIER: f64 = 1.0;
 pub const DEFAULT_MIN_HOLDOUT_CASES: usize = 10;
+pub const DEFAULT_STALL_THRESHOLD: usize = 2;
+pub const SATURATION_PASS_RATE_THRESHOLD: f64 = 0.95;
 
 pub const REASON_COST_PARITY_OK: &str = "within_cost_parity";
 pub const REASON_COST_PARITY_EXCEEDED: &str = "cost_parity_exceeded";
@@ -61,3 +65,22 @@ pub const REASON_NOISE_FLOOR_OK: &str = "above_noise_floor";
 pub const REASON_BELOW_NOISE_FLOOR: &str = "below_noise_floor";
 pub const REASON_NOISE_FLOOR_INSUFFICIENT_TRIALS: &str = "noise_floor_insufficient_trials";
 pub const REASON_NOISE_FLOOR_INVALID_INPUT: &str = "noise_floor_invalid_input";
+
+pub const REASON_GRADER_CONSISTENT: &str = "grader_consistent";
+pub const REASON_GRADER_INCONSISTENT: &str = "grader_inconsistent";
+pub const REASON_GRADER_EMPTY: &str = "grader_empty";
+
+pub const BUCKET_INFRA_NOISE: &str = "infra_noise";
+pub const BUCKET_MODEL_QUALITY: &str = "model_quality";
+
+pub const WARNING_SATURATED_SHIFT_TO_COST_LATENCY: &str = "saturated_shift_to_cost_latency";
+pub const RECOMMENDATION_SHIFT_TO_COST_LATENCY: &str = "shift_optimization_to_cost_and_latency";
+
+pub const REASON_OVERFIT_NONE: &str = "no_overfit_detected";
+pub const REASON_OVERFIT_REVERTED: &str = "reverted_overfit";
+pub const REASON_OVERFIT_INVALID_INPUT: &str = "overfit_invalid_input";
+
+pub const STALL_ROOT_CAUSE_GRADER_INCONSISTENT: &str = "grader_inconsistent";
+pub const STALL_ROOT_CAUSE_INFRA_NOISE: &str = "infra_noise";
+pub const STALL_ROOT_CAUSE_SATURATION: &str = "saturation";
+pub const STALL_ROOT_CAUSE_STALE_MODEL_PRIOR: &str = "stale_model_prior";
