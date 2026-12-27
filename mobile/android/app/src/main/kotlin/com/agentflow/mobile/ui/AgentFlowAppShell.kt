@@ -1337,6 +1337,7 @@ fun AgentFlowAppShell(
                                 projectSessionViewModel.openSideChat(prefill)
                             },
                             onCloseSideChat = projectSessionViewModel::closeSideChat,
+                            onInsertSideAnswer = projectSessionViewModel::insertSideAnswerIntoParent,
                             onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,
                             onSelectSideChat = projectSessionViewModel::selectSideChat,
                             onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,

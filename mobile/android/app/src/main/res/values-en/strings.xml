@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_check_off">Not checked</string>
+    <string name="update_check_unconfigured">This server does not check for updates.</string>
+    <string name="tool_output_hidden">Output hidden because it may contain secrets.</string>
+</resources>

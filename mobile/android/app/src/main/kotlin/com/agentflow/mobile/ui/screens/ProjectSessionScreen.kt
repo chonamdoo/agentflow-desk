@@ -42,10 +42,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.SideEffect
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
@@ -208,6 +210,7 @@ fun ProjectSessionScreen(
     onSelectSideChat: (String) -> Unit = {},
     onNewSideChatQuestion: () -> Unit = {},
     onSendSideChat: () -> Unit = {},
+    onInsertSideAnswer: (String) -> Unit = {},
     followupsEnabled: Boolean = true,
     followupsSendOnClick: Boolean = false,
     onSendFollowup: ((String) -> Unit)? = null,
@@ -582,6 +585,7 @@ fun ProjectSessionScreen(
                             },
                         )
                     }
+                    state.messages[index].toolCalls.forEach { SessionToolCallCard(it) }
                 }
             }
             if (state.activeTodoPlan != null) {
@@ -954,7 +958,8 @@ fun ProjectSessionScreen(
                     val allowed = block as? com.agentflow.mobile.core.model.GenUiGateResult.Allowed
                         ?: return@any false
                     allowed.isOpen && (
-                        allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.FORM ||
+                        allowed.payload.composed?.buttons?.isNotEmpty() == true ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.FORM ||
                             allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.SELECT_LIST ||
                             allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.TOGGLE_GROUP
                         )
@@ -1115,6 +1120,9 @@ fun ProjectSessionScreen(
                 onNewQuestion = onNewSideChatQuestion,
                 onSend = onSendSideChat,
                 onDismiss = onCloseSideChat,
+                onInsertIntoParent = onInsertSideAnswer.takeIf {
+                    canSendRole && session != null && !session.isArchived && !state.isDeleted
+                },
             )
         }
         if (state.recall.isSearchSheetOpen) {
@@ -1208,6 +1216,16 @@ internal fun SessionMessageRow(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
+                message.sideChatDelivery?.let { delivery ->
+                    Text(
+                        text = if (delivery.title.isEmpty()) "사이드 챗에서 온 말" else "사이드 챗에서 온 말 · ${delivery.title}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("side_chat_delivery_${message.messageId}"),
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .widthIn(max = AgentFlowComponentSize.composerPanel)
@@ -1446,6 +1464,17 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
     val isFinished = allowed != null && !allowed.isOpen
     val enabled = selectable && onSubmit != null && !isFinished
     val selected = allowed?.payload?.options?.firstOrNull { it.id == selectedId }
+    if (allowed != null && allowed.kind == GenUiAllowedKind.COMPOSED) {
+        val active = onSubmit != null && allowed.isOpen
+        val uriHandler = LocalUriHandler.current
+        GenUiFrame(
+            result = allowed,
+            modifier = Modifier.hidesScrollToEnd(active),
+            onComposedReply = onSubmit.takeIf { active },
+            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+        )
+        return
+    }
     GenUiFrame(
         result = block,
         selectedOptionId = selected?.id,

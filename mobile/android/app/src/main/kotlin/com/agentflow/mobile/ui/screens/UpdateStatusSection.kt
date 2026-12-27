@@ -11,7 +11,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -188,6 +190,8 @@ private fun ServerUpdateCard(
     val status: ServerDeskUpdateStatus? = overview.serverUpdate
     val healthyCache = overview.serverHealthyCache
     val loadError: String? = overview.serverUpdateError
+    val checkUnconfigured = status?.checkConfigured == false && loadError.isNullOrBlank()
+    val notCheckedLabel = stringResource(R.string.update_check_off)
     val failedWithBlankCurrent = status != null &&
         (status.phase == ServerUpdatePhase.FAILED || !status.installError.isNullOrBlank()) &&
         status.currentVersion.isBlank()
@@ -217,6 +221,7 @@ private fun ServerUpdateCard(
                 status?.phase == ServerUpdatePhase.INSTALLING -> "설치 중" to StatusTone.NEEDS
                 status?.phase == ServerUpdatePhase.INSTALLED -> "설치 완료" to StatusTone.NEEDS
                 status?.phase == ServerUpdatePhase.RESTARTING -> "재시작 중" to StatusTone.NEEDS
+                status?.checkConfigured == false -> notCheckedLabel to StatusTone.IDLE
                 status?.effectiveUpdateAvailable == true -> "새 버전 있음" to StatusTone.NEEDS
                 status?.checkEnabled == false -> "확인 꺼짐" to StatusTone.IDLE
                 !status?.checkError.isNullOrBlank() -> "확인 오류" to StatusTone.FAILED
@@ -256,6 +261,7 @@ private fun ServerUpdateCard(
             KeyValueRow(
                 "최신 판 확인",
                 when {
+                    !s.checkConfigured -> notCheckedLabel
                     !s.checkEnabled -> "꺼짐 (${s.mode.labelKo})"
                     !latestVersion.isNullOrBlank() -> latestVersion
                     !s.checkError.isNullOrBlank() -> "확인 실패"
@@ -281,6 +287,14 @@ private fun ServerUpdateCard(
                     body = s.installError ?: "설치 또는 검증에 실패했습니다.",
                     tone = NoticeTone.DANGER,
                     modifier = Modifier.testTag("update-server-failed-unpreserved"),
+                )
+            }
+            if (!s.checkConfigured) {
+                Text(
+                    text = stringResource(R.string.update_check_unconfigured),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier.testTag("update-server-unconfigured"),
                 )
             }
             s.checkError?.let { err ->
@@ -314,15 +328,17 @@ private fun ServerUpdateCard(
             )
         }
 
-        SecondaryActionButton(
-            label = if (isRefreshing) "업데이트 확인 중" else "업데이트 상태 다시 확인",
-            onClick = onRefreshUpdates,
-            enabled = !isRefreshing,
-            icon = DsIcons.Retry,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("update-refresh-check-btn"),
-        )
+        if (!checkUnconfigured) {
+            SecondaryActionButton(
+                label = if (isRefreshing) "업데이트 확인 중" else "업데이트 상태 다시 확인",
+                onClick = onRefreshUpdates,
+                enabled = !isRefreshing,
+                icon = DsIcons.Retry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("update-refresh-check-btn"),
+            )
+        }
     }
 }
 

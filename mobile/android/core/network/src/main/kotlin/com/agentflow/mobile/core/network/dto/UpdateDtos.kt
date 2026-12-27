@@ -42,6 +42,7 @@ data class ServerUpdateStatusDto(
     val canRollback: Boolean = false,
     val warning: String? = null,
     val cliUpdateSummary: List<MobileCliUpdateSummaryItemDto>? = null,
+    val checkConfigured: Boolean = true,
 )
 
 @Serializable

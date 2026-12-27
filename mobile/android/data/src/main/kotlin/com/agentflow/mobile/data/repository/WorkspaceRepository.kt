@@ -21,6 +21,8 @@ import com.agentflow.mobile.domain.repository.CommandEvent
 import com.agentflow.mobile.domain.repository.DeskGeneralSettings
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.domain.repository.DeliveryAction
+import com.agentflow.mobile.data.mapper.DeliveryMapper
 import com.agentflow.mobile.domain.repository.Workspace
 import dagger.Lazy
 import kotlinx.serialization.json.intOrNull
@@ -88,6 +90,81 @@ class WorkspaceRepository @Inject constructor(
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(unarchiveFailureMessage(code(), errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }))
+    }
+
+    private fun <T> Response<T>.delivered(): T {
+        if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
+        if (code() == 401) throw UnauthorizedSessionException()
+        val raw = errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }
+        throw Rejected(DeliveryMapper.refusalMessage(code(), raw))
+    }
+
+    override suspend fun codingFlows(host: HostProfile, project: String) = request(host) { binding ->
+        DeliveryMapper.codingFlows(api.compositions(binding, project).delivered())
+    }
+
+    override suspend fun saveCodingFlow(
+        host: HostProfile,
+        project: String,
+        id: String,
+        yaml: String,
+        expectedSha256: String?,
+    ) = request(host, write = true) { binding ->
+        val body = buildJsonObject {
+            put("project", project)
+            put("yaml", yaml)
+            put("expectedSha256", expectedSha256)
+        }
+        api.saveComposition(binding, id, body).delivered()
+        Unit
+    }
+
+    override suspend fun startCodingFlow(
+        host: HostProfile,
+        project: String,
+        title: String,
+        task: String,
+        selector: String,
+        requestId: String,
+    ) = request(host, write = true) { binding ->
+        val body = buildJsonObject {
+            put("project", project)
+            put("title", title)
+            put("task", task)
+            put("composition", selector)
+            put("requestId", requestId)
+        }
+        DeliveryMapper.startRefusal(api.startRun(binding, body).delivered())?.let { throw Rejected(it) }
+        Unit
+    }
+
+    override suspend fun pullRequests(host: HostProfile, project: String) = request(host) { binding ->
+        DeliveryMapper.pullRequests(api.pullRequests(binding, project, "open").delivered())
+    }
+
+    override suspend fun pullRequest(host: HostProfile, project: String, id: String) = request(host) { binding ->
+        DeliveryMapper.pullRequest(api.pullRequest(binding, id, project).delivered())
+            ?: throw Rejected("PR 정보를 확인할 수 없습니다. 목록을 새로 고치세요.")
+    }
+
+    override suspend fun deliver(host: HostProfile, action: DeliveryAction) = request(host, write = true) { binding ->
+        when (action) {
+            is DeliveryAction.Commit ->
+                api.commit(binding, action.session, buildJsonObject { put("message", action.message) }).delivered()
+            is DeliveryAction.Push -> api.push(binding, action.session, buildJsonObject {}).delivered()
+            is DeliveryAction.SyncPullRequests ->
+                api.syncPullRequests(binding, action.project, buildJsonObject {}).delivered()
+            is DeliveryAction.Merge -> api.mergePullRequest(
+                binding,
+                action.pullRequest,
+                buildJsonObject {
+                    put("method", "squash")
+                    put("sha", action.headSha)
+                    put("projectId", action.project)
+                },
+            ).delivered()
+        }
+        Unit
     }
 
     override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =

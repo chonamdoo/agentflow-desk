@@ -114,6 +114,9 @@ object A2UiSurfaceReader {
             A2UiReadResult.Invalid
         }
 
+    fun surface(content: JsonObject, blockId: String): A2UiSurface? =
+        (read(content, blockId) as? A2UiReadResult.Ready)?.surface
+
     fun check(content: JsonObject, submissionId: String?, session: Boolean = false): A2UiSurfaceCheck? {
         val ready = when (val read = read(content, submissionId.orEmpty())) {
             A2UiReadResult.Absent -> return null
