@@ -175,6 +175,12 @@ private enum CheckpointsLoadState: Equatable {
     case failed(String)
 }
 
+private struct InspectorNotice: Equatable {
+    let title: String
+    let message: String
+    let isFailure: Bool
+}
+
 private struct ProjectScratchpad: View {
     let note: String
     @State var draft: String
@@ -187,6 +193,7 @@ private struct ProjectScratchpad: View {
     @State private var loadState: PromoteLoadState = .loading
     @State private var activePromoteTarget: SessionPromoteTarget?
     @State private var promoteGeneration = 0
+    @State private var lastPromoteProfileKey: String?
     @State private var promoteNoticeTitle: String?
     @State private var promoteNoticeDetail: String?
     @State private var promoteFailed = false
@@ -195,7 +202,8 @@ private struct ProjectScratchpad: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDisconnected = isExpired || connection.state.activeProfile == nil || connection.state.health?.ok == false
         let requestScope = HostDraftScope(connection.state)
-        let taskKey = "\(connection.state.activeProfile?.id ?? "")|\(connection.state.pairedGeneration)|\(isDisconnected)"
+        let profileKey = "\(connection.state.activeProfile?.id ?? "")|\(connection.state.pairedGeneration)"
+        let taskKey = "\(profileKey)|\(isDisconnected)"
         NaraSheet(
             title: "생각 정리",
             onClose: { dismiss() },
@@ -314,17 +322,26 @@ private struct ProjectScratchpad: View {
         }
         .interactiveDismissDisabled(note != draft)
         .task(id: taskKey) {
-            promoteGeneration &+= 1
-            activePromoteTarget = nil
+            if lastPromoteProfileKey != profileKey {
+                lastPromoteProfileKey = profileKey
+                promoteGeneration &+= 1
+                activePromoteTarget = nil
+                selectedSessionId = nil
+            }
             loadState = .loading
-            selectedSessionId = nil
             guard !isDisconnected, let client = connection.state.workspace else { return }
             let capturedScope = HostDraftScope(connection.state)
+            let capturedSelected = selectedSessionId
             do {
                 let context = try await client.sessionPromoteContext()
                 guard !Task.isCancelled, capturedScope == HostDraftScope(connection.state) else { return }
                 loadState = .ready(capabilities: context.capabilities, sessions: context.everydaySessions)
-                selectedSessionId = context.everydaySessions.first?.id
+                if let capturedSelected,
+                   context.everydaySessions.contains(where: { $0.id == capturedSelected }) {
+                    selectedSessionId = capturedSelected
+                } else {
+                    selectedSessionId = context.everydaySessions.first?.id
+                }
             } catch {
                 guard !Task.isCancelled, capturedScope == HostDraftScope(connection.state) else { return }
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
@@ -446,9 +463,7 @@ private struct ProjectSessionInspector: View {
     @State private var commitMessage = ""
     @State private var stageAll = true
     @State private var gitBusy = false
-    @State private var gitNotice: String?
-    @State private var gitNoticeTitle: String?
-    @State private var gitIsFailure = false
+    @State private var gitNotice: InspectorNotice?
     @State private var linkedPr: GitHubPrSummary?
     @State private var projectPrs: [GitHubPrSummary] = []
     @State private var prDiffTarget: GitHubPrSummary?
@@ -461,6 +476,7 @@ private struct ProjectSessionInspector: View {
     @State private var checkpointsState: CheckpointsLoadState = .loading
     @State private var pendingRestoreCheckpoint: SessionCheckpoint?
     @State private var restoreGeneration = 0
+    @State private var lastRestoreScopeKey: String?
 
     var body: some View {
         let sessions = project.sessions.filter { $0.projectId == project.id && !$0.isArchived }
@@ -471,6 +487,7 @@ private struct ProjectSessionInspector: View {
             scope: DirectoryScope(connection.state), projectID: project.id, session: session,
             active: phase == .active && connection.state.health?.ok != false, revision: revision
         )
+        let isInspectorDisconnected = !request.active || request.scope.profile == nil
         NaraSheet(title: "Diff · PR", onClose: { dismiss() }) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 SectionHeading(text: "Git · 터미널")
@@ -529,13 +546,12 @@ private struct ProjectSessionInspector: View {
                             }
                             if let gitNotice {
                                 NaraNote(
-                                    message: gitNoticeTitle ?? (gitIsFailure ? "Git 오류" : "Git 완료"),
-                                    reason: gitNotice,
-                                    tone: gitIsFailure ? .failed : .neutral,
+                                    message: gitNotice.title,
+                                    reason: gitNotice.message,
+                                    tone: gitNotice.isFailure ? .failed : .neutral,
                                     actionTitle: "닫기",
                                     onAction: {
                                         self.gitNotice = nil
-                                        self.gitNoticeTitle = nil
                                     }
                                 )
                                 .accessibilityIdentifier("project-git-notice")
@@ -544,7 +560,7 @@ private struct ProjectSessionInspector: View {
                             checkpointRestoreSection(
                                 session: session,
                                 scope: scope,
-                                isDisconnected: !request.active || request.scope.profile == nil
+                                isDisconnected: isInspectorDisconnected
                             )
                             NaraNote(
                                 message: "PR 생성 안내",
@@ -580,7 +596,11 @@ private struct ProjectSessionInspector: View {
             sessionCapabilities = nil
             capabilitiesFailed = false
             checkpointsState = .loading
-            restoreGeneration &+= 1
+            let restoreScopeKey = "\(request.scope.profile ?? "")|\(request.scope.generation)|\(session?.id ?? "")"
+            if lastRestoreScopeKey != restoreScopeKey {
+                lastRestoreScopeKey = restoreScopeKey
+                restoreGeneration &+= 1
+            }
             guard request.active, let session, let client = connection.state.workspace,
                   request.scope == DirectoryScope(connection.state) else { return }
             do {
@@ -803,9 +823,11 @@ private struct ProjectSessionInspector: View {
     ) {
         guard checkpoint.sessionId == activeSessionId,
               let targetSession = sessions.first(where: { $0.id == checkpoint.sessionId }) else {
-            gitIsFailure = true
-            gitNoticeTitle = "복구 오류"
-            gitNotice = "선택한 대화가 바뀌어 되돌리기를 취소했어요. 다시 확인해 주세요."
+            gitNotice = InspectorNotice(
+                title: "복구 오류",
+                message: "선택한 대화가 바뀌어 되돌리기를 취소했어요. 다시 확인해 주세요.",
+                isFailure: true
+            )
             return
         }
         if let refusal = SessionRestoreGate.blockReasonKo(
@@ -814,22 +836,18 @@ private struct ProjectSessionInspector: View {
             isDisconnected: isDisconnected,
             session: targetSession
         ) {
-            gitIsFailure = true
-            gitNoticeTitle = "복구 오류"
-            gitNotice = refusal
+            gitNotice = InspectorNotice(title: "복구 오류", message: refusal, isFailure: true)
             return
         }
         restoreGeneration &+= 1
         let capturedGeneration = restoreGeneration
         let capturedSessionId = checkpoint.sessionId
+        let capturedProfileId = connection.state.activeProfile?.id
         gitBusy = true
         gitNotice = nil
-        gitNoticeTitle = nil
         Task {
             defer {
-                if restoreGeneration == capturedGeneration {
-                    gitBusy = false
-                }
+                gitBusy = false
             }
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
@@ -839,19 +857,25 @@ private struct ProjectSessionInspector: View {
                 )
                 guard !Task.isCancelled,
                       restoreGeneration == capturedGeneration,
+                      capturedProfileId == connection.state.activeProfile?.id,
                       requestScope == DirectoryScope(connection.state),
                       (selected ?? sessions.first?.id) == capturedSessionId else { return }
-                gitIsFailure = false
-                gitNoticeTitle = "복구 완료"
-                gitNotice = SessionRestoreGate.successMessageKo(for: outcome)
+                gitNotice = InspectorNotice(
+                    title: "복구 완료",
+                    message: SessionRestoreGate.successMessageKo(for: outcome),
+                    isFailure: false
+                )
                 revision += 1
             } catch {
                 guard !Task.isCancelled,
                       restoreGeneration == capturedGeneration,
+                      capturedProfileId == connection.state.activeProfile?.id,
                       requestScope == DirectoryScope(connection.state) else { return }
-                gitIsFailure = true
-                gitNoticeTitle = "복구 오류"
-                gitNotice = SessionRestoreGate.errorMessageKo(for: error)
+                gitNotice = InspectorNotice(
+                    title: "복구 오류",
+                    message: SessionRestoreGate.errorMessageKo(for: error),
+                    isFailure: true
+                )
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }
@@ -889,8 +913,7 @@ private struct ProjectSessionInspector: View {
                             if canMutateGit && pr.isOpen {
                                 Button("병합") {
                                     if let refusal = SessionGitActionGate.mergeRefusalKo(scope: scope, pr: pr) {
-                                        gitIsFailure = true
-                                        gitNotice = refusal
+                                        gitNotice = InspectorNotice(title: "Git 오류", message: refusal, isFailure: true)
                                     } else {
                                         pendingMergePr = pr
                                     }
@@ -923,8 +946,7 @@ private struct ProjectSessionInspector: View {
 
     private func mergePr(_ pr: GitHubPrSummary, scope: MobileScope?) {
         if let refusal = SessionGitActionGate.mergeRefusalKo(scope: scope, pr: pr) {
-            gitIsFailure = true
-            gitNotice = refusal
+            gitNotice = InspectorNotice(title: "Git 오류", message: refusal, isFailure: true)
             return
         }
         guard let sha = pr.headSha?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty else {
@@ -942,16 +964,19 @@ private struct ProjectSessionInspector: View {
                     method: "squash",
                     sha: sha
                 )
-                gitIsFailure = false
-                if let mergeSha = outcome.sha, !mergeSha.isEmpty {
-                    gitNotice = "PR #\(pr.number) 병합 완료 (\(String(mergeSha.prefix(7))))"
+                let message = if let mergeSha = outcome.sha, !mergeSha.isEmpty {
+                    "PR #\(pr.number) 병합 완료 (\(String(mergeSha.prefix(7))))"
                 } else {
-                    gitNotice = "PR #\(pr.number) 병합 완료"
+                    "PR #\(pr.number) 병합 완료"
                 }
+                gitNotice = InspectorNotice(title: "Git 완료", message: message, isFailure: false)
                 revision += 1
             } catch {
-                gitIsFailure = true
-                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
+                gitNotice = InspectorNotice(
+                    title: "Git 오류",
+                    message: SessionGitActionGate.errorMessageKo(for: error),
+                    isFailure: true
+                )
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }
@@ -960,8 +985,7 @@ private struct ProjectSessionInspector: View {
     private func commitGit(sessionId: String, scope: MobileScope?) {
         let trimmed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         if let refusal = SessionGitActionGate.commitRefusalKo(scope: scope, message: trimmed) {
-            gitIsFailure = true
-            gitNotice = refusal
+            gitNotice = InspectorNotice(title: "Git 오류", message: refusal, isFailure: true)
             return
         }
         gitBusy = true
@@ -975,13 +999,19 @@ private struct ProjectSessionInspector: View {
                     request: SessionGitCommitRequest(message: trimmed, stageAll: stageAll)
                 )
                 commitMessage = ""
-                gitIsFailure = false
                 let shortSha = String(outcome.sha.prefix(7))
-                gitNotice = shortSha.isEmpty ? "커밋을 완료했습니다." : "커밋 완료 (\(shortSha))"
+                gitNotice = InspectorNotice(
+                    title: "Git 완료",
+                    message: shortSha.isEmpty ? "커밋을 완료했습니다." : "커밋 완료 (\(shortSha))",
+                    isFailure: false
+                )
                 revision += 1
             } catch {
-                gitIsFailure = true
-                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
+                gitNotice = InspectorNotice(
+                    title: "Git 오류",
+                    message: SessionGitActionGate.errorMessageKo(for: error),
+                    isFailure: true
+                )
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }
@@ -989,8 +1019,7 @@ private struct ProjectSessionInspector: View {
 
     private func pushGit(sessionId: String, branch: String?, scope: MobileScope?) {
         if let refusal = SessionGitActionGate.pushRefusalKo(scope: scope, branch: branch) {
-            gitIsFailure = true
-            gitNotice = refusal
+            gitNotice = InspectorNotice(title: "Git 오류", message: refusal, isFailure: true)
             return
         }
         gitBusy = true
@@ -1003,16 +1032,19 @@ private struct ProjectSessionInspector: View {
                     sessionId: sessionId,
                     request: SessionGitPushRequest(remote: "origin", branch: branch)
                 )
-                gitIsFailure = false
-                if let pushedBranch = outcome.branch, !pushedBranch.isEmpty {
-                    gitNotice = "\(outcome.remote)/\(pushedBranch) 푸시 완료"
+                let message = if let pushedBranch = outcome.branch, !pushedBranch.isEmpty {
+                    "\(outcome.remote)/\(pushedBranch) 푸시 완료"
                 } else {
-                    gitNotice = "\(outcome.remote) 푸시 완료"
+                    "\(outcome.remote) 푸시 완료"
                 }
+                gitNotice = InspectorNotice(title: "Git 완료", message: message, isFailure: false)
                 revision += 1
             } catch {
-                gitIsFailure = true
-                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
+                gitNotice = InspectorNotice(
+                    title: "Git 오류",
+                    message: SessionGitActionGate.errorMessageKo(for: error),
+                    isFailure: true
+                )
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }

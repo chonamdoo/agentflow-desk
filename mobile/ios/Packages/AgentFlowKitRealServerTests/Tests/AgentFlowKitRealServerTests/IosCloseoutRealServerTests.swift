@@ -346,7 +346,10 @@ final class IosCloseoutRealServerTests: XCTestCase {
             XCTAssertFalse(queuedAfter.isEmpty)
             XCTAssertTrue(queuedAfter.contains(where: { $0.text == "보관 뒤 남을 말" }))
             let banner = QueuedMessageUnarchiveNotice.archiveBannerKo(sessionTitle: "Queue Archive", messages: queuedAfter)
-            XCTAssertTrue(banner.contains("보관을 해제했어요."))
+            XCTAssertEqual(
+                banner,
+                "Queue Archive 대화의 보관을 해제했어요. 기다리는 말 \(queuedAfter.count)개는 자동으로 보내지 않아요. 하나씩 보내거나 지울 수 있어요."
+            )
 
             let detailAfter = try await stdRepo.fetchSessionDetail(sessionId: sessionId)
             XCTAssertFalse(detailAfter.messages.contains(where: { $0.role == .assistant && $0.content.contains("보관 뒤 남을 말") }))
