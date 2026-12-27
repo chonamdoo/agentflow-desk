@@ -263,6 +263,7 @@ public enum DeskRealtimeFrameParser {
             case subagentUpdated(DeskSessionEvent)
             case followupsUpdated(DeskSessionEvent)
             case autonomyUpdated(DeskSessionEvent)
+            case failover(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -346,6 +347,11 @@ public enum DeskRealtimeFrameParser {
                     continue
                 }
                 signals.append(.deleted(.deleted(sessionId: sessionId)))
+            case "provider.failover":
+                guard let event = envelope.payload?.objectValue.map(failoverNotification),
+                      event.isSessionScoped, event.targetId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                signals.append(.failover(.failover(sessionId: sessionId, event: event)))
             case "agent.item.started", "agent.item.updated":
                 if CompletionCheckMapper.isChangeEvent(envelope.payload?.objectValue, sessionId: sessionId) {
                     if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
@@ -396,7 +402,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .failover(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {
@@ -406,7 +412,7 @@ public enum DeskRealtimeFrameParser {
             case .resyncSignal:
                 if !hasExplicitTerminal && !hasNonActiveSessionUpdate && !emittedResync {
                     emittedResync = true
-                    output.append(.resync(sessionId: sessionId))
+                    output.append(.changed(sessionId: sessionId))
                 }
             }
         }
@@ -500,6 +506,24 @@ public enum DeskRealtimeFrameParser {
         }
     }
 
+    private static func failoverNotification(from obj: [String: JsonValue]) -> ProviderFailoverNotification {
+        let from = obj["from"]?.objectValue, to = obj["to"]?.objectValue
+        func text(_ source: [String: JsonValue]?, _ keys: String...) -> String? {
+            keys.lazy
+                .compactMap { source?[$0]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        }
+        return ProviderFailoverNotification(
+            scope: text(obj, "scope") ?? "", reason: text(obj, "reason") ?? "",
+            fromProvider: text(from, "provider") ?? "",
+            fromAccountLabel: text(from, "accountLabel", "accountId"),
+            toProvider: text(to, "provider"),
+            toAccountLabel: text(to, "accountLabel", "accountId"),
+            resetsAt: text(obj, "resetsAt"), targetId: text(obj, "targetId") ?? "",
+            projectId: text(obj, "projectId"), title: text(obj, "title"), body: text(obj, "body")
+        )
+    }
+
     public static func parseAccountFailoverEvents(from data: Data) -> [DeskFailoverRealtimeEvent] {
         let decoder = JSONDecoder()
         let envelopes: [WsEventEnvelope]
@@ -514,16 +538,7 @@ public enum DeskRealtimeFrameParser {
             guard let obj = envelope.payload?.objectValue else { return nil }
             switch envelope.type {
             case "provider.failover":
-                let fromObj = obj["from"]?.objectValue, toObj = obj["to"]?.objectValue
-                return .failover(ProviderFailoverNotification(
-                    scope: obj["scope"]?.stringValue ?? "", reason: obj["reason"]?.stringValue ?? "",
-                    fromProvider: fromObj?["provider"]?.stringValue ?? "",
-                    fromAccountLabel: fromObj?["accountLabel"]?.stringValue ?? fromObj?["accountId"]?.stringValue,
-                    toProvider: toObj?["provider"]?.stringValue,
-                    toAccountLabel: toObj?["accountLabel"]?.stringValue ?? toObj?["accountId"]?.stringValue,
-                    resetsAt: obj["resetsAt"]?.stringValue, targetId: obj["targetId"]?.stringValue ?? "",
-                    projectId: obj["projectId"]?.stringValue, title: obj["title"]?.stringValue, body: obj["body"]?.stringValue
-                ))
+                return .failover(failoverNotification(from: obj))
             case "provider.limit_reached":
                 return .limitReached(ProviderLimitReachedNotice(
                     sessionId: obj["sessionId"]?.stringValue ?? "", projectId: obj["projectId"]?.stringValue,

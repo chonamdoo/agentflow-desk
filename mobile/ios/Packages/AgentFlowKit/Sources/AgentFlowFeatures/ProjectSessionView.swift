@@ -874,6 +874,7 @@ public struct ProjectSessionView: View {
         }
         .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
+            store.send(.clearFailoverNotice)
             guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
@@ -918,6 +919,11 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .changed:
+            store.send(.realtimeChanged)
+            onRefresh?()
+        case .failover(let eventSessionId, let event):
+            store.send(.realtimeFailover(sessionId: eventSessionId, event: event))
         case .deleted(let eventSessionId):
             store.send(.realtimeDeleted(sessionId: eventSessionId))
         case .subagentUpdated(let eventSessionId, let subagent):
@@ -1048,6 +1054,8 @@ public struct ProjectSessionView: View {
             messageIds: regularMessages.filter { $0.turnState.isSent }.map(\.id),
             isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
         )
+        let failover = state.sessionId == sessionId ? state.failoverNotice : nil
+        let failoverAnchor = failover.flatMap { notice in regularMessages.last { $0.id == notice.anchorMessageId }?.id }
         questionCards(after: nil, state: state, isConnected: !disconnected)
         CompletionCheckList(entries: completionChecks.leading)
         ForEach(regularMessages) { message in
@@ -1067,8 +1075,10 @@ public struct ProjectSessionView: View {
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
+            if let failover, message.id == failoverAnchor { SessionFailoverLine(event: failover.event) }
         }
         CompletionCheckList(entries: completionChecks.trailing)
+        if let failover, failoverAnchor == nil { SessionFailoverLine(event: failover.event) }
         if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"

@@ -78,20 +78,31 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     isolationStatus: envelope.status?.isolationStatus,
                     failureClass: envelope.status?.failureClass,
                     lastCheckedAt: envelope.status?.lastCheckedAt,
-                    providerName: providers.name(for: provider)
+                    providerName: providers.name(for: provider),
+                    authState: envelope.status?.authState
                 )
             }
             let multiAccountAvailable = snapshot.capabilities?.items?["providers.multi_account_login"]?.state == "available"
             return AccountFailoverSnapshot(
-                policies: [:],
+                policies: Self.byProvider(settingsDto.providers?.accountFailover, in: providers).mapValues(\.domain),
                 accounts: accounts,
                 allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false,
                 multiAccountLoginAvailable: multiAccountAvailable,
                 providerCapabilities: providerCapabilities,
                 providers: providers,
-                allowAccountManagement: accountsDto.mobileAllowAccountManagement ?? false
+                allowAccountManagement: accountsDto.mobileAllowAccountManagement ?? false,
+                accountCapabilitiesByProvider: Self.byProvider(accountsDto.accountCapabilitiesByProvider, in: providers)
             )
         }
+    }
+
+    private static func byProvider<Value>(_ raw: [String: Value]?, in providers: ProviderDirectory) -> [ProviderId: Value] {
+        var result: [ProviderId: Value] = [:]
+        for (key, value) in raw ?? [:] {
+            guard let id = providers.id(for: key), id == ProviderId(key) else { continue }
+            result[id] = value
+        }
+        return result
     }
 
     public func patchPolicy(

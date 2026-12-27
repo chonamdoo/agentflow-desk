@@ -306,7 +306,7 @@ final class SubagentStopControlTests: XCTestCase {
         }
         XCTAssertEqual(completedChild.status, .stopped)
         XCTAssertNil(completedChild.effectiveControlId)
-        XCTAssertEqual(completedEvents[1], .resync(sessionId: "sess-live"))
+        XCTAssertEqual(completedEvents[1], .changed(sessionId: "sess-live"))
     }
 
     func testReducerClearsControlsOnDisconnectReconnectBackgroundAndConnectionChange() {

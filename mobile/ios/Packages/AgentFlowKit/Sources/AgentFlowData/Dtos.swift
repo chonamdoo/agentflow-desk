@@ -3109,6 +3109,31 @@ public struct BotChatMessagesResponseDTO: Decodable, Sendable {
 public struct ProviderAccountFailoverPolicyDTO: Codable, Sendable {
     public let autoSwitchOnLimit: Bool?
     public let backupAccountIds: [String]?
+    public let ownerAutoRotate: Bool?
+    public let proactiveSwitchRemainingPct: Int?
+
+    public init(autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) {
+        self.autoSwitchOnLimit = autoSwitchOnLimit
+        self.backupAccountIds = backupAccountIds
+        self.ownerAutoRotate = nil
+        self.proactiveSwitchRemainingPct = nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        self.autoSwitchOnLimit = try? container?.decodeIfPresent(Bool.self, forKey: .autoSwitchOnLimit)
+        self.backupAccountIds = try? container?.decodeIfPresent([String].self, forKey: .backupAccountIds)
+        self.ownerAutoRotate = try? container?.decodeIfPresent(Bool.self, forKey: .ownerAutoRotate)
+        self.proactiveSwitchRemainingPct = try? container?.decodeIfPresent(Int.self, forKey: .proactiveSwitchRemainingPct)
+    }
+
+    var domain: ProviderFailoverPolicyData {
+        ProviderFailoverPolicyData(
+            backupAccountIds: backupAccountIds ?? [],
+            ownerAutoRotate: ownerAutoRotate ?? false,
+            proactiveSwitchRemainingPct: proactiveSwitchRemainingPct
+        )
+    }
 }
 
 public struct ProvidersSettingsDTO: Codable, Sendable {
@@ -3221,6 +3246,7 @@ public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {
 public struct ProviderAccountsResponseDTO: Decodable, Sendable {
     public let accounts: [ProviderAccountEnvelopeDTO]?
     public let providerCapabilities: [String: ProviderAccountCapabilities]?
+    public let accountCapabilitiesByProvider: [String: ProviderAccountCapabilities]?
     public let providerDisplayNames: [String: String]?
     public let mobileAllowAccountManagement: Bool?
 }
