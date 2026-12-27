@@ -2187,7 +2187,13 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         || ctx.tx.is_closed();
                     if cancelled {
                         if let Some(mut server) = restarted.managed_server.take() {
-                            let _ = tokio::task::spawn_blocking(move || server.shutdown()).await;
+                            if server.is_adopted() {
+                                let _ = tokio::task::spawn_blocking(move || server.leave_running())
+                                    .await;
+                            } else {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || server.shutdown()).await;
+                            }
                         }
                         return;
                     }

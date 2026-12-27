@@ -457,16 +457,51 @@ impl World {
         let Some(pid) = lock["pid"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
             return;
         };
-        self.record_owned_process(&self.owned_servers, pid);
+        self.record_owned_server(pid);
     }
 
-    fn record_owned_process(&self, slot: &RefCell<Vec<(u32, String)>>, pid: u32) {
-        let home = self.root.display().to_string();
-        if let Some(proc_info) = processes()
-            .into_iter()
-            .find(|p| p.pid == pid && !p.zombie && p.command.contains(&home))
-        {
-            let mut list = slot.borrow_mut();
+    fn record_owned_server(&self, pid: u32) {
+        let home = self.home().display().to_string();
+        let root = self.root.display().to_string();
+        let self_pid = std::process::id();
+        let parent_pid = own_parent_pid();
+        if let Some(proc_info) = processes().into_iter().find(|p| {
+            p.pid == pid
+                && p.pid > 1
+                && p.pid != self_pid
+                && parent_pid.is_some_and(|parent| p.pid != parent)
+                && !p.zombie
+                && (p.command.contains(&home) || p.command.contains(&root))
+                && p.command.contains("af-desk-server")
+        }) {
+            let mut list = self.owned_servers.borrow_mut();
+            if !list.iter().any(|(existing, _)| *existing == pid) {
+                list.push((pid, proc_info.start_time));
+            }
+        }
+    }
+
+    fn record_owned_worker(&self, pid: u32) {
+        let bin_dir = self.path("bin").display().to_string();
+        let server_pids: Vec<u32> = self
+            .owned_servers
+            .borrow()
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
+        let self_pid = std::process::id();
+        let parent_pid = own_parent_pid();
+        if let Some(proc_info) = processes().into_iter().find(|p| {
+            let owned_parent = p.ppid == self_pid || server_pids.contains(&p.ppid);
+            p.pid == pid
+                && p.pid > 1
+                && p.pid != self_pid
+                && parent_pid.is_some_and(|parent| p.pid != parent)
+                && !p.zombie
+                && owned_parent
+                && p.command.contains(&bin_dir)
+        }) {
+            let mut list = self.owned_workers.borrow_mut();
             if !list.iter().any(|(existing, _)| *existing == pid) {
                 list.push((pid, proc_info.start_time));
             }
@@ -561,7 +596,7 @@ impl World {
         let raw = fs::read_to_string(self.home().join("server.json")).expect("server.json");
         let lock: Value = serde_json::from_str(&raw).expect("server.json body");
         let pid = u32::try_from(lock["pid"].as_u64().expect("server pid")).expect("pid range");
-        self.record_owned_process(&self.owned_servers, pid);
+        self.record_owned_server(pid);
         Server {
             pid,
             port: u16::try_from(lock["port"].as_u64().expect("server port")).expect("port range"),
@@ -597,7 +632,7 @@ impl World {
         });
         let pids = self.worker_pids(worker);
         for &pid in &pids {
-            self.record_owned_process(&self.owned_workers, pid);
+            self.record_owned_worker(pid);
         }
         pids[0]
     }
@@ -684,6 +719,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        self.record_server_if_present();
         if thread::panicking() {
             eprintln!("app log of {}:\n{}", self.root.display(), self.app_log());
         }
@@ -694,28 +730,34 @@ impl Drop for World {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let tracked: Vec<(u32, String)> = self
-            .owned_workers
-            .borrow()
-            .iter()
-            .chain(self.owned_servers.borrow().iter())
-            .cloned()
-            .collect();
+        let tracked_workers: Vec<(u32, String)> = self.owned_workers.borrow().clone();
+        let tracked_servers: Vec<(u32, String)> = self.owned_servers.borrow().clone();
+        let bin_dir = self.path("bin").display().to_string();
         let root = self.root.display().to_string();
         for _ in 0..20 {
             let live = processes();
-            let mine: Vec<u32> = tracked
-                .iter()
-                .filter(|(pid, start_time)| {
-                    live.iter().any(|process| {
-                        process.pid == *pid
-                            && !process.zombie
-                            && process.start_time == *start_time
-                            && process.command.contains(&root)
-                    })
-                })
-                .map(|(pid, _)| *pid)
-                .collect();
+            let mut mine = Vec::new();
+            for (pid, start_time) in &tracked_workers {
+                if live.iter().any(|process| {
+                    process.pid == *pid
+                        && !process.zombie
+                        && process.start_time == *start_time
+                        && process.command.contains(&bin_dir)
+                }) {
+                    mine.push(*pid);
+                }
+            }
+            for (pid, start_time) in &tracked_servers {
+                if live.iter().any(|process| {
+                    process.pid == *pid
+                        && !process.zombie
+                        && process.start_time == *start_time
+                        && process.command.contains(&root)
+                        && process.command.contains("af-desk-server")
+                }) {
+                    mine.push(*pid);
+                }
+            }
             if mine.is_empty() {
                 break;
             }
@@ -1254,6 +1296,7 @@ fn closing_or_quitting_leaves_a_remote_server_running() {
 
 struct Process {
     pid: u32,
+    ppid: u32,
     zombie: bool,
     start_time: String,
     command: String,
@@ -1261,7 +1304,9 @@ struct Process {
 
 fn processes() -> Vec<Process> {
     let listing = Command::new("ps")
-        .args(["-axww", "-o", "pid=,stat=,lstart=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,stat=,lstart=,command="])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
         .expect("list processes");
     String::from_utf8_lossy(&listing.stdout)
@@ -1269,6 +1314,7 @@ fn processes() -> Vec<Process> {
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
             let zombie = fields.next()?.starts_with('Z');
             let start_time = (0..5)
                 .map(|_| fields.next())
@@ -1276,6 +1322,7 @@ fn processes() -> Vec<Process> {
                 .join(" ");
             Some(Process {
                 pid,
+                ppid,
                 zombie,
                 start_time,
                 command: fields.collect::<Vec<_>>().join(" "),
@@ -1293,6 +1340,8 @@ fn is_alive(pid: u32) -> bool {
 fn own_parent_pid() -> Option<u32> {
     let out = Command::new("ps")
         .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1302,7 +1351,10 @@ fn own_parent_pid() -> Option<u32> {
 }
 
 fn signal(name: &str, pid: u32) {
-    if pid <= 1 || pid == std::process::id() || own_parent_pid() == Some(pid) {
+    let Some(parent_pid) = own_parent_pid() else {
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() || pid == parent_pid {
         return;
     }
     let _ = Command::new("/bin/kill")

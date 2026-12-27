@@ -489,7 +489,7 @@ pub fn record_desktop_backend(
     if is_protected_pid(pid) {
         return Ok(None);
     }
-    let Some(identity) = inspect_process(pid) else {
+    let Some(identity) = try_inspect_process(pid)? else {
         return Ok(None);
     };
     let record = DesktopBackendRecord {

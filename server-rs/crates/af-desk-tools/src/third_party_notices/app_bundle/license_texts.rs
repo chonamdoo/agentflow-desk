@@ -309,7 +309,11 @@ fn read_normalized(path: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::json;
 
@@ -317,24 +321,86 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "af-license-texts-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    struct TempRoot {
+        path: PathBuf,
+        #[cfg(unix)]
+        id: (u64, u64),
+    }
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+            for _ in 0..32 {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let nonce = RandomState::new().hash_one((
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed),
+                    nanos,
+                ));
+                let candidate = base.join(format!(
+                    "af-license-texts-{label}-{}-{nanos:x}-{nonce:x}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        let meta = fs::symlink_metadata(&candidate).expect("stat temp dir");
+                        assert!(
+                            !meta.file_type().is_symlink() && meta.is_dir(),
+                            "temp dir must be a real directory"
+                        );
+                        #[cfg(unix)]
+                        let id = {
+                            use std::os::unix::fs::MetadataExt;
+                            (meta.dev(), meta.ino())
+                        };
+                        return Self {
+                            path: candidate,
+                            #[cfg(unix)]
+                            id,
+                        };
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temp dir {}: {err}", candidate.display()),
+                }
+            }
+            panic!("failed to create unique temp dir for {label}");
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let Ok(meta) = fs::symlink_metadata(&self.path) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (meta.dev(), meta.ino()) != self.id {
+                    return;
+                }
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     #[test]
     fn declared_and_supplement_reject_absolute_and_parent_traversal() {
-        let root = temp_dir("traversal");
-        let pkg = root.join("pkg");
-        let supp_dir = root.join("supp");
-        let outside = root.join("outside.txt");
-        fs::create_dir_all(&pkg).expect("mkdir pkg");
-        fs::create_dir_all(&supp_dir).expect("mkdir supp");
+        let root = TempRoot::new("traversal");
+        let pkg = root.path().join("pkg");
+        let supp_dir = root.path().join("supp");
+        let outside = root.path().join("outside.txt");
+        fs::create_dir(&pkg).expect("mkdir pkg");
+        fs::create_dir(&supp_dir).expect("mkdir supp");
         fs::write(&outside, "secret").expect("write outside");
 
         for bad in [PathBuf::from("../outside.txt"), outside.clone()] {
@@ -362,19 +428,17 @@ mod tests {
                 .expect_err("supplement traversal must fail");
             assert!(err.contains("escapes allowed root"), "{err}");
         }
-
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[cfg(unix)]
     #[test]
     fn escaping_symlink_is_rejected_for_scan_declared_and_supplement() {
-        let root = temp_dir("symlink");
-        let pkg = root.join("pkg");
-        let supp_dir = root.join("supp");
-        let outside = root.join("outside-license.txt");
-        fs::create_dir_all(&pkg).expect("mkdir pkg");
-        fs::create_dir_all(&supp_dir).expect("mkdir supp");
+        let root = TempRoot::new("symlink");
+        let pkg = root.path().join("pkg");
+        let supp_dir = root.path().join("supp");
+        let outside = root.path().join("outside-license.txt");
+        fs::create_dir(&pkg).expect("mkdir pkg");
+        fs::create_dir(&supp_dir).expect("mkdir supp");
         fs::write(&outside, "outside text").expect("write outside");
 
         let pkg_link = pkg.join("LICENSE");
@@ -384,11 +448,23 @@ mod tests {
             .add("cargo:demo@1.0.0", "MIT", &pkg, None)
             .expect_err("escaping symlink scan must fail");
         assert!(err.contains("outside allowed root"), "{err}");
-        let err = texts
-            .add("cargo:demo@1.0.0", "MIT", &pkg, Some(Path::new("LICENSE")))
-            .expect_err("escaping declared symlink must fail");
-        assert!(err.contains("outside allowed root"), "{err}");
         fs::remove_file(&pkg_link).expect("remove pkg link");
+
+        let declared_link = pkg.join("CUSTOM_TERMS.txt");
+        std::os::unix::fs::symlink(&outside, &declared_link).expect("link custom declared file");
+        let err = texts
+            .add(
+                "cargo:demo@1.0.0",
+                "MIT",
+                &pkg,
+                Some(Path::new("CUSTOM_TERMS.txt")),
+            )
+            .expect_err("escaping declared symlink must fail");
+        assert!(
+            err.contains("declared license file") && err.contains("outside allowed root"),
+            "{err}"
+        );
+        fs::remove_file(&declared_link).expect("remove declared link");
 
         std::os::unix::fs::symlink(&outside, supp_dir.join("LINK-LICENSE"))
             .expect("link supp license");
@@ -409,7 +485,5 @@ mod tests {
             .add("cargo:demo@1.0.0", "MIT", &pkg, None)
             .expect_err("escaping supplement symlink must fail");
         assert!(err.contains("outside allowed root"), "{err}");
-
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 }

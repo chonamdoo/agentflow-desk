@@ -235,34 +235,47 @@ fn process_liveness(record: &DesktopBackendRecord) -> ProcessLiveness {
 }
 
 fn stop_server(record: &DesktopBackendRecord, grace_period: Duration) {
-    for (signal, limit) in [("-TERM", grace_period), ("-KILL", SIGKILL_REAP_TIMEOUT)] {
-        if matches!(process_liveness(record), ProcessLiveness::Running) {
-            #[cfg(unix)]
-            send_signal_to_child(record.pid, signal, true);
-            #[cfg(not(unix))]
-            {
-                let _ = signal;
-            }
-        }
-        if wait_until_gone(record, limit) {
+    if matches!(process_liveness(record), ProcessLiveness::Running) {
+        #[cfg(unix)]
+        send_signal_to_child(record.pid, "-TERM", true);
+    }
+    match wait_until_gone(record, grace_period) {
+        ProcessLiveness::Exited => {
             cleanup_recovered_locks(&record.home, record.pid);
             return;
         }
+        ProcessLiveness::Unknown => return,
+        ProcessLiveness::Running => {}
+    }
+    #[cfg(unix)]
+    send_signal_to_child(record.pid, "-KILL", true);
+    if matches!(
+        wait_until_gone(record, SIGKILL_REAP_TIMEOUT),
+        ProcessLiveness::Exited
+    ) {
+        cleanup_recovered_locks(&record.home, record.pid);
     }
 }
 
-fn wait_until_gone(record: &DesktopBackendRecord, limit: Duration) -> bool {
+fn wait_until_gone(record: &DesktopBackendRecord, limit: Duration) -> ProcessLiveness {
+    wait_until_gone_with(limit, RECOVERY_POLL_INTERVAL, || process_liveness(record))
+}
+
+fn wait_until_gone_with(
+    limit: Duration,
+    poll_interval: Duration,
+    mut check: impl FnMut() -> ProcessLiveness,
+) -> ProcessLiveness {
     let deadline = Instant::now() + limit;
     loop {
-        match process_liveness(record) {
-            ProcessLiveness::Exited => return true,
-            ProcessLiveness::Unknown => return false,
-            ProcessLiveness::Running => {}
+        let state = check();
+        if matches!(state, ProcessLiveness::Exited) {
+            return ProcessLiveness::Exited;
         }
         if Instant::now() >= deadline {
-            return false;
+            return state;
         }
-        thread::sleep(RECOVERY_POLL_INTERVAL);
+        thread::sleep(poll_interval);
     }
 }
 
@@ -554,6 +567,33 @@ mod tests {
     fn rediscovered_server_pid_mismatch_is_rejected() {
         assert!(ensure_same_server_pid(42, 42).is_ok());
         assert!(ensure_same_server_pid(99, 42).is_err());
+    }
+
+    #[test]
+    fn wait_until_gone_keeps_waiting_through_unknown_liveness() {
+        let mut checks = 0u32;
+        let outcome =
+            wait_until_gone_with(Duration::from_millis(60), Duration::from_millis(10), || {
+                checks += 1;
+                if checks < 3 {
+                    ProcessLiveness::Unknown
+                } else {
+                    ProcessLiveness::Exited
+                }
+            });
+        assert!(matches!(outcome, ProcessLiveness::Exited));
+        assert!(checks >= 3, "expected retry after unknown, got {checks}");
+
+        let started = Instant::now();
+        let mut unknown_checks = 0u32;
+        let persistent =
+            wait_until_gone_with(Duration::from_millis(40), Duration::from_millis(10), || {
+                unknown_checks += 1;
+                ProcessLiveness::Unknown
+            });
+        assert!(matches!(persistent, ProcessLiveness::Unknown));
+        assert!(unknown_checks >= 2);
+        assert!(started.elapsed() >= Duration::from_millis(35));
     }
 
     #[test]
