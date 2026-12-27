@@ -357,6 +357,9 @@ data class SessionDto(
     @SerialName("afRun") val afRunCamel: String? = null,
     val effort: String? = null,
     val forkedFrom: SessionForkedFromDto? = null,
+    val autonomy: String? = null,
+    val effectiveAutonomy: String? = null,
+    val limitResume: JsonElement? = null,
 )
 
 @Serializable
@@ -367,6 +370,7 @@ data class SessionTurnDto(
     val stopReason: String? = null,
     val kind: String? = null,
     val startedAt: String? = null,
+    val error: JsonElement? = null,
 )
 
 @Serializable
@@ -425,6 +429,7 @@ data class SessionDetailResponseDto(
     val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
     val activeTodoPlan: JsonElement? = null,
+    val turnTiming: JsonElement? = null,
 )
 
 @Serializable
@@ -761,6 +766,8 @@ data class RunnerProviderDto(
 @Serializable
 data class RunnerCapabilitiesDto(
     val compact: Boolean? = null,
+    val liveTodoStream: Boolean? = null,
+    val liveSubagentStream: Boolean? = null,
 )
 
 @Serializable
@@ -1005,6 +1012,27 @@ data class DiffRequestDto(
 @Serializable
 data class DiffResultDto(
     val files: List<DiffFileDto> = emptyList(),
+    val riskBriefing: JsonElement? = null,
+)
+
+@Serializable
+data class WorktreeConflictSessionDto(
+    val id: String = "",
+    val title: String = "",
+)
+
+@Serializable
+data class WorktreeConflictPairDto(
+    val sessionA: WorktreeConflictSessionDto = WorktreeConflictSessionDto(),
+    val sessionB: WorktreeConflictSessionDto = WorktreeConflictSessionDto(),
+    val sameWorktree: Boolean = false,
+    val overlappingPaths: List<String> = emptyList(),
+    val overlappingCount: Int = 0,
+)
+
+@Serializable
+data class WorktreeConflictsResponseDto(
+    val conflicts: List<WorktreeConflictPairDto> = emptyList(),
 )
 
 @Serializable

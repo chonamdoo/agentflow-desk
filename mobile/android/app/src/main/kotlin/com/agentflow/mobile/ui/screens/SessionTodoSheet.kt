@@ -72,6 +72,7 @@ internal fun SessionTodoSheet(
     isArchived: Boolean,
     actions: SessionWorkItemsActions,
     onDismiss: () -> Unit,
+    streamNote: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val controller = LocalNaraSheetController.current
@@ -131,6 +132,14 @@ internal fun SessionTodoSheet(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
+                streamNote?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session_todo_stream_unsupported"),
+                    )
+                }
                 SessionTodoContent(sessionId, state, canEdit, lockReason, isArchived, actions)
             }
         }

@@ -397,6 +397,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     onLoadImage: (VisualEvidence) -> Unit,
     onPreviewVisual: (VisualEvidence) -> Unit,
 ) {
+    detail.riskBriefing?.let { item(key = "diff-risk-briefing") { DiffRiskNote(it) } }
     if (detail.files.isEmpty()) {
         item {
             NaraNote(
