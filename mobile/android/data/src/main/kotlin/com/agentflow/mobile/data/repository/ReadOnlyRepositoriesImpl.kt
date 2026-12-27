@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.ComposerUsage
@@ -183,6 +184,7 @@ class UsageRepositoryImpl @Inject constructor(
         target: ComposerDirectoryTarget,
         skills: Boolean,
         provider: String?,
+        providerDirectory: ProviderDirectory,
     ): List<ComposerDirectoryItem>? {
         val endpoint = registry.snapshot() ?: return null
         if (endpoint.isRevoked ||
@@ -193,7 +195,7 @@ class UsageRepositoryImpl @Inject constructor(
             return null
         }
         val normalizedProvider = if (skills && target !is ComposerDirectoryTarget.Bot) {
-            ComposerDirectoryTarget.normalizeProviderId(provider)
+            ComposerCommandCompat.resolveCanonicalProvider(provider, providerDirectory)
         } else {
             null
         }
@@ -295,6 +297,7 @@ class UsageRepositoryImpl @Inject constructor(
         target: ComposerDirectoryTarget,
         skills: Boolean,
         provider: String?,
+        providerDirectory: ProviderDirectory,
     ): Result<List<ComposerDirectoryItem>> = runSuspendCatching {
         val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
         check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
@@ -312,7 +315,7 @@ class UsageRepositoryImpl @Inject constructor(
         }
         val rawProvider = provider?.trim().orEmpty()
         val normalizedProvider = if (skills && target !is ComposerDirectoryTarget.Bot && rawProvider.isNotEmpty()) {
-            requireNotNull(ComposerDirectoryTarget.normalizeProviderId(rawProvider)) {
+            requireNotNull(ComposerCommandCompat.resolveCanonicalProvider(rawProvider, providerDirectory)) {
                 "프로바이더를 확인할 수 없어요."
             }
         } else {
@@ -391,7 +394,7 @@ class UsageRepositoryImpl @Inject constructor(
         val response = when (target) {
             ComposerDirectoryTarget.Home -> api.getCommands(normalizedProvider, endpoint.binding)
             is ComposerDirectoryTarget.Project -> api.getProjectCommands(requireNotNull(targetId), normalizedProvider, endpoint.binding)
-            is ComposerDirectoryTarget.Session -> api.getSessionCommands(requireNotNull(targetId), endpoint.binding)
+            is ComposerDirectoryTarget.Session -> api.getSessionCommands(requireNotNull(targetId), normalizedProvider, endpoint.binding)
             is ComposerDirectoryTarget.Bot -> error("unreachable")
         }
         check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
@@ -415,13 +418,13 @@ class UsageRepositoryImpl @Inject constructor(
                     name = name,
                     kind = kind,
                     description = entry.description.trim(),
-                    provider = ComposerDirectoryTarget.normalizeProviderId(entry.provider),
+                    provider = ComposerCommandCompat.resolveCanonicalProvider(entry.provider, providerDirectory),
                     argumentHint = entry.argumentHint?.trim()?.takeIf(String::isNotEmpty),
                 )
             }
             .distinctBy { it.stableKey }
             .toList()
-        ComposerCommandCompat.filterForProvider(normalized, normalizedProvider)
+        ComposerCommandCompat.filterForProvider(normalized, normalizedProvider, providerDirectory)
             .also { items ->
                 if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
                     directoryCache[cacheKey] = items
@@ -457,10 +460,12 @@ class UsageRepositoryImpl @Inject constructor(
             return null
         }
         if (skills) {
-            if (cleaned.length > 128) return null
-            if (cleaned == "." || cleaned == ".." || cleaned.any { it.isWhitespace() || it == '/' }) {
-                return null
+            val valid = if (isSkillKind) {
+                ComposerDirectoryTarget.isSafeSkillSlug(cleaned)
+            } else {
+                ComposerDirectoryTarget.isSafeSlashCommandName(cleaned)
             }
+            if (!valid) return null
         } else {
             if (cleaned.isBlank()) return null
             if (cleaned.length >= 2 && cleaned[0].isLetter() && cleaned[1] == ':') return null

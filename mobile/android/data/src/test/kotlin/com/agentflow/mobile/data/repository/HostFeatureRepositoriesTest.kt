@@ -7,6 +7,10 @@ import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderEntry
+import com.agentflow.mobile.core.model.ProviderId
+import kotlinx.collections.immutable.persistentListOf
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -1700,6 +1704,80 @@ class HostFeatureRepositoriesTest {
             assertEquals(2, server.requestCount)
             assertEquals("/api/commands?provider=provider-a", server.takeRequest().path)
             assertEquals("/api/projects/proj-9/commands?provider=nova-ai", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun composerDirectoryNormalizesProviderAliasesAndEnforcesSlashCommandValidation() = runTest {
+        val directory = ProviderDirectory(
+            entries = persistentListOf(
+                ProviderEntry(
+                    id = ProviderId("claude"),
+                    displayName = "Claude",
+                    aliases = persistentListOf("claude-code"),
+                ),
+                ProviderEntry(
+                    id = ProviderId("agy"),
+                    displayName = "AGY",
+                    aliases = persistentListOf("antigravity"),
+                ),
+            ),
+        )
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(hosts, api, registry)
+
+            val long65 = "a".repeat(65)
+            val exact64 = "b".repeat(64)
+            server.enqueue(
+                MockResponse().setBody(
+                    """[
+                        {"name":"claude-cmd","description":"OK","kind":"command","provider":"claude"},
+                        {"name":"compact","description":"Reserved","kind":"command","provider":"claude"},
+                        {"name":"compact:sub","description":"Reserved head","kind":"command","provider":"claude"},
+                        {"name":"ops::check","description":"Empty seg","kind":"command","provider":"claude"},
+                        {"name":"abc.def","description":"Bad char","kind":"command","provider":"claude"},
+                        {"name":"$long65","description":"Too long","kind":"command","provider":"claude"},
+                        {"name":"$exact64","description":"Boundary","kind":"command","provider":"claude"},
+                        {"name":"agy-cmd","description":"Other","kind":"command","provider":"agy"}
+                    ]""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """[
+                        {"name":"agy-only","description":"AGY","kind":"command","provider":"agy"},
+                        {"name":"claude-only","description":"Other","kind":"command","provider":"claude"}
+                    ]""",
+                ),
+            )
+
+            val claudeItems = repo.composerDirectoryItems(
+                host,
+                ComposerDirectoryTarget.Session("sess-sub"),
+                skills = true,
+                provider = "claude-code",
+                providerDirectory = directory,
+            ).getOrThrow()
+            assertEquals(listOf("claude-cmd", exact64), claudeItems.map { it.name })
+
+            val agyItems = repo.composerDirectoryItems(
+                host,
+                ComposerDirectoryTarget.Session("sess-sub"),
+                skills = true,
+                provider = "antigravity",
+                providerDirectory = directory,
+            ).getOrThrow()
+            assertEquals(listOf("agy-only"), agyItems.map { it.name })
+
+            assertEquals(2, server.requestCount)
+            assertEquals("/api/sessions/sess-sub/commands?provider=claude", server.takeRequest().path)
+            assertEquals("/api/sessions/sess-sub/commands?provider=agy", server.takeRequest().path)
         }
     }
 }

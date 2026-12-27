@@ -15,6 +15,7 @@ import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import kotlinx.coroutines.flow.update
 import com.agentflow.mobile.core.model.BotDetailSummary
@@ -3024,6 +3025,7 @@ class BriefingViewModel internal constructor(
                 lastSessionIsActiveTurn = false
                 mutableState.value = current.copy(
                     sessionId = snapshotSessionId,
+                    currentProvider = null,
                     selectedModel = if (current.sessionId != null) null else current.selectedModel,
                 )
             }
@@ -3601,14 +3603,16 @@ class UsageViewModel @Inject constructor(
         target: ComposerDirectoryTarget,
         skills: Boolean,
         provider: String? = null,
-    ): Result<List<ComposerDirectoryItem>> = usageRepository.composerDirectoryItems(host, target, skills, provider)
+        providerDirectory: ProviderDirectory = ProviderDirectory(),
+    ): Result<List<ComposerDirectoryItem>> = usageRepository.composerDirectoryItems(host, target, skills, provider, providerDirectory)
 
     fun cachedComposerDirectoryItems(
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
         provider: String? = null,
-    ): List<ComposerDirectoryItem>? = usageRepository.cachedComposerDirectoryItems(host, target, skills, provider)
+        providerDirectory: ProviderDirectory = ProviderDirectory(),
+    ): List<ComposerDirectoryItem>? = usageRepository.cachedComposerDirectoryItems(host, target, skills, provider, providerDirectory)
 
     fun subscriptionLimits(host: HostProfile) = usageRepository.subscriptionLimits(host)
 

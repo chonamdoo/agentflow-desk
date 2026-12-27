@@ -708,17 +708,18 @@ fun AgentFlowAppShell(
                 null
             }
         }
-    val composerDirectorySource = remember(directoryHost, usageViewModel) {
+    val providerDirectory = snapshot?.providers ?: ProviderDirectory()
+    val composerDirectorySource = remember(directoryHost, usageViewModel, providerDirectory) {
         directoryHost?.let { host ->
             com.agentflow.mobile.ui.components.ComposerDirectorySource(
                 hostId = host.id,
                 baseUrl = host.baseUrl,
                 pairedAt = host.pairedAtEpochMs,
                 cached = { target, skills, provider ->
-                    usageViewModel.cachedComposerDirectoryItems(host, target, skills, provider)
+                    usageViewModel.cachedComposerDirectoryItems(host, target, skills, provider, providerDirectory)
                 },
             ) { target, skills, provider ->
-                usageViewModel.composerDirectoryItems(host, target, skills, provider)
+                usageViewModel.composerDirectoryItems(host, target, skills, provider, providerDirectory)
             }
         }
     }

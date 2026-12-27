@@ -72,6 +72,9 @@ class SlashCommandsParityServerTest : WiringServerCase() {
         writeSkill(homeDir, ".codex/skills", "codex-user-skill", "Codex user skill", "Codex skill body")
         writeSkill(homeDir, ".gemini/antigravity-cli/skills", "agy-user-skill", "Agy user skill", "Agy skill body")
         writeCommand(homeDir, ".claude/commands", "home-cmd", "Claude home cmd", "Home cmd body")
+        val subDir = File(workDir, "packages/sub").apply { mkdirs() }
+        writeCommand(workDir, ".claude/commands", "root-check", "Root check cmd", "Root cmd body")
+        writeCommand(subDir, ".claude/commands", "sub-check", "Sub check cmd", "Sub cmd body")
         writeCommand(workDir, ".claude/commands", "ops/project-check", "Project check cmd", "Project cmd body")
         writeSkill(workDir, ".claude/skills", "claude-repo-skill", "Claude repo skill", "Claude repo body")
         writeSkill(workDir, ".agents/skills", "repo-agent-skill", "Repo agent skill", "Repo agent body")
@@ -92,6 +95,11 @@ class SlashCommandsParityServerTest : WiringServerCase() {
             "POST",
             "/api/sessions",
             """{"projectId":"$projectId","role":"worker","provider":"codex","cwd":"${workDir.absolutePath}","title":"codex-slash"}""",
+        ).text("sessionId")
+        val subSessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"projectId":"$projectId","role":"worker","provider":"codex","cwd":"${subDir.absolutePath}","title":"sub-slash"}""",
         ).text("sessionId")
 
         val owner = Device(scopedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
@@ -159,6 +167,19 @@ class SlashCommandsParityServerTest : WiringServerCase() {
         }
         assertTrue(sessionCodex.any { it.name == "codex-user-skill" && it.isSkill })
         assertFalse(sessionCodex.any { it.name == "ops:project-check" })
+
+        val subSessionCodex = runBlocking {
+            owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Session(subSessionId), skills = true, provider = "codex").getOrThrow()
+        }
+        assertFalse(subSessionCodex.any { it.name == "sub-check" })
+        assertTrue(subSessionCodex.any { it.name == "codex-user-skill" && it.isSkill })
+
+        val subSessionClaudeOverride = runBlocking {
+            owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Session(subSessionId), skills = true, provider = "claude").getOrThrow()
+        }
+        assertTrue(subSessionClaudeOverride.any { it.name == "sub-check" && it.kind == ComposerDirectoryItem.KIND_COMMAND })
+        assertFalse(subSessionClaudeOverride.any { it.name == "root-check" })
+        assertFalse(subSessionClaudeOverride.any { it.name == "codex-user-skill" })
 
         val unsupported = runBlocking {
             owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Home, skills = true, provider = "unregistered-provider")

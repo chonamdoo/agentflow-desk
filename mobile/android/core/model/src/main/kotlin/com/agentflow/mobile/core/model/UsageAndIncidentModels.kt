@@ -115,6 +115,32 @@ sealed interface ComposerDirectoryTarget {
                         Character.getType(ch) == Character.FORMAT.toInt()
                 }
 
+        private val RESERVED_SLASH_COMMANDS = setOf(
+            "compact",
+            "restore",
+            "btw",
+            "side",
+            "side-chat",
+            "skill",
+            "dry-run",
+        )
+
+        fun isReservedSlashCommand(name: String): Boolean =
+            name.substringBefore(':').lowercase() in RESERVED_SLASH_COMMANDS
+
+        fun isSafeSkillSlug(name: String): Boolean =
+            name.isNotEmpty() &&
+                name.length <= 64 &&
+                name.all { ch ->
+                    (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '-' || ch == '_'
+                }
+
+        fun isSafeSlashCommandName(name: String): Boolean =
+            name.isNotEmpty() &&
+                name.length <= 128 &&
+                !isReservedSlashCommand(name) &&
+                name.split(':').all(::isSafeSkillSlug)
+
         fun normalizeProviderId(raw: String?): String? {
             val cleaned = raw?.trim()?.lowercase().orEmpty()
             if (cleaned.isEmpty() || cleaned.length > 64) return null

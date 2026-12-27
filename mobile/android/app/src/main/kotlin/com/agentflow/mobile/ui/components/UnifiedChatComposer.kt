@@ -169,7 +169,6 @@ internal fun UnifiedChatComposer(
     onImeComposingChanged: ((Boolean) -> Unit)? = null,
     directoryTarget: ComposerDirectoryTarget? = null,
     directoryProvider: String? = null,
-    directoryCommandTarget: ComposerDirectoryTarget? = null,
     followupSuggestions: List<FollowupSuggestion> = emptyList(),
     followupItemId: String = "",
     followupsSendOnClick: Boolean = false,
@@ -257,17 +256,12 @@ internal fun UnifiedChatComposer(
         null
     }
     val baseDirectoryScope = if (canQueryDirectory && rawDirectoryQuery != null) {
-        val scopedTarget = if (rawDirectoryQuery.isSkill) {
-            directoryCommandTarget?.takeIf { it.isValidTarget() } ?: validDirectoryTarget
-        } else {
-            validDirectoryTarget
-        }
         val scopedProvider = if (rawDirectoryQuery.isSkill) normalizedDirectoryProvider else null
         ComposerDirectoryScope(
             hostId = directorySource.hostId,
             baseUrl = directorySource.baseUrl,
             pairedAt = directorySource.pairedAt,
-            target = scopedTarget,
+            target = validDirectoryTarget,
             skills = rawDirectoryQuery.isSkill,
             provider = scopedProvider,
         )

@@ -26,13 +26,13 @@ internal sealed interface ComposerDirectoryQuery {
 
     fun matches(item: ComposerDirectoryItem): Boolean = when (this) {
         is Skill -> {
-            if (explicitSkillPrefix && !item.isSkill) {
-                false
+            if (explicitSkillPrefix) {
+                item.isSkill && item.name.contains(prefix, ignoreCase = true)
             } else if (prefix.isEmpty()) {
                 true
             } else {
                 item.name.contains(prefix, ignoreCase = true) ||
-                    item.displayToken.contains(prefix, ignoreCase = true)
+                    (item.isSkill && "skill:".startsWith(prefix, ignoreCase = true))
             }
         }
         is File -> prefix.isEmpty() || item.name.contains(prefix, ignoreCase = true)
@@ -120,8 +120,12 @@ internal sealed interface ComposerDirectoryQuery {
             }
             if (cleaned.contains('@') || cleaned.contains('"') || cleaned.contains('\\')) return null
             if (isSkill) {
-                if (cleaned.length > 128) return null
-                if (cleaned == "." || cleaned == ".." || cleaned.any { it.isWhitespace() || it == '/' }) return null
+                val valid = if (isSkillKind) {
+                    ComposerDirectoryTarget.isSafeSkillSlug(cleaned)
+                } else {
+                    ComposerDirectoryTarget.isSafeSlashCommandName(cleaned)
+                }
+                if (!valid) return null
             } else {
                 if (cleaned.first().isWhitespace() || cleaned.last().isWhitespace()) return null
                 if (cleaned.split('/').any { it == ".." }) return null

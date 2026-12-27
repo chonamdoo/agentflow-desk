@@ -38,6 +38,7 @@ import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.SubscriptionLimit
@@ -236,6 +237,7 @@ interface UsageRepository {
         target: ComposerDirectoryTarget,
         skills: Boolean,
         provider: String? = null,
+        providerDirectory: ProviderDirectory = ProviderDirectory(),
     ): Result<List<ComposerDirectoryItem>>
     fun cachedComposerDirectory(
         host: HostProfile,
@@ -248,6 +250,7 @@ interface UsageRepository {
         target: ComposerDirectoryTarget,
         skills: Boolean,
         provider: String? = null,
+        providerDirectory: ProviderDirectory = ProviderDirectory(),
     ): List<ComposerDirectoryItem>? = null
     suspend fun load(): Result<UsageSnapshot>
 }

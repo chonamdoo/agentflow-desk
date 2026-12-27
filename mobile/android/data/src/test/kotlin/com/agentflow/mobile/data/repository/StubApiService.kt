@@ -192,7 +192,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getCommands(provider: String?, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
     override suspend fun getProjectCommands(id: String, provider: String?, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
     override suspend fun getProjectFiles(id: String, binding: HostBinding): Response<ComposerFolderFilesDto> = unused()
-    override suspend fun getSessionCommands(id: String, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
+    override suspend fun getSessionCommands(id: String, provider: String?, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
     override suspend fun getSessionFiles(id: String, binding: HostBinding): Response<ComposerFolderFilesDto> = unused()
     override suspend fun getBotSkills(botId: String, binding: HostBinding): Response<BotPinnedSkillsDto> = unused()
     override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
