@@ -2381,7 +2381,7 @@ pub fn extract_message_text(body: &Value) -> String {
         .to_string()
 }
 
-fn extract_message_attachments(body: &Value) -> Vec<Value> {
+pub fn extract_message_attachments(body: &Value) -> Vec<Value> {
     body.get("input")
         .and_then(|v| v.get("attachments"))
         .or_else(|| body.get("attachments"))

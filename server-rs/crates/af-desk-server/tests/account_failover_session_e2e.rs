@@ -2186,6 +2186,15 @@ async fn owner_opt_in_reseed_pending_with_explicit_model_selection_account_does_
         last_err, "model_unavailable",
         "explicit modelSelection.accountId must not trigger pre-turn switch to model_unavailable: {res}"
     );
+    assert_eq!(
+        res["session"]["accountId"], "acc-c1",
+        "explicit modelSelection.accountId must keep session on acc-c1: {res}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c2.log"]),
+        vec![0],
+        "backup acc-c2 must not be invoked when explicit modelSelection.accountId pinned acc-c1: {res}"
+    );
 }
 
 #[tokio::test]
@@ -2218,22 +2227,18 @@ async fn owner_opt_in_mobile_standard_mid_turn_limit_does_not_rotate() {
         )
         .await
         .expect("mobile post");
-    if mst.is_success() {
-        let res = fx.wait_session_idle_after(&sid, 1).await;
-        assert_eq!(
-            res["turns"].as_array().unwrap().last().unwrap()["status"],
-            "failed",
-            "mobile turn must fail honestly on limit without rotating: {res}"
-        );
-        assert_eq!(
-            fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
-            vec![1, 0]
-        );
-    } else {
-        assert_eq!(mst, StatusCode::FORBIDDEN, "{mbody}");
-        assert_eq!(
-            fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
-            vec![0, 0]
-        );
-    }
+    assert!(
+        mst.is_success(),
+        "mobile post must be accepted: {mst} {mbody}"
+    );
+    let res = fx.wait_session_idle_after(&sid, 1).await;
+    assert_eq!(
+        res["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "mobile turn must fail honestly on limit without rotating: {res}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 0]
+    );
 }

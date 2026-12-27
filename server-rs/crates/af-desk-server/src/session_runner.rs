@@ -1064,6 +1064,78 @@ fn conversation_message(
     }
 }
 
+fn mark_probe_needs_login_if_not_stale(
+    data_dir: &Path,
+    account_id: &str,
+    started_gen: i64,
+    message: &str,
+) {
+    let probes = crate::account_selection::read_probes_map(data_dir);
+    let existing = probes.get(account_id);
+    let stale_probe = existing
+        .and_then(|snap| snap.auth_generation)
+        .is_some_and(|pg| started_gen < pg);
+    if !stale_probe {
+        let mut snap = existing.cloned().unwrap_or_default();
+        snap.auth_state = "needs_login".to_string();
+        snap.verification_state = Some("needs_login".to_string());
+        snap.last_checked_at = chrono::Utc::now().to_rfc3339();
+        snap.error_message = Some(message.to_string());
+        snap.auth_generation = Some(
+            existing
+                .and_then(|s| s.auth_generation)
+                .unwrap_or(started_gen)
+                .max(started_gen),
+        );
+        crate::account_selection::persist_probe_entry(data_dir, account_id, &snap);
+    }
+}
+
+struct ReseedOfferedGuard {
+    db: Arc<DeskDb>,
+    session_id: String,
+    active: bool,
+}
+
+impl ReseedOfferedGuard {
+    fn new(db: Arc<DeskDb>, session_id: String, active: bool) -> Self {
+        Self {
+            db,
+            session_id,
+            active,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    async fn revert_now(&mut self) {
+        if self.active {
+            self.active = false;
+            let sid = self.session_id.clone();
+            let _ = run_db(&self.db, move |d| {
+                d.revert_session_account_reseed_to_pending(&sid)
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for ReseedOfferedGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self
+                .db
+                .revert_session_account_reseed_to_pending(&self.session_id);
+        }
+    }
+}
+
 fn escape_handoff_slash_commands(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -10800,14 +10872,14 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
 
-        let mut codex_auth_start_generation = if provider == SupportedProvider::Codex {
+        let mut codex_auth_start_generation: Option<i64> = if provider == SupportedProvider::Codex {
             match crate::providers::codex_auth::preflight_codex_turn_account(
                 &data_dir,
                 resolved_account_id.as_deref(),
             )
             .await
             {
-                Ok(preflight) => preflight.started_generation,
+                Ok(preflight) => Some(preflight.started_generation),
                 Err((code, msg)) => {
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -10820,7 +10892,7 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         } else {
-            1
+            None
         };
 
         let (mut resume_decision, mut prev_last_context_tokens, mut pending_compaction) =
@@ -10902,15 +10974,20 @@ pub fn spawn_session_turn_with_provenance(
             };
             prev_last_context_tokens = None;
         }
-        let mut reseed_offered_this_turn = false;
-        if resume_decision.reseed_reason == Some(SessionReseedReason::AccountChanged) {
-            let sid_off = session.id.clone();
-            reseed_offered_this_turn = run_db(&db, move |d| {
-                d.mark_session_account_reseed_offered(&sid_off)
-            })
-            .await
-            .unwrap_or(false);
-        }
+        let mut reseed_guard = {
+            let offered =
+                if resume_decision.reseed_reason == Some(SessionReseedReason::AccountChanged) {
+                    let sid_off = session.id.clone();
+                    run_db(&db, move |d| {
+                        d.mark_session_account_reseed_offered(&sid_off)
+                    })
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+            ReseedOfferedGuard::new(Arc::clone(&db), session.id.clone(), offered)
+        };
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
             let pending_compaction_rec = pending_compaction;
@@ -10939,13 +11016,7 @@ pub fn spawn_session_turn_with_provenance(
                     crate::work_items::invalidate_session_work_items_delivery(&session.id);
                 }
                 Err(err) => {
-                    if reseed_offered_this_turn {
-                        let sid_rev = session.id.clone();
-                        let _ = run_db(&db, move |d| {
-                            d.revert_session_account_reseed_to_pending(&sid_rev)
-                        })
-                        .await;
-                    }
+                    reseed_guard.revert_now().await;
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
                     if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -11025,13 +11096,7 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(pair) => pair,
                 Err(err) => {
-                    if reseed_offered_this_turn {
-                        let sid_rev = session.id.clone();
-                        let _ = run_db(&db, move |d| {
-                            d.revert_session_account_reseed_to_pending(&sid_rev)
-                        })
-                        .await;
-                    }
+                    reseed_guard.revert_now().await;
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
                     if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -11128,13 +11193,7 @@ pub fn spawn_session_turn_with_provenance(
                     let probe_env = claude_preflight_probe_env(&state.env, &data_dir);
                     let preflight_res = tokio::select! {
                         _ = &mut cancel_rx => {
-                            if reseed_offered_this_turn {
-                                let sid_rev = session.id.clone();
-                                let _ = run_db(&db, move |d| {
-                                    d.revert_session_account_reseed_to_pending(&sid_rev)
-                                })
-                                .await;
-                            }
+                            reseed_guard.revert_now().await;
                             release_active_turn_slot(&state, &session.id, &turn_id);
                             return;
                         }
@@ -11145,13 +11204,7 @@ pub fn spawn_session_turn_with_provenance(
                     match preflight_res {
                         Ok(preflight) => Some((target_aid, preflight.auth_generation)),
                         Err(pre_err) => {
-                            if reseed_offered_this_turn {
-                                let sid_rev = session.id.clone();
-                                let _ = run_db(&db, move |d| {
-                                    d.revert_session_account_reseed_to_pending(&sid_rev)
-                                })
-                                .await;
-                            }
+                            reseed_guard.revert_now().await;
                             let session_lock = state.session_lock(&session.id);
                             let _session_guard = session_lock.lock().await;
                             if finish_active_turn_handle(
@@ -12278,13 +12331,7 @@ pub fn spawn_session_turn_with_provenance(
                     last_usage.as_ref(),
                 )
                 .await;
-                if reseed_offered_this_turn {
-                    let sid_rev = session.id.clone();
-                    let _ = run_db(&db, move |d| {
-                        d.revert_session_account_reseed_to_pending(&sid_rev)
-                    })
-                    .await;
-                }
+                reseed_guard.revert_now().await;
                 if let Some(stop_err) = policy_stop_reason {
                     crate::held_queue::interrupt_preserving_held(
                         &db,
@@ -12319,6 +12366,7 @@ pub fn spawn_session_turn_with_provenance(
         )> = None;
         let mut terminal_limit_scope: Option<crate::account_failover::RateLimitScope> = None;
         let mut limit_usage_persisted = false;
+        let mut backup_usage_persisted = false;
         let mut retry_interrupted_stop: Option<Option<crate::policy_shadow::StopEnforceError>> =
             None;
         if let Err(ref first_err) = outcome
@@ -12606,7 +12654,7 @@ pub fn spawn_session_turn_with_provenance(
                                     });
                             }
                             if has_prior_turns {
-                                reseed_offered_this_turn = true;
+                                reseed_guard.arm();
                             }
                             start_account_version = new_ver;
                             let active_session = retry_session_opt.insert(updated_sess);
@@ -12621,13 +12669,6 @@ pub fn spawn_session_turn_with_provenance(
                                 )
                                 .await
                             else {
-                                if reseed_offered_this_turn {
-                                    let sid_rev = active_session.id.clone();
-                                    let _ = run_db(&db, move |d| {
-                                        d.revert_session_account_reseed_to_pending(&sid_rev)
-                                    })
-                                    .await;
-                                }
                                 break;
                             };
                             if provider.descriptor().account_env.profile_dir
@@ -12640,18 +12681,23 @@ pub fn spawn_session_turn_with_provenance(
                                 .await
                                 {
                                     Ok(preflight) => {
-                                        codex_auth_start_generation = preflight.started_generation;
+                                        codex_auth_start_generation =
+                                            Some(preflight.started_generation);
                                     }
                                     Err((code, msg)) => {
+                                        if code == "account_login_required"
+                                            && let Some(ref bid) = b_resolved_id
+                                        {
+                                            mark_probe_needs_login_if_not_stale(
+                                                &data_dir,
+                                                bid,
+                                                b_auth_gen.unwrap_or(1).max(1),
+                                                &msg,
+                                            );
+                                        }
+                                        codex_auth_start_generation = None;
                                         retry_resolved_id = b_resolved_id;
                                         retry_auth_gen = b_auth_gen;
-                                        if reseed_offered_this_turn {
-                                            let sid_rev = active_session.id.clone();
-                                            let _ = run_db(&db, move |d| {
-                                                d.revert_session_account_reseed_to_pending(&sid_rev)
-                                            })
-                                            .await;
-                                        }
                                         outcome = Err(CliTurnError::new(code, msg));
                                         break;
                                     }
@@ -12692,17 +12738,21 @@ pub fn spawn_session_turn_with_provenance(
                                                     Some((b_target_aid, preflight.auth_generation));
                                             }
                                             Err(pre_err) => {
+                                                if pre_err.code == "account_login_required"
+                                                    || pre_err
+                                                        .failure_class
+                                                        .clears_existing_login()
+                                                {
+                                                    mark_probe_needs_login_if_not_stale(
+                                                        &data_dir,
+                                                        &b_target_aid,
+                                                        b_auth_gen.unwrap_or(1).max(1),
+                                                        &pre_err.message,
+                                                    );
+                                                }
+                                                claude_turn_auth_generation = None;
                                                 retry_resolved_id = b_resolved_id;
                                                 retry_auth_gen = b_auth_gen;
-                                                if reseed_offered_this_turn {
-                                                    let sid_rev = active_session.id.clone();
-                                                    let _ = run_db(&db, move |d| {
-                                                        d.revert_session_account_reseed_to_pending(
-                                                            &sid_rev,
-                                                        )
-                                                    })
-                                                    .await;
-                                                }
                                                 outcome = Err(CliTurnError::new(
                                                     pre_err.code,
                                                     pre_err.message,
@@ -12736,13 +12786,6 @@ pub fn spawn_session_turn_with_provenance(
                                         handoff_context = hc;
                                     }
                                     Err(err) => {
-                                        if reseed_offered_this_turn {
-                                            let sid_rev = active_session.id.clone();
-                                            let _ = run_db(&db, move |d| {
-                                                d.revert_session_account_reseed_to_pending(&sid_rev)
-                                            })
-                                            .await;
-                                        }
                                         outcome = Err(CliTurnError::new(
                                             "turn_context_failed",
                                             err.to_string(),
@@ -12810,13 +12853,6 @@ pub fn spawn_session_turn_with_provenance(
                                     cwd: Some(cli.cwd.as_path()),
                                 },
                             ) else {
-                                if reseed_offered_this_turn {
-                                    let sid_rev = active_session.id.clone();
-                                    let _ = run_db(&db, move |d| {
-                                        d.revert_session_account_reseed_to_pending(&sid_rev)
-                                    })
-                                    .await;
-                                }
                                 break;
                             };
                             let b_transport = b_base.with_trace(&trace);
@@ -12884,15 +12920,7 @@ pub fn spawn_session_turn_with_provenance(
                                                     b_usage.as_ref(),
                                                 )
                                                 .await;
-                                                if reseed_offered_this_turn {
-                                                    let sid_rev = session.id.clone();
-                                                    let _ = run_db(&db, move |d| {
-                                                        d.revert_session_account_reseed_to_pending(
-                                                            &sid_rev,
-                                                        )
-                                                    })
-                                                    .await;
-                                                }
+                                                backup_usage_persisted = true;
                                                 outcome = Err(b_err);
                                                 break;
                                             }
@@ -12917,6 +12945,7 @@ pub fn spawn_session_turn_with_provenance(
                                                 b_usage.as_ref(),
                                             )
                                             .await;
+                                            backup_usage_persisted = true;
                                             let b_zero_se = b_ev_sink
                                                 .lock()
                                                 .ok()
@@ -13050,28 +13079,12 @@ pub fn spawn_session_turn_with_provenance(
                                             }
                                             outcome = Err(b_err);
                                             if !can_continue {
-                                                if reseed_offered_this_turn {
-                                                    let sid_rev = session.id.clone();
-                                                    let _ = run_db(&db, move |d| {
-                                                        d.revert_session_account_reseed_to_pending(
-                                                            &sid_rev,
-                                                        )
-                                                    })
-                                                    .await;
-                                                }
                                                 break;
                                             }
                                         }
                                     }
                                 }
                                 GatedSessionAttemptOutcome::Cancelled => {
-                                    if reseed_offered_this_turn {
-                                        let sid_rev = session.id.clone();
-                                        let _ = run_db(&db, move |d| {
-                                            d.revert_session_account_reseed_to_pending(&sid_rev)
-                                        })
-                                        .await;
-                                    }
                                     retry_interrupted_usage = Some((
                                         retry_resolved_id.clone(),
                                         retry_auth_gen,
@@ -13081,13 +13094,6 @@ pub fn spawn_session_turn_with_provenance(
                                     break;
                                 }
                                 GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                                    if reseed_offered_this_turn {
-                                        let sid_rev = session.id.clone();
-                                        let _ = run_db(&db, move |d| {
-                                            d.revert_session_account_reseed_to_pending(&sid_rev)
-                                        })
-                                        .await;
-                                    }
                                     retry_interrupted_usage = Some((
                                         retry_resolved_id.clone(),
                                         retry_auth_gen,
@@ -13164,6 +13170,7 @@ pub fn spawn_session_turn_with_provenance(
                         last_usage.as_ref(),
                     )
                     .await;
+                    backup_usage_persisted = true;
                 }
                 if outcome.is_err() {
                     let msg_override = all_limited.then(|| {
@@ -13242,6 +13249,7 @@ pub fn spawn_session_turn_with_provenance(
         let files =
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         if let Some(maybe_stop_err) = retry_interrupted_stop {
+            reseed_guard.revert_now().await;
             let interrupted_turn = SessionTurn {
                 session: &session,
                 thread_id: &thread_id,
@@ -13317,6 +13325,7 @@ pub fn spawn_session_turn_with_provenance(
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            reseed_guard.revert_now().await;
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (
@@ -13328,31 +13337,33 @@ pub fn spawn_session_turn_with_provenance(
                 Err(error) => (None, error.usage.as_deref().cloned()),
             };
             let fallback = usage.or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-            persist_session_turn_usage(
-                &db,
-                &session,
-                SessionTurnUsageMeta {
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    auth_generation: turn_auth_generation,
-                    thread_id: &thread_id,
-                    turn_id: &turn_id,
-                    parsed_resume_token: resume_tok,
-                    prefix_sha256: prefix_sha256.as_deref(),
-                    started_at: Some(turn_started_at_ms),
-                    executed_model: model_executed.as_deref(),
-                },
-                fallback.as_ref(),
-            )
-            .await;
-            emit_session_usage_updated(
-                &db,
-                &realtime,
-                &session.id,
-                &thread_id,
-                &turn_id,
-                fallback.as_ref(),
-            )
-            .await;
+            if !(limit_usage_persisted && (backup_usage_persisted || outcome.is_err())) {
+                persist_session_turn_usage(
+                    &db,
+                    &session,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        parsed_resume_token: resume_tok,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
+                    },
+                    fallback.as_ref(),
+                )
+                .await;
+                emit_session_usage_updated(
+                    &db,
+                    &realtime,
+                    &session.id,
+                    &thread_id,
+                    &turn_id,
+                    fallback.as_ref(),
+                )
+                .await;
+            }
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
             drop(_session_guard);
@@ -13661,6 +13672,7 @@ pub fn spawn_session_turn_with_provenance(
                             ask_turn.disarm();
                         }
                         if committed && identity_matches {
+                            reseed_guard.disarm();
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
                                 crate::utility_model::PostTurnRuntime {
@@ -13862,26 +13874,12 @@ pub fn spawn_session_turn_with_provenance(
                         && disposition
                             != crate::providers::claude_auth::ClaudeStaleErrorDisposition::IgnoredStaleGeneration
                     {
-                        let probes = crate::account_selection::read_probes_map(&data_dir);
-                        let existing = probes.get(aid);
-                        let gen_i64 = i64::try_from(started_gen).unwrap_or(i64::MAX);
-                        let stale_probe = existing
-                            .and_then(|snap| snap.auth_generation)
-                            .is_some_and(|pg| gen_i64 < pg);
-                        if !stale_probe {
-                            let mut snap = existing.cloned().unwrap_or_default();
-                            snap.auth_state = "needs_login".to_string();
-                            snap.verification_state = Some("needs_login".to_string());
-                            snap.last_checked_at = chrono::Utc::now().to_rfc3339();
-                            snap.error_message = Some(error.message.clone());
-                            snap.auth_generation = Some(
-                                existing
-                                    .and_then(|s| s.auth_generation)
-                                    .unwrap_or(gen_i64)
-                                    .max(gen_i64),
-                            );
-                            crate::account_selection::persist_probe_entry(&data_dir, aid, &snap);
-                        }
+                        mark_probe_needs_login_if_not_stale(
+                            &data_dir,
+                            aid,
+                            i64::try_from(started_gen).unwrap_or(i64::MAX),
+                            &error.message,
+                        );
                     }
                 }
                 if error.code == "session_not_found"
@@ -13927,27 +13925,29 @@ pub fn spawn_session_turn_with_provenance(
                     error.resets_at.as_deref(),
                     &error.message,
                 );
-                let (final_error_code, final_error_message) =
-                    if provider == SupportedProvider::Codex {
-                        let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
-                            &data_dir,
+                let (final_error_code, final_error_message) = if provider
+                    == SupportedProvider::Codex
+                    && let Some(codex_started_gen) = codex_auth_start_generation
+                {
+                    let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
+                        &data_dir,
+                        resolved_account_id.as_deref(),
+                        codex_started_gen,
+                        error.code,
+                        &error.message,
+                    );
+                    if rec.persist_needs_login
+                        && let (Some(acct_id), Some(snap)) = (
                             resolved_account_id.as_deref(),
-                            codex_auth_start_generation,
-                            error.code,
-                            &error.message,
-                        );
-                        if rec.persist_needs_login
-                            && let (Some(acct_id), Some(snap)) = (
-                                resolved_account_id.as_deref(),
-                                rec.updated_snapshot.as_ref(),
-                            )
-                        {
-                            crate::account_selection::persist_probe_entry(&data_dir, acct_id, snap);
-                        }
-                        (rec.code, rec.message)
-                    } else {
-                        (error.code, error.message.clone())
-                    };
+                            rec.updated_snapshot.as_ref(),
+                        )
+                    {
+                        crate::account_selection::persist_probe_entry(&data_dir, acct_id, snap);
+                    }
+                    (rec.code, rec.message)
+                } else {
+                    (error.code, error.message.clone())
+                };
                 if final_error_code == "auth_required" {
                     let sid = session.id.clone();
                     let _ = run_db(&db, move |d| {
@@ -13974,13 +13974,7 @@ pub fn spawn_session_turn_with_provenance(
                     turn_wake: turn_wake.clone(),
                     test_delays: resolve_session_auto_retry_delays_override(&state),
                 });
-                if reseed_offered_this_turn {
-                    let sid_rev = session.id.clone();
-                    let _ = run_db(&db, move |d| {
-                        d.revert_session_account_reseed_to_pending(&sid_rev)
-                    })
-                    .await;
-                }
+                reseed_guard.revert_now().await;
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();

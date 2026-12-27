@@ -1593,6 +1593,16 @@ async fn dispatch_session_turn_action_locked_inner(
         } else {
             None
         };
+        if !is_control && send_now_mid_for_db.is_none() && side_chat_delivery_for_db.is_none() {
+            let text = af_desk_db::write_sessions::extract_message_text(&body);
+            let attachments = af_desk_db::write_sessions::extract_message_attachments(&body);
+            if text.trim().is_empty() && attachments.is_empty() {
+                return Err(DbError::InvalidInput {
+                    code: "empty_message",
+                    message: "Message text or attachment is required".to_string(),
+                });
+            }
+        }
         if let Some((fallback_id, expected_ver, has_prior_turns)) = pending_rotation_commit {
             let swapped = db.compare_and_swap_session_account_for_rotation(
                 &sid_c,
