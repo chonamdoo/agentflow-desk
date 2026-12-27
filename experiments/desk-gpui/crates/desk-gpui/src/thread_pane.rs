@@ -93,6 +93,7 @@ use crate::theme::{
     badge_for_session_status, danger_pill_colors, primary_action_style, radius, space, spacing,
     status_badge, status_pill, thread_layout, type_scale,
 };
+use crate::todo_list::{self, TodoList};
 use crate::ui_components::{
     BotMentionCandidate, ChildLayoutProbe, HoverPausableTimer, MentionSegment,
     UserMessageBubbleStyle, apply_at_mention, explain_inbox_approval_reason_ko,
@@ -192,13 +193,14 @@ pub struct ThreadItemView {
     pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadRoleKind {
     User,
     Assistant,
     Tool,
     HookSummary,
     Error,
+    TodoList(Arc<TodoList>),
     Other,
 }
 
@@ -9920,6 +9922,7 @@ impl Render for ThreadPane {
                                 on_open_loopback_url,
                                 workspace_root,
                                 streaming_md_cache,
+                                layout_probe,
                             ) = {
                                 let pane = pane_entity.read(cx);
                                 let pair = pane.visible_item_at(visible_ix);
@@ -9981,6 +9984,7 @@ impl Render for ThreadPane {
                                     pane.on_open_loopback_url.clone(),
                                     pane.workspace_root.clone(),
                                     pane.streaming_md_cache.clone(),
+                                    pane.layout_probe.clone(),
                                 )
                             };
                             let Some(item) = item_opt else {
@@ -10069,6 +10073,7 @@ impl Render for ThreadPane {
                                 &streaming_md_cache,
                                 evidence_row,
                                 report_group,
+                                layout_probe.as_ref(),
                             );
                             if show_unread {
                                 div()
@@ -11662,8 +11667,9 @@ fn render_thread_item(
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
     report_group: Option<Div>,
+    layout_probe: Option<&crate::bots_pane::LayoutProbe>,
 ) -> AnyElement {
-    match item.role_kind {
+    match &item.role_kind {
         ThreadRoleKind::User => render_user_message(
             ix,
             item,
@@ -11706,6 +11712,9 @@ fn render_thread_item(
             pane,
             evidence_row,
         ),
+        ThreadRoleKind::TodoList(list) => {
+            render_todo_row(ix, item, list, palette, pane, layout_probe)
+        }
         ThreadRoleKind::Other => render_other_row(
             ix,
             item,
@@ -11716,6 +11725,38 @@ fn render_thread_item(
             pane,
         ),
     }
+}
+
+fn render_todo_row(
+    ix: usize,
+    item: &ThreadItemView,
+    list: &TodoList,
+    palette: &'static ThemePalette,
+    pane: Entity<ThreadPane>,
+    layout_probe: Option<&crate::bots_pane::LayoutProbe>,
+) -> AnyElement {
+    let message_text = item.body.clone();
+    let item_id = item.id.clone();
+    centered_reading_row(
+        div().w_full().py(px(space::S1U)).child(
+            todo_list::render_card(list, palette, layout_probe)
+                .id(("thread-todo", ix))
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let target = ContextMenuTarget {
+                        position: event.position,
+                        message_text: message_text.clone(),
+                        item_id: item_id.clone(),
+                    };
+                    pane.update(cx, |this, cx| {
+                        this.focus_handle.focus(window);
+                        this.context_menu = Some(target);
+                        cx.notify();
+                    });
+                }),
+        ),
+    )
+    .into_any_element()
 }
 
 fn render_unread_divider(palette: &'static ThemePalette) -> Div {
@@ -13451,7 +13492,7 @@ pub(crate) fn build_thread_working_card_data(
     let mut failed_tools = 0;
 
     for item in turn_items {
-        match item.role_kind {
+        match &item.role_kind {
             ThreadRoleKind::Tool => {
                 let tool_text = working_card_tool_text(item);
                 let is_read = is_file_read_tool_item(item);
@@ -13537,7 +13578,10 @@ pub(crate) fn build_thread_working_card_data(
                     has_streaming_reply = true;
                 }
             }
-            ThreadRoleKind::User | ThreadRoleKind::HookSummary | ThreadRoleKind::Other => {}
+            ThreadRoleKind::User
+            | ThreadRoleKind::HookSummary
+            | ThreadRoleKind::TodoList(_)
+            | ThreadRoleKind::Other => {}
         }
     }
 

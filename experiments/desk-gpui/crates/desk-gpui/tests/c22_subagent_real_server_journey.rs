@@ -16,6 +16,10 @@ use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
+use crate::thread_pane::ThreadRoleKind;
+use crate::todo_list::{
+    STEP_CHECK_PROBE, STEP_CHECK_SIZE, STEP_MARK_PROBE, STEP_MARK_SIZE, TodoList, TodoState,
+};
 use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -68,15 +72,31 @@ case "$*" in
     ;;
   *--output-format*)
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-c22-1"}'
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-todo-1","name":"TodoWrite","input":{"todos":[{"content":"신청 화면과 저장 위치 찾기","status":"completed","activeForm":"찾는 중"},{"content":"모집 기간과 남은 자리 표시","status":"completed","activeForm":"표시하는 중"},{"content":"신청 마감 처리","status":"in_progress","activeForm":"처리하는 중"},{"content":"검사 4개 실행","status":"pending","activeForm":"실행하는 중"}]}}]}}'
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-todo-1","is_error":false,"content":"ok"}]}}'
+    case "$*" in
+      *"[C22:todo-live]"*)
+        waited=0
+        while [ ! -e "$(dirname "$0")/todo-release" ]; do
+          waited=$((waited + 1))
+          [ "$waited" -le 600 ] || exit 1
+          sleep 0.1
+        done
+        printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-todo-2","name":"TodoWrite","input":{"todos":[{"content":"신청 화면과 저장 위치 찾기","status":"completed","activeForm":"찾는 중"},{"content":"모집 기간과 남은 자리 표시","status":"completed","activeForm":"표시하는 중"},{"content":"신청 마감 처리","status":"completed","activeForm":"처리하는 중"},{"content":"검사 4개 실행","status":"in_progress","activeForm":"실행하는 중"}]}}]}}'
+        printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-todo-2","is_error":false,"content":"ok"}]}}'
+        while [ ! -e "$(dirname "$0")/turn-release" ]; do
+          waited=$((waited + 1))
+          [ "$waited" -le 600 ] || exit 1
+          sleep 0.1
+        done
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"검사는 다음에 이어서 합니다","session_id":"cl-c22-1"}'
+        exit 0
+        ;;
+    esac
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-child-a","name":"Agent","input":{"description":"테스트 실패 원인 조사","subagent_type":"research"}}]}}'
     printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"task-c22-a","tool_use_id":"c22-child-a","task_type":"local_agent","description":"테스트 실패 원인 조사"}'
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-child-b","name":"Agent","input":{"description":"변경 파일 검토","subagent_type":"reviewer"}}]}}'
     printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"task-c22-b","tool_use_id":"c22-child-b","task_type":"local_agent","description":"변경 파일 검토"}'
-    case "$*" in
-      *"[C22:hold]"*)
-        sleep 600
-        ;;
-    esac
     printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"task-c22-a","tool_use_id":"c22-child-a","status":"completed","summary":"원인 2건 확인","usage":{"total_tokens":512,"tool_uses":3,"duration_ms":900}}'
     printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-child-b","is_error":false,"content":"검토 완료"}]},"tool_use_result":{"agentId":"task-c22-b","status":"completed","totalTokens":770,"totalToolUseCount":4,"totalDurationMs":1150}}'
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"부모 최종 결과: 두 하위 작업 완료","session_id":"cl-c22-1"}'
@@ -378,6 +398,57 @@ fn read_pane_subagents(
         .flatten()
 }
 
+fn read_pane_todo(app_entity: &Entity<DeskApp>, cx: &mut AsyncApp) -> Option<TodoList> {
+    app_entity
+        .read_with(cx, |app, cx| {
+            app.thread_pane.read(cx).items.iter().find_map(|item| {
+                let ThreadRoleKind::TodoList(list) = &item.role_kind else {
+                    return None;
+                };
+                assert_eq!(item.badge, list.title());
+                Some((**list).clone())
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+fn todo_states(list: &TodoList) -> Vec<TodoState> {
+    list.entries.iter().map(|entry| entry.state).collect()
+}
+
+fn assert_check_sits_inside_its_ring(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+) {
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .expect("attach layout probe");
+    window
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .expect("draw todo card");
+    app.update(cx, |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, _| pane.layout_probe = None);
+    })
+    .expect("detach layout probe");
+    let map = probe.lock().expect("layout probe");
+    let ring = map[STEP_MARK_PROBE];
+    let check = map[STEP_CHECK_PROBE];
+    eprintln!("C22_TODO_CHECK_BOUNDS ring={ring:?} check={check:?}");
+    assert_eq!(ring.size, size(px(STEP_MARK_SIZE), px(STEP_MARK_SIZE)));
+    assert_eq!(check.size, size(px(STEP_CHECK_SIZE), px(STEP_CHECK_SIZE)));
+    assert_eq!(check.center(), ring.center());
+    assert!(check.left() > ring.left() && check.right() < ring.right());
+    assert!(check.top() > ring.top() && check.bottom() < ring.bottom());
+}
+
 pub fn run() {
     let journey = Arc::new(Journey {
         root: make_temp_dir("af-c22-gpui-journey"),
@@ -406,6 +477,8 @@ pub fn run() {
     fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
     init_git_repo(&repo_dir);
     let claude_bin = write_fake_c22_claude(&bin_dir);
+    let todo_release = bin_dir.join("todo-release");
+    let turn_release = bin_dir.join("turn-release");
     seed_settings(&data_dir, &claude_bin);
 
     let host_token = "c22-gpui-journey-token-0123456789";
@@ -576,6 +649,55 @@ pub fn run() {
                     "observation-only rows show no stop control"
                 );
                 eprintln!("C22_STEP1_PARENT_TOOLS_AND_OBSERVATION_ONLY_VERIFIED");
+
+                let ended = read_pane_todo(&app_entity, cx).expect("todo list in conversation");
+                assert_eq!(ended.title(), "할 일 2/4");
+                assert_eq!(
+                    todo_states(&ended),
+                    [
+                        TodoState::Done,
+                        TodoState::Done,
+                        TodoState::Stopped,
+                        TodoState::Pending
+                    ]
+                );
+                assert_eq!(ended.entries[2].text, "신청 마감 처리");
+                assert_check_sits_inside_its_ring(cx, window, &app_entity);
+
+                let live_sid = start_todo_live_session(&base_url, host_token, &project_id, &repo_dir);
+                wait_for(cx, "live session metadata", Duration::from_secs(15), |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.sessions_meta.contains_key(&live_sid))
+                        .unwrap_or(false)
+                })
+                .await;
+                let _ = ui_tx.try_send(BackendMsg::SelectSession(live_sid.clone()));
+                wait_for(cx, "running todo entry", Duration::from_secs(15), |cx| {
+                    read_pane_todo(&app_entity, cx).is_some_and(|list| {
+                        list.title() == "할 일 2/4" && todo_states(&list)[2] == TodoState::Running
+                    })
+                })
+                .await;
+                fs::write(&todo_release, "").expect("release second todo update");
+                wait_for(cx, "todo update while viewing", Duration::from_secs(15), |cx| {
+                    read_pane_todo(&app_entity, cx).is_some_and(|list| {
+                        list.title() == "할 일 3/4" && todo_states(&list)[3] == TodoState::Running
+                    })
+                })
+                .await;
+                fs::write(&turn_release, "").expect("release turn end");
+                wait_for(cx, "todo entry stops with the turn", Duration::from_secs(15), |cx| {
+                    read_pane_todo(&app_entity, cx).is_some_and(|list| {
+                        list.title() == "할 일 3/4" && todo_states(&list)[3] == TodoState::Stopped
+                    })
+                })
+                .await;
+                let _ = ui_tx.try_send(BackendMsg::SelectSession(sid.clone()));
+                wait_for(cx, "return to the first session", Duration::from_secs(15), |cx| {
+                    read_pane_subagents(&app_entity, cx).is_some_and(|v| v.children.len() == 2)
+                })
+                .await;
+                eprintln!("C22_TODO_LIST_LIVE_AND_ENDED_VERIFIED");
 
                 let (first_child, _, _, _) = first.children[0].clone();
                 app_entity
@@ -752,6 +874,46 @@ pub fn run() {
         journey_completed.load(Ordering::SeqCst),
         "GPUI Application::run exited before C22 journey completed"
     );
+}
+
+fn start_todo_live_session(
+    base_url: &str,
+    token: &str,
+    project_id: &str,
+    repo_dir: &Path,
+) -> String {
+    let (status, created) = http_json(
+        base_url,
+        "POST",
+        "/api/sessions",
+        token,
+        Some(&json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "role": "worker",
+            "title": "C22 할 일 세션",
+            "cwd": repo_dir.display().to_string(),
+        })),
+    );
+    assert!(
+        matches!(status, 200 | 201),
+        "create live session: {created}"
+    );
+    let sid = created["sessionId"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .expect("live session id")
+        .to_string();
+    let (status, sent) = http_json(
+        base_url,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        token,
+        Some(&json!({ "text": "[C22:todo-live] 할 일을 보여 주세요" })),
+    );
+    assert_eq!(status, 200, "send live message: {sent}");
+    sid
 }
 
 async fn verify_short_window(

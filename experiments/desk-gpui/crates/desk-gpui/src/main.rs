@@ -103,6 +103,7 @@ pub(crate) mod task_pane;
 mod test_server_bin;
 pub mod theme;
 pub(crate) mod thread_pane;
+pub(crate) mod todo_list;
 mod ui_components;
 mod usage_settings_save;
 pub(crate) mod workbench_git_pane;
@@ -25829,7 +25830,7 @@ impl ActiveSessionUsageSyncState {
     }
 }
 
-fn is_settled_turn_item_role(role_kind: thread_pane::ThreadRoleKind) -> bool {
+fn is_settled_turn_item_role(role_kind: &thread_pane::ThreadRoleKind) -> bool {
     matches!(
         role_kind,
         thread_pane::ThreadRoleKind::Assistant | thread_pane::ThreadRoleKind::Error
@@ -25847,11 +25848,11 @@ fn has_new_settled_turn_item(
     }
     let previous_ids: HashSet<&str> = previous_items
         .iter()
-        .filter(|prev| is_settled_turn_item_role(prev.role_kind))
+        .filter(|prev| is_settled_turn_item_role(&prev.role_kind))
         .map(|prev| prev.id.as_str())
         .collect();
     next_items.iter().any(|item| {
-        is_settled_turn_item_role(item.role_kind) && !previous_ids.contains(item.id.as_str())
+        is_settled_turn_item_role(&item.role_kind) && !previous_ids.contains(item.id.as_str())
     })
 }
 
@@ -26834,6 +26835,9 @@ pub fn run() -> Result<()> {
     if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    if let Some(home) = server_host::leftover::watched_home(std::env::args_os()) {
+        return server_host::leftover::watch(&home);
+    }
     let app_started_at = Instant::now();
     let mut args = Args::parse();
     args.validate_mode()?;
@@ -27017,12 +27021,14 @@ pub fn run() -> Result<()> {
             cx.on_window_closed(move |cx| {
                 if cx.windows().is_empty() {
                     bench_close.lock().expect("bench").flush();
-                    backend_close.shutdown_managed_server();
+                    backend_close.leave_managed_server_running();
                     backend_close.shutdown();
                     cx.quit();
                 }
             })
             .detach();
+            #[cfg(all(unix, feature = "test-support"))]
+            scenarios::keep_work_on_close_real_server_journey::follow_commands(cx);
 
             let bounds = Bounds::centered(
                 None,
