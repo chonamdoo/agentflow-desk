@@ -160,8 +160,12 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
     if handler_refuses_every_restricted_phone(&req) {
         return pass(scope, false);
     }
-    let mut authorized = authorize_resource(&req, scope, policy, is_read).await?;
-    if !is_read && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await? {
+    let (mut authorized, path_missing) = authorize_resource(&req, scope, policy, is_read).await?;
+    if !is_read
+        && let Some(missing) =
+            refuse_foreign_write(&req, &authorized.scope, path_missing.as_ref()).await?
+        && authorized.missing.is_none()
+    {
         authorized.missing = Some(missing);
     }
     Ok(authorized)
@@ -199,6 +203,7 @@ fn query_values_json(raw_query: Option<&str>) -> Value {
 async fn refuse_foreign_write(
     req: &GuardedRequest<'_>,
     scope: &RecallProjectScope,
+    path_missing: Option<&Refusal>,
 ) -> Result<Option<Refusal>, Box<Response<Full<Bytes>>>> {
     let Some(db) = req.db else {
         return Ok(None);
@@ -214,13 +219,18 @@ async fn refuse_foreign_write(
     match check {
         Ok(WriteCheck::Allowed) => Ok(None),
         Ok(WriteCheck::Missing(refusal)) => Ok(Some(refusal)),
-        Ok(WriteCheck::Refused(refusal)) => Err(req.deny(&refusal)),
+        Ok(WriteCheck::Refused(refusal)) => Err(req.deny(path_missing.unwrap_or(&refusal))),
         Ok(WriteCheck::QuotedCreate {
             project_id,
             refusal,
-        }) => Err(quote_gate_answer(req, db, quote_scope, project_id)
-            .await
-            .unwrap_or_else(|| req.deny(&refusal))),
+        }) => {
+            if let Some(missing) = path_missing {
+                return Err(req.deny(missing));
+            }
+            Err(quote_gate_answer(req, db, quote_scope, project_id)
+                .await
+                .unwrap_or_else(|| req.deny(&refusal)))
+        }
         Err(_) => Err(req.deny(&scope_unknown())),
     }
 }
@@ -266,13 +276,13 @@ async fn authorize_resource(
     scope: RecallProjectScope,
     policy: Option<MobileReadScopePolicy>,
     is_read: bool,
-) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
+) -> Result<(Authorized, Option<Refusal>), Box<Response<Full<Bytes>>>> {
     let must_be_visible = policy == Some(MobileReadScopePolicy::ProjectScopedResource);
     if (is_read && !must_be_visible) || (!is_read && handler_checks_write_scope(req.path)) {
-        return pass(scope, is_orchestrator_path(req.path));
+        return pass(scope, is_orchestrator_path(req.path)).map(|auth| (auth, None));
     }
     let Some(resource) = BoundResource::from_path(req.path) else {
-        return pass(scope, is_orchestrator_path(req.path));
+        return pass(scope, is_orchestrator_path(req.path)).map(|auth| (auth, None));
     };
     let is_shared = matches!(resource, BoundResource::Bot(_) | BoundResource::Room(_));
     let quote_gated = is_quote_gated_path(req.path, is_read);
@@ -297,13 +307,16 @@ async fn authorize_resource(
     })
     .await;
     match binding {
-        Ok(Binding::Visible) => pass(scope, is_shared),
-        Ok(Binding::Projectless) => pass(scope, true),
-        Ok(Binding::Missing) if !is_read && !quote_gated => Ok(Authorized {
-            scope,
-            strip_foreign_items: false,
-            missing: answers_missing.then_some(refusal),
-        }),
+        Ok(Binding::Visible) => pass(scope, is_shared).map(|auth| (auth, None)),
+        Ok(Binding::Projectless) => pass(scope, true).map(|auth| (auth, None)),
+        Ok(Binding::Missing) if !is_read && !quote_gated => Ok((
+            Authorized {
+                scope,
+                strip_foreign_items: false,
+                missing: answers_missing.then(|| refusal.clone()),
+            },
+            Some(refusal),
+        )),
         Ok(_) => Err(req.deny(&refusal)),
         Err(_) => Err(req.deny(&scope_unknown())),
     }
@@ -405,7 +418,8 @@ impl BoundResource {
                 "",
                 "api",
                 "bots",
-                "rooms" | "workflows" | "tool-output" | "approvals",
+                "rooms" | "workflows" | "tool-output" | "approvals" | "provider-bindings"
+                | "watches",
                 ..,
             ] => None,
             ["", "api", "bots", id, ..] | ["", "api", "ag-ui" | "connectors", "bots", id, ..] => {
@@ -756,6 +770,188 @@ mod tests {
             .await
             .is_ok()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn authorize_keeps_path_and_body_bytes_identical_against_query_and_body_oracles() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("in-memory db"),
+        );
+        let root = std::env::temp_dir().join(format!("af-path-oracle-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("bravo");
+        let dir_probe = root.join("probe");
+        let dir_board = root.join("board");
+        for dir in [&dir_a, &dir_b, &dir_probe, &dir_board] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        db.create_project(&json!({"id": "proj-alpha", "name": "Alpha", "path": dir_a}))
+            .expect("create alpha");
+        db.create_project(&json!({"id": "proj-bravo", "name": "Bravo", "path": dir_b}))
+            .expect("create bravo");
+        let tokens = StubDeviceTokens {
+            allowed: vec!["proj-alpha".to_string()],
+        };
+        let send_post = |uri: &'static str, path: &'static str, body: &'static [u8]| {
+            let db = Arc::clone(&db);
+            let tokens = &tokens;
+            let body_bytes = Bytes::from_static(body);
+            async move {
+                let (parts, ()) = http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(http::header::AUTHORIZATION, "Bearer cds_scoped")
+                    .body(())
+                    .expect("request")
+                    .into_parts();
+                let resp = authorize(GuardedRequest {
+                    parts: &parts,
+                    path,
+                    body: &body_bytes,
+                    actor: "mobile:standard",
+                    handler_bearer: Some("cds_scoped"),
+                    db: Some(&db),
+                    b2: tokens,
+                    data_dir: None,
+                    starts_held: false,
+                    csp_host: None,
+                    skip_csp: true,
+                })
+                .await
+                .expect_err("expected refusal");
+                let status = resp.status();
+                let raw = resp.into_body().collect().await.expect("body").to_bytes();
+                (status, raw)
+            }
+        };
+
+        let body_zzz: &[u8] = br#"{"projectId":"zzz"}"#;
+        let empty: &[u8] = b"";
+        let miss_proj_q = send_post(
+            "/api/projects/probe-proj/github/sync?projectId=zzz",
+            "/api/projects/probe-proj/github/sync",
+            empty,
+        )
+        .await;
+        let miss_proj_b = send_post(
+            "/api/projects/probe-proj/github/sync",
+            "/api/projects/probe-proj/github/sync",
+            body_zzz,
+        )
+        .await;
+        let miss_auto_q = send_post(
+            "/api/automations/probe-auto/run?projectId=zzz",
+            "/api/automations/probe-auto/run",
+            empty,
+        )
+        .await;
+        let miss_board_proj_q = send_post(
+            "/api/projects/board/github/sync?projectId=zzz",
+            "/api/projects/board/github/sync",
+            empty,
+        )
+        .await;
+        let miss_board_proj_b = send_post(
+            "/api/projects/board/github/sync",
+            "/api/projects/board/github/sync",
+            body_zzz,
+        )
+        .await;
+        let miss_board_auto_q = send_post(
+            "/api/automations/board/run?projectId=zzz",
+            "/api/automations/board/run",
+            empty,
+        )
+        .await;
+
+        db.create_project(&json!({"id": "probe-proj", "name": "Probe", "path": dir_probe}))
+            .expect("create probe-proj");
+        db.create_project(&json!({"id": "board", "name": "Board", "path": dir_board}))
+            .expect("create board project");
+        for auto_id in ["probe-auto", "board"] {
+            db.create_automation(&json!({
+                "id": auto_id,
+                "name": auto_id,
+                "target": { "type": "project", "projectId": "proj-bravo" }
+            }))
+            .expect("create foreign automation");
+        }
+
+        let foreign_proj_q = send_post(
+            "/api/projects/probe-proj/github/sync?projectId=zzz",
+            "/api/projects/probe-proj/github/sync",
+            empty,
+        )
+        .await;
+        let foreign_proj_b = send_post(
+            "/api/projects/probe-proj/github/sync",
+            "/api/projects/probe-proj/github/sync",
+            body_zzz,
+        )
+        .await;
+        let foreign_auto_q = send_post(
+            "/api/automations/probe-auto/run?projectId=zzz",
+            "/api/automations/probe-auto/run",
+            empty,
+        )
+        .await;
+        let foreign_board_proj_q = send_post(
+            "/api/projects/board/github/sync?projectId=zzz",
+            "/api/projects/board/github/sync",
+            empty,
+        )
+        .await;
+        let foreign_board_proj_b = send_post(
+            "/api/projects/board/github/sync",
+            "/api/projects/board/github/sync",
+            body_zzz,
+        )
+        .await;
+        let foreign_board_auto_q = send_post(
+            "/api/automations/board/run?projectId=zzz",
+            "/api/automations/board/run",
+            empty,
+        )
+        .await;
+
+        for (label, missing, foreign, expected_id) in [
+            ("project query", miss_proj_q, foreign_proj_q, "probe-proj"),
+            ("project body", miss_proj_b, foreign_proj_b, "probe-proj"),
+            (
+                "automation query",
+                miss_auto_q,
+                foreign_auto_q,
+                "probe-auto",
+            ),
+            (
+                "board project query",
+                miss_board_proj_q,
+                foreign_board_proj_q,
+                "board",
+            ),
+            (
+                "board project body",
+                miss_board_proj_b,
+                foreign_board_proj_b,
+                "board",
+            ),
+            (
+                "board automation query",
+                miss_board_auto_q,
+                foreign_board_auto_q,
+                "board",
+            ),
+        ] {
+            assert_eq!(missing.0, StatusCode::NOT_FOUND, "{label}");
+            assert_eq!(missing.0, foreign.0, "{label}");
+            assert_eq!(missing.1, foreign.1, "{label}");
+            let text = std::str::from_utf8(&missing.1).expect("utf8");
+            assert!(text.contains(expected_id), "{label}: {text}");
+            assert!(!text.contains("zzz"), "{label}: {text}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -299,10 +299,6 @@ pub fn read_only_capability_error(
     }
 }
 
-pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError {
-    read_only_capability_error(SupportedProvider::Agy, data_dir)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadOnlyLockSpec {
     pub capability: af_protocol::capabilities::CapabilityId,
@@ -4185,7 +4181,10 @@ pub(crate) mod tests {
 
         let dir = std::env::temp_dir();
         for provider in SupportedProvider::ALL {
-            let native = provider.descriptor().capabilities.read_only == ReadOnlySupport::Native;
+            let expected_available = !matches!(
+                read_only_lock_state(provider, Some(&dir)),
+                Some((_, State::Unavailable(_)))
+            );
             let flagged = is_agy_read_only_session_input(
                 &dir,
                 provider.id(),
@@ -4193,19 +4192,19 @@ pub(crate) mod tests {
                 Some("read_only"),
                 false,
             );
-            assert_eq!(flagged, !native, "{}", provider.id());
-            if !native {
-                let err = read_only_capability_error(provider, None);
-                assert_eq!(err.code(), CAPABILITY_UNAVAILABLE_CODE, "{}", provider.id());
-                let perm_err = ensure_provider_supports_permission(None, provider, read_only)
-                    .expect_err("locked provider must fail closed");
-                assert_eq!(perm_err, err, "{}", provider.id());
-            } else {
+            assert_eq!(flagged, !expected_available, "{}", provider.id());
+            if expected_available {
                 assert!(
-                    ensure_provider_supports_permission(None, provider, read_only).is_ok(),
+                    ensure_provider_supports_permission(Some(&dir), provider, read_only).is_ok(),
                     "{}",
                     provider.id()
                 );
+            } else {
+                let err = read_only_capability_error(provider, Some(&dir));
+                assert_eq!(err.code(), CAPABILITY_UNAVAILABLE_CODE, "{}", provider.id());
+                let perm_err = ensure_provider_supports_permission(Some(&dir), provider, read_only)
+                    .expect_err("locked provider must fail closed");
+                assert_eq!(perm_err, err, "{}", provider.id());
             }
         }
     }
