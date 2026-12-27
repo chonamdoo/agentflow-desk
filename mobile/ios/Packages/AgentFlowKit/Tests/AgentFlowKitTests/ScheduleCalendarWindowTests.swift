@@ -31,4 +31,13 @@ final class ScheduleCalendarWindowTests: XCTestCase {
             }
         }
     }
+
+    func testARunWaitingForThePersonIsNotShownAsAnUnknownState() {
+        let occurrence = ScheduleCalendarOccurrence(
+            id: "o1", routineId: "r1", botId: "b1", botName: "점검 봇", title: "점검",
+            scheduledAtMs: 0, status: "needs_you"
+        )
+        XCTAssertEqual(occurrence.statusLabel, "확인 필요")
+        XCTAssertEqual(occurrence.statusTone, .needs)
+    }
 }

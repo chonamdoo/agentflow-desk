@@ -429,6 +429,7 @@ public struct SessionWorkItemsSectionView: View {
     private let canMutate: Bool
     private let refreshTrigger: UInt64
     private let repository: (any SessionWorkItemsRepository)?
+    private let streamNote: String?
 
     private var resolvedAuthContextKey: String {
         authContextKey ?? "\(hostId ?? "offline"):\(canMutate ? "rw" : "ro")"
@@ -469,7 +470,8 @@ public struct SessionWorkItemsSectionView: View {
         canMutate: Bool,
         refreshTrigger: UInt64 = 0,
         initiallyExpanded: Bool = false,
-        repository: (any SessionWorkItemsRepository)?
+        repository: (any SessionWorkItemsRepository)?,
+        streamNote: String? = nil
     ) {
         self.sessionId = sessionId
         self.hostId = hostId
@@ -480,6 +482,7 @@ public struct SessionWorkItemsSectionView: View {
         self.refreshTrigger = refreshTrigger
         self._isExpanded = State(initialValue: initiallyExpanded)
         self.repository = repository
+        self.streamNote = streamNote
     }
 
     internal init(
@@ -497,6 +500,7 @@ public struct SessionWorkItemsSectionView: View {
         self.canMutate = canMutate
         self.refreshTrigger = 0
         self.repository = nil
+        self.streamNote = nil
         _isExpanded = State(initialValue: initialExpanded)
         _viewModel = State(initialValue: initialViewModel)
     }
@@ -552,6 +556,11 @@ public struct SessionWorkItemsSectionView: View {
             }
 
             if isExpanded {
+                if let streamNote {
+                    NaraNote(message: streamNote, tone: .neutral)
+                        .accessibilityIdentifier("session-todo-stream-unsupported")
+                }
+
                 InlineNotice(
                     tone: .idle,
                     icon: "checkmark.shield",
