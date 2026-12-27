@@ -1603,6 +1603,7 @@ fn refused_new_session_shows_the_words_the_server_sent() {
         panic!("expected a 403 refusal: {error:?}");
     };
     let sent: Value = serde_json::from_str(message).expect("refusal body");
+    assert_eq!(sent["error"]["code"], "estop_active");
     let words = sent["error"]["message"]
         .as_str()
         .expect("refusal words")

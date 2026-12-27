@@ -4580,7 +4580,7 @@ impl BackendController {
             let res = client
                 .start_session(&req)
                 .await
-                .map_err(|e| e.refusal_message().unwrap_or_else(|| e.to_string()));
+                .map_err(|e| format_start_session_error(&e));
             if matches!(
                 res,
                 Ok(StartSessionOutcome::Started { .. }
@@ -12047,6 +12047,21 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     let span = exp_ms.saturating_sub(half);
     let jittered = half.saturating_add(if span > 0 { x % (span + 1) } else { 0 });
     Duration::from_millis(jittered.min(max_ms))
+}
+
+fn format_start_session_error(err: &DeskError) -> String {
+    if let Some(reason) = err.refusal_message() {
+        return reason;
+    }
+    if err.is_read_only_device() {
+        return "이 기기에서는 새 대화를 시작할 권한이 없어요.".to_string();
+    }
+    match err {
+        DeskError::HttpStatus { status, .. } => {
+            format!("새 대화를 시작하지 못했어요 (HTTP {status}).")
+        }
+        _ => err.to_string(),
+    }
 }
 
 fn format_archive_session_error(err: &DeskError) -> String {
@@ -21082,5 +21097,61 @@ Idle: 2
         };
         assert!(msg.is_from_previous_quota_connection(3));
         assert!(!msg.is_from_previous_quota_connection(2));
+    }
+
+    #[test]
+    fn format_start_session_error_never_leaks_raw_http_body_html_or_secrets() {
+        let http = |status: u16, body: &str| {
+            format_start_session_error(&DeskError::HttpStatus {
+                status,
+                message: body.to_string(),
+            })
+        };
+        assert_eq!(
+            http(
+                403,
+                r#"{"error":{"code":"protected_path","message":"이 폴더에서는 실행할 수 없어요."}}"#
+            ),
+            "이 폴더에서는 실행할 수 없어요."
+        );
+        assert_eq!(
+            http(
+                409,
+                r#"{"error":{"code":"invalid_session_cwd","message":"이 프로젝트 폴더의 실제 위치를 확인할 수 없어요."}}"#
+            ),
+            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요."
+        );
+        assert_eq!(
+            http(
+                403,
+                r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#
+            ),
+            "이 기기에서는 새 대화를 시작할 권한이 없어요."
+        );
+        for (status, body) in [
+            (400, "not-json Bearer secret-jwt sk-ant-123456"),
+            (
+                403,
+                "<!DOCTYPE html><html><body><script>secret=sk-ant-123456</script></body></html>",
+            ),
+            (
+                403,
+                r#"{"error":{"code":"protected_path","message":"<script>alert(1)</script>"}}"#,
+            ),
+            (409, "{invalid-json token=supersecret123"),
+            (422, "<html>bad input sk-proj-999999</html>"),
+            (500, "internal trace password=my-secret"),
+        ] {
+            let shown = http(status, body);
+            assert_eq!(
+                shown,
+                format!("새 대화를 시작하지 못했어요 (HTTP {status})."),
+                "{status}: {body}"
+            );
+            assert!(!shown.contains("secret"));
+            assert!(!shown.contains("sk-"));
+            assert!(!shown.contains("<script"));
+            assert!(!shown.contains("<html"));
+        }
     }
 }
