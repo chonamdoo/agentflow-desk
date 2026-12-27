@@ -265,6 +265,7 @@ public enum DeskRealtimeFrameParser {
             case autonomyUpdated(DeskSessionEvent)
             case failover(DeskSessionEvent)
             case archived(DeskSessionEvent)
+            case secretRequestUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -353,6 +354,11 @@ public enum DeskRealtimeFrameParser {
                       event.isSessionScoped, event.targetId == sessionId,
                       cursor.accept(envelope.seq, ephemeral: false) else { continue }
                 signals.append(.failover(.failover(sessionId: sessionId, event: event)))
+            case SecretRequestContract.updatedEvent:
+                guard let update = SecretRequestUpdateDTO.update(from: envelope.payload?.objectValue),
+                      update.sessionId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                signals.append(.secretRequestUpdated(.secretRequestUpdated(update)))
             case "agent.item.started", "agent.item.updated":
                 if CompletionCheckMapper.isChangeEvent(envelope.payload?.objectValue, sessionId: sessionId) {
                     if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
@@ -403,7 +409,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .failover(let event), .archived(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .failover(let event), .archived(let event), .secretRequestUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {

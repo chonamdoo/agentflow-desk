@@ -46,6 +46,7 @@ public struct ProjectSessionView: View {
     private let followupsSettings: FollowupsSettings?
     private let hasPendingApproval: Bool
     private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
+    private let secretRequestRepository: (any SecretRequestRepository)?
     @FocusState private var composerFocused: Bool
     @State private var scrollToEnd = ScrollToEndTracker()
     @FocusState private var sideChatFieldFocused: Bool
@@ -77,7 +78,8 @@ public struct ProjectSessionView: View {
         hostResourcesStore: HostResourcesStore? = nil,
         followupsSettings: FollowupsSettings? = nil,
         hasPendingApproval: Bool = false,
-        liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil
+        liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil,
+        secretRequestRepository: (any SecretRequestRepository)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -106,6 +108,7 @@ public struct ProjectSessionView: View {
         self.followupsSettings = followupsSettings
         self.hasPendingApproval = hasPendingApproval
         self.liveSurfaceClient = liveSurfaceClient
+        self.secretRequestRepository = secretRequestRepository
     }
 
     public struct SideActionRequestContext: Equatable, Sendable {
@@ -278,6 +281,7 @@ public struct ProjectSessionView: View {
     @State private var detailSheet: DetailSheet?
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
+    @State private var secretRequests = SecretRequestModel()
 
     private enum DetailSheet: String, Identifiable {
         case queue = "session-queue"
@@ -462,6 +466,19 @@ public struct ProjectSessionView: View {
             && (store.state.session ?? cachedSession)?.isArchived != true
             && connectionStore?.state.requiresRepair != true
             && !store.state.isDeleted
+    }
+
+    private func secretRequestContext(state: ProjectSessionState, disconnected: Bool) -> SecretRequestContext {
+        SecretRequestContext(
+            sessionId: sessionId,
+            authContextKey: "\(hostId ?? "")|\(connectionStore?.state.pairedGeneration ?? 0)",
+            isReadOnly: isReadonlyScope,
+            isArchived: (state.session ?? cachedSession)?.isArchived == true,
+            isClosed: state.sessionId == sessionId && (state.isDeleted || state.accessState.isUnavailable),
+            blockedReason: SecretRequestContext.blockedReason(
+                isConnected: !disconnected, estopActive: estopActive, hostMode: hostMode
+            )
+        )
     }
 
     private func isDisconnected(state: ProjectSessionState) -> Bool {
@@ -794,6 +811,12 @@ public struct ProjectSessionView: View {
         .onChange(of: turnTransitionKey) { _, _ in
             dismissStopConfirmation()
         }
+        .modifier(SecretRequestLifecycle(
+            model: secretRequests,
+            context: secretRequestContext(state: state, disconnected: disconnected),
+            refreshToken: workItemsRefreshToken,
+            repository: secretRequestRepository
+        ))
         .modifier(FollowMovedSession(store: store, sessionId: sessionId, open: openMovedSession))
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
@@ -878,6 +901,7 @@ public struct ProjectSessionView: View {
             guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
+                secretRequests.receive(event)
                 Self.handleRealtimeEvent(event, store: store) {
                     workItemsRefreshToken &+= 1
                     Task {
@@ -924,6 +948,8 @@ public struct ProjectSessionView: View {
             onRefresh?()
         case .failover(let eventSessionId, let event):
             store.send(.realtimeFailover(sessionId: eventSessionId, event: event))
+        case .secretRequestUpdated:
+            break
         case .deleted(let eventSessionId):
             store.send(.realtimeDeleted(sessionId: eventSessionId))
         case .subagentUpdated(let eventSessionId, let subagent):
@@ -1056,7 +1082,9 @@ public struct ProjectSessionView: View {
         )
         let failover = state.sessionId == sessionId ? state.failoverNotice : nil
         let failoverAnchor = failover.flatMap { notice in regularMessages.last { $0.id == notice.anchorMessageId }?.id }
+        let settledSecrets = SecretRequestPlacement(settled: secretRequests.state.settled, messages: regularMessages)
         questionCards(after: nil, state: state, isConnected: !disconnected)
+        secretRequestCards(settledSecrets.leading)
         CompletionCheckList(entries: completionChecks.leading)
         ForEach(regularMessages) { message in
             let isLatest = message.id == latestChoiceId
@@ -1075,6 +1103,7 @@ public struct ProjectSessionView: View {
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
+            secretRequestCards(settledSecrets.after(message.id))
             if let failover, message.id == failoverAnchor { SessionFailoverLine(event: failover.event) }
         }
         CompletionCheckList(entries: completionChecks.trailing)
@@ -1092,6 +1121,10 @@ public struct ProjectSessionView: View {
             )
         } else if isTurnInFlight {
             turnProgressRow(state: state, session: session)
+        }
+        secretRequestCards(secretRequests.state.pending)
+        if isTurnInFlight, let lock = secretRequests.state.lock {
+            ForEach(secretRequests.state.announcedIds, id: \.self) { SecretRequestAnnouncedCard(requestId: $0, lock: lock) }
         }
         let isQueueBusy = state.queueActionMessageId != nil
         let canActOnQueued = canCompose
@@ -1117,6 +1150,13 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func secretRequestCards(_ requests: [SecretRequest]) -> some View {
+        ForEach(requests) { request in
+            SecretRequestCard(request: request, model: secretRequests)
+                .hidesScrollToEndPill(id: "secret-request-\(request.id)", while: secretRequests.state.acceptsInput(request.id))
+        }
+    }
+
     private func turnProgressRow(state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             turnProgressContent(date: context.date, state: state, session: session)
@@ -1127,6 +1167,7 @@ public struct ProjectSessionView: View {
         let shownAt = min(date, linkPausedAt ?? date)
         let seconds = shownAt.timeIntervalSince(Self.turnStart(state: state) ?? shownAt)
         let waitsForAnswer = state.userQuestions.contains(where: state.acceptsQuestionInput)
+            || secretRequests.state.isWaitingForAnswer
         let baseLabel: String = waitsForAnswer
             ? "답을 기다리고 있어요"
             : (state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요")

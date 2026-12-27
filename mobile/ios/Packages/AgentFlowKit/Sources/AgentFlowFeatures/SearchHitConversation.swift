@@ -48,7 +48,8 @@ extension SearchHitHost {
                     connectionStore: stores.connection,
                     recallClient: connection.workspace?.conversationRecallClient(),
                     hostResourcesStore: stores.hostResources,
-                    hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == target.sessionId }
+                    hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == target.sessionId },
+                    secretRequestRepository: connection.workspace?.secretRequestClient()
                 )
             }
         )

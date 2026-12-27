@@ -816,7 +816,8 @@ public struct RootView: View {
                 },
                 hostResourcesStore: stores.hostResources,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
-                liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
+                liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient(),
+                secretRequestRepository: stores.connection.state.workspace?.secretRequestClient()
             )
             .followingMovedSession { movedId in
                 stores.projects.send(.load)
