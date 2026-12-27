@@ -1340,6 +1340,7 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")
             || (*method == Method::POST && is_live_surface_ticket_path(path))
+            || (*method == Method::POST && is_session_diff_path(path))
             || matches!(
                 path,
                 "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
@@ -1437,6 +1438,20 @@ fn is_live_surface_ticket_path(path: &str) -> bool {
         return false;
     };
     !surface_id.is_empty() && !surface_id.contains('/')
+}
+
+fn is_session_diff_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix("/diff") else {
+        return false;
+    };
+    if id.is_empty() || id.contains('/') || id == "." || id == ".." {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    !lower.contains("%2f") && !lower.contains("%252f")
 }
 
 fn is_live_surface_mutation_path(method: &Method, path: &str) -> bool {
@@ -2889,7 +2904,7 @@ mod cds_denied_path_tests {
     }
 
     #[test]
-    fn mobile_readonly_allows_exact_push_token_toggle_and_keeps_diff_denied() {
+    fn mobile_readonly_allows_exact_push_token_toggle() {
         for method in [Method::POST, Method::DELETE] {
             for scope in ["mobile:readonly", "mobile:standard"] {
                 assert!(
@@ -2919,11 +2934,40 @@ mod cds_denied_path_tests {
             "/api/mobile/push-token",
             "mobile:readonly"
         ));
+    }
+
+    #[test]
+    fn mobile_readonly_allows_single_segment_session_diff_only() {
+        for scope in ["mobile:readonly", "mobile:standard"] {
+            assert!(
+                !is_cds_denied_path(&Method::POST, "/api/sessions/sess-1/diff", scope),
+                "{scope} must allow POST /api/sessions/:id/diff"
+            );
+        }
         assert!(is_cds_denied_path(
             &Method::POST,
             "/api/sessions/sess-1/diff",
-            "mobile:readonly"
+            "qa:node"
         ));
+        for path in [
+            "/api/sessions//diff",
+            "/api/sessions/a/b/diff",
+            "/api/sessions/sess-1/diff/",
+            "/api/sessions/./diff",
+            "/api/sessions/../diff",
+            "/api/sessions/a%2Fb/diff",
+            "/api/sessions/a%2fb/diff",
+            "/api/sessions/a%252Fb/diff",
+            "/api/sessions/a%252fb/diff",
+            "/api/sessions/sess-1/diff/extra",
+            "/api/sessions/sess-1/restore",
+            "/api/sessions/sess-1/git/commit",
+        ] {
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "mobile:readonly"),
+                "mobile:readonly must deny POST {path}"
+            );
+        }
     }
 
     #[test]

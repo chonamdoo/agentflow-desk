@@ -2520,3 +2520,564 @@ async fn readonly_phone_toggles_own_push_token() {
     shutdown_server(srv).await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn readonly_phone_reads_scoped_compare_diff() {
+    let root = temp_dir("readonly-compare-diff-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&repo_a).expect("mkdir repo-a");
+    fs::create_dir_all(&repo_b).expect("mkdir repo-b");
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = af_desk_server::git_env::git_std_command()
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("utf8")
+    };
+
+    run_git(&repo_a, &["init"]);
+    fs::write(repo_a.join("file.txt"), "from-s1\n").expect("write s1");
+    run_git(&repo_a, &["add", "file.txt"]);
+    run_git(&repo_a, &["commit", "-m", "s1"]);
+    let sha_s1 = run_git(&repo_a, &["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(repo_a.join("file.txt"), "base\n").expect("write base");
+    run_git(&repo_a, &["add", "file.txt"]);
+    run_git(&repo_a, &["commit", "-m", "base"]);
+    fs::write(repo_a.join("file.txt"), "from-s2\n").expect("write s2");
+
+    run_git(&repo_b, &["init"]);
+    fs::write(repo_b.join("other.txt"), "other-proj\n").expect("write other");
+    run_git(&repo_b, &["add", "other.txt"]);
+    run_git(&repo_b, &["commit", "-m", "other"]);
+
+    let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
+    let port = srv.port();
+
+    let (st_a, proj_a_resp) = send_http(
+        port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "proj-a", "path": repo_a.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::CREATED, "{proj_a_resp}");
+    let proj_a_id = proj_a_resp["project"]["id"]
+        .as_str()
+        .or_else(|| proj_a_resp["id"].as_str())
+        .expect("proj_a id")
+        .to_string();
+
+    let (st_b, proj_b_resp) = send_http(
+        port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "proj-b", "path": repo_b.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::CREATED, "{proj_b_resp}");
+    let proj_b_id = proj_b_resp["project"]["id"]
+        .as_str()
+        .or_else(|| proj_b_resp["id"].as_str())
+        .expect("proj_b id")
+        .to_string();
+
+    let state = srv.state();
+    let db = state.db.as_ref().expect("db");
+    let (s1, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj_a_id,
+                "role": "agent",
+                "cwd": repo_a.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create s1");
+    let s1_cp0 = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&s1.id, 0);
+    run_git(&repo_a, &["update-ref", &s1_cp0, &sha_s1]);
+    let (s2, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj_a_id,
+                "role": "agent",
+                "cwd": repo_a.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create s2");
+    let (s_other, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj_b_id,
+                "role": "agent",
+                "cwd": repo_b.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create s_other");
+    let cp_at = "2026-12-25T00:00:00Z";
+    db.insert_session_checkpoint(&s1.id, 0, &s1_cp0, &sha_s1, None, cp_at)
+        .expect("insert cp");
+
+    let pair_session = |scope: String, device_id: String, project_ids: Option<Vec<String>>| async move {
+        let mut req_body = json!({ "allowLoopback": true, "scope": scope });
+        if let Some(pids) = project_ids {
+            req_body["projectIds"] = json!(pids);
+        }
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&req_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "issue pair code failed: {issued}");
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            None,
+            Some(&json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device_id,
+                "deviceName": device_id,
+                "platform": "ios",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pair exchange failed: {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
+    };
+
+    let std_tok = pair_session(
+        "mobile:standard".to_string(),
+        "dev-std-diff-e2e".to_string(),
+        None,
+    )
+    .await;
+    let ro_tok = pair_session(
+        "mobile:readonly".to_string(),
+        "dev-ro-diff-e2e".to_string(),
+        Some(vec![proj_a_id.clone()]),
+    )
+    .await;
+
+    let s2_diff_path = format!("/api/sessions/{}/diff", s2.id);
+    let (st, uncomm) = send_http(
+        port,
+        "POST",
+        &s2_diff_path,
+        None,
+        Some(&ro_tok),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ro uncommitted diff: {uncomm}");
+    assert!(
+        uncomm["diff"]
+            .as_str()
+            .is_some_and(|d| d.contains("+from-s2")),
+        "{uncomm}"
+    );
+
+    let (st, cmp_ok) = send_http(
+        port,
+        "POST",
+        &s2_diff_path,
+        None,
+        Some(&ro_tok),
+        Some(&json!({ "kind": "compare", "sessionId": s1.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ro compare diff: {cmp_ok}");
+    assert_eq!(
+        cmp_ok["scope"],
+        json!({ "kind": "compare", "sessionId": s1.id })
+    );
+    assert_eq!(
+        cmp_ok["against"],
+        json!({ "sessionId": s1.id, "index": 0, "at": cp_at })
+    );
+    let cmp_diff = cmp_ok["diff"].as_str().expect("compare diff str");
+    assert!(cmp_diff.contains("-from-s1"), "{cmp_diff}");
+    assert!(cmp_diff.contains("+from-s2"), "{cmp_diff}");
+    assert!(!cmp_diff.contains("-base"), "{cmp_diff}");
+
+    let (st, foreign_sess) = send_http(
+        port,
+        "POST",
+        &format!("/api/sessions/{}/diff", s_other.id),
+        None,
+        Some(&ro_tok),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "ro foreign session diff: {foreign_sess}"
+    );
+    assert_eq!(
+        foreign_sess["error"]["code"], "session_not_found",
+        "{foreign_sess}"
+    );
+
+    let (st, cmp_foreign) = send_http(
+        port,
+        "POST",
+        &s2_diff_path,
+        None,
+        Some(&ro_tok),
+        Some(&json!({ "kind": "compare", "sessionId": s_other.id })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "ro compare foreign: {cmp_foreign}"
+    );
+    assert_eq!(
+        cmp_foreign["error"]["code"], "session_not_found",
+        "{cmp_foreign}"
+    );
+
+    let (st, cmp_std_cross) = send_http(
+        port,
+        "POST",
+        &s2_diff_path,
+        None,
+        Some(&std_tok),
+        Some(&json!({ "kind": "compare", "sessionId": s_other.id })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "std compare cross project: {cmp_std_cross}"
+    );
+    assert_eq!(
+        cmp_std_cross["error"]["code"], "different_project",
+        "{cmp_std_cross}"
+    );
+
+    let scoped_std_tok = pair_session(
+        "mobile:standard".to_string(),
+        "dev-std-scoped-diff-e2e".to_string(),
+        Some(vec![proj_a_id.clone()]),
+    )
+    .await;
+
+    fs::write(repo_b.join("secret-untracked.txt"), "secret-data\n").expect("write secret");
+    fs::write(repo_b.join("other.txt"), "secret-tracked\n").expect("edit tracked");
+    let (s_spoof, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj_a_id,
+                "role": "agent",
+                "cwd": repo_b.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create spoof session");
+    let spoof_diff_path = format!("/api/sessions/{}/diff", s_spoof.id);
+    for (label, tok) in [
+        ("ro", ro_tok.as_str()),
+        ("scoped_std", scoped_std_tok.as_str()),
+    ] {
+        let (st, refused) = send_http(
+            port,
+            "POST",
+            &spoof_diff_path,
+            None,
+            Some(tok),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} spoofed repo diff: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["code"], "project_forbidden",
+            "{label}: {refused}"
+        );
+        let serialized = refused.to_string();
+        assert!(!serialized.contains("secret-data"), "{serialized}");
+        assert!(!serialized.contains("secret-tracked"), "{serialized}");
+    }
+
+    let nongit = root.join("nongit");
+    fs::create_dir_all(&nongit).expect("mkdir nongit");
+    let (s_nongit, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj_a_id,
+                "role": "agent",
+                "cwd": nongit.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create nongit session");
+    let nongit_diff_path = format!("/api/sessions/{}/diff", s_nongit.id);
+    for target in [s_other.id.as_str(), "missing-session-e2e"] {
+        let (st, resp) = send_http(
+            port,
+            "POST",
+            &nongit_diff_path,
+            None,
+            Some(&ro_tok),
+            Some(&json!({ "kind": "compare", "sessionId": target })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "target={target}: {resp}");
+        assert_eq!(resp["error"]["code"], "session_not_found", "{resp}");
+    }
+
+    for (label, tok) in [
+        ("ro", ro_tok.as_str()),
+        ("scoped_std", scoped_std_tok.as_str()),
+    ] {
+        let (st, refused) = send_http(
+            port,
+            "POST",
+            &s2_diff_path,
+            None,
+            Some(tok),
+            Some(&json!({ "kind": "fromRef", "fromRef": s1_cp0 })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} foreign fromRef: {refused}"
+        );
+        assert_eq!(refused["error"]["code"], "forbidden", "{label}: {refused}");
+    }
+
+    fs::write(repo_a.join("both.txt"), "cp-both\n").expect("write cp both");
+    run_git(&repo_a, &["add", "both.txt"]);
+    run_git(&repo_a, &["commit", "-m", "cp-both"]);
+    let sha_cp_u = run_git(&repo_a, &["rev-parse", "HEAD"]).trim().to_string();
+    let s1_cp1 = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&s1.id, 1);
+    run_git(&repo_a, &["update-ref", &s1_cp1, &sha_cp_u]);
+    run_git(&repo_a, &["rm", "--cached", "both.txt"]);
+    run_git(&repo_a, &["commit", "-m", "untrack-both"]);
+    fs::write(repo_a.join("both.txt"), "wt-both\n").expect("write wt both");
+    fs::write(repo_a.join("only_s2.txt"), "new-untracked\n").expect("write only_s2");
+    db.insert_session_checkpoint(&s1.id, 1, &s1_cp1, &sha_cp_u, None, "2026-12-25T00:01:00Z")
+        .expect("insert cp 1");
+    let (st, cmp_u) = send_http(
+        port,
+        "POST",
+        &s2_diff_path,
+        None,
+        Some(&ro_tok),
+        Some(&json!({ "kind": "compare", "sessionId": s1.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ro compare untracked: {cmp_u}");
+    let cmp_u_diff = cmp_u["diff"].as_str().expect("diff str");
+    assert!(cmp_u_diff.contains("-cp-both"), "{cmp_u_diff}");
+    assert!(cmp_u_diff.contains("+wt-both"), "{cmp_u_diff}");
+    assert!(cmp_u_diff.contains("+new-untracked"), "{cmp_u_diff}");
+    let cmp_u_files = cmp_u["files"].as_array().expect("files array");
+    let both_rows: Vec<&Value> = cmp_u_files
+        .iter()
+        .filter(|f| f["path"] == "both.txt")
+        .collect();
+    assert_eq!(both_rows.len(), 1, "{cmp_u_files:?}");
+    assert_eq!(both_rows[0]["change"], "modify", "{cmp_u_files:?}");
+    let only_rows: Vec<&Value> = cmp_u_files
+        .iter()
+        .filter(|f| f["path"] == "only_s2.txt")
+        .collect();
+    assert_eq!(only_rows.len(), 1, "{cmp_u_files:?}");
+    assert_eq!(only_rows[0]["change"], "add", "{cmp_u_files:?}");
+
+    let mono = root.join("mono");
+    let mono_a = mono.join("proj_a");
+    let mono_b = mono.join("proj_b");
+    fs::create_dir_all(&mono_a).expect("mkdir mono_a");
+    fs::create_dir_all(&mono_b).expect("mkdir mono_b");
+    run_git(&mono, &["init"]);
+    run_git(&mono, &["config", "diff.relative", "true"]);
+    fs::write(mono_a.join("a.txt"), "base-a\n").expect("write base a");
+    fs::write(mono_b.join("b.txt"), "base-b\n").expect("write base b");
+    run_git(&mono, &["add", "."]);
+    run_git(&mono, &["commit", "-m", "mono-init"]);
+    let mono_cp_sha = run_git(&mono, &["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(mono_a.join("a.txt"), "edit-a\n").expect("edit a");
+    fs::write(mono_a.join("a_new.txt"), "new-a\n").expect("new a");
+    fs::write(mono_b.join("b.txt"), "secret-mono-b-edit\n").expect("edit b");
+    fs::write(mono_b.join("b_new.txt"), "secret-mono-b-new\n").expect("new b");
+
+    let (st_ma, mono_a_resp) = send_http(
+        port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "mono-a", "path": mono_a.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_ma, StatusCode::CREATED, "{mono_a_resp}");
+    let mono_a_id = mono_a_resp["project"]["id"]
+        .as_str()
+        .or_else(|| mono_a_resp["id"].as_str())
+        .expect("mono_a id")
+        .to_string();
+
+    let (st_mb, mono_b_resp) = send_http(
+        port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "mono-b", "path": mono_b.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_mb, StatusCode::CREATED, "{mono_b_resp}");
+
+    let (s_mono_cp, _) = db
+        .create_session(
+            &json!({
+                "projectId": mono_a_id,
+                "role": "agent",
+                "cwd": mono_a.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create mono cp session");
+    let mono_cp_ref =
+        af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&s_mono_cp.id, 0);
+    run_git(&mono, &["update-ref", &mono_cp_ref, &mono_cp_sha]);
+    db.insert_session_checkpoint(
+        &s_mono_cp.id,
+        0,
+        &mono_cp_ref,
+        &mono_cp_sha,
+        None,
+        "2026-12-25T00:02:00Z",
+    )
+    .expect("insert mono cp");
+
+    let (s_mono_a, _) = db
+        .create_session(
+            &json!({
+                "projectId": mono_a_id,
+                "role": "agent",
+                "cwd": mono_a.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create mono a session");
+    let (s_mono_spoof_b, _) = db
+        .create_session(
+            &json!({
+                "projectId": mono_a_id,
+                "role": "agent",
+                "cwd": mono_b.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create mono spoof b session");
+
+    let mono_ro_tok = pair_session(
+        "mobile:readonly".to_string(),
+        "dev-mono-ro".to_string(),
+        Some(vec![mono_a_id.clone()]),
+    )
+    .await;
+    let mono_std_tok = pair_session(
+        "mobile:standard".to_string(),
+        "dev-mono-std".to_string(),
+        Some(vec![mono_a_id.clone()]),
+    )
+    .await;
+
+    let mono_a_diff_path = format!("/api/sessions/{}/diff", s_mono_a.id);
+    for (label, tok) in [
+        ("mono_ro", mono_ro_tok.as_str()),
+        ("mono_std", mono_std_tok.as_str()),
+    ] {
+        for payload in [
+            json!({}),
+            json!({ "kind": "compare", "sessionId": s_mono_cp.id }),
+        ] {
+            let (st, resp) = send_http(
+                port,
+                "POST",
+                &mono_a_diff_path,
+                None,
+                Some(tok),
+                Some(&payload),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{label} {payload}: {resp}");
+            let serialized = resp.to_string();
+            assert!(serialized.contains("proj_a/a.txt"), "{label}: {serialized}");
+            assert!(
+                serialized.contains("proj_a/a_new.txt"),
+                "{label}: {serialized}"
+            );
+            assert!(!serialized.contains("proj_b/"), "{label}: {serialized}");
+            assert!(
+                !serialized.contains("secret-mono-b"),
+                "{label}: {serialized}"
+            );
+        }
+
+        let (st, spoof_cmp) = send_http(
+            port,
+            "POST",
+            &mono_a_diff_path,
+            None,
+            Some(tok),
+            Some(&json!({ "kind": "compare", "sessionId": s_mono_spoof_b.id })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} spoof compare target: {spoof_cmp}"
+        );
+        assert_eq!(
+            spoof_cmp["error"]["code"], "project_forbidden",
+            "{spoof_cmp}"
+        );
+    }
+
+    shutdown_server(srv).await;
+    let _ = fs::remove_dir_all(&root);
+}

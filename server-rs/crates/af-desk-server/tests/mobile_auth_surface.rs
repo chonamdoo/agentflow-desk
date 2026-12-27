@@ -690,6 +690,31 @@ async fn f1_readonly_session_disconnects_itself_but_nothing_else() {
     }
 
     for path in [
+        "/api/sessions/a%2Fb/diff",
+        "/api/sessions/a%252Fb/diff",
+        "/api/sessions/sess-1/diff/",
+        "/api/sessions/sess-1/diff/extra",
+        "/api/sessions/sess-1/git/commit",
+    ] {
+        let (st, refused) =
+            send_http(port, "POST", path, Some(&viewer.token), Some(&json!({}))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "readonly POST {path}: {refused}");
+    }
+    let (st, missing_diff) = send_http(
+        port,
+        "POST",
+        "/api/sessions/missing-sess/diff",
+        Some(&viewer.token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "readonly POST valid diff path reaches handler: {missing_diff}"
+    );
+
+    for path in [
         format!("/api/mobile/devices/{}", phone_b.session_id),
         format!("/api/network/devices/{}", phone_b.session_id),
         "/api/network/devices".to_string(),
