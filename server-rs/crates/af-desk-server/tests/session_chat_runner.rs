@@ -4582,6 +4582,7 @@ async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
         cli_process_tracker: Some(CliProcessTracker::new(Arc::new(ConflictRecorder {
             captured_pid: Arc::clone(&captured_pid),
         }))),
+        expected_session_identity: None,
     };
 
     let err =

@@ -689,6 +689,7 @@ pub struct TurnExecutionControl {
     pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
     pub chat_id: Option<String>,
     pub cli_process_tracker: Option<CliProcessTracker>,
+    pub expected_session_identity: Option<crate::agy_account::AgyAccountIdentity>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -714,6 +715,7 @@ where
             subagent_control: None,
             chat_id: None,
             cli_process_tracker: None,
+            expected_session_identity: None,
         },
         on_progress,
     )
@@ -759,6 +761,7 @@ where
         subagent_control,
         chat_id,
         cli_process_tracker,
+        expected_session_identity,
     } = exec_control;
     match transport {
         TurnTransport::OneShotCli {
@@ -869,6 +872,7 @@ where
                     auth_records,
                     chat_id,
                     cli_process_tracker,
+                    expected_session_identity,
                 },
                 on_progress,
             )
@@ -1263,6 +1267,7 @@ where
                             machine_fallback: false,
                             usage,
                             routing_call: None,
+                            observed_account_identity: None,
                         });
                     }
                 }
@@ -1307,6 +1312,7 @@ where
                     machine_fallback,
                     usage,
                     routing_call: None,
+                    observed_account_identity: None,
                 });
             }
             let error_output = match stream_terminal.error_record() {
