@@ -262,6 +262,10 @@ pub enum RealtimeNotice {
         bot_id: Option<String>,
         event_type: String,
     },
+    BotMemoryUpdated {
+        bot_id: String,
+        event_type: String,
+    },
     SwarmBatchUpdated(crate::orchestration::SwarmBatchRealtimeEvent),
     AutomationsUpdated {
         automation_id: Option<String>,
@@ -1288,6 +1292,14 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 });
             }
         }
+        ty if ty.starts_with("bot.memory.") => {
+            if let Some(bid) = bot_id {
+                notices.push(RealtimeNotice::BotMemoryUpdated {
+                    bot_id: bid,
+                    event_type: ty.to_string(),
+                });
+            }
+        }
         _ if ty.starts_with("bot.chat.")
             || ty.starts_with("bot.run.")
             || ty.starts_with("bot.page.")
@@ -2235,5 +2247,38 @@ mod tests {
                 error_message: Some("unauthorized".into()),
             }]
         );
+    }
+
+    #[test]
+    fn classifies_bot_memory_notices() {
+        for ev_type in [
+            "bot.memory.changed",
+            "bot.memory.forgotten",
+            "bot.memory.expired",
+        ] {
+            let env = RawEventEnvelope {
+                seq: 503,
+                session_id: None,
+                event_type: ev_type.into(),
+                payload: serde_json::json!({ "botId": "bot-9" }),
+                ts: String::new(),
+            };
+            assert_eq!(
+                classify_realtime_event_notices(&env),
+                vec![RealtimeNotice::BotMemoryUpdated {
+                    bot_id: "bot-9".into(),
+                    event_type: ev_type.into(),
+                }]
+            );
+        }
+
+        let memory_missing_bot = RawEventEnvelope {
+            seq: 504,
+            session_id: None,
+            event_type: "bot.memory.changed".into(),
+            payload: serde_json::json!({ "botId": "   " }),
+            ts: String::new(),
+        };
+        assert!(classify_realtime_event_notices(&memory_missing_bot).is_empty());
     }
 }

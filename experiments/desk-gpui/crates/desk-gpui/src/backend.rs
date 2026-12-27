@@ -700,6 +700,11 @@ pub enum BackendMsg {
     },
     RoomCreated(Result<RoomSummary, String>),
     RoomActionResult(Result<RoomDetail, String>),
+    RoomMembersSaved {
+        room_id: String,
+        request_id: u64,
+        result: Result<RoomDetail, String>,
+    },
     RoomCardCommitted {
         card_id: String,
         fallback_bot_id: Option<String>,
@@ -841,6 +846,9 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotMemoryChanged {
+        bot_id: String,
+    },
     BotPageChanged {
         bot_id: String,
         page_id: String,
@@ -1286,6 +1294,36 @@ pub enum BackendMsg {
     },
 }
 
+const ROOM_MEMBERS_OFFLINE_MESSAGE: &str =
+    "서버와 연결이 끊겨 저장하지 못했어요. 다시 연결되면 저장해 주세요.";
+
+fn room_members_refusal(err: &DeskError) -> String {
+    let reason = match err.api_error_code().as_deref() {
+        Some("room_coordinator_not_member") => {
+            "그룹을 이끄는 봇이 그사이 바뀌었어요. 다시 저장해 주세요."
+        }
+        Some("room_turn_active") => {
+            "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        }
+        Some("room_member_not_found") => {
+            "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        }
+        Some("room_member_not_eligible") => {
+            "그룹에 들어올 수 없는 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        }
+        Some("scope_paused") => {
+            "그룹을 이끌 봇이 멈춰 있어요. 그 봇을 다시 켜거나 빼고 저장해 주세요."
+        }
+        _ => {
+            return match err.refusal_message() {
+                Some(detail) => format!("그룹을 저장하지 못했어요. {detail}"),
+                None => "그룹을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+            };
+        }
+    };
+    reason.to_string()
+}
+
 impl BackendMsg {
     fn is_connection_scoped(&self) -> bool {
         matches!(
@@ -1311,12 +1349,14 @@ impl BackendMsg {
                 | Self::RoomRead { .. }
                 | Self::RoomHoldResult(..)
                 | Self::RoomActionResult(_)
+                | Self::RoomMembersSaved { .. }
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
+                | Self::BotMemoryChanged { .. }
                 | Self::BotPageChanged { .. }
                 | Self::BotPageRevoked { .. }
                 | Self::BotDashboardLoaded { .. }
@@ -11127,17 +11167,30 @@ impl BackendController {
         });
     }
 
-    pub fn update_room(&self, room_id: String, req: UpdateRoomRequest) {
+    pub fn update_room_members(&self, room_id: String, req: UpdateRoomRequest, request_id: u64) {
         let (client, tx) = self.scoped_client();
-        let Some(client) = client else {
-            return;
-        };
         self.runtime.spawn(async move {
-            let res = client
+            let Some(client) = client else {
+                let _ = tx
+                    .send(BackendMsg::RoomMembersSaved {
+                        room_id,
+                        request_id,
+                        result: Err(ROOM_MEMBERS_OFFLINE_MESSAGE.to_string()),
+                    })
+                    .await;
+                return;
+            };
+            let result = client
                 .update_room(&room_id, &req)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+                .map_err(|err| room_members_refusal(&err));
+            let _ = tx
+                .send(BackendMsg::RoomMembersSaved {
+                    room_id,
+                    request_id,
+                    result,
+                })
+                .await;
             if let Ok(rooms) = client.list_rooms(None).await {
                 let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
             }
@@ -12988,6 +13041,10 @@ pub fn map_realtime_notice_to_backend_msg(
                 page_id,
                 revoked,
             }),
+        }),
+        RealtimeNotice::BotMemoryUpdated { bot_id, .. } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::BotMemoryChanged { bot_id }),
         }),
         RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::Scoped {
             connection,
@@ -17634,6 +17691,63 @@ Idle: 2
     }
 
     #[test]
+    fn bot_memory_updated_notice_is_scoped_to_connection_epoch() {
+        let notice = || RealtimeNotice::BotMemoryUpdated {
+            bot_id: "bot-2".to_string(),
+            event_type: "bot.memory.changed".to_string(),
+        };
+        let mapped = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            &mapped,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(
+                    msg.as_ref(),
+                    BackendMsg::BotMemoryChanged { bot_id } if bot_id == "bot-2"
+                )
+        ));
+        assert!(mapped.for_connection(8).is_none());
+        let same = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            same.for_connection(7),
+            Some(BackendMsg::BotMemoryChanged { bot_id }) if bot_id == "bot-2"
+        ));
+    }
+
+    #[test]
+    fn room_members_refusal_maps_codes_and_masks_raw_http_errors() {
+        let http = |status, message: &str| DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        };
+        assert_eq!(
+            room_members_refusal(&http(
+                400,
+                r#"{"error":{"code":"room_member_not_found","message":"missing"}}"#
+            )),
+            "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(
+                409,
+                r#"{"error":{"code":"room_turn_active","message":"active"}}"#
+            )),
+            "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(500, "<html>secret stack trace</html>")),
+            "그룹을 저장하지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        let sanitized = room_members_refusal(&http(
+            400,
+            r#"{"error":{"code":"invalid_request","message":"그룹 이름이 너무 길어요"}}"#,
+        ));
+        assert_eq!(
+            sanitized,
+            "그룹을 저장하지 못했어요. 그룹 이름이 너무 길어요"
+        );
+    }
+
+    #[test]
     fn personal_capability_changed_notice_maps_and_respects_connection_epoch() {
         let mapped =
             map_realtime_notice_to_backend_msg(RealtimeNotice::PersonalCapabilityChanged, 7);
@@ -19357,6 +19471,11 @@ Idle: 2
             BackendMsg::RoomsLoaded(old_result()),
             BackendMsg::RoomDetailLoaded(old_result()),
             BackendMsg::RoomActionResult(old_result()),
+            BackendMsg::RoomMembersSaved {
+                room_id: "room-1".to_string(),
+                request_id: 1,
+                result: old_result(),
+            },
             BackendMsg::RoomMessagesPageLoaded {
                 room_id: "room-1".to_string(),
                 before_seq: None,
@@ -19375,6 +19494,9 @@ Idle: 2
             BackendMsg::BotModelPatchFailed {
                 bot_id: "bot-1".to_string(),
                 message: "old connection".to_string(),
+            },
+            BackendMsg::BotMemoryChanged {
+                bot_id: "bot-1".to_string(),
             },
             BackendMsg::BotPageChanged {
                 bot_id: "bot-1".to_string(),
