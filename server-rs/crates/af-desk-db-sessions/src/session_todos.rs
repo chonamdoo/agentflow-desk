@@ -1039,22 +1039,58 @@ fn apply_change_on_tx(
                     });
                 }
             }
-            for parent_id in parent_ids {
-                if let Some(parent_row) = existing_rows.get(parent_id) {
+            for parent_id in &parent_ids {
+                if let Some(parent_row) = existing_rows.get(*parent_id) {
                     soft_delete_row(tx, &envelope.session_id, parent_row, &now)?;
                     changed = true;
                 }
             }
+            let mut active_existing: Vec<&StoredTodoRow> = existing_rows
+                .values()
+                .filter(|r| r.deleted_at.is_none())
+                .collect();
+            active_existing.sort_by(|a, b| {
+                a.position
+                    .cmp(&b.position)
+                    .then_with(|| a.todo_id.cmp(&b.todo_id))
+            });
+            let mut children_by_parent: std::collections::BTreeMap<&str, Vec<&TodoPlanEntry>> =
+                std::collections::BTreeMap::new();
             for entry in &envelope.entries {
-                if upsert_entry(
-                    tx,
-                    &envelope.session_id,
-                    &envelope.plan_id,
-                    entry,
-                    existing_rows.get(&entry.entry_id),
-                    &now,
-                )? {
-                    changed = true;
+                if let Some(parent_id) = entry.supersedes_id.as_deref() {
+                    children_by_parent.entry(parent_id).or_default().push(entry);
+                }
+            }
+            let mut next_pos: u32 = 0;
+            for row in active_existing {
+                if let Some(children) = children_by_parent.get(row.todo_id.as_str()) {
+                    for child in children {
+                        let mut placed = (*child).clone();
+                        placed.position = next_pos;
+                        next_pos = next_pos.saturating_add(1);
+                        if upsert_entry(
+                            tx,
+                            &envelope.session_id,
+                            &envelope.plan_id,
+                            &placed,
+                            existing_rows.get(&placed.entry_id),
+                            &now,
+                        )? {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let pos_i64 = to_i64(u64::from(next_pos), "position")?;
+                    if row.position != next_pos {
+                        tx.execute(
+                            "UPDATE session_todos
+                             SET position = ?3, updated_at = ?4
+                             WHERE session_id = ?1 AND todo_id = ?2",
+                            params![envelope.session_id, row.todo_id, pos_i64, now],
+                        )?;
+                        changed = true;
+                    }
+                    next_pos = next_pos.saturating_add(1);
                 }
             }
         }

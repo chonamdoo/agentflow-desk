@@ -3,12 +3,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use af_desk_db::rusqlite::Connection;
+use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
 use af_desk_db::session_todos::{
     ERR_TODO_IDEMPOTENCY_MISMATCH, ERR_TODO_PERMISSION_CHANGED, ERR_TODO_REVISION_CONFLICT,
     ERR_TODO_SESSION_ARCHIVED, ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_WRITE_DISABLED,
     SessionTodoState, SessionTodosStore,
 };
+use af_desk_db::validation::truncate_utf8_bytes;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::session_todos::{
     FallbackTodoOp, FallbackTodoToolRequest, FallbackTodoToolResponse,
@@ -25,6 +26,7 @@ use crate::http_primitives::run_db;
 use crate::mcp_caller::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::mcp_http::cleanup_stale_tmp_mcp_files_with_prefix;
+use crate::providers::live_progress::{sanitize_bounded_todo_token, sanitize_display_text};
 use crate::providers::{FallbackTodoMcpAttachment, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::session_state::SessionRuntimeState;
@@ -72,6 +74,7 @@ struct FallbackTodoTokenBinding {
     turn_id: String,
     attempt_id: String,
     authorized_estop_epoch: i64,
+    issued_settings_sha256: String,
     #[cfg(any(test, feature = "test-support"))]
     capability_override: Option<TodoTrackingCapability>,
     last_used_seq: u64,
@@ -231,6 +234,59 @@ fn decision_for_binding_on_conn(
     )
 }
 
+fn is_fallback_token_active_on_conn(
+    conn: &Connection,
+    token_hash: &str,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let registry_alive = binding_registry()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(token_hash))
+        .is_some_and(|b| b.session_id == session_id);
+    if !registry_alive {
+        return Ok(false);
+    }
+    let row: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM mcp_tokens
+             WHERE token_hash = ?1 AND role = ?2 AND session_id = ?3 AND revoked_at IS NULL
+             LIMIT 1",
+            params![token_hash, MCP_ROLE_SESSION_TODO_FALLBACK, session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.is_some())
+}
+
+fn find_prior_receipt_plan_gen_on_db(
+    db: &DeskDb,
+    session_id: &str,
+    operation_id: &str,
+) -> Result<Option<(String, u64)>, DbError> {
+    db.with_conn(|conn| {
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT plan_id, generation FROM session_todo_history
+                 WHERE session_id = ?1 AND operation_id = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![session_id, operation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((plan_id, gen_i64)) => {
+                let generation = u64::try_from(gen_i64).map_err(|_| DbError::InvalidInput {
+                    code: "invalid_todo_integer",
+                    message: "persisted todo generation is negative".to_string(),
+                })?;
+                Ok(Some((plan_id, generation)))
+            }
+            None => Ok(None),
+        }
+    })
+}
+
 async fn maybe_prepare_fallback_todo_mcp_inner(
     input: PrepareFallbackTodoMcpInput<'_>,
     capability_override: Option<TodoTrackingCapability>,
@@ -256,8 +312,9 @@ async fn maybe_prepare_fallback_todo_mcp_inner(
     let turn_check = turn_id.clone();
     let actor = input.actor.to_string();
     let authorized_estop_epoch = input.authorized_estop_epoch;
-    let allowed = run_db(input.db, move |db| {
+    let issued_settings_sha256 = run_db(input.db, move |db| {
         let settings = read_settings_fail_closed_for_write(&data_dir)?;
+        let sha = settings_fingerprint(&settings)?;
         db.with_conn(|conn| {
             let read = conn.unchecked_transaction()?;
             let session = af_desk_db::session_todos::get_session_on_conn(&read, &sid_check)?;
@@ -270,19 +327,23 @@ async fn maybe_prepare_fallback_todo_mcp_inner(
                 capability_override,
             );
             if !is_fallback_decision_allowed(decision) {
-                return Ok(false);
+                return Ok(None);
             }
-            is_turn_running_and_estop_ok_on_conn(
+            if is_turn_running_and_estop_ok_on_conn(
                 &read,
                 &session,
                 &turn_check,
                 authorized_estop_epoch,
-            )
+            )? {
+                Ok(Some(sha))
+            } else {
+                Ok(None)
+            }
         })
     })
     .await
-    .ok()?;
-    if !allowed || is_class_b_off() {
+    .ok()??;
+    if is_class_b_off() {
         return None;
     }
 
@@ -341,6 +402,7 @@ async fn maybe_prepare_fallback_todo_mcp_inner(
         turn_id,
         attempt_id,
         authorized_estop_epoch,
+        issued_settings_sha256,
         #[cfg(any(test, feature = "test-support"))]
         capability_override,
         last_used_seq: 0,
@@ -510,6 +572,7 @@ pub async fn tools_list_payload_for_fallback_caller(
     let Some(binding) = lookup_verified_binding(raw_token, session_id) else {
         return json!({ "tools": [] });
     };
+    let token_hash = sha256_hex(raw_token.trim().as_bytes());
     let data_dir_owned = data_dir.to_path_buf();
     let actor = crate::session_todos::LIVE_SESSION_TODO_ACTOR.to_string();
     let allowed = run_db(db, move |d| {
@@ -517,8 +580,17 @@ pub async fn tools_list_payload_for_fallback_caller(
             Ok(s) => s,
             Err(_) => return Ok(false),
         };
+        let Ok(current_sha) = settings_fingerprint(&settings) else {
+            return Ok(false);
+        };
+        if current_sha != binding.issued_settings_sha256 {
+            return Ok(false);
+        }
         d.with_conn(|conn| {
             let read = conn.unchecked_transaction()?;
+            if !is_fallback_token_active_on_conn(&read, &token_hash, &binding.session_id)? {
+                return Ok(false);
+            }
             let session =
                 match af_desk_db::session_todos::get_session_on_conn(&read, &binding.session_id) {
                     Ok(s) => s,
@@ -553,12 +625,14 @@ fn build_envelope_from_fallback_request(
     req: &FallbackTodoToolRequest,
     binding: &FallbackTodoTokenBinding,
     existing: Option<&SessionTodoState>,
+    prior_receipt_plan_gen: Option<(String, u64)>,
 ) -> Result<TodoPlanChangeEnvelope, DbError> {
-    let (plan_id, generation) = match existing {
-        Some(prev) if prev.snapshot.active => {
+    let (plan_id, generation) = match (prior_receipt_plan_gen, existing) {
+        (Some((pid, prior_gen)), _) => (pid, prior_gen),
+        (None, Some(prev)) if prev.snapshot.active => {
             (prev.snapshot.plan_id.clone(), prev.snapshot.generation)
         }
-        Some(prev) => (
+        (None, Some(prev)) => (
             prev.snapshot.plan_id.clone(),
             if req.op == FallbackTodoOp::Clear {
                 prev.snapshot.generation
@@ -566,7 +640,7 @@ fn build_envelope_from_fallback_request(
                 prev.snapshot.generation.saturating_add(1)
             },
         ),
-        None => (bounded_todo_id("plan", &binding.root_thread_id), 1),
+        (None, None) => (bounded_todo_id("plan", &binding.root_thread_id), 1),
     };
     let semantics = match req.op {
         FallbackTodoOp::Replace => TodoPlanChangeSemantics::ReplaceComplete,
@@ -580,14 +654,36 @@ fn build_envelope_from_fallback_request(
             });
         }
     };
-    let mut used_ids: std::collections::BTreeSet<String> = req
+    let sanitized_explicit_ids: Vec<Option<String>> = req
         .entries
         .iter()
-        .filter_map(|e| e.entry_id.clone())
+        .map(|item| match item.entry_id.as_deref() {
+            Some(raw) => sanitize_bounded_todo_token(raw, SESSION_TODO_MAX_ENTRY_ID_CHARS)
+                .map(Some)
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_entry_id",
+                    message: "entryId is empty after sanitization".to_string(),
+                }),
+            None => Ok(None),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut used_ids: std::collections::BTreeSet<String> = sanitized_explicit_ids
+        .iter()
+        .filter_map(|id| id.clone())
         .collect();
+    let parent_positions: HashMap<&str, u32> = existing
+        .map(|prev| {
+            prev.snapshot
+                .entries
+                .iter()
+                .map(|e| (e.entry_id.as_str(), e.position))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut split_child_offsets: HashMap<String, u32> = HashMap::new();
     let mut entries = Vec::with_capacity(req.entries.len());
-    for (idx, item) in req.entries.iter().enumerate() {
-        let entry_id = match item.entry_id.clone() {
+    for (idx, (item, explicit_id)) in req.entries.iter().zip(sanitized_explicit_ids).enumerate() {
+        let entry_id = match explicit_id {
             Some(id) => id,
             None => {
                 let mut candidate = bounded_todo_id("e", &format!("{}:{idx}", req.operation_id));
@@ -600,21 +696,61 @@ fn build_envelope_from_fallback_request(
                 candidate
             }
         };
-        let position = u32::try_from(idx).map_err(|_| DbError::InvalidInput {
-            code: "too_many_entries",
-            message: "todo entry index overflow".to_string(),
-        })?;
+        let sanitized_text = sanitize_display_text(&item.text, SESSION_TODO_MAX_TEXT_CHARS)
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "empty_entry_text",
+                message: "entry text is empty after sanitization".to_string(),
+            })?;
+        let sanitized_supersedes_id = match item.supersedes_id.as_deref() {
+            Some(raw) => Some(
+                sanitize_bounded_todo_token(raw, SESSION_TODO_MAX_ENTRY_ID_CHARS).ok_or_else(
+                    || DbError::InvalidInput {
+                        code: "invalid_entry_id",
+                        message: "supersedesId is empty after sanitization".to_string(),
+                    },
+                )?,
+            ),
+            None => None,
+        };
+        let position = if req.op == FallbackTodoOp::Split
+            && let Some(parent_id) = sanitized_supersedes_id.as_deref()
+            && let Some(&parent_pos) = parent_positions.get(parent_id)
+        {
+            let offset = split_child_offsets
+                .entry(parent_id.to_string())
+                .or_insert(0);
+            let placed = parent_pos.saturating_add(*offset);
+            *offset = offset.saturating_add(1);
+            placed
+        } else {
+            u32::try_from(idx).map_err(|_| DbError::InvalidInput {
+                code: "too_many_entries",
+                message: "todo entry index overflow".to_string(),
+            })?
+        };
         entries.push(TodoPlanEntry {
             entry_id,
             native_id: None,
             position,
             entry_revision: 1,
-            text: item.text.clone(),
+            text: sanitized_text,
             status: item.status.to_step_status(),
             source: TodoPlanSource::FallbackMcp,
-            supersedes_id: item.supersedes_id.clone(),
+            supersedes_id: sanitized_supersedes_id,
         });
     }
+    let sanitized_remove: Vec<String> = req
+        .remove
+        .iter()
+        .map(|raw| {
+            sanitize_bounded_todo_token(raw, SESSION_TODO_MAX_ENTRY_ID_CHARS).ok_or_else(|| {
+                DbError::InvalidInput {
+                    code: "invalid_entry_id",
+                    message: "remove entryId is empty after sanitization".to_string(),
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let complete_input = match req.op {
         FallbackTodoOp::Replace | FallbackTodoOp::Clear => true,
         FallbackTodoOp::Patch | FallbackTodoOp::Split | FallbackTodoOp::Remove => false,
@@ -633,7 +769,7 @@ fn build_envelope_from_fallback_request(
         base_revision: req.base_revision,
         semantics,
         entries,
-        remove: req.remove.clone(),
+        remove: sanitized_remove,
         complete_input,
         confirmed: true,
         correlation_id: bounded_todo_id("turn", &binding.turn_id),
@@ -688,6 +824,7 @@ pub async fn execute_fallback_todo_tool(
             "Fallback todo token is missing or no longer bound to an active turn attempt",
         ));
     };
+    let token_hash = sha256_hex(raw_token.trim().as_bytes());
     let req: FallbackTodoToolRequest =
         serde_json::from_value(args.clone()).map_err(|err| DbError::InvalidInput {
             code: "unknown_or_invalid_todo_argument",
@@ -705,9 +842,21 @@ pub async fn execute_fallback_todo_tool(
             return Err(host_harness_disabled_error());
         }
         let settings = read_settings_fail_closed_for_write(&data_dir_owned)?;
-        let expected_settings_sha = settings_fingerprint(&settings)?;
+        let current_settings_sha = settings_fingerprint(&settings)?;
+        if current_settings_sha != binding.issued_settings_sha256 {
+            return Err(DbError::Conflict {
+                code: ERR_TODO_PERMISSION_CHANGED,
+                message: "settings changed after afdesk_todo token issuance".to_string(),
+            });
+        }
         let expected_decision = d.with_conn(|conn| {
             let read = conn.unchecked_transaction()?;
+            if !is_fallback_token_active_on_conn(&read, &token_hash, &binding.session_id)? {
+                return Err(DbError::Conflict {
+                    code: ERR_TODO_PERMISSION_CHANGED,
+                    message: "fallback todo token revoked".to_string(),
+                });
+            }
             let session =
                 af_desk_db::session_todos::get_session_on_conn(&read, &binding.session_id)?;
             session.validate_wire_role()?;
@@ -752,7 +901,14 @@ pub async fn execute_fallback_todo_tool(
         }
 
         let existing = d.get_session_todos(&binding.session_id)?;
-        let envelope = build_envelope_from_fallback_request(&req, &binding, existing.as_ref())?;
+        let prior_receipt_plan_gen =
+            find_prior_receipt_plan_gen_on_db(d, &binding.session_id, &req.operation_id)?;
+        let envelope = build_envelope_from_fallback_request(
+            &req,
+            &binding,
+            existing.as_ref(),
+            prior_receipt_plan_gen,
+        )?;
         let outcome = d
             .apply_session_todo_change_with_recheck(
                 &envelope,
@@ -761,8 +917,14 @@ pub async fn execute_fallback_todo_tool(
                     if is_class_b_off() {
                         return Err(host_harness_disabled_error());
                     }
+                    if !is_fallback_token_active_on_conn(tx, &token_hash, &binding.session_id)? {
+                        return Err(DbError::Conflict {
+                            code: ERR_TODO_PERMISSION_CHANGED,
+                            message: "fallback todo token revoked before write".to_string(),
+                        });
+                    }
                     let current_settings = read_settings_fail_closed_for_write(&data_dir_owned)?;
-                    if settings_fingerprint(&current_settings)? != expected_settings_sha {
+                    if settings_fingerprint(&current_settings)? != binding.issued_settings_sha256 {
                         return Err(DbError::Conflict {
                             code: ERR_TODO_PERMISSION_CHANGED,
                             message: "settings changed before afdesk_todo write".to_string(),
@@ -951,22 +1113,58 @@ fn is_unsafe_summary_char(c: char) -> bool {
         )
 }
 
-fn sanitize_and_quote_title(raw: &str) -> String {
+fn sanitize_and_quote_token(raw: &str) -> String {
+    let cleaned = sanitize_bounded_todo_token(raw, SESSION_TODO_MAX_ENTRY_ID_CHARS)
+        .unwrap_or_default()
+        .chars()
+        .filter(|&c| !is_unsafe_summary_char(c) && !c.is_whitespace())
+        .collect::<String>();
+    let redacted = RedactedText::redact(&cleaned).into_inner();
+    serde_json::to_string(&redacted).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn sanitize_plain_title(raw: &str) -> String {
     let redacted = RedactedText::redact(raw).into_inner();
-    let collapsed = redacted
+    redacted
         .chars()
         .filter(|&c| !is_unsafe_summary_char(c))
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
-    serde_json::to_string(&collapsed).unwrap_or_else(|_| "\"\"".to_string())
+        .join(" ")
 }
 
-fn sanitize_entry_id(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !is_unsafe_summary_char(c) && !c.is_whitespace())
-        .collect()
+fn format_plan_entry_line(entry: &TodoPlanEntry) -> String {
+    let quoted_id = sanitize_and_quote_token(&entry.entry_id);
+    let quoted_title = serde_json::to_string(&sanitize_plain_title(&entry.text))
+        .unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "- [{}] {}: {}",
+        entry.status.as_str(),
+        quoted_id,
+        quoted_title
+    )
+}
+
+fn format_truncated_plan_entry_line(entry: &TodoPlanEntry, max_bytes: usize) -> Option<String> {
+    let quoted_id = sanitize_and_quote_token(&entry.entry_id);
+    let prefix = format!("- [{}] {}: ", entry.status.as_str(), quoted_id);
+    let title = sanitize_plain_title(&entry.text);
+    let min_needed = prefix.len() + "\"...\"".len();
+    if min_needed > max_bytes {
+        return None;
+    }
+    let mut allowed_title_bytes = max_bytes.saturating_sub(min_needed);
+    while allowed_title_bytes > 0 {
+        let slice = truncate_utf8_bytes(&title, allowed_title_bytes);
+        let candidate = serde_json::to_string(&format!("{slice}...")).ok()?;
+        let line = format!("{prefix}{candidate}");
+        if line.len() <= max_bytes {
+            return Some(line);
+        }
+        allowed_title_bytes = slice.len().saturating_sub(1);
+    }
+    Some(format!("{prefix}\"...\""))
 }
 
 fn open_entry_priority(status: TodoStepStatus) -> u8 {
@@ -1007,23 +1205,16 @@ pub fn render_active_ai_plan_block(state: &SessionTodoState) -> Option<String> {
     );
     let rendered_lines: Vec<String> = open_entries
         .iter()
-        .map(|entry| {
-            format!(
-                "- [{}] {}: {}",
-                entry.status.as_str(),
-                sanitize_entry_id(&entry.entry_id),
-                sanitize_and_quote_title(&entry.text)
-            )
-        })
+        .map(|entry| format_plan_entry_line(entry))
         .collect();
 
     let total = rendered_lines.len();
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
     let mut used = header.len();
     for line in &rendered_lines {
         let next = used + 1 + line.len();
         if next <= ACTIVE_AI_PLAN_MAX_BYTES {
-            kept.push(line.as_str());
+            kept.push(line.clone());
             used = next;
         } else {
             break;
@@ -1038,6 +1229,19 @@ pub fn render_active_ai_plan_block(state: &SessionTodoState) -> Option<String> {
             break;
         }
         kept.pop();
+    }
+
+    if kept.is_empty() {
+        let footer_len = if total > 1 {
+            omitted_plan_footer(total - 1).len()
+        } else {
+            0
+        };
+        let line_budget = ACTIVE_AI_PLAN_MAX_BYTES.saturating_sub(header.len() + 1 + footer_len);
+        if let Some(truncated_line) = format_truncated_plan_entry_line(open_entries[0], line_budget)
+        {
+            kept.push(truncated_line);
+        }
     }
 
     let omitted = total.saturating_sub(kept.len());
@@ -1299,7 +1503,7 @@ mod tests {
             3,
             true,
             vec![TodoPlanEntry {
-                entry_id: "big-1".to_string(),
+                entry_id: format!("id-{secret}"),
                 native_id: None,
                 position: 0,
                 entry_revision: 1,
@@ -1309,9 +1513,13 @@ mod tests {
                 supersedes_id: None,
             }],
         );
-        let huge_rendered = render_active_ai_plan_block(&single_huge).expect("huge omitted");
+        let huge_rendered = render_active_ai_plan_block(&single_huge).expect("huge truncated");
         assert!(huge_rendered.len() <= ACTIVE_AI_PLAN_MAX_BYTES);
-        assert_eq!(huge_rendered, "[Active AI Plan] (rev=3)\n... (+1 more)");
+        assert!(validate_compaction_summary(&huge_rendered).is_ok());
+        assert!(!huge_rendered.contains(secret));
+        assert!(huge_rendered.starts_with("[Active AI Plan] (rev=3)\n- [in_progress] "));
+        assert!(huge_rendered.contains("가가"));
+        assert!(huge_rendered.ends_with("...\""));
 
         assert!(render_active_ai_plan_block(&make_state(1, false, vec![])).is_none());
         assert!(
@@ -1648,6 +1856,310 @@ mod tests {
         assert_eq!(wi_title, "Owner constraint");
         assert_eq!(wi_rev, 1);
         assert_eq!(done_count, 0);
+
+        active.close().await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn fallback_todo_r1_redaction_split_slot_empty_replay_settings_pin_and_revoke() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("af-fallback-todo-r1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("temp data dir");
+        std::fs::write(
+            data_dir.join("settings.json"),
+            json!({ "autonomy": { "ownerCap": "full" } }).to_string(),
+        )
+        .expect("write settings");
+        let state = Arc::new(SessionRuntimeState::new(Arc::new(
+            crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            )),
+        )));
+        state.set_local_mcp_endpoint(Some("http://127.0.0.1:49997/mcp".to_string()));
+        let session = seed_session_and_turn(
+            &db, "s-fb-r1", "claude", "worker", "full", "t-r1", "running",
+        );
+        let epoch = db.get_estop_epoch().expect("epoch");
+        let active = maybe_prepare_fallback_todo_mcp_with_capability(
+            PrepareFallbackTodoMcpInput {
+                db: &db,
+                data_dir: &data_dir,
+                state: &state,
+                session: &session,
+                root_thread_id: "thr-s-fb-r1",
+                turn_id: "t-r1",
+                attempt_id: "att-r1",
+                authorized_estop_epoch: epoch,
+                provider: SupportedProvider::Claude,
+                actor: crate::session_todos::LIVE_SESSION_TODO_ACTOR,
+            },
+            fallback_cap(),
+        )
+        .await;
+        if is_class_b_off() {
+            assert!(active.is_none());
+            let _ = std::fs::remove_dir_all(&data_dir);
+            return;
+        }
+        let active = active.expect("fallback todo mcp");
+        let token = active.attachment.token.clone();
+        let caller = McpCaller::ScopedToken {
+            role: MCP_ROLE_SESSION_TODO_FALLBACK.to_string(),
+            session_id: "s-fb-r1".to_string(),
+        };
+
+        let secret = "sk-proj-1234567890abcdefghijklmnop";
+        let secret_id = format!("tok-{secret}");
+        let (rep, _) = execute_fallback_todo_tool(
+            &json!({
+                "op": "replace",
+                "operationId": "op-r1-sec",
+                "baseRevision": 0,
+                "entries": [
+                    { "entryId": secret_id, "text": format!("Rotate {secret}"), "status": "in_progress" }
+                ],
+                "completeInput": true
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("replace secret");
+        let stored_id = rep["assignedIds"][0]
+            .as_str()
+            .expect("assigned id")
+            .to_string();
+        assert!(!stored_id.contains(secret));
+        let (db_text, hist_json): (String, String) = db
+            .with_conn(|conn| {
+                let text: String = conn.query_row(
+                    "SELECT text FROM session_todos WHERE session_id = 's-fb-r1' AND todo_id = ?1",
+                    [&stored_id],
+                    |r| r.get(0),
+                )?;
+                let h: String = conn.query_row(
+                    "SELECT entries_json FROM session_todo_history WHERE session_id = 's-fb-r1' AND operation_id = 'op-r1-sec'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((text, h))
+            })
+            .expect("read db");
+        assert!(!db_text.contains(secret));
+        assert!(!hist_json.contains(secret));
+        let stored_state = db
+            .get_session_todos("s-fb-r1")
+            .expect("get state")
+            .expect("state");
+        let rendered = render_active_ai_plan_block(&stored_state).expect("rendered");
+        assert!(!rendered.contains(secret));
+
+        let (_, mut_rm) = execute_fallback_todo_tool(
+            &json!({
+                "op": "remove",
+                "operationId": "op-r1-rm-last",
+                "baseRevision": 1,
+                "remove": [secret_id]
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("remove last entry");
+        assert!(mut_rm);
+        let (replay_rm, mut_rm_replay) = execute_fallback_todo_tool(
+            &json!({
+                "op": "remove",
+                "operationId": "op-r1-rm-last",
+                "baseRevision": 1,
+                "remove": [secret_id]
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("replay remove last entry must deduplicate");
+        assert!(!mut_rm_replay);
+        assert_eq!(replay_rm["planRevision"], 2);
+        assert_eq!(replay_rm["activeCount"], 0);
+
+        let mismatch_err = execute_fallback_todo_tool(
+            &json!({
+                "op": "remove",
+                "operationId": "op-r1-rm-last",
+                "baseRevision": 1,
+                "remove": ["different-id"]
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect_err("mutated replay must mismatch");
+        assert!(matches!(
+            mismatch_err,
+            DbError::Conflict {
+                code: ERR_TODO_IDEMPOTENCY_MISMATCH,
+                ..
+            }
+        ));
+
+        let (_, mut_empty) = execute_fallback_todo_tool(
+            &json!({
+                "op": "replace",
+                "operationId": "op-r1-empty",
+                "baseRevision": 2,
+                "entries": [],
+                "completeInput": true
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("replace empty");
+        assert!(mut_empty);
+        let (replay_empty, mut_empty_replay) = execute_fallback_todo_tool(
+            &json!({
+                "op": "replace",
+                "operationId": "op-r1-empty",
+                "baseRevision": 2,
+                "entries": [],
+                "completeInput": true
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("replay replace empty must deduplicate");
+        assert!(!mut_empty_replay);
+        assert_eq!(replay_empty["planRevision"], 3);
+
+        execute_fallback_todo_tool(
+            &json!({
+                "op": "replace",
+                "operationId": "op-r1-five",
+                "baseRevision": 3,
+                "entries": [
+                    { "entryId": "s1", "text": "Step 1", "status": "completed" },
+                    { "entryId": "s2", "text": "Step 2", "status": "completed" },
+                    { "entryId": "s3", "text": "Step 3", "status": "completed" },
+                    { "entryId": "s4", "text": "Step 4", "status": "in_progress" },
+                    { "entryId": "s5", "text": "Step 5", "status": "pending" }
+                ],
+                "completeInput": true
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("replace five");
+        execute_fallback_todo_tool(
+            &json!({
+                "op": "split",
+                "operationId": "op-r1-split4",
+                "baseRevision": 4,
+                "entries": [
+                    { "entryId": "s4a", "text": "Step 4a", "status": "in_progress", "supersedesId": "s4" },
+                    { "entryId": "s4b", "text": "Step 4b", "status": "pending", "supersedesId": "s4" }
+                ]
+            }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect("split step 4");
+        let after_split = db
+            .get_session_todos("s-fb-r1")
+            .expect("get after split")
+            .expect("state");
+        let ordered: Vec<(&str, u32)> = after_split
+            .snapshot
+            .entries
+            .iter()
+            .map(|e| (e.entry_id.as_str(), e.position))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("s1", 0),
+                ("s2", 1),
+                ("s3", 2),
+                ("s4a", 3),
+                ("s4b", 4),
+                ("s5", 5),
+            ]
+        );
+
+        std::fs::write(
+            data_dir.join("settings.json"),
+            json!({ "autonomy": { "ownerCap": "full" }, "marker": 1 }).to_string(),
+        )
+        .expect("flip settings");
+        let list_after_settings =
+            tools_list_payload_for_fallback_caller(&db, Some(&data_dir), &token, &caller).await;
+        assert_eq!(list_after_settings["tools"], json!([]));
+        let err_settings = execute_fallback_todo_tool(
+            &json!({ "op": "read", "operationId": "op-r1-set", "baseRevision": 5 }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect_err("settings mismatch must reject");
+        assert!(matches!(
+            err_settings,
+            DbError::Conflict {
+                code: ERR_TODO_PERMISSION_CHANGED,
+                ..
+            }
+        ));
+
+        std::fs::write(
+            data_dir.join("settings.json"),
+            json!({ "autonomy": { "ownerCap": "full" } }).to_string(),
+        )
+        .expect("restore settings");
+        db.revoke_mcp_token(&token).expect("revoke token");
+        let list_after_revoke =
+            tools_list_payload_for_fallback_caller(&db, Some(&data_dir), &token, &caller).await;
+        assert_eq!(list_after_revoke["tools"], json!([]));
+        let err_revoke = execute_fallback_todo_tool(
+            &json!({ "op": "read", "operationId": "op-r1-rev", "baseRevision": 5 }),
+            &token,
+            &caller,
+            &db,
+            Some(&data_dir),
+        )
+        .await
+        .expect_err("revoked token must reject");
+        assert!(matches!(
+            err_revoke,
+            DbError::Conflict {
+                code: ERR_TODO_PERMISSION_CHANGED,
+                ..
+            }
+        ));
 
         active.close().await;
         let _ = std::fs::remove_dir_all(&data_dir);

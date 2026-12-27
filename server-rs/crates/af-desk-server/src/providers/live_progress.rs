@@ -1701,7 +1701,7 @@ fn domain_tagged_hash(prefix: &str, domain: &str, value: &str, max_chars: usize)
     .to_string()
 }
 
-fn sanitize_bounded_todo_token(raw: &str, max_chars: usize) -> Option<String> {
+pub fn sanitize_bounded_todo_token(raw: &str, max_chars: usize) -> Option<String> {
     let cleaned = strip_untrusted_control_and_bidi_chars(raw, false);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
@@ -1866,7 +1866,7 @@ pub(super) fn value_to_id(val: &Value) -> Option<String> {
     }
 }
 
-fn sanitize_display_text(raw: &str, max_chars: usize) -> Option<String> {
+pub fn sanitize_display_text(raw: &str, max_chars: usize) -> Option<String> {
     let redacted = redact_sensitive_text_untruncated(raw);
     let cleaned = strip_untrusted_control_and_bidi_chars(&redacted, false);
     let collapsed: String = cleaned

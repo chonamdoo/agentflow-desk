@@ -3996,6 +3996,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn resolved_permission_gates_fallback_todo_mcp_strictly_to_write_worker_sessions() {
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let write_worker_readonly = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+        let unattended_non_full = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            true,
+        );
+
+        assert!(writable.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!writable.allows_fallback_todo_mcp(IsolationScope::AfWorker));
+        assert!(!writable.allows_fallback_todo_mcp(IsolationScope::Bot));
+        assert!(!write_worker_readonly.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!readonly.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!no_tools.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!unattended_reject.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!unattended_non_full.allows_fallback_todo_mcp(IsolationScope::Session));
+    }
+
+    #[test]
     fn resolved_permission_for_bot_turn_enforces_fail_closed_b_plus_matrix() {
         let writable_session = ResolvedPermission::from_parts(
             ToolProfile::WriteWorker,

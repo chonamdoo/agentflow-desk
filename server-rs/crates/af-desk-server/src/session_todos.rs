@@ -599,7 +599,7 @@ pub(crate) fn resolve_session_todo_decision_with_capability_on_conn(
             is_read_only_chat,
             is_role_or_bot,
             plan_mode: session.plan_mode,
-            host_harness_disabled: crate::session_todos_fallback::is_class_b_off(),
+            host_harness_disabled: crate::mcp_schema_compat::is_class_b_off(),
         },
     )
 }
@@ -1020,7 +1020,7 @@ pub fn persist_live_todo_plan_change_on_db(
     change: &NormalizedTodoPlanChange,
 ) -> LiveTodoPlanPersistOutcome {
     for _attempt in 0..2 {
-        match persist_live_todo_plan_change_once(db, ctx, change, None) {
+        match persist_live_todo_plan_change_once(db, ctx, change, None, None) {
             LiveTodoPlanPersistOutcome::SkippedConflict => continue,
             other => return other,
         }
@@ -1033,6 +1033,7 @@ fn persist_live_todo_plan_change_once(
     ctx: LiveTodoPlanPersistCtx<'_>,
     change: &NormalizedTodoPlanChange,
     capability_override: Option<TodoTrackingCapability>,
+    before_final_abort_check: Option<&dyn Fn()>,
 ) -> LiveTodoPlanPersistOutcome {
     if is_aborted(ctx) {
         return LiveTodoPlanPersistOutcome::SkippedAborted;
@@ -1232,6 +1233,9 @@ fn persist_live_todo_plan_change_once(
                     message: "turn closed or emergency stop changed before live todo write"
                         .to_string(),
                 });
+            }
+            if let Some(hook) = before_final_abort_check {
+                hook();
             }
             if is_aborted(ctx) {
                 return Err(DbError::Conflict {
@@ -2583,6 +2587,7 @@ mod tests {
             },
             &change,
             Some(fallback_cap),
+            None,
         );
         assert!(matches!(
             outcome,
@@ -3205,37 +3210,54 @@ mod tests {
 
     #[test]
     fn in_tx_abort_check_rejects_commit_when_flag_flips() {
+        use crate::providers::live_progress::{NormalizedTodoEntry, NormalizedTodoStatus};
+
         let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
             .expect("open db");
         let data_dir =
             std::env::temp_dir().join(format!("af-session-todos-txab-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data_dir).expect("create temp data dir");
         seed_live_session_and_turn(&db, "s-txab", "claude", "turn-txab", "running");
+        let epoch = db.get_estop_epoch().expect("estop epoch");
         let aborted = AtomicBool::new(false);
-        let env = test_todo_envelope("s-txab", "op-txab-1");
-        let err = db
-            .apply_session_todo_change_with_recheck(
-                &env,
-                TodoTrackingMode::NativeStructuredPlanTool,
-                |_tx, _current| {
-                    aborted.store(true, Ordering::Release);
-                    if aborted.load(Ordering::Acquire) {
-                        return Err(DbError::Conflict {
-                            code: ERR_TODO_PERMISSION_CHANGED,
-                            message: "live todo write aborted before commit".to_string(),
-                        });
-                    }
-                    Ok(())
-                },
-            )
-            .expect_err("in-TX abort must roll back commit");
+        let change = sample_change(
+            NormalizedTodoChangeSemantics::ReplaceComplete,
+            vec![NormalizedTodoEntry {
+                id: Some("tx1".to_string()),
+                text: "Must roll back on in-TX abort".to_string(),
+                status: NormalizedTodoStatus::Pending,
+            }],
+            Vec::new(),
+            true,
+            true,
+            Some("1"),
+        );
+        let flip_abort = || {
+            aborted.store(true, Ordering::Release);
+        };
+        let outcome = persist_live_todo_plan_change_once(
+            &db,
+            LiveTodoPlanPersistCtx {
+                data_dir: &data_dir,
+                actor: LIVE_SESSION_TODO_ACTOR,
+                session_id: "s-txab",
+                root_thread_id: "thr-s-txab",
+                turn_id: "turn-txab",
+                attempt_id: "att-txab",
+                authorized_estop_epoch: epoch,
+                op_seq: 1,
+                seed_entries: &[],
+                aborted: Some(&aborted),
+            },
+            &change,
+            None,
+            Some(&flip_abort),
+        );
         assert!(matches!(
-            err,
-            DbError::Conflict {
-                code: ERR_TODO_PERMISSION_CHANGED,
-                ..
-            }
+            outcome,
+            LiveTodoPlanPersistOutcome::SkippedAborted
         ));
+        assert!(aborted.load(Ordering::Acquire));
         assert!(
             db.get_session_todos("s-txab")
                 .expect("read s-txab")
