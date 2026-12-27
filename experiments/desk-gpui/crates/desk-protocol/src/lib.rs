@@ -68,6 +68,7 @@ pub mod search;
 pub mod secret_requests;
 pub mod session_question;
 pub mod sessions;
+pub mod sessions_promote;
 pub mod settings_ext;
 pub mod setup;
 pub mod starter_issues;
@@ -166,9 +167,9 @@ pub use bots::{
     BotDetail, BotEphemeralSession, BotExecHostOption, BotGuard, BotImportPreviewMeta,
     BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
     BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagePhase,
-    BotMessagesPage, BotPatchRequest, BotProviderBinding, BotProviderPreference,
-    BotRoutineDryRunPreview, BotRoutineDryRunResponse, BotRoutineSummary, BotRunRequest,
-    BotRunSummary, BotSkillItem, BotSkillScriptFile, BotSkillScriptInfo, BotSummary,
+    BotMessagesPage, BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRolePack,
+    BotRolePackSkillSummary, BotRoutineDryRunPreview, BotRoutineDryRunResponse, BotRoutineSummary,
+    BotRunRequest, BotRunSummary, BotSkillItem, BotSkillScriptFile, BotSkillScriptInfo, BotSummary,
     BotTemplateBundledSkill, BotTemplateCategory, BotTemplateIntegration, BotTemplateListing,
     BotTemplatePreviewRequest, BotTemplatePreviewResponse, BotTemplateTrigger,
     BotTemplatesResponse, BotToneFile, BotUsageSummary, BotVaultCredentialRef, BotsStatus,
@@ -176,11 +177,11 @@ pub use bots::{
     CreateInstallApprovalRequest, EffectiveWriteScopeView, ForcedInstallDefaults,
     ImportBotSkillZipRequest, ImportBotSkillZipResponse, ImportBundleFile,
     InstallApprovalApproveResponse, InstallApprovalCreateResponse, InstallApprovalRecord,
-    InstallIntentPreview, InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding,
-    McpSlotMapping, PatchBotRoutineRequest, RemoveBotToneResponse, RoutineQuietHours,
-    SplitAgentPreview, ToolOutputBlobResponse, UnpinBotSkillResponse, UploadBotToneRequest,
-    UploadBotToneResult, is_final_phase, merge_bot_chat_messages_preserving_revision,
-    should_replace_bot_message,
+    InstallBotSkillReleaseRequest, InstallBotSkillReleaseResponse, InstallIntentPreview,
+    InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping,
+    PatchBotRoutineRequest, RemoveBotToneResponse, RoutineQuietHours, SplitAgentPreview,
+    ToolOutputBlobResponse, UnpinBotSkillResponse, UploadBotToneRequest, UploadBotToneResult,
+    is_final_phase, merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
 };
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
@@ -337,9 +338,10 @@ pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
     HomeProjectRequestResponse, SwarmBatchDecisionAction, SwarmBatchDecisionResponse,
     SwarmBatchDetail, SwarmBatchDispatchError, SwarmBatchIntegration, SwarmBatchListResponse,
-    SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchScope, SwarmBatchSliceDetail,
-    SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState, SwarmBatchStateFilter,
-    SwarmDecision, normalize_retry_slice_refs,
+    SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchReviseRequest,
+    SwarmBatchReviseResponse, SwarmBatchReviseSliceRequest, SwarmBatchScope,
+    SwarmBatchSliceDetail, SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState,
+    SwarmBatchStateFilter, SwarmDecision, normalize_retry_slice_refs,
 };
 pub use personal_connections::{
     PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,
@@ -431,6 +433,9 @@ pub use sessions::{
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
     SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
     UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+};
+pub use sessions_promote::{
+    PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget,
 };
 pub use settings_ext::{
     ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT, ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT, ActiveImageEngine,

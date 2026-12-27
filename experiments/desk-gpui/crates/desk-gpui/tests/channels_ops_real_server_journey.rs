@@ -236,6 +236,123 @@ fn seed_real_pairings_and_verify_501(
         let client = DeskClient::new(DeskConfig::new(base_url, token).expect("DeskConfig"))
             .expect("DeskClient");
 
+        let patched_cap = client
+            .patch_settings(&serde_json::json!({ "autonomy": { "unattendedCap": "supervised" } }))
+            .await
+            .expect("patch unattendedCap");
+        assert_eq!(patched_cap["autonomy"]["unattendedCap"], "supervised");
+        let role_packs = client
+            .list_bot_role_packs(None)
+            .await
+            .expect("list role packs");
+        assert!(!role_packs.is_empty());
+        let bot_2878 = client
+            .create_bot(&desk_protocol::CreateBotRequest {
+                slug: "channels-2878-verify".to_string(),
+                display_name: "Channels 2878 Verify".to_string(),
+                kind: "worker".to_string(),
+                role: "qa verification".to_string(),
+                autonomy_level: 0,
+                ..Default::default()
+            })
+            .await
+            .expect("create bot for 2878 check");
+        let mismatch_rel = client
+            .install_bot_skill_release(
+                &bot_2878.bot_id,
+                &desk_protocol::InstallBotSkillReleaseRequest {
+                    id: "qa-summary".to_string(),
+                    version: "1.0.0".to_string(),
+                    expected_tree_sha256: "0".repeat(64),
+                },
+            )
+            .await;
+        assert!(matches!(
+            mismatch_rel,
+            Err(desk_protocol::DeskError::HttpStatus { status: 409, .. })
+        ));
+        let promote_err = client
+            .promote_session(
+                "missing-everyday",
+                &desk_protocol::PromoteSessionRequest::for_target(
+                    desk_protocol::PromoteSessionTarget::Note,
+                ),
+            )
+            .await;
+        match promote_err {
+            Err(desk_protocol::DeskError::HttpStatus { status, message }) => {
+                assert_eq!(status, 404, "expected 404 for missing session: {message}");
+                assert!(
+                    message.contains("not_found") || message.contains("session"),
+                    "unexpected promote error body: {message}"
+                );
+            }
+            other => panic!("expected 404 promote error, got {other:?}"),
+        }
+        let revise_err = client
+            .revise_swarm_batch(
+                "nonexistent-proj",
+                "missing-batch",
+                &desk_protocol::SwarmBatchReviseRequest {
+                    plan_sha: "abcdef0123456789".to_string(),
+                    base_oid: None,
+                    slices: vec![
+                        desk_protocol::SwarmBatchReviseSliceRequest {
+                            slice_ref: "s1".to_string(),
+                            task: "Task one".to_string(),
+                            owned_paths: vec!["a.rs".to_string()],
+                            acceptance_command: "cargo test".to_string(),
+                            provider: "provider-a".to_string(),
+                            model: "model-x".to_string(),
+                            effort: None,
+                            composition: None,
+                        },
+                        desk_protocol::SwarmBatchReviseSliceRequest {
+                            slice_ref: "s2".to_string(),
+                            task: "Task two".to_string(),
+                            owned_paths: vec!["b.rs".to_string()],
+                            acceptance_command: "cargo test".to_string(),
+                            provider: "provider-a".to_string(),
+                            model: "model-x".to_string(),
+                            effort: None,
+                            composition: None,
+                        },
+                    ],
+                },
+            )
+            .await;
+        match revise_err {
+            Err(desk_protocol::DeskError::HttpStatus { status, message }) => {
+                assert!(
+                    matches!(status, 400 | 404 | 409),
+                    "unexpected revise status {status}: {message}"
+                );
+            }
+            other => panic!("expected structured revise error, got {other:?}"),
+        }
+        let gc_err = client
+            .post_af_gc("nonexistent-proj", "01900000-0000-7000-8000-000000000000")
+            .await;
+        match gc_err {
+            Err(desk_protocol::DeskError::HttpStatus { status, message }) => {
+                assert!(
+                    matches!(status, 404 | 409 | 501 | 503),
+                    "unexpected gc status {status}: {message}"
+                );
+                assert!(
+                    message.contains("not_found")
+                        || message.contains("capability_unavailable")
+                        || message.contains("af.gc_run")
+                        || message.contains("project"),
+                    "unexpected gc error body: {message}"
+                );
+            }
+            other => panic!("expected structured gc error, got {other:?}"),
+        }
+        let _ = client
+            .patch_settings(&serde_json::json!({ "autonomy": { "unattendedCap": null } }))
+            .await;
+
         let req_confirmed = client
             .request_channel_pairing(&RequestChannelPairingBody {
                 provider: "telegram".to_string(),

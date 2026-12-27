@@ -3219,6 +3219,9 @@ pub struct BotsPane {
     pub(crate) harness_panel: crate::parity_panels::HarnessProgressPanelState,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub on_install_bot_skill_release:
+        Option<Arc<dyn Fn(String, desk_protocol::InstallBotSkillReleaseRequest) + Send + Sync>>,
+    skill_release_form: crate::bot_skill_release::BotSkillReleaseFormState,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
     pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -3464,6 +3467,8 @@ impl BotsPane {
             harness_panel: crate::parity_panels::HarnessProgressPanelState::default(),
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
+            on_install_bot_skill_release: None,
+            skill_release_form: crate::bot_skill_release::BotSkillReleaseFormState::default(),
             on_upload_bot_tone: None,
             on_remove_bot_tone: None,
             on_open_room_workspace: None,
@@ -4850,6 +4855,7 @@ impl BotsPane {
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
         self.close_composer_tools();
+        self.skill_release_form.clear_focus();
         let prev_selected = self.selection.selected_bot_id_owned();
         let changed = self.selection.active_room_id().is_some()
             || self.selection.selected_bot_id() != Some(bot_id.as_str());
@@ -5629,6 +5635,7 @@ impl BotsPane {
 
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
         self.close_composer_tools();
+        self.skill_release_form.clear_focus();
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
             self.close_room_members_editor();
@@ -6793,6 +6800,44 @@ impl BotsPane {
             self.slash_skill_active_index = 0;
         }
         self.skills_by_bot.insert(bot_id.to_string(), skills);
+        cx.notify();
+    }
+
+    pub fn apply_skill_release_result(
+        &mut self,
+        bot_id: &str,
+        result: Result<desk_protocol::InstallBotSkillReleaseResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.skill_release_form.apply_result(bot_id, result);
+        cx.notify();
+    }
+
+    fn submit_bot_skill_release(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.skill_release_form.busy {
+            return;
+        }
+        let req = match self.skill_release_form.build_request() {
+            Ok(req) => req,
+            Err(reason) => {
+                self.skill_release_form.feedback_bot_id = Some(bot_id);
+                self.skill_release_form.feedback =
+                    Some((true, format!("입력 확인 필요: {reason}")));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(on_install) = self.on_install_bot_skill_release.clone() else {
+            self.skill_release_form.feedback_bot_id = Some(bot_id);
+            self.skill_release_form.feedback =
+                Some((true, "릴리스 설치가 연결되지 않았습니다.".to_string()));
+            cx.notify();
+            return;
+        };
+        self.skill_release_form.busy = true;
+        self.skill_release_form.feedback_bot_id = Some(bot_id.clone());
+        self.skill_release_form.feedback = Some((false, "검증된 릴리스 설치 중…".to_string()));
+        on_install(bot_id, req);
         cx.notify();
     }
 
@@ -8458,6 +8503,7 @@ impl BotsPane {
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skill_release_form.clear_focus();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -8467,6 +8513,13 @@ impl BotsPane {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+            if let Some(text) = item.text() {
+                buf.replace_text_in_range(None, &text.replace('\n', " "));
+                cx.notify();
+            }
+            return;
+        }
         if self.search_open && self.search_focused {
             if let Some(text) = item.text() {
                 self.search_composer
@@ -8501,7 +8554,9 @@ impl BotsPane {
     }
 
     fn active_composer(&self) -> &ComposerBuffer {
-        if self.search_open && self.search_focused {
+        if let Some(buf) = self.skill_release_form.active_buffer() {
+            buf
+        } else if self.search_open && self.search_focused {
             &self.search_composer
         } else {
             &self.composer
@@ -8509,7 +8564,9 @@ impl BotsPane {
     }
 
     fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
-        if self.search_open && self.search_focused {
+        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+            buf
+        } else if self.search_open && self.search_focused {
             &mut self.search_composer
         } else {
             &mut self.composer
@@ -8582,6 +8639,7 @@ impl BotsPane {
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.skill_release_form.clear_focus();
         self.search_open = true;
         self.search_focused = true;
         CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
@@ -8674,6 +8732,17 @@ impl BotsPane {
 
     fn handle_cut_selection(&mut self, cx: &mut Context<Self>) {
         if self.text_selection.borrow().has_selection() {
+            return;
+        }
+        if self.skill_release_form.focused.is_some() {
+            if let Some(cut) = self
+                .skill_release_form
+                .active_buffer_mut()
+                .and_then(ComposerBuffer::cut_selected)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                cx.notify();
+            }
             return;
         }
         let in_search = self.search_open && self.search_focused;
@@ -9413,6 +9482,122 @@ impl BotsPane {
             return;
         }
         let ks = &event.keystroke;
+        if let Some(focused_field) = self.skill_release_form.focused {
+            if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+                match ks.key.as_str() {
+                    "v" => {
+                        self.handle_paste(cx);
+                        cx.stop_propagation();
+                    }
+                    "a" => {
+                        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+                            buf.select_all();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            let composing = self
+                .skill_release_form
+                .active_buffer()
+                .is_some_and(ComposerBuffer::is_composing);
+            match ks.key.as_str() {
+                "escape" => {
+                    if !composing {
+                        self.skill_release_form.clear_focus();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "tab" => {
+                    if !composing {
+                        use crate::bot_skill_release::BotSkillReleaseField;
+                        self.skill_release_form.focused =
+                            Some(match (focused_field, ks.modifiers.shift) {
+                                (BotSkillReleaseField::Id, false) => BotSkillReleaseField::Version,
+                                (BotSkillReleaseField::Version, false) => {
+                                    BotSkillReleaseField::Sha256
+                                }
+                                (BotSkillReleaseField::Sha256, false) => BotSkillReleaseField::Id,
+                                (BotSkillReleaseField::Id, true) => BotSkillReleaseField::Sha256,
+                                (BotSkillReleaseField::Version, true) => BotSkillReleaseField::Id,
+                                (BotSkillReleaseField::Sha256, true) => {
+                                    BotSkillReleaseField::Version
+                                }
+                            });
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    if !composing
+                        && let Some(bot_id) = self.selection.selected_bot_id_owned()
+                    {
+                        self.submit_bot_skill_release(bot_id, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "backspace" => {
+                    if !composing
+                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
+                    {
+                        buf.backspace();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "delete" => {
+                    if !composing
+                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
+                    {
+                        buf.delete();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "left" => {
+                    if !composing
+                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
+                    {
+                        buf.move_left_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "right" => {
+                    if !composing
+                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
+                    {
+                        buf.move_right_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    if !composing
+                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
+                    {
+                        buf.move_home_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    if !composing
+                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
+                    {
+                        buf.move_end_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             let in_search = self.search_open && self.search_focused;
             if !in_search
@@ -9780,6 +9965,7 @@ impl BotsPane {
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.search_focused = false;
+        self.skill_release_form.clear_focus();
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -9839,6 +10025,11 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+            buf.replace_text_in_range(range_utf16, &text.replace('\n', " "));
+            cx.notify();
+            return;
+        }
         if self.search_open && self.search_focused {
             self.search_composer
                 .replace_text_in_range(range_utf16, &text.replace('\n', " "));
@@ -9866,6 +10057,15 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+            buf.replace_and_mark_text_in_range(
+                range_utf16,
+                &new_text.replace('\n', " "),
+                new_selected_range,
+            );
+            cx.notify();
+            return;
+        }
         if self.search_open && self.search_focused {
             self.search_composer.replace_and_mark_text_in_range(
                 range_utf16,
@@ -10133,7 +10333,8 @@ impl gpui::Element for BotsComposerInputHook {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if !self.disabled && !self.pane.read(cx).search_focused {
+        let skill_form_focused = self.pane.read(cx).skill_release_form.focused.is_some();
+        if (!self.disabled || skill_form_focused) && !self.pane.read(cx).search_focused {
             let focus_handle = self.pane.read(cx).focus_handle.clone();
             window.handle_input(
                 &focus_handle,
@@ -10160,6 +10361,7 @@ impl gpui::Element for BotsComposerInputHook {
                 pane.model_picker_open = false;
                 pane.room_reply_picker_open = false;
                 pane.search_focused = false;
+                pane.skill_release_form.clear_focus();
                 pane.text_selection.borrow_mut().clear();
                 if !disabled_down {
                     let offset = pane.composer_hit_test_utf8(event.position);
@@ -12077,6 +12279,7 @@ impl BotsPane {
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    this.skill_release_form.clear_focus();
                                     this.search_focused = true;
                                     CursorBlink::touch(this, |v| &mut v.search_cursor_blink, cx);
                                     this.focus_handle.focus(window);
@@ -17046,6 +17249,202 @@ impl BotsPane {
                     card = card.child(row);
                 }
             }
+        }
+        let release_open = self.skill_release_form.open;
+        let release_busy = self.skill_release_form.busy;
+        let bot_id_release = bot.bot_id.clone();
+        card = card.child(
+            div()
+                .id("toggle-bot-skill-release-form")
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|style| style.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.skill_release_form.open = !this.skill_release_form.open;
+                    if !this.skill_release_form.open {
+                        this.skill_release_form.clear_focus();
+                    }
+                    cx.notify();
+                }))
+                .child(if release_open {
+                    "검증된 릴리스 설치 닫기"
+                } else {
+                    "검증된 릴리스 설치"
+                }),
+        );
+        if release_open {
+            let id_focused = self.skill_release_form.focused
+                == Some(crate::bot_skill_release::BotSkillReleaseField::Id);
+            let ver_focused = self.skill_release_form.focused
+                == Some(crate::bot_skill_release::BotSkillReleaseField::Version);
+            let sha_focused = self.skill_release_form.focused
+                == Some(crate::bot_skill_release::BotSkillReleaseField::Sha256);
+            let id_text = self.skill_release_form.id_input.text().to_string();
+            let ver_text = self.skill_release_form.version_input.text().to_string();
+            let sha_text = self.skill_release_form.sha_input.text().to_string();
+            let mut form = div()
+                .id("bot-skill-release-form")
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .id("bot-skill-release-id-input")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(if id_focused {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_focused = false;
+                            this.skill_release_form.focused =
+                                Some(crate::bot_skill_release::BotSkillReleaseField::Id);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }))
+                        .child(if id_text.is_empty() {
+                            "릴리스 스킬 ID (예: qa-summary)".to_string()
+                        } else {
+                            id_text
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bot-skill-release-version-input")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(if ver_focused {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_focused = false;
+                            this.skill_release_form.focused =
+                                Some(crate::bot_skill_release::BotSkillReleaseField::Version);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }))
+                        .child(if ver_text.is_empty() {
+                            "버전 (예: 1.0.0)".to_string()
+                        } else {
+                            ver_text
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bot-skill-release-sha-input")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(if sha_focused {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_focused = false;
+                            this.skill_release_form.focused =
+                                Some(crate::bot_skill_release::BotSkillReleaseField::Sha256);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }))
+                        .child(if sha_text.is_empty() {
+                            "expectedTreeSha256 (64자리 hex)".to_string()
+                        } else {
+                            sha_text
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bot-skill-release-install-btn")
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s3))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .when(!release_busy, |d| d.cursor_pointer())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.submit_bot_skill_release(bot_id_release.clone(), cx);
+                        }))
+                        .child(if release_busy {
+                            "설치 중…"
+                        } else {
+                            "검증 후 설치"
+                        }),
+                );
+            if self.skill_release_form.feedback_bot_id.as_deref() == Some(bot.bot_id.as_str())
+                && let Some((is_err, msg)) = self.skill_release_form.feedback.as_ref()
+            {
+                form = form.child(
+                    div()
+                        .id("bot-skill-release-feedback")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(if *is_err {
+                            danger_bg
+                        } else {
+                            rgb(palette.surface_card)
+                        })
+                        .border_1()
+                        .border_color(if *is_err {
+                            danger_border
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .text_color(if *is_err {
+                            danger_fg
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(msg.clone()),
+                );
+            }
+            card = card.child(form);
         }
         card
     }
@@ -29433,5 +29832,42 @@ mod bot_tone_picker_tests {
         assert!(super::should_refresh_editor_turn_seq(
             super::RoomUpdateSource::FullDetail
         ));
+    }
+
+    #[test]
+    fn skill_release_form_isolates_typing_paste_backspace_and_enter_from_chat_composer() {
+        use crate::bot_skill_release::{BotSkillReleaseField, BotSkillReleaseFormState};
+        let mut chat_composer = ComposerBuffer::new();
+        chat_composer.replace_text_in_range(None, "draft chat");
+        let mut form = BotSkillReleaseFormState {
+            open: true,
+            focused: Some(BotSkillReleaseField::Id),
+            ..Default::default()
+        };
+        form.active_buffer_mut()
+            .unwrap()
+            .replace_text_in_range(None, "qa-summaryx");
+        assert!(form.active_buffer_mut().unwrap().backspace());
+        assert_eq!(form.id_input.text(), "qa-summary");
+        assert_eq!(chat_composer.text(), "draft chat");
+
+        form.focused = Some(BotSkillReleaseField::Version);
+        form.active_buffer_mut()
+            .unwrap()
+            .replace_text_in_range(None, "1.0.0");
+
+        form.focused = Some(BotSkillReleaseField::Sha256);
+        let sha = "A".repeat(64);
+        form.active_buffer_mut()
+            .unwrap()
+            .replace_text_in_range(None, &sha);
+        let req = form.build_request().expect("valid release request");
+        assert_eq!(req.id, "qa-summary");
+        assert_eq!(req.version, "1.0.0");
+        assert_eq!(req.expected_tree_sha256, "a".repeat(64));
+        assert_eq!(chat_composer.text(), "draft chat");
+
+        form.clear_focus();
+        assert!(form.active_buffer_mut().is_none());
     }
 }

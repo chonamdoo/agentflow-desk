@@ -9,9 +9,10 @@ pub mod swarm_batches;
 pub use swarm_batches::{
     MAX_SWARM_BATCH_LIMIT, MAX_SWARM_SLICE_REF_LEN, SwarmBatchDecisionAction,
     SwarmBatchDecisionResponse, SwarmBatchDetail, SwarmBatchDispatchError, SwarmBatchIntegration,
-    SwarmBatchListResponse, SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchScope,
-    SwarmBatchSliceDetail, SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState,
-    SwarmBatchStateFilter, SwarmDecision, normalize_retry_slice_refs,
+    SwarmBatchListResponse, SwarmBatchRealtimeEvent, SwarmBatchRetryResponse,
+    SwarmBatchReviseRequest, SwarmBatchReviseResponse, SwarmBatchReviseSliceRequest,
+    SwarmBatchScope, SwarmBatchSliceDetail, SwarmBatchSliceOutcome, SwarmBatchSliceStatus,
+    SwarmBatchState, SwarmBatchStateFilter, SwarmDecision, normalize_retry_slice_refs,
 };
 
 /// Request payload for `POST /api/orchestration/home/project-request`.

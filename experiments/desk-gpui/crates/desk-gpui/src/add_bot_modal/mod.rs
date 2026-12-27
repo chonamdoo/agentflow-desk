@@ -2920,6 +2920,15 @@ impl AddBotModal {
         if let Some(cb) = &self.import_handlers.on_load_templates {
             cb();
         }
+        self.trigger_load_role_packs(cx);
+    }
+
+    pub(crate) fn trigger_load_role_packs(&mut self, cx: &mut Context<Self>) {
+        self.state.import_state.loading_role_packs = true;
+        self.state.import_state.role_packs_error = None;
+        if let Some(cb) = &self.import_handlers.on_load_role_packs {
+            cb();
+        }
         cx.notify();
     }
 

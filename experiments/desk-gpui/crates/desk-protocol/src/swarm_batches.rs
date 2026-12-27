@@ -774,6 +774,48 @@ struct SwarmBatchRetryBody<'a> {
     slice_refs: &'a [String],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBatchReviseSliceRequest {
+    #[serde(rename = "ref")]
+    pub slice_ref: String,
+    pub task: String,
+    pub owned_paths: Vec<String>,
+    pub acceptance_command: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBatchReviseRequest {
+    pub plan_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_oid: Option<String>,
+    pub slices: Vec<SwarmBatchReviseSliceRequest>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBatchReviseResponse {
+    #[serde(default)]
+    pub batch_id: String,
+    #[serde(default)]
+    pub plan_sha: String,
+    #[serde(default)]
+    pub previous_plan_sha: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub base_oid: Option<String>,
+    #[serde(default)]
+    pub slices: Vec<SwarmBatchSliceDetail>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct SwarmDecisionActBody {
     project: String,
@@ -1148,6 +1190,36 @@ impl DeskClient {
         let response = self
             .authorized_request(Method::POST, url)?
             .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn revise_swarm_batch(
+        &self,
+        project_id: &str,
+        batch_id: &str,
+        req: &SwarmBatchReviseRequest,
+    ) -> Result<SwarmBatchReviseResponse, DeskError> {
+        let clean_project = validate_swarm_segment(project_id, "project_id")?;
+        let clean_batch = validate_swarm_segment(batch_id, "batch_id")?;
+        let _ = validate_plan_sha(&req.plan_sha)?;
+        if req.slices.len() < 2 {
+            return Err(DeskError::InvalidConfig(
+                "A revised batch requires at least two slices".to_string(),
+            ));
+        }
+        let mut url = self.config().http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_project)
+            .push("swarm")
+            .push("batches")
+            .push(clean_batch);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(req)
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -2088,5 +2160,29 @@ mod tests {
             Err(DeskError::HttpStatus { status: 504, .. })
         ));
         assert_eq!(gw_hits, 1);
+    }
+
+    #[test]
+    fn revise_batch_request_serializes_ref_and_camel_case_fields() {
+        let req = SwarmBatchReviseRequest {
+            plan_sha: "abc123def456".to_string(),
+            base_oid: None,
+            slices: vec![SwarmBatchReviseSliceRequest {
+                slice_ref: "s1".to_string(),
+                task: "Update parser".to_string(),
+                owned_paths: vec!["src/lib.rs".to_string()],
+                acceptance_command: "cargo test".to_string(),
+                provider: "provider-a".to_string(),
+                model: "model-x".to_string(),
+                effort: None,
+                composition: None,
+            }],
+        };
+        let encoded = serde_json::to_value(req).expect("serialize");
+        assert_eq!(encoded["planSha"], "abc123def456");
+        assert!(encoded.get("baseOid").is_none());
+        assert_eq!(encoded["slices"][0]["ref"], "s1");
+        assert_eq!(encoded["slices"][0]["ownedPaths"][0], "src/lib.rs");
+        assert_eq!(encoded["slices"][0]["acceptanceCommand"], "cargo test");
     }
 }

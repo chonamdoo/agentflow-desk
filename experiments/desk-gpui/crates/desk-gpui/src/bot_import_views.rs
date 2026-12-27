@@ -5,7 +5,7 @@ use crate::ui_components::{
 use std::sync::Arc;
 
 use desk_protocol::{
-    BotTemplateCategory, BotTemplateListing, BotTemplatesResponse, ImportBundleFile,
+    BotRolePack, BotTemplateCategory, BotTemplateListing, BotTemplatesResponse, ImportBundleFile,
     InstallIntentPreview,
 };
 use gpui::{
@@ -20,6 +20,7 @@ use crate::theme::{
 };
 
 pub type LoadTemplatesHandler = Arc<dyn Fn() + Send + Sync>;
+pub type LoadRolePacksHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PreviewTemplateHandler = Arc<dyn Fn(String, u32) + Send + Sync>;
 pub type PreviewLinkImportHandler =
     Arc<dyn Fn(String, Option<String>, Option<String>) + Send + Sync>;
@@ -34,6 +35,7 @@ pub type ApproveCommitInstallHandler =
 #[derive(Clone, Default)]
 pub struct AddBotImportHandlers {
     pub on_load_templates: Option<LoadTemplatesHandler>,
+    pub on_load_role_packs: Option<LoadRolePacksHandler>,
     pub on_preview_template: Option<PreviewTemplateHandler>,
     pub on_preview_link: Option<PreviewLinkImportHandler>,
     pub on_preview_bundle: Option<PreviewBundleImportHandler>,
@@ -103,6 +105,9 @@ pub struct PendingInstallApproval {
 pub struct GalleryImportState {
     pub templates: Vec<BotTemplateListing>,
     pub categories: Vec<BotTemplateCategory>,
+    pub role_packs: Vec<BotRolePack>,
+    pub loading_role_packs: bool,
+    pub role_packs_error: Option<String>,
     pub selected_category: String,
     pub selected_template_id: Option<String>,
     pub loading_templates: bool,
@@ -258,8 +263,14 @@ impl GalleryImportState {
         self.loading_templates = false;
         match result {
             Ok(resp) => {
+                let packs = resp.effective_role_packs().to_vec();
                 self.categories = resp.categories;
                 self.templates = resp.templates;
+                if !packs.is_empty() {
+                    self.role_packs = packs;
+                    self.loading_role_packs = false;
+                    self.role_packs_error = None;
+                }
                 if self.selected_category.is_empty() {
                     self.selected_category = "all".to_string();
                 }
@@ -267,6 +278,19 @@ impl GalleryImportState {
             }
             Err(err) => {
                 self.error_message = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_role_packs_result(&mut self, result: Result<Vec<BotRolePack>, String>) {
+        self.loading_role_packs = false;
+        match result {
+            Ok(packs) => {
+                self.role_packs = packs;
+                self.role_packs_error = None;
+            }
+            Err(err) => {
+                self.role_packs_error = Some(err);
             }
         }
     }
@@ -563,13 +587,157 @@ pub fn render_gallery_tab(
         )
         .child(cat_row)
         .child(search_input)
-        .child(grid);
+        .child(grid)
+        .child(render_role_packs_section(import_state, palette, cx));
 
     if let Some(preview) = &import_state.active_preview {
         body = body.child(render_preview_inspection(modal, preview, palette, cx));
     }
 
     body
+}
+
+fn render_role_packs_section(
+    import_state: &GalleryImportState,
+    palette: &'static ThemePalette,
+    cx: &mut Context<AddBotModal>,
+) -> gpui::Stateful<Div> {
+    let mut section = div()
+        .id("bot-role-packs-section")
+        .w_full()
+        .p(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(
+            render_row_between_clamped()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("역할 팩 ({}개)", import_state.role_packs.len())),
+                )
+                .child(
+                    div()
+                        .id("bot-role-packs-retry-btn")
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::XS))
+                        .bg(rgb(palette.s3))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_load_role_packs(cx);
+                        }))
+                        .child("다시 불러오기"),
+                ),
+        );
+
+    if import_state.loading_role_packs {
+        section = section.child(
+            div()
+                .id("bot-role-packs-loading")
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child("역할 팩 목록을 불러오는 중입니다…"),
+        );
+    }
+    if let Some(err) = import_state.role_packs_error.as_deref() {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        section = section.child(
+            div()
+                .id("bot-role-packs-error")
+                .w_full()
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::SM))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg)
+                .child(format!("역할 팩을 불러오지 못했습니다: {err}")),
+        );
+    }
+    if import_state.role_packs.is_empty() {
+        if !import_state.loading_role_packs && import_state.role_packs_error.is_none() {
+            section = section.child(
+                div()
+                    .id("bot-role-packs-empty")
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("사용 가능한 역할 팩이 없습니다."),
+            );
+        }
+    } else {
+        for pack in import_state.role_packs.iter().take(12) {
+            section = section.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "bot-role-pack-{}",
+                        pack.pack_id
+                    )))
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        render_row_between_clamped()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(pack.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "스킬 {} · 루틴 {}",
+                                        pack.skills.len(),
+                                        pack.routines.len()
+                                    )),
+                            ),
+                    )
+                    .when(!pack.summary.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg3))
+                                .line_clamp(2)
+                                .child(pack.summary.clone()),
+                        )
+                    }),
+            );
+        }
+    }
+    section
 }
 
 pub fn render_import_tab(

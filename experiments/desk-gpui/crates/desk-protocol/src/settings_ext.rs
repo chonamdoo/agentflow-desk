@@ -192,12 +192,31 @@ impl Default for AppearanceSettings {
 pub struct AutonomySettings {
     #[serde(default = "default_autonomy")]
     pub default: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_cap: Option<String>,
 }
 
 impl Default for AutonomySettings {
     fn default() -> Self {
         Self {
             default: default_autonomy(),
+            unattended_cap: None,
+        }
+    }
+}
+
+impl AutonomySettings {
+    pub fn effective_unattended_cap(&self) -> &str {
+        match self
+            .unattended_cap
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some("read_only") => "read_only",
+            Some("supervised") => "supervised",
+            Some("auto") => "auto",
+            _ => "full",
         }
     }
 }
@@ -2700,5 +2719,26 @@ mod tests {
         let custom: ProvidersSettings = serde_json::from_value(json!({ "default": "acme-ai" }))
             .expect("custom provider default");
         assert_eq!(custom.default, "acme-ai");
+    }
+
+    #[test]
+    fn autonomy_settings_parses_unattended_cap_and_defaults_to_full() {
+        let empty: AutonomySettings = serde_json::from_value(json!({})).expect("empty");
+        assert_eq!(empty.unattended_cap, None);
+        assert_eq!(empty.effective_unattended_cap(), "full");
+
+        let nulled: AutonomySettings =
+            serde_json::from_value(json!({ "default": "auto", "unattendedCap": null }))
+                .expect("null");
+        assert_eq!(nulled.unattended_cap, None);
+        assert_eq!(nulled.effective_unattended_cap(), "full");
+
+        let capped: AutonomySettings =
+            serde_json::from_value(json!({ "default": "auto", "unattendedCap": "supervised" }))
+                .expect("supervised");
+        assert_eq!(capped.unattended_cap.as_deref(), Some("supervised"));
+        assert_eq!(capped.effective_unattended_cap(), "supervised");
+        let serialized = serde_json::to_value(&capped).expect("serialize");
+        assert_eq!(serialized["unattendedCap"], json!("supervised"));
     }
 }

@@ -281,6 +281,7 @@ pub struct DiffPane {
     workbench_client: Option<desk_protocol::DeskClient>,
     inspector_visible: bool,
     browser_project: Option<String>,
+    af_run_id: Option<String>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
     last_applied_diff_scope: Option<desk_protocol::DiffScope>,
@@ -427,6 +428,7 @@ impl DiffPane {
             workbench_client: None,
             inspector_visible: false,
             browser_project: None,
+            af_run_id: None,
             layout_probe: None,
             #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
             last_applied_diff_scope: None,
@@ -488,6 +490,7 @@ impl DiffPane {
             self.known_changed_paths.clear();
             self.highlighted_changed_paths.clear();
             self.changed_baseline_initialized = false;
+            self.af_run_id = None;
             self.workbench_git_dirty = true;
         }
         self.loading = true;
@@ -524,6 +527,43 @@ impl DiffPane {
         self.browser.update(cx, |browser, cx| {
             browser.set_capabilities(capabilities, cx);
         });
+        let af_gc_available = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfGcRun,
+        );
+        let af_gc_reason = (!af_gc_available).then(|| {
+            self.capabilities
+                .as_ref()
+                .and_then(|caps| caps.items.get("af.gc_run"))
+                .and_then(|entry| match entry {
+                    desk_protocol::CapabilityState::Unavailable { reason } => {
+                        Some(format!("af.gc_run unavailable ({})", reason.as_str()))
+                    }
+                    desk_protocol::CapabilityState::Available => None,
+                })
+                .unwrap_or_else(|| {
+                    self.display_lang
+                        .text(
+                            "이 서버에서 af gc 기능을 사용할 수 없습니다.",
+                            "af gc is unavailable on this server.",
+                        )
+                        .to_string()
+                })
+        });
+        let af_run_id = self.af_run_id.clone();
+        self.workbench_git.update(cx, |wb, cx| {
+            wb.set_af_gc_capability(af_gc_available, af_gc_reason, af_run_id, cx);
+        });
+    }
+
+    pub fn set_af_run_id(&mut self, run_id: Option<String>, cx: &mut Context<Self>) {
+        let cleaned = run_id
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        if self.af_run_id != cleaned {
+            self.af_run_id = cleaned;
+            self.sync_workbench_git(cx);
+        }
     }
 
     fn is_capability_available(&self, id: desk_protocol::CapabilityId) -> bool {
@@ -542,6 +582,7 @@ impl DiffPane {
         self.session_turn_running = false;
         self.session_id = None;
         self.displayed_session_id = None;
+        self.af_run_id = None;
         self.repo_label = None;
         self.session_branch = None;
         self.worktree_path = None;
@@ -1270,6 +1311,7 @@ impl DiffPane {
             self.sync_review_composer_from_draft(restored_draft);
             self.restore.reset();
             self.review_input_focused = false;
+            self.af_run_id = None;
             self.browser_project = project.map(str::to_owned);
         }
         self.sync_browser(cx);
@@ -1414,9 +1456,34 @@ impl DiffPane {
         let project = self.browser_project.clone();
         let session = self.session_id.clone();
         let git_status = self.git_status.clone();
+        let af_gc_available = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfGcRun,
+        );
+        let af_gc_reason = (!af_gc_available).then(|| {
+            self.capabilities
+                .as_ref()
+                .and_then(|caps| caps.items.get("af.gc_run"))
+                .and_then(|entry| match entry {
+                    desk_protocol::CapabilityState::Unavailable { reason } => {
+                        Some(format!("af.gc_run unavailable ({})", reason.as_str()))
+                    }
+                    desk_protocol::CapabilityState::Available => None,
+                })
+                .unwrap_or_else(|| {
+                    self.display_lang
+                        .text(
+                            "이 서버에서 af gc 기능을 사용할 수 없습니다.",
+                            "af gc is unavailable on this server.",
+                        )
+                        .to_string()
+                })
+        });
+        let af_run_id = self.af_run_id.clone();
         self.workbench_git.update(cx, |wb, cx| {
             wb.set_theme(theme, cx);
             wb.set_context(client, project, session, git_status, cx);
+            wb.set_af_gc_capability(af_gc_available, af_gc_reason, af_run_id, cx);
         });
     }
 

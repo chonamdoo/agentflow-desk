@@ -185,6 +185,7 @@ pub struct StudiosThinkPane {
     pub(crate) recent_sessions: Vec<think_recent::RecentThinkSession>,
     loading: bool,
     busy: bool,
+    pub(crate) context_generation: u64,
     read_generation: u64,
     deliverables_generation: u64,
     loaded_config: Option<DeskConfig>,
@@ -232,6 +233,7 @@ impl StudiosThinkPane {
             recent_sessions: Vec::new(),
             loading: false,
             busy: false,
+            context_generation: 0,
             read_generation: 0,
             deliverables_generation: 0,
             loaded_config: None,
@@ -275,6 +277,7 @@ impl StudiosThinkPane {
         let next_config = client.as_ref().map(|c| c.config().clone());
         let config_changed = self.loaded_config != next_config;
         if config_changed {
+            self.context_generation = self.context_generation.wrapping_add(1);
             self.read_generation = self.read_generation.wrapping_add(1);
             self.deliverables_generation = self.deliverables_generation.wrapping_add(1);
             self.studios.clear();
@@ -285,6 +288,7 @@ impl StudiosThinkPane {
             self.error_message = None;
             self.status_message = None;
             self.loading = false;
+            self.busy = false;
             self.loaded_config = next_config;
         }
         self.client = client;

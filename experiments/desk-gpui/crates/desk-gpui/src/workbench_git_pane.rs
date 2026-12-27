@@ -521,6 +521,9 @@ pub struct WorkbenchGitPane {
     issues: Vec<GithubIssueRecord>,
     prs: Vec<GithubPrRecord>,
     force_with_lease: bool,
+    af_gc_available: bool,
+    af_gc_reason: Option<String>,
+    af_gc_run_id: Option<String>,
     busy: bool,
     error_message: Option<String>,
     status_message: Option<String>,
@@ -543,6 +546,37 @@ pub struct WorkbenchGitPane {
     github_loading: bool,
     callbacks: WorkbenchGitCallbacks,
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
+}
+
+fn format_af_gc_outcome(
+    res: Result<desk_protocol::AfOperationResult, String>,
+    lang: NaraDisplayLang,
+) -> Result<&'static str, String> {
+    match res {
+        Ok(op) if op.code == 0 && !op.timed_out => Ok(lang.text(
+            "워크트리 정리(GC)를 완료했습니다.",
+            "Worktree cleanup (GC) completed.",
+        )),
+        Ok(op) if op.timed_out => Err(lang
+            .text(
+                "워크트리 정리(GC) 시간이 초과되었습니다.",
+                "Worktree cleanup (GC) timed out.",
+            )
+            .to_string()),
+        Ok(op) => Err(if !op.stderr.trim().is_empty() {
+            op.stderr.trim().to_string()
+        } else if !op.stdout.trim().is_empty() {
+            op.stdout.trim().to_string()
+        } else {
+            lang_format!(
+                lang,
+                "워크트리 정리에 실패했습니다 (종료 코드 {}).",
+                "Worktree cleanup failed (exit code {}).",
+                op.code
+            )
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 impl WorkbenchGitPane {
@@ -572,6 +606,9 @@ impl WorkbenchGitPane {
             issues: Vec::new(),
             prs: Vec::new(),
             force_with_lease: false,
+            af_gc_available: false,
+            af_gc_reason: None,
+            af_gc_run_id: None,
             busy: false,
             error_message: None,
             status_message: None,
@@ -606,6 +643,101 @@ impl WorkbenchGitPane {
             self.theme_mode = mode;
             cx.notify();
         }
+    }
+
+    pub fn set_af_gc_capability(
+        &mut self,
+        available: bool,
+        reason: Option<String>,
+        run_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.af_gc_available != available
+            || self.af_gc_reason != reason
+            || self.af_gc_run_id != run_id
+        {
+            self.af_gc_available = available;
+            self.af_gc_reason = reason;
+            self.af_gc_run_id = run_id;
+            cx.notify();
+        }
+    }
+
+    fn run_af_gc(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
+        if self.busy {
+            return;
+        }
+        if !self.af_gc_available {
+            let reason = self.af_gc_reason.as_deref().unwrap_or(lang.text(
+                "이 서버에서 af gc 기능을 사용할 수 없습니다.",
+                "af gc is unavailable on this server.",
+            ));
+            self.error_message = Some(reason.to_string());
+            cx.notify();
+            return;
+        }
+        let (Some(client), Some(pid), Some(run_id)) = (
+            self.client.clone(),
+            self.project_id.clone(),
+            self.af_gc_run_id.clone(),
+        ) else {
+            self.error_message = Some(
+                lang.text(
+                    "정리할 af 실행 정보를 찾을 수 없습니다.",
+                    "No af run is available to clean up.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let (req_gen, expected_pid, expected_sid) = self.begin_mutation(cx);
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .post_af_gc(&pid, &run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
+                    pane.busy = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
+                    match format_af_gc_outcome(res, lang) {
+                        Ok(msg) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(msg.to_string());
+                        }
+                        Err(err) => {
+                            pane.error_message = Some(lang_format!(
+                                lang,
+                                "워크트리 정리 실패: {err}",
+                                "Worktree cleanup failed: {err}"
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_tab(&mut self, tab: WorkbenchSectionTab, cx: &mut Context<Self>) {
@@ -1941,6 +2073,29 @@ impl WorkbenchGitPane {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child(format!("Pull Requests ({})", self.prs.len())),
+                )
+                .child(
+                    div()
+                        .id("wb-af-gc-btn")
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(if self.af_gc_available && self.af_gc_run_id.is_some() {
+                            palette.fg2
+                        } else {
+                            palette.fg4
+                        }))
+                        .when(self.af_gc_available && self.af_gc_run_id.is_some() && !self.busy, |d| {
+                            d.cursor_pointer().hover(|s| s.bg(rgb(palette.s3)))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_af_gc(cx);
+                        }))
+                        .child(lang.text("워크트리 정리 (GC)", "Cleanup worktree (GC)")),
                 )
                 .when_some(
                     self.prs_sync
@@ -3403,5 +3558,55 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn af_gc_outcome_checks_exit_code_timeout_and_stderr() {
+        let ok = desk_protocol::AfOperationResult {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            ..Default::default()
+        };
+        assert!(format_af_gc_outcome(Ok(ok), NaraDisplayLang::En).is_ok());
+
+        let nonzero = desk_protocol::AfOperationResult {
+            code: 1,
+            stdout: String::new(),
+            stderr: "worktree still dirty".to_string(),
+            timed_out: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_af_gc_outcome(Ok(nonzero), NaraDisplayLang::En).unwrap_err(),
+            "worktree still dirty"
+        );
+
+        let nonzero_no_stderr = desk_protocol::AfOperationResult {
+            code: 2,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            ..Default::default()
+        };
+        assert!(
+            format_af_gc_outcome(Ok(nonzero_no_stderr), NaraDisplayLang::En)
+                .unwrap_err()
+                .contains("exit code 2")
+        );
+
+        let timed_out = desk_protocol::AfOperationResult {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            ..Default::default()
+        };
+        assert!(
+            format_af_gc_outcome(Ok(timed_out), NaraDisplayLang::En)
+                .unwrap_err()
+                .contains("timed out")
+        );
     }
 }
