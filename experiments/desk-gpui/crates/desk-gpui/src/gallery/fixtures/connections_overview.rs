@@ -181,6 +181,8 @@ fn build_connector(row: &Row) -> ExternalConnectorStatus {
         account_label: account_label.map(str::to_string),
         scopes: vec!["board:read".into()],
         allowlist: ChannelAllowlistRule::default(),
+        auto_receive: None,
+        polling_active: None,
         bound_bot_count: usize::from(account_label.is_some()) as u64,
         last_inbound_at: None,
         last_outbound_at: None,

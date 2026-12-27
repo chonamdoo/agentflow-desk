@@ -198,8 +198,9 @@ pub use connectors::{
     BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,
     ConnectorTestResult, ConnectorTransportMode, ExternalConnectorKind, ExternalConnectorState,
     ExternalConnectorStatus, McpConnectorSummary, OAuthCompleteRequest, OAuthStartRequest,
-    OAuthStartResponse, OutboundSendPreview, OutboundSendPreviewInput, SendExecuteRequest,
-    UnifiedConnectorsResponse, UpsertBotBindingRequest, UpsertConnectorRequest,
+    OAuthStartResponse, OutboundSendPreview, OutboundSendPreviewInput, OutboundSendRequestBody,
+    OutboundSendRequestResponse, SendExecuteRequest, UnifiedConnectorsResponse,
+    UpsertBotBindingRequest, UpsertConnectorRequest,
 };
 pub use decision_evidence::{
     CardEvidence, CardTriangulation, EVIDENCE_OUTPUT_DISPLAY_LINES, EVIDENCE_REJECTED_TEXT,
@@ -343,9 +344,9 @@ pub use orchestration::{
 pub use personal_connections::{
     PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,
     PersonalChatResult, PersonalCleanupPending, PersonalConnection, PersonalConnectionRow,
-    PersonalGrant, PersonalGrantKey, PersonalMailTarget, PersonalManagementResponse,
-    PersonalOAuthCompleteResponse, PersonalOAuthStartResponse, PersonalRequestGuard,
-    PersonalRevokePreviewResponse, PersonalRevokeResponse, PersonalService,
+    PersonalGrant, PersonalGrantKey, PersonalLinkResponse, PersonalMailTarget,
+    PersonalManagementResponse, PersonalOAuthCompleteResponse, PersonalOAuthStartResponse,
+    PersonalRequestGuard, PersonalRevokePreviewResponse, PersonalRevokeResponse, PersonalService,
     PersonalWorkflowDefinition, PersonalWorkflowOutcome, PersonalWorkflowRunResponse,
     PersonalWorkflowStep, PersonalWorkflowSummary, accept_verified_personal_response,
     personal_connection_is_current, personal_connector_id, personal_error_label_ko,
